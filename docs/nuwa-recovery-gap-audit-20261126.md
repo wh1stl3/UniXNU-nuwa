@@ -1,6 +1,6 @@
 # recovery 后续适配缺口核对（2026-11-26）
 
-状态 self-checked；这是有界初查，不是全量复核完成或写入许可。原采集与限制见 [观察](nuwa-recovery-readonly-20261126-observation.md)，采前清单为 `99e4159`，二进制安全修正为 `d947c71`，后续拓扑为 `5987519`。原始材料与索引仅在 `out/20261126-recovery-readonly/`；原 `status.tsv` / `failures.tsv` 是采集时快照，观察第 71 节的后续选项比它更新。
+状态 self-checked；本记录为规划覆盖核对，不是驱动验收或写入许可。原采集与限制见 [观察](nuwa-recovery-readonly-20261126-observation.md)，采前清单为 `99e4159`，二进制安全修正为 `d947c71`，后续拓扑为 `5987519`。原始材料与索引仅在 `out/20261126-recovery-readonly/`；原 `status.tsv` / `failures.tsv` 是采集时快照，观察第 71 节的后续选项比它更新。
 
 ## 新增：Data 排他快照
 
@@ -14,7 +14,7 @@
 |---|---|---|
 | 板级与固件 | 官方 `steps.md` 1–5；`porting.toml` 固定 SM8550 feed 和 iOS 16 profile，`docs/step5-firmware.md` 有 UEFI/menu 历史观测；FDT 在 `recovery/fdt.bin` | 固件 GOP 与 XNU 交接的 framebuffer 范围、保留内存实际所有权和当前载荷关联需对应阶段；Linux DT 不证固件内存释放 |
 | 分区、启动、UFS | `recovery/gpt-v2/report.json` 六 LU 主备及条目 CRC、范围和 by-name 对照；原厂 A 备份仅历史记录。`recovery/bindings.txt` 和 FDT 有 host/PHY/SMMU 拓扑 | 后续写前重验 live GPT、镜像身份及可恢复材料；实际 producer 排除、队列生命周期和 SID domain 不能由 DT 或空 holder 推断；认证仍 NOT REACHED |
-| Data 位置与初始化 | `worktree-display-dsp/docs/nuwa-data-persist-fix-20261125.md` 的固定 PIX：mode-2 `hostStoreOpen` 恒拒；候选 Data 半开区间 `[59491258,61588475)` 以 4096 B LBA 计，处于上述 userdata GPT 内且与记录的 root 镜像不重叠；本次 holder 快照见上 | 当前 Data 窗口元数据是否存在、版本与有效性未证；禁止读 userdata 内容，现有 GPT 专用批准并未覆盖窗口读取。缺经审计的仅返回必要元数据且不会触及用户内容的有界方案及其明确授权，不能声称可安全初始化。写门、持久性、失败恢复、全系统排他及将来写前重新确认仍缺；一次快照不是锁 |
+| Data 位置与初始化 | `worktree-display-dsp/docs/nuwa-data-persist-fix-20261125.md` 的固定 PIX：mode-2 `hostStoreOpen` 恒拒；候选 Data 半开区间 `[59491258,61588475)` 以 4096 B LBA 计，处于上述 userdata GPT 内且与记录的 root 镜像不重叠；本次 holder 快照见上 | 分类方法存在但当前不可执行，见下节：禁止读 userdata 内容，GPT 专用批准不覆盖该窗口。写门、持久性、失败恢复、全系统排他及将来写前重新确认仍缺；一次快照不是锁 |
 | 面板、背光、DSI/DSC | `recovery/display-input.txt` 有 connector 状态和 1440×3200 模式；观察第 51–61 行有双 DSI 静态拓扑，default-panel 并非选中面板 | 实际面板及其 DSC、链路/命令时序、背光传输/供电需核源和已运行绑定或正常 Android 测量；不得照搬其他板值。XNU 官方 `display.md:30–56` 要求已知画面、像素/stride/大小/缓存、交换及 IOSurface 生命周期通知、请求刷新率与实测帧时序；现有传输计数不达验收 |
 | 输入、中断与电源 | 观察第 59、79 行：fts input7 driver 和 `of_node` 均指向 SPI fts；静态 IRQ/reset 引用可用；Goodix 节点 disabled，input2 不能当物理绑定 | 坐标、方向、多点、事件、IRQ 行为及 reset/regulator 实际顺序需运行驱动和用户交互；不主动开启设备 |
 | USB | 观察第 61 行静态 dwc3、PHY/SMMU；recovery UDC `configured` | XNU/UEFI role、供电、host/gadget 与传输可靠性另证，不能以 recovery 状态替代 |
@@ -31,4 +31,34 @@
 
 官方 8 步中已有配置和多轮构建证据不等于全部完成：1 输入仍有本矩阵缺口；2–4 检查锁定依赖和实际构建配置；5 固件/ADT 交接复核；6 显示、输入及 deferred 外设；7 现有原生 UFS root 与用户态推进但 Data 持久性和交互未闭合；8 最终记录、发布尚未验收。bring-up 7 阶段中，历史达到内核及根卷/launchd，不把阶段 6 所有官方检查与阶段 7 Data 挂载、持久交互宣布完成。阶段 1–4 的每个日志/哈希和内存交接细项须回查同一次载荷记录，不能由后续启动倒推完整通过。
 
-**剩余工作：**尚未逐一对照全部官方驱动页面、README 每个状态与外围 DT phandle，也未完成 Data 元数据只读方法的代码审计；本记录不能代替用户要求的全量复核。独立 verifier 尚未重跑；建议复算原 `SHA256SUMS` 和新目录 `SHA256SUMS`，再复核 holder 输出及上述来源，不需设备连接。
+## 初始化分类：方法存在，不是缺方法
+
+`worktree-display-dsp/docs/nuwa-data-write-design-20261125.md:403–407,441–448` 的候选合同：先校验两槽 header、bitmap 和被引用页；选择完整且 seed 世代一致的最高提交；不可判定或 I/O 不明必须拒绝。没有认识的 header 不等于空；创建空槽前扫描整个候选窗口，非空、外来 v1 或不明均不覆盖。`:450–485` 的 host fixture 有 foreign header、blank header 但窗口非空的拒绝；这是模型 self-check，非设备运行或写入审查放行。
+
+因此，**只读两个 header 可以发现一部分已有/外来格式，不能证明空、完整或可安全初始化**；完整分类可能要读 bitmap、已引用页，证明空则须扫描整个 8,590,200,832 B 窗口，均触及被禁止读取的 userdata 内容。缺最小 header-only 专项授权和审计实现时连 header 也不读；即使以后允许 header-only，也必须保留“空/有效性未知”。完整验证或空判定需要另行明确数据内容读取授权及隐私方案，与本次禁止读取用户内容的边界不相容。Data 初始化本身还需独立写授权、重验 GPT、当前会话排他、FUA 持久性及冷启动/失败恢复合同，不能从本次快照推出。
+
+## 离线 provider 解引用：此前明确列出的 16 个
+
+逐一在 `host/live-restricted.dts` 按 `phandle` 属性匹配，以下是 FDT 内节点名，不是实时电压、频率、使能或 Linux 驱动身份：
+
+| 引用 | 节点 |
+|---|---|
+| `0x37` / `0x38` / `0x4f` | `/soc/clock-controller@100000` / `/soc/apps_rsc@17a00000/drv@2/clock-controller` / `/soc/clock-controller@1fc0000` |
+| `0x2bc` / `0x4c6` | `/soc/qcom,gdsc@177004` / `/soc/qcom,gdsc@19e000` |
+| `0x2f6` / `0x2fb` / `0x2c` / `0x2d` | RPMh regulator 的 `pm-humu-l17` / `pm-v6d-l1` / `pm-v6e-l1` / `pm-v6e-l3` |
+| `0x305` / `0x308` / `0x30a` | RPMh regulator 的 `pm-v6g-s4` / `pm-v6g-l1` / `pm-v6g-l3` |
+| `0x79` / `0x3e` | `/soc/pinctrl@f000000` / `/soc/apps-smmu@15000000` |
+| `0x667` / `0x672` | `/soc/qcom,mdss_mdp@ae00000` / 其 `qcom,mdss_dsi_vtdr6130_fhd_plus_cmd` 子节点 |
+
+覆盖分母是观察第 55–60 行明确列出的 16 个**去重引用**，不是声称整棵 DT 所有 phandle 均已解析。regulator 上游父链、clock ID、所有设备引用及有效电源时序尚未逐节点解析；影响是不能据此实施初始化。外围新增仅离线确认 DTS 存在 `qcom,kalama-adsp-pas`、`qcom,kalama-cdsp-pas`、`qcom,battery-charger`、`qcom,camera-flash`、`qcom,thermal-pause` 和 `xiaomi-touch`；这些 compatible 不是完整外围枚举或运行绑定。音频、Wi-Fi、蓝牙、传感器、相机与电池各自的完整 phandle 链仍需按选中的驱动逐项离线解析，缺链的影响是该项不可初始化；正常 Android 或 XNU 才能验证功能。
+
+## 页面与设备条目的覆盖清单
+
+官方基座固定 `693f5d9cae8a408dd18b39f3f9fdc4228c934241`；`git ls-files docs/zh/porting docs/zh/drivers` 得 **69 页 = porting 24 + drivers 45**。本节是名称到相关性/证据的索引，不声称逐页完成接口或设备验证：
+
+- porting 24：`index, steps, bring-up, device-repository, device-tree, drivers, dual-system-partition, log-capture, migration, packaging, records, soc-support, sm8550, uefi-firmware` 对应上文官方阶段、板级与固件及 GPT 行；`platform, ufs, display, input, gpu, gpu-diagnostics, network, power, baseband` 对应各硬件行；`arm64e` 不适用于当前 20H392 arm64 目标。
+- drivers 45：`overview, repositories, kexts, device-tree-matching, uefi-drivers, xnu-drivers, xnu-prelink, darwin-boot` 对应构建、ABI 和固件；`arm-cpu, arm-dt-platform, arm-smmu4k, sm8550-platform` 对应 CPU/内存/交接；`sheng-ufs, ram-block, verified-root, community-unixnu-nativeramblock, community-unixnu-nativeufs, community-native-ufs-alioth, community-native-ufs-myron` 对应 UFS/Data，社区实现仅作比较而非已选；`gop-framebuffer, community-unixnu-nativemobiledisplay` 对应显示；`qcom-geni-spi, sheng-hid-input, sheng-novatek-touch, community-nativefocaltechtouch` 对应输入且不能假定具体芯片兼容；`adreno-firmware, adreno-metal, adreno-pm4, adreno740, air-nir, community-adreno830, community-native-adreno-fuxi, community-native-adreno-myron` 对应 GPU，型号和 ABI 未证；`ath12k-wifi, qca-bluetooth, qcom-baseband` 对应 deferred 网络/蜂窝；`apple-key-store-state, software-aes, sheng-preflight` 对应 OS 服务和安全绕行；`community-native-dwc3` 对应 USB；`arm-virt-platform, virtio-mmio-block, virtio-mmio-console, community-native-emmc, community-native-msdc` 为其他平台/总线参考，不作为本机实现。
+- 设备 `porting.toml` **14/14 area**：configuration、firmware、cpu、memory、storage、display、input、gpu、network、audio、power、packaging、diagnostics、cellular 均 `planned`，分别映射上述阶段、矩阵各行及本节外围条目；cellular 记录有 `QcomBaseband` 不等于已启用或已验证。`board.toml` 显式选择 5 个：ArmDTPlatform、ArmCpu、XnuPrelink、DarwinBoot、GopFramebuffer；仅选择不保证归档链接或运行。构建归档、候选分支和设备历史运行版本必须分开。
+- `README.md:3–25` 以历史 root/launchd 和 r34 为快照；显示分支的后续服务/传输观察与 `worktree-display-dsp/AGENTS.md` 不应被旧“显示服务未接”句覆盖。`README.md:34–69` 明示历史或含旧授权，不能作为当前 live、写授权或未写 userdata 的证据；`porting.toml` 各区域的旧 `limits/next_action` 也需按具体日期对照最新 observation，而非机械视为当前。
+
+本次追加未访问设备；原采集与新 holder 索引保留不变。外围完整 provider 语义与所有官方页面的逐项细则尚未逐一人工核验，上述 69 项是分类映射而非逐页实质审核；独立 verifier 尚未重跑。建议 verifier 复算两份 `SHA256SUMS` 并复核来源，不需连接设备。
