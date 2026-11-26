@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**Recovery 只读采集（2026-11-26）：**[六 LU 主备 GPT、FDT 与缺项结账](docs/nuwa-recovery-readonly-20261126-observation.md)（self-checked）。
+
 **显示分支（2026-11-20）：**[FAT 计数更正：ON 通过、原 r35 OFF 低于门槛](docs/nuwa-r35-display-fat-correction-20261120-observation.md)（主机 self-checked，未上机）。
 
 **UFS 事实汇总（2026-11-25）：**[GPT/LUN/OSS 平台/provider/未知项](docs/nuwa-ufs-info-20261125.md)（self-checked，未上机；写授权前须 live 重读 GPT）。

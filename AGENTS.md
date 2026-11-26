@@ -6,6 +6,7 @@
 小米 13 Pro（nuwa / SM8550）通过 UniXNU 运行 iOS 16（donor: iPhone10,3 / 16.7.16 / 20H392，xnu-8796 线）。
 
 ## 基线
+- 2026-11-26 recovery 只读 GPT/FDT 及缺项：[实测记录](docs/nuwa-recovery-readonly-20261126-observation.md)，self-checked。
 - 2026-11-25 UFS 事实汇总（主 GPT/LUN/OSS 平台配置/provider/未知项）：[记录](docs/nuwa-ufs-info-20261125.md)，self-checked，未上机；写授权前须 live 重读主备 GPT。
 - 2026-11-20 **FAT 计数更正（主机 self-checked，未上机）**：ON 通过，原 r35 OFF 低于原门槛；见 [本轮记录](docs/nuwa-r35-display-fat-correction-20261120-observation.md)。
 - 2026-11-20 **时基已核对、r35 主机复现一致，第一阻塞不变（交互目标仍未达成）**：r34 页面 CLK 行 `cntfrq=19200000 dt=19200000 dv=6143960ms cv=6143960ms`，`cntfrq_readback` 缺口闭合（仅 boot CPU、6144 s 零漂移）；r35 主机复现逐字节一致但**仍未上机**（上机授权在写入前由用户取消，槽位状态待确认），设备仍跑 r34（`vendor_boot_a` `46aa4fd9…891e`），第一阻塞仍是 SpringBoard/mobileactivationd 的 SIGTRAP 读数缺失。见 `docs/nuwa-r34-page-evidence-20261120.md`；逐轮细节见 `docs/nuwa-userspace-20261119-observation.md`。

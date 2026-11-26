@@ -1,6 +1,6 @@
 # nuwa recovery 一次采集清单与只读执行方案（2026-11-26）
 
-状态：主机资料 self-checked；本方案尚未上机。先由主控核对清单、设备状态及权限，再安排采集；本文不是刷写、重启、切槽、挂载或驱动操作授权。只读采集也必须在当轮明确许可后执行。源目录均相对 `D:/Code/PortingiOS/nuwa`，官方指南相对 `D:/Code/PortingiOS/UniXNU`，本地官方 checkout `693f5d9cae8a408dd18b39f3f9fdc4228c934241`；参考 `docs/zh/porting/{steps,bring-up,device-tree,ufs,display,input,gpu,power,log-capture}.md`。无需联网或替换 pin。
+状态：这是采前方案；当轮 GPT/FDT 补采和逐项结账以[实测记录](nuwa-recovery-readonly-20261126-observation.md#修正传输并补采2026-11-26-1022-utc)及受限 `out/20261126-recovery-readonly/status.tsv` 为准，self-checked。本文不是刷写、重启、切槽、挂载或驱动操作授权。只读采集也必须在当轮明确许可后执行。源目录均相对 `D:/Code/PortingiOS/nuwa`，官方指南相对 `D:/Code/PortingiOS/UniXNU`，本地官方 checkout `693f5d9cae8a408dd18b39f3f9fdc4228c934241`；参考 `docs/zh/porting/{steps,bring-up,device-tree,ufs,display,input,gpu,power,log-capture}.md`。无需联网或替换 pin。
 
 ## 标记与优先级
 
@@ -67,7 +67,7 @@
 ## 执行清单：人工受控，不自动操作设备
 
 1. 主控确认本次确实在 recovery、采集范围、输出盘容量及可用权限；识别时先 `adb devices -l` 和 `fastboot devices`，每台分别使用 `adb -s <serial> shell getprop ro.product.device`/`ro.boot.hardware` 或 `fastboot -s <serial> getvar product`。只命中一台 nuwa 才继续；无匹配或多个同型号立即停止。固定 serial，不写入记录；模式变化须重新识别。设备可能不是 recovery，不主动 reboot。
-2. 在主机私有受限目录新建唯一 run，检查空余空间并保留模式/UTC/命令 ID/退出码/字节数，标准错误可能含 serial 需先脱敏。逐条使用 `adb -s <serial> exec-out` 加以下固定命令；不要把未知输入拼进 shell，不执行 `su` 提权、写节点、mount、dd 到设备、触发 sysfs 操作。权限不足原样记 `DENIED`，不存在记 `UNAVAILABLE`，超时/非零记失败，不要用空文件当成功。先确认 `id` 判断已有权限；只采已允许读取的项目。
+2. 在主机私有受限目录新建唯一 run，检查空余空间并保留模式/UTC/命令 ID/退出码/字节数，标准错误可能含 serial 需先脱敏。逐条使用经二进制/退出码/stderr 探针验证的 `adb -s <serial> shell -T -n`（WSL 原生 Linux 客户端，`shell_v2`）；下方 `exec-out` 是历史基础文本命令，不可将其用于新二进制采集或把其返回值当远程退出码。不要把未知输入拼进 shell，不执行 `su` 提权、写节点、mount、dd 到设备、触发 sysfs 操作。权限不足原样记 `DENIED`，不存在记 `UNAVAILABLE`，超时/非零记失败，不要用空文件当成功。先确认 `id` 判断已有权限；只采已允许读取的项目。
 3. 示例（每条各写入以 item 命名的主机文件，shell 重定向目标必须是上述私有目录内的普通新文件，绝不能是设备路径；禁止覆盖原件）：
 
 ```text
@@ -84,8 +84,9 @@ adb -s <serial> exec-out cat /proc/self/mountinfo
 adb -s <serial> exec-out ls -l /dev/block/by-name
 adb -s <serial> exec-out cat /sys/devices/system/cpu/online
 adb -s <serial> exec-out cat /sys/devices/system/cpu/possible
-adb -s <serial> exec-out cat /sys/firmware/fdt
 ```
+
+FDT 新读使用与 GPT 相同的经验证通道和有界长度，检查实际大小与 `totalsize`、magic 一致，见实测记录。
 
 4. 以下是固定只读遍历模板，分别保存为 `block.txt`、`bindings.txt`、`display-input.txt`、`ufs-gpu-usb.txt`；匹配为空或某个属性不可读记对应缺项。不要在不同 shell 中改写为任意路径，审计输出后再公开。
 
