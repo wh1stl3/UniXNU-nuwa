@@ -11,3 +11,11 @@
 - 模板循环不报告每个缺失属性的退出状态；细项尚待审计，不能将整份非空输出解释为所有属性已采齐。Android、UEFI 和 XNU 当前运行态不可由本轮 recovery 重建；完整 manifest 逐子项结账、FDT 解码与脱敏尚未完成。
 
 先前 root 观察及写入事件来源见 [root 观察](nuwa-recovery-root-20261126-observation.md)。本轮可继续离线解析已保存 FDT 与受限文本；GPT 须先解决清单的采集器审批和主机验证，之后才可在另一次只读执行中补齐。
+
+## 后续只读尝试
+
+用户随后明确批准限定六个普通块设备的 GPT 采集。主机采集器及合成测试保存在隔离目录 `host/`；采集器 SHA256 `01a66bfa935d49ba7ecfc917c878d80420ea7a7d47c1314dd06e39c7c7e56c79`。六组自检覆盖有效表、头/条目 CRC、长度、越界、过大、重叠、互指不一致及短读；self-checked，非独立 verifier。
+
+重新确认唯一 nuwa recovery 和 root 后，六个 LU 均在首个 LBA1 读取返回短于 4096 B；每个 LU 随即停止，未接受任何 GPT 头、未读备头或条目。首个失败在 `host/gpt-collector.py:104`，短读的实际长度和原因未记录，不能判断设备表有效性。未重试或扩大范围；同轮几何与分项结果留在受限 `recovery/gpt/report.json`。
+
+离线 `dtc` 已生成受限 DTS，但产生校验警告；`fdtget` 的 `/chosen` 子节点枚举另报 `Unknown tag`，因此完整 DT 拓扑、overlay 选择及逐项清单结账仍未完成。原始 DTS 含敏感内容，不入 Git；不能据此声称全部解析完成。索引复算 18 项匹配，self-checked。
