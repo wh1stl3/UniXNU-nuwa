@@ -14,7 +14,7 @@
 |---|---|---|
 | 板级与固件 | 官方 `steps.md` 1–5；`porting.toml` 固定 SM8550 feed 和 iOS 16 profile，`docs/step5-firmware.md` 有 UEFI/menu 历史观测；FDT 在 `recovery/fdt.bin` | 固件 GOP 与 XNU 交接的 framebuffer 范围、保留内存实际所有权和当前载荷关联需对应阶段；Linux DT 不证固件内存释放 |
 | 分区、启动、UFS | `recovery/gpt-v2/report.json` 六 LU 主备及条目 CRC、范围和 by-name 对照；原厂 A 备份仅历史记录。`recovery/bindings.txt` 和 FDT 有 host/PHY/SMMU 拓扑 | 后续写前重验 live GPT、镜像身份及可恢复材料；实际 producer 排除、队列生命周期和 SID domain 不能由 DT 或空 holder 推断；认证仍 NOT REACHED |
-| Data 位置与初始化 | `worktree-display-dsp/docs/nuwa-data-persist-fix-20261125.md` 的固定 PIX：mode-2 `hostStoreOpen` 恒拒；候选 Data 半开区间 `[59491258,61588475)` 以 4096 B LBA 计，处于上述 userdata GPT 内且与记录的 root 镜像不重叠；本次 holder 快照见上 | 分类方法存在但当前不可执行，见下节：禁止读 userdata 内容，GPT 专用批准不覆盖该窗口。写门、持久性、失败恢复、全系统排他及将来写前重新确认仍缺；一次快照不是锁 |
+| Data 位置与初始化 | 旧 persist 固定 PIX 的 mode-2 `hostStoreOpen` 恒拒及旧窗口 `[59491258,61588475)` 是历史候选；实际刷过的 disposable `6695da98…` 使用另一窗口，见下节。本次 holder 快照见上 | GPT 专用批准不覆盖 Data 内容；当前分类未执行。写门、持久性、失败恢复、全系统排他及将来写前重新确认仍缺；一次快照不是锁 |
 | 面板、背光、DSI/DSC | `recovery/display-input.txt` 有 connector 状态和 1440×3200 模式；观察第 51–61 行有双 DSI 静态拓扑，default-panel 并非选中面板 | 实际面板及其 DSC、链路/命令时序、背光传输/供电需核源和已运行绑定或正常 Android 测量；不得照搬其他板值。XNU 官方 `display.md:30–56` 要求已知画面、像素/stride/大小/缓存、交换及 IOSurface 生命周期通知、请求刷新率与实测帧时序；现有传输计数不达验收 |
 | 输入、中断与电源 | 观察第 59、79 行：fts input7 driver 和 `of_node` 均指向 SPI fts；静态 IRQ/reset 引用可用；Goodix 节点 disabled，input2 不能当物理绑定 | 坐标、方向、多点、事件、IRQ 行为及 reset/regulator 实际顺序需运行驱动和用户交互；不主动开启设备 |
 | USB | 观察第 61 行静态 dwc3、PHY/SMMU；recovery UDC `configured` | XNU/UEFI role、供电、host/gadget 与传输可靠性另证，不能以 recovery 状态替代 |
@@ -31,11 +31,18 @@
 
 官方 8 步中已有配置和多轮构建证据不等于全部完成：1 输入仍有本矩阵缺口；2–4 检查锁定依赖和实际构建配置；5 固件/ADT 交接复核；6 显示、输入及 deferred 外设；7 现有原生 UFS root 与用户态推进但 Data 持久性和交互未闭合；8 最终记录、发布尚未验收。bring-up 7 阶段中，历史达到内核及根卷/launchd，不把阶段 6 所有官方检查与阶段 7 Data 挂载、持久交互宣布完成。阶段 1–4 的每个日志/哈希和内存交接细项须回查同一次载荷记录，不能由后续启动倒推完整通过。
 
-## 初始化分类：方法存在，不是缺方法
+## Data 分类：实际 disposable 与旧方案分开
 
-`worktree-display-dsp/docs/nuwa-data-write-design-20261125.md:403–407,441–448` 的候选合同：先校验两槽 header、bitmap 和被引用页；选择完整且 seed 世代一致的最高提交；不可判定或 I/O 不明必须拒绝。没有认识的 header 不等于空；创建空槽前扫描整个候选窗口，非空、外来 v1 或不明均不覆盖。`:450–485` 的 host fixture 有 foreign header、blank header 但窗口非空的拒绝；这是模型 self-check，非设备运行或写入审查放行。
+实际刷过的 `vendor_boot_a` outer `6695da98…`（刷写记录见 `nuwa-recovery-root-20261126-observation.md`）对应 `worktree-ufs-owner-api-20261126` 的 `9dee6fe` disposable 实现，不能套用旧 persist/double-slot 或生产 v3 的分类合同。`package/nuwa-data-write/DualBankLogOverlay.h:9–17,240–288`：逻辑 seed 为 8 GiB（8,589,934,592 B），物理双 bank 窗口为 LU0 4096 B LBA `[57393401,61588475)`，共 17,183,023,104 B；不是旧窗口，也不是逻辑 seed 的大小。该内核为 resume-only，不自行创建或重置；格式 magic 为 `NUWAXSB3` / `NUWAXLOG`。
 
-因此，**只读两个 header 可以发现一部分已有/外来格式，不能证明空、完整或可安全初始化**；完整分类可能要读 bitmap、已引用页，证明空则须扫描整个 8,590,200,832 B 窗口，均触及被禁止读取的 userdata 内容。缺最小 header-only 专项授权和审计实现时连 header 也不读；即使以后允许 header-only，也必须保留“空/有效性未知”。完整验证或空判定需要另行明确数据内容读取授权及隐私方案，与本次禁止读取用户内容的边界不相容。Data 初始化本身还需独立写授权、重验 GPT、当前会话排他、FUA 持久性及冷启动/失败恢复合同，不能从本次快照推出。
+按该源码可回答的问题分层如下；所有对 userdata 的读取均不在本次授权，下面是离线判据而非已采证据：
+
+- 两个 superblock 的内容可识别部分格式、校验封装和 seed 身份，并拒绝外来或损坏项；disposable 要求有效 SB0、空 SB1，SB0 的 generation/count/head 均为零。单凭 header 不能判定可恢复、全窗为空或数据归属。
+- 校验 SB0 引用的两张 map 及整个 512 页 ring，可判断 map 校验和、计数和日志序列是否符合该实现；空 map、空 ring 与有效初始 anchor 可识别 fresh 元数据状态。非空日志仅靠元数据不能完成恢复验证：`replay` 还读取每个逻辑页最新日志引用的 bank 数据页并核对 CRC（`:123–200`），不读取所有旧版本或所有 bank 页。CRC 和 seed 绑定不是所有权证明，也不是持久性证明。
+- 外部从 seed 初始化是另一个明确授权的一次性操作：方案生成 770 页 `prepare.bin`（双 anchor、两组 map、整个 ring 清零）和最后提交的 SB0；准备后及提交后各回读比对该 770 页。未引用的旧 bank 页无需为从 seed 初始化盲扫或清零；770 页全零只证明该元数据区域，不证明物理窗全零或内容归属。已有 fresh/resume 状态应保留；外来、受损或不明确状态须停止并明确处置。详见 `worktree-ufs-owner-api-20261126/docs/nuwa-disposable-data-20261126.md` 的 Fresh 和初始化范围。
+- 若问题是证明**整个物理窗全零**，则需读取并检查全窗；若需要恢复旧内容，则需单独取得并验证全窗可恢复前像。两者不是从 seed 初始化的通用前提，且均不在本次授权。
+
+不得把元数据读取当作当前授权；未来任何限定读取需明确范围和隐私方案。初始化还需单独写授权、live GPT、排他与失败处置；该 disposable 路径不提供已证实的 FUA/断电持久性。空 holder 快照不能替代这些条件。
 
 ## 离线 provider 解引用：此前明确列出的 16 个
 
