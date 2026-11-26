@@ -1,6 +1,6 @@
 # nuwa recovery 一次采集清单与只读执行方案（2026-11-26）
 
-状态：这是采前方案；当轮 GPT/FDT 补采和逐项结账以[实测记录](nuwa-recovery-readonly-20261126-observation.md#修正传输并补采2026-11-26-1022-utc)及受限 `out/20261126-recovery-readonly/status.tsv` 为准，self-checked。本文不是刷写、重启、切槽、挂载或驱动操作授权。只读采集也必须在当轮明确许可后执行。源目录均相对 `D:/Code/PortingiOS/nuwa`，官方指南相对 `D:/Code/PortingiOS/UniXNU`，本地官方 checkout `693f5d9cae8a408dd18b39f3f9fdc4228c934241`；参考 `docs/zh/porting/{steps,bring-up,device-tree,ufs,display,input,gpu,power,log-capture}.md`。无需联网或替换 pin。
+状态：这是采前方案；当轮 GPT/FDT 补采以[实测记录](nuwa-recovery-readonly-20261126-observation.md#修正传输并补采2026-11-26-1022-utc)及受限 `out/20261126-recovery-readonly/status.tsv` 为准，后续子项以[窗口最后只读补项](nuwa-recovery-readonly-20261126-observation.md#recovery-窗口最后只读补项)为准，self-checked。本文不是刷写、重启、切槽、挂载或驱动操作授权。只读采集也必须在当轮明确许可后执行。源目录均相对 `D:/Code/PortingiOS/nuwa`，官方指南相对 `D:/Code/PortingiOS/UniXNU`，本地官方 checkout `693f5d9cae8a408dd18b39f3f9fdc4228c934241`；参考 `docs/zh/porting/{steps,bring-up,device-tree,ufs,display,input,gpu,power,log-capture}.md`。无需联网或替换 pin。
 
 ## 标记与优先级
 
