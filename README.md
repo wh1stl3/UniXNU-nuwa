@@ -1,6 +1,6 @@
 # UniXNU-nuwa
 
-**2026-11-28 RESET 后 R2 只读复验尝试（device/self-checked；屏幕结果待照片）：** [本轮记录](docs/nuwa-reset-r2-readonly-20261128-observation.md)。
+**2026-11-28 SpringBoard 采样前 RESET outer（device/self-checked；结果待照片）：** [本轮记录](docs/nuwa-reset-before-springboard-20261128-observation.md)。
 
 **2026-11-27 RESET outer 刷入观察（device/self-checked；RESET 结果 UNKNOWN）：** [本轮记录](docs/nuwa-sb0-reset-flash-20261127-observation.md)。
 
