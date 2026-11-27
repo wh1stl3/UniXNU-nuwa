@@ -1,7 +1,8 @@
 # nuwa RESET 手动启动准备 — 2026-11-27/28
 
-状态：**device/self-checked**。用户报告拔线长按后返回 fastboot；本轮一次
-`continue` 返回 Load Error，90 秒采样均见已选 serial，详见文末。
+状态：**device/self-checked**。一次 `set_active a` 后 A 槽标记及重试数改变，
+单次 reboot 后 90 秒内未再看到已选 serial；菜单与 RESET 停屏结果未取得，
+详见文末。
 按上一轮 R2
 `vendor_boot_a` 刷写回执，本轮把已审 RESET outer 重刷一次；Sending/Writing
 均 OKAY、exit 0，**没有发送 reboot**。本轮 RESET 是否运行及窗口字节尚无新证据。
@@ -158,3 +159,68 @@ exit 1
 `battery-soc-ok:yes` 是 bootloader 的电量标志，不证明实际电量或排除所有
 供电问题。以上结果不能证明音量键是否被识别为按下，也不能证明 RESET
 已执行或窗口内容已改变。本轮没有写分区、切槽或发起 Data 写入。
+
+## set_active a 与单次 reboot（2026-11-28）
+
+用户明确授权一次 `set_active a` 和一次 reboot，即使标记不变也重启；不刷
+分区、不作其他切槽、不初始化、不直接写 `userdata`。本次 `set_active`
+是获授权的**槽位元数据写操作**，不是只读查询。
+
+00:14:20.020 +08:00，adb 无设备，fastboot 两台；逐台只读 `product`
+分别得到 enuma 与 nuwa，唯一 nuwa 的 serial 固定用于针对设备的命令。
+设置前五项均 exit 0：
+
+| 时间 +08:00 | 字段 | 值 |
+| --- | --- | --- |
+| 00:14:20.262 | product | `nuwa` |
+| 00:14:20.323 | current-slot | `a` |
+| 00:14:20.381 | slot-unbootable:a | `yes` |
+| 00:14:20.435 | slot-retry-count:a | `0` |
+| 00:14:20.492 | slot-unbootable:b | `no` |
+
+一次 `set_active`：
+
+```text
+00:14:20.547  fastboot -s <nuwa-serial> set_active a
+Setting current slot to 'a'                        OKAY [  0.006s]
+Finished. Total time: 0.010s
+00:14:20.607  exit 0
+```
+
+紧接着的三项复查均 exit 0：
+
+| 时间 +08:00 | 字段 | 值 |
+| --- | --- | --- |
+| 00:14:20.607 | current-slot | `a` |
+| 00:14:20.661 | slot-unbootable:a | `no` |
+| 00:14:20.716 | slot-retry-count:a | `7` |
+
+即在 reboot **之前**，A 槽不可启动标记从 `yes` 变 `no`，重试数从 `0` 变
+`7`；未在 reboot 后再次查询这些标记。
+
+```text
+00:14:20.776  fastboot -s <nuwa-serial> reboot
+Rebooting                                          OKAY [  0.000s]
+Finished. Total time: 0.000s
+00:14:20.827  exit 0
+```
+
+随后十次 fastboot/adb 枚举均 exit 0，耗时 90.132 秒：
+
+| 采样 | 相对 | 时间 +08:00 | fastboot 行数 | 已选 serial | 不可读行 | adb 行数 |
+| --- | --- | --- | ---: | --- | ---: | ---: |
+| S0 | +0 s | 00:14:20.830 | 2 | 否 | 1 | 0 |
+| S1 | +10 s | 00:14:30.845 | 1 | 否 | 0 | 0 |
+| S2 | +20 s | 00:14:40.848 | 1 | 否 | 0 | 0 |
+| S3 | +30 s | 00:14:50.837 | 1 | 否 | 0 | 0 |
+| S4 | +40 s | 00:15:00.841 | 1 | 否 | 0 | 0 |
+| S5 | +50 s | 00:15:10.832 | 1 | 否 | 0 | 0 |
+| S6 | +60 s | 00:15:20.840 | 1 | 否 | 0 | 0 |
+| S7 | +70 s | 00:15:30.830 | 1 | 否 | 0 | 0 |
+| S8 | +80 s | 00:15:40.834 | 1 | 否 | 0 | 0 |
+| S9 | +90 s | 00:15:50.843 | 1 | 否 | 0 | 0 |
+
+S0 的不可读行未归属；S1–S9 未看到已选 serial，剩余 fastboot 行没有
+再次按型号识别，不能排除设备重枚举为不同 serial。未取得 UniXNU 菜单或
+RESET 画面，因此不声称内核入口、RESET 执行或窗口状态。本轮未刷分区，未
+发起其他槽切换或主机 Data 写命令。

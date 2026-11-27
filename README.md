@@ -1,6 +1,6 @@
 # UniXNU-nuwa
 
-**2026-11-28 拔线启动与一次 continue 观察（device/self-checked）：** [本轮记录](docs/nuwa-reset-manual-reflash-20261128-observation.md)。
+**2026-11-28 `set_active a` 与单次 reboot 观察（device/self-checked）：** [本轮记录](docs/nuwa-reset-manual-reflash-20261128-observation.md)。
 
 **2026-11-27 RESET outer 刷入观察（device/self-checked；RESET 结果 UNKNOWN）：** [本轮记录](docs/nuwa-sb0-reset-flash-20261127-observation.md)。
 
