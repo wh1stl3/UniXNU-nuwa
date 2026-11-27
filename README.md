@@ -1,6 +1,6 @@
 # UniXNU-nuwa
 
-**2026-11-28 RESET DONE 照片（用户观察主控转述，待 vision）；下一步只读 R2：** [本轮记录](docs/nuwa-reset-manual-reflash-20261128-observation.md)。
+**2026-11-28 RESET 后 R2 只读复验尝试（device/self-checked；屏幕结果待照片）：** [本轮记录](docs/nuwa-reset-r2-readonly-20261128-observation.md)。
 
 **2026-11-27 RESET outer 刷入观察（device/self-checked；RESET 结果 UNKNOWN）：** [本轮记录](docs/nuwa-sb0-reset-flash-20261127-observation.md)。
 
