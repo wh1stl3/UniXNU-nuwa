@@ -1,6 +1,8 @@
 # nuwa RESET 手动启动准备 — 2026-11-27/28
 
-状态：**device/self-checked，等待用户手动启动和拍照**。按上一轮 R2
+状态：**device/self-checked**。用户报告拔线长按后返回 fastboot；本轮一次
+`continue` 返回 Load Error，90 秒采样均见已选 serial，详见文末。
+按上一轮 R2
 `vendor_boot_a` 刷写回执，本轮把已审 RESET outer 重刷一次；Sending/Writing
 均 OKAY、exit 0，**没有发送 reboot**。本轮 RESET 是否运行及窗口字节尚无新证据。
 
@@ -75,4 +77,84 @@ Finished. Total time: 2.346s
 拍完整结果 → 拍完再插线**。不要选普通 XNU；请同时拍写前 SHA-256 两行及
 终态。成功字段为 `PHASE=DONE`、`AT=DONE`、`RESULT=OK`、`PAGES=770`、
 `WRITES=771`。若无菜单、显示 FAIL/UNKNOWN 或无终态，拍当前画面，不重试
-RESET。当前尚未收到新照片，不报告手动启动、RESET 执行或介质状态。
+RESET。此前尚未收到新照片；其后用户报告的手动启动见下，不报告 RESET 执行
+或介质状态。
+
+## 拔线启动与一次 continue（2026-11-28）
+
+用户报告：拔掉 USB 后长按电源 20 秒，设备震动并直接进入 fastboot，未见
+UniXNU 菜单。为区分启动加载问题与音量减按键，本轮授权只读查询及一次
+`fastboot continue`；不刷写、不切槽、不初始化、不写 `userdata`。
+
+00:06:57.891 +08:00，adb 枚举无设备，fastboot 枚举两台；逐台只读 product
+得到 enuma 与 nuwa，唯一 nuwa 的 serial 固定用于后续针对设备的命令。
+00:06:58.110–00:06:58.186 的 `getvar all` exit 0；电量、充电、槽位及下载
+大小相关的原始输出如下（serial 未记录）：
+
+```text
+(bootloader) off-mode-charge:1
+(bootloader) charger-screen-enabled:1
+(bootloader) battery-soc-ok:yes
+(bootloader) battery-voltage:4352
+(bootloader) slot-retry-count:b:7
+(bootloader) slot-unbootable:b:no
+(bootloader) slot-successful:b:no
+(bootloader) slot-retry-count:a:0
+(bootloader) slot-unbootable:a:yes
+(bootloader) slot-successful:a:no
+(bootloader) max-download-size:805306368
+```
+
+筛选结果中没有单独的 `battery-soc`、`boot-error`、`boot-reason` 或
+`reboot-reason` 字段。电压单位与电量百分比未由这些输出给出。
+
+其余各项查询原文及退出码：
+
+```text
+00:06:58.193  getvar partition-size:vendor_boot_a  exit 0
+partition-size:vendor_boot_a:  0x6000000
+Finished. Total time: 0.005s
+00:06:58.255  getvar product  exit 0
+product: nuwa
+Finished. Total time: 0.005s
+00:06:58.308  getvar current-slot  exit 0
+current-slot: a
+Finished. Total time: 0.005s
+00:06:58.359  getvar is-userspace  exit 0
+is-userspace: no
+Finished. Total time: 0.005s
+```
+
+00:06:58.414–00:06:58.463，仅一次：
+
+```text
+fastboot -s <nuwa-serial> continue
+Resuming boot                                      FAILED (remote: 'Failed to load image from partition: Load Error')
+fastboot: error: Command failed
+exit 1
+```
+
+随后仅作指定的 adb/fastboot 枚举；没有第二次 continue：
+
+| 采样 | 相对 | 时间 +08:00 | fastboot 行数 | 已选 serial | adb 行数 |
+| --- | --- | --- | ---: | --- | ---: |
+| S0 | +0 s | 00:06:58.466 | 2 | 是 | 0 |
+| S1 | +10 s | 00:07:08.479 | 2 | 是 | 0 |
+| S2 | +20 s | 00:07:18.483 | 2 | 是 | 0 |
+| S3 | +30 s | 00:07:28.485 | 2 | 是 | 0 |
+| S4 | +40 s | 00:07:38.472 | 2 | 是 | 0 |
+| S5 | +50 s | 00:07:48.472 | 2 | 是 | 0 |
+| S6 | +60 s | 00:07:58.482 | 2 | 是 | 0 |
+| S7 | +70 s | 00:08:08.469 | 2 | 是 | 0 |
+| S8 | +80 s | 00:08:18.480 | 2 | 是 | 0 |
+| S9 | +90 s | 00:08:28.479 | 2 | 是 | 0 |
+
+十次 fastboot 与 adb 枚举 exit 均为 0，采样用时 90.132 秒；所有采样点都
+看到已选 serial 在 fastboot，未观察到其离开。十秒采样不排除采样点之间的
+短暂变化。
+
+**判读**：bootloader 报告当前 A 槽不可启动、重试次数为 0；这次 continue
+明确在加载分区镜像时失败，但输出未指出具体分区或失败原因。
+`battery-soc-ok:yes` 是 bootloader 的电量标志，不证明实际电量或排除所有
+供电问题。以上结果不能证明音量键是否被识别为按下，也不能证明 RESET
+已执行或窗口内容已改变。本轮没有写分区、切槽或发起 Data 写入。
