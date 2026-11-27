@@ -1,8 +1,8 @@
 # nuwa RESET 手动启动准备 — 2026-11-27/28
 
-状态：**device/self-checked**。一次 `set_active a` 后 A 槽标记及重试数改变，
-单次 reboot 后 90 秒内未再看到已选 serial；菜单与 RESET 停屏结果未取得，
-详见文末。
+状态：**用户照片主控转述 / self-checked 记录，待 vision 精确转录**。一次
+`set_active a` 后 A 槽恢复启动至 RESET 停屏，照片转述的终态为 `RESULT=OK`；
+介质持久性和空白基线尚未独立验证，详见文末。
 按上一轮 R2
 `vendor_boot_a` 刷写回执，本轮把已审 RESET outer 重刷一次；Sending/Writing
 均 OKAY、exit 0，**没有发送 reboot**。本轮 RESET 是否运行及窗口字节尚无新证据。
@@ -221,6 +221,31 @@ Finished. Total time: 0.000s
 | S9 | +90 s | 00:15:50.843 | 1 | 否 | 0 | 0 |
 
 S0 的不可读行未归属；S1–S9 未看到已选 serial，剩余 fastboot 行没有
-再次按型号识别，不能排除设备重枚举为不同 serial。未取得 UniXNU 菜单或
-RESET 画面，因此不声称内核入口、RESET 执行或窗口状态。本轮未刷分区，未
-发起其他槽切换或主机 Data 写命令。
+再次按型号识别，不能排除设备重枚举为不同 serial。采样当时未取得 UniXNU
+菜单或 RESET 画面；随后用户照片的主控转述见下。本轮未刷分区，未发起其他
+槽切换或主机 Data 写命令。
+
+## RESET 停屏照片与下一步（2026-11-28）
+
+用户照片 **主控转述，待 vision 精确转录**：屏幕停在 `t=9s`，字很小，
+上方几行被遮挡；终态转述为：
+
+```text
+NUWA-SB0-RESET PHASE=DONE LBA=036bc0f9 PAGES=770 WRITES=771 RESULT=OK AT=DONE
+```
+
+照片文件 `reset.jpg`，SHA-256
+`0fc36d4cc242551d3dad59e635dce635968a0092f90f78e0035c31fc83cc0653`；
+照片不入 Git。遮挡部分的写前 SHA-256 等字段没有取得，不能据此补写。
+
+- `set_active a` 后，A 槽路径已恢复启动到 RESET 候选停屏（照片为用户观察、
+  主控转述），不代表正常用户态启动或交互。
+- `RESULT=OK`、`PAGES=770`、`WRITES=771` 是候选**自报**完成 770 页清零
+  和单页 SB0 写入；这不是独立介质验收或断电持久性证据。候选逐页发 FUA，
+  真实设备的掉电语义未验证。
+- 下一步使用**已审只读 R2**复验空白回放判据，预期
+  `ANCHOR=EXACT-SB0 HDR=1 FAULT=NONE PAGES=0`（摘要行对应
+  `REASON=NONE`，详情行显示 `FAULT=NONE`），之后再做后续启动。
+  R2 读取两页 SB、选中槽的 128 页 map 和 512 页 ring，不读取非活动槽的
+  128 页 map；因此该判据不独立证明 770 页全窗的其余 769 页逐字节全零。
+  本记录更新不接设备、不刷写，后续任何设备动作须当轮授权。

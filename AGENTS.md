@@ -6,7 +6,7 @@
 小米 13 Pro（nuwa / SM8550）通过 UniXNU 运行 iOS 16（donor: iPhone10,3 / 16.7.16 / 20H392，xnu-8796 线）。
 
 ## 基线
-- 2026-11-28 `set_active a` 与单次 reboot 观察（device/self-checked）：[记录](docs/nuwa-reset-manual-reflash-20261128-observation.md)。
+- 2026-11-28 RESET DONE 照片（用户观察主控转述，待 vision）；下一步只读 R2：[记录](docs/nuwa-reset-manual-reflash-20261128-observation.md)。
 - 2026-11-27 RESET outer 刷入观察（device/self-checked；RESET 结果 UNKNOWN）：[记录](docs/nuwa-sb0-reset-flash-20261127-observation.md)。
 - 2026-11-27 R2 只读诊断候选实机（device/self-checked）：reviewer PASS WITH CONDITIONS（主控转述 `ses_de28b9723ffePflNk4Jxlo2HWn`）；R2 outer `e4a8aaf1…b03d` 仅刷 `vendor_boot_a` 一次（Sending/Writing OKAY、exit 0），单次 reboot exit 0；90 s 内设备离开主机 USB、adb/fastboot 无 nuwa，R2 停屏摘要未取得。见 [观察](docs/nuwa-sb0-r2-flash-20261127-observation.md)。
 - 2026-11-27 R 只读候选第三次刷入（self-checked）：门禁单进程连续 8/8，outer `3f5ffaee…b7668` 刷入 `vendor_boot_a` 一次（exit 0），单次 reboot；90 s 采样内未回 fastboot、完全离开主机 USB、adb 无设备，屏幕 Data 窗口分类未取得。见 [观察](docs/nuwa-sb0-r3-flash-20261127-observation.md)。
