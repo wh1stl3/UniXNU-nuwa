@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-11-28 RESET 手动启动准备（device/self-checked；等待用户结果）：** [本轮记录](docs/nuwa-reset-manual-reflash-20261128-observation.md)。
+
 **2026-11-27 RESET outer 刷入观察（device/self-checked；RESET 结果 UNKNOWN）：** [本轮记录](docs/nuwa-sb0-reset-flash-20261127-observation.md)。
 
 **2026-11-27 R2 只读诊断候选实机（device/self-checked）：reviewer PASS WITH CONDITIONS（`ses_de28b9723ffePflNk4Jxlo2HWn`）；R2 outer `e4a8aaf1…b03d` 刷入 `vendor_boot_a` 一次，单次 reboot；90 s 内设备离开主机 USB、adb/fastboot 无 nuwa，R2 停屏摘要未取得。** [观察](docs/nuwa-sb0-r2-flash-20261127-observation.md)。
