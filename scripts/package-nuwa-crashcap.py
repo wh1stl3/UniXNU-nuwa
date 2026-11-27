@@ -112,6 +112,7 @@ def disposable_seed(base, seed):
 
 WX_BOOT = {"timeout": 10, "default": "shutdown", "rotate": 60, "fallback_timeout": 10}
 WX_CONFIRM = "Run ONE experimental SB0 write? After any attempt use R, not W."
+RESET_CONFIRM = "ERASE 770 Data metadata pages and write SB0? No rollback."
 
 
 def wx_manual_config(raw):
@@ -130,13 +131,20 @@ def wx_manual_config(raw):
     return b"[[entry]]\n".join([head, shutdown, wx, reset, tools])
 
 
-def wx_readback_config(blob, args):
+def reset_manual_config(raw):
+    config = wx_manual_config(raw)
+    assert config.count(WX_CONFIRM.encode()) == 1
+    return config.replace(b"SB0 W - MANUAL ONE-WRITE EXPERIMENT", b"SB0 RESET - ERASE DATA METADATA").replace(
+        WX_CONFIRM.encode(), RESET_CONFIRM.encode())
+
+
+def wx_readback_config(blob, args, confirm=WX_CONFIRM):
     config = tomllib.loads(blob.decode())
     assert config["boot"] == WX_BOOT
     shutdown, wx, reset, tools = config["entry"]
     assert shutdown == {"id": "shutdown", "type": "action", "action": "shutdown", "title": "Power off"}
     assert wx["id"] == "xnu" and wx["type"] == "xnu" and wx["path"] == "Payloads/kernel.macho"
-    assert wx["confirm"] == WX_CONFIRM and wx["args"].encode() == args
+    assert wx["confirm"] == confirm and wx["args"].encode() == args
     assert not {"confirm_args", "confirm_titles"} & wx.keys()
     assert (reset["id"], tools["id"]) == ("reset", "tools")
 
@@ -154,7 +162,7 @@ def main():
     profile.add_argument("--disposable-data-template", type=Path,
                          help="use the exact 18fa4941 read-root outer and append the experiment gate")
     profile.add_argument("--sb0-template", type=Path, help="use the exact 6695da98 disposable outer")
-    ap.add_argument("--sb0-profile", choices=("W", "R", "WX", "R2"))
+    ap.add_argument("--sb0-profile", choices=("W", "R", "WX", "R2", "RESET"))
     ap.add_argument("--ufs-desc", action="store_true", help="append the read-only UFS descriptor opt-in")
     ap.add_argument("--ufs-neon", action="store_true", help="append the staged read-only UFS evidence opt-in")
     ap.add_argument("--audit-only", action="store_true", help="read an existing outer and compare all FAT files")
@@ -220,7 +228,8 @@ def main():
     changed = {KERNEL, ADT}
     if sb0:
         identity = {"W": b"NUWA SB0-W UNBOUND", "R": b"NUWA SB0-R READONLY",
-                    "WX": b"NUWA SB0-W EXPERIMENT", "R2": b"NUWA SB0-R2 READONLY"}[sb0]
+                    "WX": b"NUWA SB0-W EXPERIMENT", "R2": b"NUWA SB0-R2 READONLY",
+                    "RESET": b"NUWA SB0-RESET"}[sb0]
         assert identity + b"\0" in new_kernel
         drop = (DISPOSABLE_ARG, b"nuwa-ufs-neon=1", b"sheng-data-persist=2",
                 b"sheng-log-reserve=1024", b"build-tag=data-trial")
@@ -235,6 +244,8 @@ def main():
         expected_config = expected_config.replace(prefix, b'args = "' + args + b'"')
         if sb0 == "WX":
             expected_config = wx_manual_config(expected_config)
+        elif sb0 == "RESET":
+            expected_config = reset_manual_config(expected_config)
         bound["args"] = args
         changed.add(CONFIG)
     elif disposable:
@@ -302,6 +313,8 @@ def main():
     assert entry_after["args"].encode() == args
     if sb0 == "WX":
         wx_readback_config(after[CONFIG], args)
+    elif sb0 == "RESET":
+        wx_readback_config(after[CONFIG], args, RESET_CONFIRM)
     chosen = parse_adt(after[ADT])["/chosen"]
     assert chosen["boot-manifest-hash"] == digest
     assert chosen["display-scale"] == bytes.fromhex("03000000") and "text-fixups" not in chosen
@@ -326,6 +339,11 @@ def main():
             report.update(write_policy="explicit WX build, one write per boot after preflight",
                           cross_boot_replay_prevention=False, menu_default="shutdown",
                           menu_timeout_seconds=WX_BOOT["timeout"], menu_write_confirmation=True)
+        elif sb0 == "RESET":
+            report.update(write_policy="RESET: 770 zero pages then SB0, one FUA per page",
+                          cross_boot_replay_prevention=False, menu_default="shutdown",
+                          menu_timeout_seconds=WX_BOOT["timeout"], menu_write_confirmation=True,
+                          fua_hardware_durability_proven=False)
     if a.audit_only:
         assert rb == readback.read_bytes()
     else:

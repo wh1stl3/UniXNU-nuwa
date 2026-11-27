@@ -574,6 +574,23 @@ def sb0_input(path, out):
 def sb0_combined(text, role):
     from generate_r35_display_diag import replace_once
     write = "(c == Command::WriteFua || c == Command::WriteVolatile)"
+    if role == "RESET":
+        text = text.replace(write, "c == Command::WriteFua")
+        text = text.replace("WriteFua, WriteVolatile, ", "WriteFua, ")
+        text = text.replace("    case Command::WriteVolatile:\n    case Command::WriteFua: {",
+                            "    case Command::WriteFua: {")
+        text = text.replace("      if (c == Command::WriteVolatile) cdb[1] = 0; // no FUA\n", "")
+        # The stock retained bring-up reads LBA 0 only for a fingerprint.
+        # RESET permits only GPT metadata reads outside its exact target.
+        start = text.index("  e = issue(p, s, Command::Read);\n", text.index("static End run("))
+        end = text.index("  return End::Success;\n", start)
+        text = text[:start] + text[end:]
+        start = text.index("  if (e != End::Success) {\n", text.index("e = issue(p, s, Command::Tur);"))
+        end = text.index("  e = issue(p, s, Command::Capacity);", start)
+        text = text[:start] + "  if (e != End::Success) return e;\n" + text[end:]
+        if "WriteVolatile" in text:
+            raise SystemExit("RESET retained unexpected volatile write")
+        return text
     if role in ("R", "R2"):
         start = text.index("    case Command::WriteVolatile:")
         stop = text.index("    case Command::Sense:", start)
@@ -606,6 +623,43 @@ def sb0_experiment_marker(source, private):
          b'    nuwa_ufs_text(g, " writes="); nuwa_ufs_hex(g, completed, 1);\n'
          b'    nuwa_ufs_text(g, " lba="); nuwa_ufs_hex(g, address, 8);\n'
          b'    nuwa_ufs_text(g, " pages="); nuwa_ufs_hex(g, raw, 3);\n'
+         b'  } else if (stage >= 8) {'),
+    ):
+        text = replace_once(text, old, new)
+    (private / marker.name).write_bytes(text)
+
+
+def sb0_reset_marker(source, private):
+    from generate_r35_display_diag import replace_once
+    marker = source.with_name("NuwaUfsMarker.h")
+    require_pin(marker, "eb90de9d270bffbcba59b4d1149805349bc6071b2a71944201e1417c2f61d09a")
+    text = marker.read_bytes()
+    for old, new in (
+        (b'"ROOT_PUBLISHED"};',
+         b'"ROOT_PUBLISHED", "NUWA SB0-RESET", "NUWA SB0-RESET PRE-SHA256-A=", '
+         b'"NUWA SB0-RESET PRE-SHA256-B="};'),
+        (b"stage > 12", b"stage > 15"),
+        (b"// Stage: 0 INIT_ENTER",
+         b"static void nuwa_ufs_dec(NuwaUfsPixels &g, unsigned n) {\n"
+         b"  char s[11]; unsigned i = 0;\n"
+         b"  do { s[i++] = char('0' + n % 10); n /= 10; } while (n);\n"
+         b"  while (i) nuwa_ufs_put(g, s[--i]);\n"
+         b"}\n\n// Stage: 0 INIT_ENTER"),
+        (b"  if (stage >= 8) {",
+         b"  if (stage == 13) {\n"
+         b'    static const char *const at[] = {"PREFLIGHT", "SNAPSHOT", "ERASE", '
+         b'"VERIFY", "SB0", "FINAL", "DONE", "ONCE"};\n'
+         b'    unsigned status = (sequence >> 8) & 255, where = sequence & 255;\n'
+         b'    nuwa_ufs_text(g, status == 0 ? " PHASE=DONE LBA=" : " PHASE=FAIL LBA=");\n'
+         b'    nuwa_ufs_hex(g, address, 8);\n'
+         b'    nuwa_ufs_text(g, " PAGES="); nuwa_ufs_dec(g, completed);\n'
+         b'    nuwa_ufs_text(g, " WRITES="); nuwa_ufs_dec(g, raw);\n'
+         b'    nuwa_ufs_text(g, status == 0 ? " RESULT=OK AT=" : '
+         b'(status == 2 ? " RESULT=UNKNOWN AT=" : " RESULT=FAILED AT="));\n'
+         b'    nuwa_ufs_text(g, where < 8 ? at[where] : "?");\n'
+         b'  } else if (stage == 14 || stage == 15) {\n'
+         b'    nuwa_ufs_hex(g, sequence, 8); nuwa_ufs_hex(g, completed, 8);\n'
+         b'    nuwa_ufs_hex(g, address, 16);\n'
          b'  } else if (stage >= 8) {'),
     ):
         text = replace_once(text, old, new)
@@ -888,7 +942,9 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
             text = sb0_body(text, signature, "return 0;")
         replace('extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }',
                 'extern "C" unsigned native_ufs_store_mode (void) { return 0; }')
-        if role == "WX":
+        if role == "RESET":
+            sb0_reset_marker(source, private)
+        elif role == "WX":
             sb0_experiment_marker(source, private)
             replace("struct CombinedHardware {",
                     "struct CombinedHardware {\n"
@@ -918,7 +974,7 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
     if disposable:
         command.append("-DNUWA_DISPOSABLE_DATA=1")
     if sb0:
-        command.extend(("-I", str(private), f"-DNUWA_SB0_PROFILE={ {'W': 1, 'R': 2, 'WX': 3, 'R2': 4}[role]}"))
+        command.extend(("-I", str(private), f"-DNUWA_SB0_PROFILE={ {'W': 1, 'R': 2, 'WX': 3, 'R2': 4, 'RESET': 5}[role]}"))
     (out / "data-provider-argv.json").write_text(json.dumps(command, indent=2) + "\n")
     with (out / "compile-data-provider.log").open("wb") as log:
         subprocess.run(command, cwd=recipe["cwd"], env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -1261,7 +1317,7 @@ def main():
                    help="link the write-disabled v2 Data candidate using this local 4 KiB GPT capture")
     p.add_argument("--disposable-data", action="store_true",
                    help="compile the opt-in disposable Data experiment (no durability or initialization)")
-    p.add_argument("--sb0-profile", choices=("W", "R", "WX", "R2"),
+    p.add_argument("--sb0-profile", choices=("W", "R", "WX", "R2", "RESET"),
                    help="WX explicitly builds a one-write experiment; W remains unbound and R read-only")
     p.add_argument("--sb0-payload", type=Path)
     p.add_argument("--candidate", action="store_true",

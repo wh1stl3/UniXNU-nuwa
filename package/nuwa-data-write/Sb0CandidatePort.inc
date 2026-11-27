@@ -123,6 +123,9 @@ static Sb0::Report sb0Preflight(NuwaData::GptBuffers &g) {
 static Sb0R2::Diagnosis sb0R2Preflight(NuwaData::GptBuffers &);
 __attribute__((noreturn)) static void sb0StopR2(const Sb0R2::Diagnosis &);
 #endif
+#if NUWA_SB0_PROFILE == 5
+__attribute__((noreturn)) static void sb0ResetRun();
+#endif
 
 __attribute__((noinline, noreturn)) static void sb0Stop(Sb0::Report r) {
   const bool submitted = r.result == Sb0::Result::Good || r.result == Sb0::Result::Unknown;
@@ -138,6 +141,9 @@ __attribute__((noinline, noreturn)) static void sb0Stop(Sb0::Report r) {
 }
 
 __attribute__((noinline, noreturn)) static void sb0Run() {
+#if NUWA_SB0_PROFILE == 5
+  sb0ResetRun();
+#else
 #if NUWA_SB0_PROFILE == 4
   Sb0R2::Diagnosis diag;
   if (!sb0Seed()) {
@@ -180,6 +186,7 @@ __attribute__((noinline, noreturn)) static void sb0Run() {
   const auto report = sb0Preflight(*g);
   IOFree(g, sizeof(*g));
   sb0Stop(report);
+#endif
 #endif
 }
 
@@ -248,3 +255,6 @@ __attribute__((noinline, noreturn)) static void sb0StopR2(const Sb0R2::Diagnosis
 }
 #endif
 } // namespace
+#if NUWA_SB0_PROFILE == 5
+#include "Sb0ResetPort.inc"
+#endif
