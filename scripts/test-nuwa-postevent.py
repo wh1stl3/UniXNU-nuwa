@@ -580,7 +580,7 @@ static int proc_iterate(int flags, int (*cb)(proc_t, void *), void *arg, void *a
 static int false_gone;
 static void *writer(void *arg) {
   (void)arg;
-  for (unsigned i = 0; i < 2000; ++i) nuwa_sb_sample();
+  for (unsigned i = 0; i < 2000; ++i) nuwa_sb_sample(1);
   return NULL;
 }
 static void *reader(void *arg) {
@@ -598,14 +598,14 @@ int main(void) {
   char sb[32];
   if (strcmp(bp_post_sb(sb, sizeof sb), "never")) return 7;
   present = 1;
-  nuwa_sb_sample();
+  nuwa_sb_sample(1);
   if (((nuwa_sb_public >> 62) & 3ull) != 3ull) return 8;
   if (strcmp(bp_post_sb(sb, sizeof sb), "95:RUN")) return 9;
   present = 0;
-  nuwa_sb_sample();
+  nuwa_sb_sample(1);
   if (strcmp(bp_post_sb(sb, sizeof sb), "gone")) return 10;
   present = 1;
-  nuwa_sb_sample();
+  nuwa_sb_sample(1);
   if (!(nuwa_sb_public & (1ull << 62))) return 2;
   pthread_create(&w, NULL, writer, NULL);
   pthread_create(&r, NULL, reader, NULL);
@@ -671,12 +671,29 @@ def test_row_set(renderer, systemos):
         check(f"kept systemos field {kept}", kept in os_text)
 
 
+def linked_pid1_body(disassembly):
+    def body(name):
+        match = re.search(r"(?ms)^[0-9a-f]+ <" + re.escape(name) +
+                          r">:\n(.*?)(?=^[0-9a-f]+ <[^>]+>:\n|\Z)", disassembly)
+        return match.group(1) if match else None
+
+    entry = body("_nuwa_pid1_sample")
+    if entry is None:
+        return None
+    branch = re.search(r"\b(?:b|bl)\s+0x[0-9a-f]+\s+<_nuwa_pid1_sample_internal>", entry)
+    if branch:
+        if not re.search(r"\bmov\s+w0,\s*#1\b", entry[:branch.start()]):
+            return None
+        return body("_nuwa_pid1_sample_internal")
+    return entry
+
+
 def test_disassembly(kernel, objdump, cc):
     if not kernel.is_file():
         check("disassembly", False, f"missing {kernel}")
     out = subprocess.check_output([objdump, "-d", "--disassemble-symbols="
                                    "_proc_prepareexit,_boot_progress_critical_paint,"
-                                   "_nuwa_pid1_sample",
+                                   "_nuwa_pid1_sample,_nuwa_pid1_sample_internal",
                                    str(kernel)], text=True, stderr=subprocess.STDOUT)
     prep = out[out.index("<_proc_prepareexit>:"):]
     paint = out[out.index("<_boot_progress_critical_paint>:"):]
@@ -694,10 +711,20 @@ def test_disassembly(kernel, objdump, cc):
     check("linked marker and summary strings",
           "NUWA-POSTEVENT-20261127" in strings and "DATA0 st=" in strings and "pp=?" in strings,
           "marker, DATA0, pp=? present")
-    pid1 = out[out.index("<_nuwa_pid1_sample>:"):]
+    inline = "100 <_nuwa_pid1_sample>:\n orr x8, x8, #0xc000000000000000\n"
+    wrapper = ("100 <_nuwa_pid1_sample>:\n mov w0, #1\n"
+               " b 0x104 <_nuwa_pid1_sample_internal>\n"
+               "104 <_nuwa_pid1_sample_internal>:\n orr x8, x8, #0xc000000000000000\n")
+    check("pid1 linked sampler selection",
+          "0xc000000000000000" in linked_pid1_body(inline) and
+          "0xc000000000000000" in linked_pid1_body(wrapper) and
+          linked_pid1_body(wrapper.replace("mov w0, #1", "mov w0, #0")) is None and
+          "0xc000000000000000" not in linked_pid1_body(wrapper.replace(
+              "b 0x104 <_nuwa_pid1_sample_internal>", "ret")),
+          "inline and monitor wrapper, with wrong-argument and missing-branch negatives")
+    pid1 = linked_pid1_body(out)
     check("pid1 sample packs seen|live 0xc000000000000000",
-          "orr\tx8, x8, #0xc000000000000000" in pid1 or
-          "0xc000000000000000" in pid1,
+          pid1 is not None and "0xc000000000000000" in pid1,
           "seen bit set on the first found sample")
     gate = prep.find("ldr\tw9, [x8, #932]")  # crash_behavior_test_mode
     capture = prep.find("<_boot_progress_critical_capture>")

@@ -26,6 +26,7 @@ PREFIX = b"""  char rows[64][120];
     snprintf(rows[n++],120,"%.119s",data_rows[i]);
   if(n<budget) bp_rg_row(rows[n++],120);
   if(n<budget) n+=nuwa_waitchain_rows(rows+n,budget-n,cols);
+  if(n<budget) n+=nuwa_madf_row(rows[n],cols,now);
   if(n<budget) n+=nuwa_sbu_rows(rows+n,budget-n,cols,now);
   if(n<budget) n+=nuwa_sbf_row(rows[n],cols);
   if(n<budget) n+=nuwa_sbt_row(rows[n],cols,now);
@@ -66,11 +67,13 @@ def generate(src):
         src = replace_once(src, part, b"")
     src = replace_once(src, b"+__atomic_load_n(&bp_shot_beat,__ATOMIC_ACQUIRE)*131071ULL;", b";")
     src = replace_once(src, b"static void process_monitor(void *arg, wait_result_t result) {",
+                        b"extern void nuwa_madf_worker(void);\n"
                         b"extern void nuwa_sbu_worker(void);\n"
                         b"static void process_monitor(void *arg, wait_result_t result) {")
     src = replace_once(src, b"    boot_process_capture();\n"
                         b"    assert_wait_timeout((event_t)&process_worker_status",
                         b"    boot_process_capture();\n"
+                        b"    nuwa_madf_worker();\n"
                         b"    nuwa_sbu_worker();\n"
                         b"    assert_wait_timeout((event_t)&process_worker_status")
 
@@ -81,6 +84,7 @@ def generate(src):
                         b"extern volatile uint64_t nuwa_wc_epoch;\n"
                         b"extern volatile uint32_t nuwa_wc_banner_visible;\n"
                         b"extern unsigned nuwa_waitchain_rows(char (*)[120], unsigned, unsigned);\n"
+                        b"extern unsigned nuwa_madf_row(char *,unsigned,unsigned);\n"
                         b"extern unsigned nuwa_sbu_rows(char (*)[120],unsigned,unsigned,unsigned);\n"
                         b"extern unsigned nuwa_sbf_row(char *,unsigned);\n"
                         b"extern unsigned nuwa_sbt_row(char *,unsigned,unsigned);\n"

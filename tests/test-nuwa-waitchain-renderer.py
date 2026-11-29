@@ -64,6 +64,9 @@ static unsigned nuwa_waitchain_rows(char (*rows)[120], unsigned cap, unsigned co
   strcpy(rows[0],"SBW 25 RECV"); strcpy(rows[1],"SBW1 >48");
   strcpy(rows[2],"SBW2 >51"); strcpy(rows[3],"SBW! t=1"); return 4;
 }
+static unsigned nuwa_madf_row(char *row,unsigned cols,unsigned now) {
+  (void)cols; (void)now; strcpy(row,"MADF p112 W pc=123 0:456"); return 1;
+}
 static unsigned nuwa_sbu_rows(char (*rows)[120],unsigned cap,unsigned cols,unsigned now) {
   (void)cols; (void)now;
   if(!cap)return 0;
@@ -131,7 +134,8 @@ C_END = r"""
   for(unsigned i=0;i<priority && i<4;++i) assert(!strcmp(rows[i],prefix[i]));
   if (budget==5) assert(!strcmp(rows[4],"SBW trunc"));
   if (budget>=8) assert(!strcmp(rows[4],"SBW 25 RECV") && !strcmp(rows[7],"SBW! t=1"));
-  static const char *const snapshot[]={"SBU0 n=12 chain=12 img=? 0:123 1:456",
+  static const char *const snapshot[]={"MADF p112 W pc=123 0:456",
+                                      "SBU0 n=12 chain=12 img=? 0:123 1:456",
                                       "SBU1 n=12 6:abc 7:def",
                                       "SBF pc=123 lr=456 fp=789 img=? chain=?",
                                       "SBT n=1 t0=R pc=123",
@@ -140,8 +144,8 @@ C_END = r"""
                                       "BK #1 t=2s so=3 crc=?>? nz=?/? uc=?/? bks=1 bkn=? cli=? drop=0",
                                       "SGM hit=32/34","miss a=2 c=2",
                                        "SGT ucrt=1","SGD tot=34 ext=1","MCM 44:RUN"};
-  for(unsigned i=8;i<priority && i<20;++i) assert(!strcmp(rows[i],snapshot[i-8]));
-  assert(sgd_omitted == (budget<19));
+  for(unsigned i=8;i<priority && i<21;++i) assert(!strcmp(rows[i],snapshot[i-8]));
+  assert(sgd_omitted == (budget<20));
   for(unsigned i=0;i<priority;++i) assert(strlen(rows[i])<BP_COLS);
   strcpy(rows[n++],"SB 25:RUN");
   strcpy(rows[n++],"PROC n=8");
@@ -205,8 +209,8 @@ def main():
     assert b"bp_safe_rows(&display)" in new and b"bp_row_y(&display,48u+i)" in new
     monitor = new[new.index(b"static void process_monitor("):new.index(
         b"static void touch_monitor(", new.index(b"static void process_monitor("))]
-    assert monitor.count(b"nuwa_sbu_worker();") == 1
-    assert b"boot_process_capture();\n    nuwa_sbu_worker();" in monitor
+    assert monitor.count(b"nuwa_madf_worker();") == monitor.count(b"nuwa_sbu_worker();") == 1
+    assert b"boot_process_capture();\n    nuwa_madf_worker();\n    nuwa_sbu_worker();" in monitor
     assert b"bp_shot_" not in new and b'"SHOT' not in new
     for name in (b'"EXIT', b'"XR', b'"XP ', b'"PROC', b'"PIX', b'"SCHED', b'"GPU%u'):
         assert name in new, name

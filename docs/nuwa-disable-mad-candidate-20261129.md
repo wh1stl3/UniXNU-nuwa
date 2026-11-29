@@ -1,5 +1,79 @@
 # nuwa 禁用 mobileactivationd daily 候选 — 2026-11-29
 
+## 2026-11-30：下一候选撤销禁用并采样 MADF
+
+本节保留当时的源码阶段记录；后续构建、审查及设备操作见
+[MADF 候选记录](nuwa-madf-candidate-20261130.md)。
+
+下一 `--waitchain` 候选的显式列表固定为
+`disable-jobs=com.apple.iconservices.iconservicesagent`。原双标签候选及
+其审计脚本保持历史原样；本轮没有出包或改写设备上的 plist。
+`scripts/package-nuwa-crashcap.py` 对新候选验证唯一 `disable-jobs`；
+其参数转换接受单标签或双标签，只去掉后者中的 `com.apple.mobileactivationd`，
+保留其他启动参数，并要求新 kernel 含 `NUWA-MADF-20261130` 标记。
+实际打包入口仍固定使用原有 hash 和 577 字节的 IconServices 单标签模板，
+不会接受双标签 outer 作为模板。多余标签、重复或别名歧义拒绝，
+不把旧候选冒充本候选。未来出包时仍须
+按现有流程重绑并复核 CHMH；本次未构建、打包、刷写或提交。
+
+这是**撤销手段，不是立即撤销的设备事实**：下一次启动使用同一 Data、
+校验通过且策略成功 rename 覆盖 `disabled.plist` 后，旧 MAD 禁用键才会
+被新列表移除，IconServices 及 watchdog/lite 的其他条目按当次参数重建。
+如果重写在提交前失败，旧 plist 和旧 MAD 禁用可能保留；删启动参数或
+看到进程暂时缺席都不能证明撤销。V1-NODUR 的断电持久性仍未证明。
+
+`MADF` 使用现有两秒 process monitor，紧跟进程 census、在 SBU 之前执行：
+
+```text
+MADF p112 R pc=abcdef 0:5000 1:5004 +1
+MADF p112 ?
+MADF -
+```
+
+以上是 host fixture 的合成格式，不是设备读数。`p112` 是该次 census
+候选 PID，不固定；`R/W/U/S/H/?` 按 xnu-8796 `thread_basic_info` 的
+优先顺序表示 runnable/wait/uninterruptible/suspended/terminated/其他，
+其中 `R` 包含正在运行或已入运行队列；与 SBT 行的 `S`（发送）含义不同。
+`pc` 与编号项分别是保存的用户 PC 和 `[fp+8]` 返回地址，`+1` 表示该行还有一项未显示，列宽
+允许时分页轮换最多八帧；`+n+` 表示还有采集上限以外的链。每次尝试
+至少间隔两秒，最多八次 16 字节用户读（低于十次上限），检查 map 范围
+与对齐，首次错误停止；`err=` 为部分/零帧的 errno。进程未被 census
+看到或复核时已消失显示 `MADF -`；有 PID 但样本不可用或旧样本超六秒
+显示 `MADF p<pid> ?`，census 不可读时显示 `MADF ?`。样本携带当次
+census 代号；按单 monitor 写者合同，新 census 即使读到相同 PID，也不会
+使用旧代号的样本。
+进程在两次采样间消失或 PID 复用只能在
+下一次观测后反映，`-` 也不是全时段不存在的证明。
+
+`p_comm` 的 `mobileactivationd` 截为 `mobileactivation`，因此在既有
+前缀 census 后还用被引用进程的 `proc_best_name` 核对完整名称；不可核对
+则显示未知。前缀碰撞的进程若先被 census 选中，真实 MAD 仍可能被漏掉。
+引用 task/map 并复核 generation、map 和 PID 的过程沿用 SBU，
+无新显式锁，现有 proc/task/thread/map helper 自身可等待或取锁；没有锁跨
+用户 VM 读取。主线程状态取被引用线程的 `thread->state` 单次无锁标量
+读，不采 wait-event 或伪装成锁内一致快照；XNU 同版 `task.c:4621` 对
+`TH_RUN` 也有无 scheduler 锁的近似观测。它与调度器写入的并发合同、
+显示分类和寄存器独立读取均待 `deep_reviewer`；状态与 PC/栈并非同一时刻。
+旧版 initproc 同步入口与 monitor 均写 DSV，重叠可使不同 PID 使用同一
+版本号。本次同步入口仍采集但不发布 DSV，唯一 monitor 写入及强制交错
+fixture 见 [DSV 修正](nuwa-sb-waitchain-sample-20261129.md#dsv-单发布者修正)；
+最终 deep review 和独立 verifier 尚未完成，仍不允许出包或上机。
+
+每两秒是最大尝试频率而非实时保证：`vm_map_read_user` 单次缺页无墙钟
+上界，较慢调用还会推迟 SBU 和后续 census。用户报告 MAD 约每 10–20 秒
+崩溃，即使理想周期内通常有多次采样，也可能因调度、阻塞、进程寿命或
+横幅分页漏采。`MADF` 仅是崩溃前某个采样时刻的位置，不是崩溃点或因果
+证明；寄存器与逐帧读也不是原子快照。
+
+按用户提供的崩溃路径 `__os_crash` → `objc_release` → `brk`，
+相关字符串位于堆上；因此扫栈字符串既不保证包含该字符串，也
+不能凭未找到推断字符串不存在。本轮没有做堆扫描，也未独立复核该
+崩溃路径。
+
+本轮最终语法及 host fixture 复跑命令见
+[采样记录](nuwa-sb-waitchain-sample-20261129.md#待深审及复跑)；需独立
+`verifier` 复跑并经 `deep_reviewer` 审核后才能讨论后续候选。
+
 ## 刷写前审查与授权
 
 - 主控转述：普通 `reviewer` **PASS**，接受 outer SHA-256

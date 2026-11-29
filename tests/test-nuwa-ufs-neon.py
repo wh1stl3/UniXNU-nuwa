@@ -67,6 +67,7 @@ unsigned nuwa_container_snapshot_row(unsigned, char *) { return 0; }
 unsigned nuwa_mcm_row(char *, size_t) __attribute__((weak));
 unsigned nuwa_mcm_row(char *, size_t) { return 0; }
 // Suppress unrelated rows while testing UFS placement and margin geometry.
+[[maybe_unused]] static unsigned nuwa_madf_row(char *, unsigned, unsigned) { return 0; }
 [[maybe_unused]] static unsigned nuwa_sbu_rows(char (*)[120], unsigned, unsigned, unsigned) { return 0; }
 [[maybe_unused]] static unsigned nuwa_sbf_row(char *, unsigned) { return 0; }
 [[maybe_unused]] static unsigned nuwa_sbt_row(char *, unsigned, unsigned) { return 0; }

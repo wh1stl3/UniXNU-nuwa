@@ -97,7 +97,7 @@ static void px_text(unsigned x, unsigned y, const char *s, unsigned cols,
 CASES = r"""
 static char rows[5][120];
 static void one(const char *expected) {
-  nuwa_sb_sample();
+  nuwa_sb_sample(1);
   assert(nuwa_sbth_rows(rows, 5) == 1);
   assert(!strcmp(rows[0], expected));
 }
@@ -122,7 +122,7 @@ int main(void) {
     unsigned group = (i % 4 == 0) ? 0 : i % 7 + 1;
     t->saved.regs = (arm_saved_state64_t){ 0x10000 + group, 0x20000 + i, 0x30000 + i, 0 };
   }
-  nuwa_sb_sample();
+  nuwa_sb_sample(1);
   assert(!refs_live && !task.refs && find_calls == 128);
   assert(nuwa_sbth_rows(rows, 5) == 5);
   assert(!strcmp(rows[0], "SBTH n=128"));
@@ -168,6 +168,12 @@ int main(void) {
   task.thread[2].saved.regs.cpsr = 0;
   task.thread[2].saved.regs.pc = 0;
   one("SBTH denied");
+  task.thread[2].saved.regs.pc = 0x10002;
+  uint64_t dsv_before = nuwa_dsv_epoch;
+  unsigned finds_before = find_calls;
+  nuwa_sb_sample(0); /* initproc still collects SBTH without publishing DSV */
+  assert(nuwa_dsv_epoch == dsv_before && find_calls == finds_before + SBTH_LIMIT);
+  assert(nuwa_sbth_rows(rows, 5) == 5 && !strcmp(rows[0], "SBTH n=128"));
   targets[1].p_comm[0] = '\0';
   one("SBTH none");
   assert(nuwa_sb_public == (1ull << 63) && !refs_live && !task.refs);
@@ -227,12 +233,14 @@ def audit(build, baseline, normal_build=False):
     symbols = subprocess.check_output(["llvm-nm", "-P", kernel], text=True)
     assert re.search(r"^_nuwa_sbth_rows [ST] ", symbols, re.M)
     linked = subprocess.check_output(["llvm-objdump", "-d", "--disassemble-symbols="
-                                      "_nuwa_pid1_sample,_nuwa_sb_cb,_nuwa_sbth_sample,_get_user_regs",
+                                      "_nuwa_pid1_sample,_nuwa_pid1_sample_internal,"
+                                      "_nuwa_sb_cb,_nuwa_sbth_sample,_get_user_regs",
                                       kernel], text=True)
     linked_sample = re.split(r"\n[0-9a-f]+ <", linked.split("<_nuwa_sbth_sample>:\n", 1)[1], 1)[0]
     linked_calls = set(re.findall(r"\bb(?:l)?\s+0x[0-9a-f]+\s+<(_[\w.]+)>", linked_sample))
     assert "_thread_info" not in linked and expected <= linked_calls <= allowed, linked_calls
-    assert re.search(r"\bbl\s+0x[0-9a-f]+\s+<_nuwa_sbth_sample>", linked)
+    pid1 = runpy.run_path(str(ROOT / "scripts/test-nuwa-postevent.py"))["linked_pid1_body"](linked)
+    assert pid1 is not None and re.search(r"\bbl\s+0x[0-9a-f]+\s+<_nuwa_sbth_sample>", pid1)
     assert not re.search(r"\b(?:blr|br|msr|svc|hvc|smc)\s", linked_sample)
     pcb = re.split(r"\n[0-9a-f]+ <", linked.split("<_get_user_regs>:\n", 1)[1], 1)[0]
     assert re.search(r"\bldr\s+x0,\s*\[x0,", pcb) and not re.search(r"\bstr\b", pcb)

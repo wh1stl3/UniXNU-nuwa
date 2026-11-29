@@ -37,6 +37,7 @@ DISPOSABLE_ARG = b"nuwa-disposable-data=1"
 V1_ARG = b"nuwa-data-write=1"
 V1_NODUR = b"V1-NODUR"
 WAITCHAIN_MARKER = b"NUWA-WAITCHAIN-20261129\0"
+MADF_MARKER = b"NUWA-MADF-20261130\0"
 WAITCHAIN_OLD_ROWS = (b"SHOT lsd n=", b"SHOT pending ", b"SHOT2 ks=",
                       b"T%u %s U=%s f=%s%s", b"T%u+%u U=%s")
 PAYLOAD = "EFI/UniXNU/Payloads/"
@@ -91,11 +92,33 @@ def waitchain_boot_args(args):
     return result
 
 
+def mad_sample_boot_args(args):
+    """Remove the experimental MAD disable for the next waitchain candidate."""
+    icon = b"com.apple.iconservices.iconservicesagent"
+    mad = b"com.apple.mobileactivationd"
+    tokens = args.split(b" ")
+    if not all(tokens) or any(t.split(b"=", 1)[0] == b"sheng-disable-jobs" for t in tokens):
+        raise ValueError("MAD sampling requires one unambiguous disable-jobs option")
+    indices = [i for i, t in enumerate(tokens) if t.split(b"=", 1)[0] == b"disable-jobs"]
+    if len(indices) != 1:
+        raise ValueError("MAD sampling requires exactly one disable-jobs option")
+    labels = tokens[indices[0]].partition(b"=")[2].split(b",")
+    if labels not in ([icon], [icon, mad], [mad, icon]):
+        raise ValueError("MAD sampling permits only IconServices and the old MAD disable")
+    tokens[indices[0]] = b"disable-jobs=" + icon
+    return b" ".join(tokens)
+
+
 def require_waitchain_kernel(kernel):
     if WAITCHAIN_MARKER not in kernel:
         raise SystemExit("waitchain kernel lacks its recorder marker")
     if any(marker in kernel for marker in WAITCHAIN_OLD_ROWS):
         raise SystemExit("waitchain kernel retains a removed stackshot row format")
+
+
+def require_madf_kernel(kernel):
+    if MADF_MARKER not in kernel:
+        raise SystemExit("MADF candidate kernel lacks its sampler marker")
 
 
 def require_ufs_status(kernel, *, audit_only):
@@ -209,6 +232,7 @@ def main():
         raise SystemExit("--post-event kernel lacks the post-event summary marker")
     if a.waitchain:
         require_waitchain_kernel(new_kernel)
+        require_madf_kernel(new_kernel)
     if data_template:
         if disposable:
             if b"_native_ufs_store_order\0" not in new_kernel:
@@ -274,7 +298,7 @@ def main():
             if a.v1_reset:
                 args += b" sheng-data-reset=1"
             if a.waitchain:
-                args = waitchain_boot_args(args)
+                args = mad_sample_boot_args(waitchain_boot_args(args))
         else:
             args = args.replace(b"build-tag=nuwa-r35", b"build-tag=data-trial") + b" " + (
                 DISPOSABLE_ARG if disposable else V1_ARG)
