@@ -56,6 +56,8 @@
   - `query_trust_cache()` 在 `lck_rw_lock_shared` 上 panic（`trust_cache_rt_lock` 零锁）→ `8796-nuwa-trust-cache-init` 在 `machine_lockdown()` 前恢复 `trust_cache_runtime_init()`+`load_static_trust_cache()` / 代价：ADT `TrustCache` 条目为 `{0,0}`，加载为空操作 / 解除：memory-map 指向真实打包 trust cache。
   - launchd exec 被 AMFI 拒（EXEC/8）致死 initproc → `8796-nuwa-exec-policy-skip` 仅对 initproc 忽略 `ip_mac_return` / 代价：initproc 首 exec 不受签名策略约束；`amfi_get_out_of_my_way=1` 实测无效 / 解除：非空运行时 trust cache。
   - 显示服务缺失 → `deferred`，只有 `vinfo` 观测带 / 代价：无 UI / 解除：接 `GopFramebuffer` 与 launchd 显示服务。
+  - mobileactivationd 迁移失败（`+0x1bf3bc`）/ 绕过：暂不处理，不作为首帧门 / 代价：激活 NOT REACHED / 解除条件：迁移根因确证。
+  - 拟禁用 mobileactivationd / 目的：让 SpringBoard 同步激活查询快速失败而非挂起 / 代价：激活 NOT REACHED、依赖 MobileActivation 的服务不可用 / 解除条件：migration 崩溃根因确证并修复后移除禁用；主机包 self-checked、未上机、待审查，策略写入与撤销见 [记录](docs/nuwa-disable-mad-candidate-20261129.md)。
   - 三个绕过补丁为 opt-in（`-DXNU_NUWA_*=1`），按既有约定不列入 `patches/xnu/series`；观测补丁保持未跟踪。
 - 2026-11-14 `ufs-queue-five-20261114-01`：主控转述用户两照片显示五次队列观察完成；最终 binary reviewer 的加载合同及画面/栈与产物一致，非认证。旧队列地址是 DMA 地址，RSR=1 未停、DB=0 仅瞬时，不证明 ownership；恢复独立 host verifier 18/18 PASS，A 无镜像级回读、serial 未重新硬件关联，不称当前 live/长期稳定。下一 host 有界 SID `0x60` 域只读候选已启动，TPL 支线 deferred，无新设备授权。详见 `docs/nuwa-ufs-queue-five-run-20261114.md`。
 - 2026-11-14 `ufs-hc-observe-20261114-01`：四读完成后预设 inspect panic；vision 终止画面约 2.5–13.27 秒无重启，最终 binary reviewer PASS WITH CONDITIONS。UFSHCI 4.0、32 transfer/8 task 仅为瞬时 HC 状态，不证 DMA/transport/root。恢复独立 verifier PASS，A 无镜像级回读，restore exit 原日志已清理且无 runid，整体 exit 未独立确认；不称当前 live/长期稳定。下一 host 单次 NOP 先处理 ownership、producer exclusion、SMMU 域；下一设备操作未授权。见 `docs/nuwa-ufs-hc-observe-20261114.md`。

@@ -46,13 +46,14 @@ typedef struct { char p_comm[17]; int p_pid, p_stat; task_t task; } *proc_t;
 #define PROC_ALLPROCLIST 1
 #define PROC_NOWAITTRANS 2
 static uint64_t nuwa_sb_public;
+volatile uint32_t nuwa_container_ready __attribute__((weak));
 static __typeof__(*(proc_t)0) targets[2];
 static unsigned find_calls, refs_live;
 static void proc_iterate(unsigned flags, int (*cb)(proc_t, void *), void *arg,
                          void *filter, void *filterarg) {
   assert(flags == 3 && !filter && !filterarg);
   assert(cb(&targets[0], arg) == PROC_RETURNED);
-  if (targets[1].p_comm[0]) assert(cb(&targets[1], arg) == PROC_RETURNED_DONE);
+  if (targets[1].p_comm[0]) assert(cb(&targets[1], arg) == PROC_RETURNED);
 }
 static task_t proc_task(proc_t p) { return p->task; }
 static void task_reference(task_t task) { ++task->refs; }
@@ -81,8 +82,8 @@ static const arm_saved_state64_t *const_saved_state64(const arm_saved_state_t *s
   return &s->regs;
 }
 
-static struct { uintptr_t frame; unsigned scale, stride, width, height, bound, yield_requested; }
-    display = { 1, 3, 5760, 1440, 3200, 1, 0 };
+struct bp_display { uintptr_t frame; unsigned scale, stride, width, height, bound, yield_requested; };
+static struct bp_display display = { 1, 3, 5760, 1440, 3200, 1, 0 };
 #define BP_COLS 120
 static unsigned painted_y[5], painted, painted_empty;
 static void px_text(unsigned x, unsigned y, const char *s, unsigned cols,
@@ -131,15 +132,17 @@ int main(void) {
   for (unsigned i = 1; i < 5; ++i) assert(strstr(rows[i], " non-atomic "));
   assert(nuwa_sbth_rows(rows, 2) == 2);
   assert(nuwa_sbth_rows(NULL, 0) == 0);
+  assert(bp_safe_rows(&display) == 3200u / 42u - 2u * BP_MARGIN_ROWS);
   bp_sbth_paint(0);
-  assert(painted == 5 && painted_y[0] == 0 && painted_y[1] == 2016 &&
-         painted_y[4] == 2142 && !painted_empty);
+  assert(painted == 5 && painted_y[0] == BP_MARGIN_ROWS * 42u &&
+         painted_y[1] == (48u + BP_MARGIN_ROWS) * 42u &&
+         painted_y[4] == (51u + BP_MARGIN_ROWS) * 42u && !painted_empty);
   painted = 0;
   display.bound = 0;
   bp_sbth_paint(0);
   assert(!painted);
   bp_sbth_paint(1);
-  assert(painted == 1 && painted_y[0] == 0);
+  assert(painted == 1 && painted_y[0] == BP_MARGIN_ROWS * 42u);
   display.bound = 1;
   display.yield_requested = 1;
   painted = 0;
@@ -181,13 +184,17 @@ int main(void) {
 def fixture():
     source = (ROOT / "package/nuwa-systemos/nuwa_systemos.c").read_text()
     walk = source[source.index("struct nuwa_sb_local {"):source.index("void\nnuwa_pid1_sample(void)")]
+    header = (ROOT / "package/boot-progress/BootProgressDisplay.h").read_text()
+    geometry = header[header.index("#ifndef BP_MARGIN_ROWS\n"):header.index("static void bp_clear(")]
     with tempfile.TemporaryDirectory(prefix="nuwa-sbth-") as tmp:
         src, exe = Path(tmp) / "fixture.c", Path(tmp) / "fixture"
-        src.write_text(C + walk + SBTH_PAINT.decode() + CASES)
-        subprocess.run([os.getenv("CC", "cc"), "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-I", str(ROOT / "package/nuwa-systemos"), src, "-o", exe], check=True)
-        subprocess.run([exe], check=True)
-    print("SBTH host fixtures: none, exact identity, 128 threads, top four, denied, panic/geometry")
+        src.write_text(C + geometry + walk + SBTH_PAINT.decode() + CASES)
+        for margin in (0, 1, 3):
+            subprocess.run([os.getenv("CC", "cc"), "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            f"-DBP_MARGIN_ROWS={margin}", "-Wno-type-limits",
+                            "-I", str(ROOT / "package/nuwa-systemos"), src, "-o", exe], check=True)
+            subprocess.run([exe], check=True)
+    print("SBTH host fixtures: none, exact identity, 128 threads, top four, denied, panic/geometry margins 0/1/3")
 
 
 def audit(build, baseline, normal_build=False):

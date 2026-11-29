@@ -1,5 +1,10 @@
 # nuwa SystemGroup Data seed — 2026-11-22
 
+**状态更新（2026-11-29）：下文预置 34 个固定名叶子的手工步骤已废弃。**
+后续 seed 不得再预置固定名叶子，`containers` 只保留父骨架
+`{Bundle,Data/System,Shared/SystemGroup,Temp}`；历史 heredoc 仅留作证据，
+不得重放。详见 [UCRT 修复及 seed 守卫](nuwa-ucrt-container-fix-20261129.md)。
+
 **WSL read-only investigation complete; seed write and packaging deferred (self-checked).** Branch `display/20h392-dsp-diag`, starting HEAD `a2cd623d59a09157e4c7925d2114c0e526dbadf1`. No guest was used in this investigation; no seed, kernel, or device write.
 
 ## OS mount and entitlements

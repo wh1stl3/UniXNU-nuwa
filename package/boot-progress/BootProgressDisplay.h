@@ -10,9 +10,22 @@ struct bp_display {
   char previous[48][BP_COLS];
   uint32_t colors[48][2];
 };
+#ifndef BP_MARGIN_ROWS
+#define BP_MARGIN_ROWS 3u
+#endif
+// Logical diagnostic rows exclude the same number of cells at both edges.
+static unsigned bp_safe_rows(const struct bp_display *d) {
+  if (!d->scale) return 0;
+  unsigned rows=d->height/(14u*d->scale);
+  return rows>=2u*BP_MARGIN_ROWS ? rows-2u*BP_MARGIN_ROWS : 0;
+}
+static unsigned bp_row_y(const struct bp_display *d, unsigned row) {
+  return (row+BP_MARGIN_ROWS)*14u*d->scale;
+}
 static void bp_clear(struct bp_display *d) {
-  if (!d->bound) return;
-  for(unsigned y=0;y<d->height;++y) {
+  unsigned rows=bp_safe_rows(d);
+  if (!d->bound || !rows) return;
+  for(unsigned y=bp_row_y(d,0);y<bp_row_y(d,rows);++y) {
     if (__atomic_load_n(&d->yield_requested,__ATOMIC_ACQUIRE)) return;
     for(unsigned x=0;x<d->width;++x)
       *(volatile uint32_t *)(d->frame+(uintptr_t)y*d->stride+x*4)=0;
@@ -21,9 +34,9 @@ static void bp_clear(struct bp_display *d) {
 // Draw one text row on a background colour. Only the character cells that differ from the row's previous text are
 // stored, so a scrolling log or a changing counter costs the changed cells, not the whole 120-column row; a colour change
 // repaints the row.
-static void bp_line_bg(struct bp_display *d, unsigned row, const char *text, uint32_t color, uint32_t background) {
+static void bp_line_bg_at(struct bp_display *d, unsigned row, const char *text, uint32_t color, uint32_t background, uintptr_t frame) {
   if (__atomic_load_n(&d->yield_requested,__ATOMIC_ACQUIRE)) return;
-  if (!d->bound || row >= 48 || (row+1)*14*d->scale >= d->height) return;
+  if (!d->bound || row >= 48 || (row+1)*14*d->scale > d->height) return;
   unsigned cols = d->width / (6*d->scale);
   if (cols >= BP_COLS) cols = BP_COLS-1;
   // Cache is only an output optimization. All framebuffer stores are bounded
@@ -48,14 +61,25 @@ static void bp_line_bg(struct bp_display *d, unsigned row, const char *text, uin
       for (unsigned dx = 0; dx < 6; ++dx)
         for (unsigned sy = 0; sy < d->scale; ++sy)
           for (unsigned sx = 0; sx < d->scale; ++sx) {
-            uintptr_t at = d->frame + (uintptr_t)(row*14*d->scale+y*d->scale+sy)*d->stride +
+            uintptr_t at = frame + (uintptr_t)(row*14*d->scale+y*d->scale+sy)*d->stride +
                            (x*6*d->scale+dx*d->scale+sx)*4;
             *(volatile uint32_t *)at = dx < 5 && ((bits >> dx)&1) ? color : background;
           }
     }
   }
 }
+static void bp_page_line_bg(struct bp_display *d, unsigned row, const char *text, uint32_t color, uint32_t background) {
+  if (row>=bp_safe_rows(d)) return;
+  bp_line_bg_at(d,row,text,color,background,d->frame+(uintptr_t)bp_row_y(d,0)*d->stride);
+}
+static void bp_page_line(struct bp_display *d, unsigned row, const char *text, uint32_t color) {
+  bp_page_line_bg(d,row,text,color,0);
+}
+// The independent pulse is registered as the final 32 pixels of a panel of at
+// least 560 pixels. Reserve for scale 3, the maximum diagnostic page scale.
 static void bp_line(struct bp_display *d, unsigned row, const char *text, uint32_t color) {
-  bp_line_bg(d, row, text, color, 0);
+  unsigned margin=BP_MARGIN_ROWS*14u*3u;
+  if (2u*margin+32u>560u) return;
+  bp_line_bg_at(d,row,text,color,0,d->frame-(uintptr_t)margin*d->stride);
 }
 #endif

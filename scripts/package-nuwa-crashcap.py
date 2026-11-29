@@ -36,6 +36,9 @@ DISPOSABLE_SEED_ID = "a106b0ce026771e221f578125e104a4854c2cbcda7c1b8390f6e056a47
 DISPOSABLE_ARG = b"nuwa-disposable-data=1"
 V1_ARG = b"nuwa-data-write=1"
 V1_NODUR = b"V1-NODUR"
+WAITCHAIN_MARKER = b"NUWA-WAITCHAIN-20261129\0"
+WAITCHAIN_OLD_ROWS = (b"SHOT lsd n=", b"SHOT pending ", b"SHOT2 ks=",
+                      b"T%u %s U=%s f=%s%s", b"T%u+%u U=%s")
 PAYLOAD = "EFI/UniXNU/Payloads/"
 KERNEL, ADT, TRUST, SCRATCH = (PAYLOAD + name for name in
     ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "scratch-data.img"))
@@ -73,6 +76,26 @@ def require_retained_diagnostics(kernel, *, audit_only):
     legacy = b"[" + V1_NODUR + b"] DATA0 not run\0"
     if marker not in kernel and not (audit_only and legacy in kernel):
         raise SystemExit("retained v1 template requires the v1 diagnostic marker")
+
+
+def waitchain_boot_args(args):
+    tokens = args.split(b" ")
+    if (not all(tokens) or tokens.count(b"nuwa-sb-stack=900") != 1 or
+            any(t.split(b"=", 1)[0] in (b"nuwa-waitchain", b"sheng-data-reset") for t in tokens)):
+        raise ValueError("waitchain requires one old stack option, no existing waitchain or reset")
+    tokens.remove(b"nuwa-sb-stack=900")
+    tokens.append(b"nuwa-waitchain=1")
+    result = b" ".join(tokens)
+    if len(result) >= 608:
+        raise ValueError("waitchain arguments exceed the 8796 command-line buffer")
+    return result
+
+
+def require_waitchain_kernel(kernel):
+    if WAITCHAIN_MARKER not in kernel:
+        raise SystemExit("waitchain kernel lacks its recorder marker")
+    if any(marker in kernel for marker in WAITCHAIN_OLD_ROWS):
+        raise SystemExit("waitchain kernel retains a removed stackshot row format")
 
 
 def require_ufs_status(kernel, *, audit_only):
@@ -158,6 +181,8 @@ def main():
                     help="add sheng-data-reset=1 to a separate retained v1 host package")
     ap.add_argument("--post-event", action="store_true",
                     help="require the panic-safe post-event summary marker; pairs with a Data template")
+    ap.add_argument("--waitchain", action="store_true",
+                    help="enable the wait-chain probe in a daily retained v1 package")
     ap.add_argument("--ufs-desc", action="store_true", help="append the read-only UFS descriptor opt-in")
     ap.add_argument("--ufs-neon", action="store_true", help="append the staged read-only UFS evidence opt-in")
     ap.add_argument("--audit-only", action="store_true", help="read an existing outer and compare all FAT files")
@@ -173,6 +198,8 @@ def main():
         ap.error("--v1-reset requires --v1-retained-template")
     if a.post_event and not data_template:
         ap.error("--post-event requires a Data template")
+    if a.waitchain and not (retained and a.post_event and not a.v1_reset):
+        ap.error("--waitchain requires --v1-retained-template --post-event and excludes --v1-reset")
     out = a.out.resolve()
     assert out.is_relative_to(ROOT / "out") and out not in (ROOT / "out", OLD, DSP_OUTER, FRAME_OUTER, PIX_OUTER)
     kernel = a.kernel.resolve()
@@ -180,6 +207,8 @@ def main():
     new_kernel = kernel.read_bytes()
     if a.post_event and b"NUWA-POSTEVENT-20261127" not in new_kernel:
         raise SystemExit("--post-event kernel lacks the post-event summary marker")
+    if a.waitchain:
+        require_waitchain_kernel(new_kernel)
     if data_template:
         if disposable:
             if b"_native_ufs_store_order\0" not in new_kernel:
@@ -244,6 +273,8 @@ def main():
             args = args.replace(b"build-tag=nuwa-r35", b"build-tag=" + V1_NODUR)
             if a.v1_reset:
                 args += b" sheng-data-reset=1"
+            if a.waitchain:
+                args = waitchain_boot_args(args)
         else:
             args = args.replace(b"build-tag=nuwa-r35", b"build-tag=data-trial") + b" " + (
                 DISPOSABLE_ARG if disposable else V1_ARG)
@@ -319,7 +350,7 @@ def main():
                       template_outer_sha256=template_sha, device_release=False)
         if retained:
             report.update(data_profile="v1-retained", durability=V1_NODUR.decode(),
-                          reset=a.v1_reset, args=args.decode())
+                          reset=a.v1_reset, waitchain=a.waitchain, args=args.decode())
         else:
             report["diagnostic_arg"] = (DISPOSABLE_ARG if disposable else V1_ARG).decode()
         if not disposable and not retained:

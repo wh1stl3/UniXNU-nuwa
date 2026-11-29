@@ -206,10 +206,10 @@ static int bp_cr_check_yield(unsigned row, unsigned cr) {
 }
 """
 
-GEOMETRY = b"""  unsigned cell=14*display.scale,cols=display.width/(6*display.scale);if(cols>119)cols=119;
-  unsigned half=display.height/2;
-  if(half<8+2*cell)return;
-  unsigned budget=(half-8)/cell-2;
+GEOMETRY = b"""  unsigned cols=display.width/(6*display.scale);if(cols>119)cols=119;
+  unsigned fit=bp_safe_rows(&display),half=fit/2;
+  if(half<2)return;
+  unsigned budget=half-2;
   if(budget>24)budget=24;
 """
 

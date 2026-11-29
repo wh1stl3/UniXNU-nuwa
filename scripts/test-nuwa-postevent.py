@@ -15,8 +15,8 @@ Covered:
     same packed word the panic-safe summary reads.
   * the deleted DSP/SC/SVC/PEER/LOAD/TIMER/UFS-L/NEON-HC..PL rows are absent and
     the kept rows (PROC n/SB, PIX, UFS TIME, DATA, S, amfi/SYSOS/PID1) remain.
-  * boot_progress_critical_paint() with display_owned=1 / bound=0 writes
-    non-zero pixels into display.frame only above y = height/8.
+  * page, banner, self-test, SBTH and critical paint use the same configurable
+    vertical margins; critical pixels also stay above y = height/8.
   * an unmatched parent prints pp=?; a matched parent prints pp=<n>.
   * the SpringBoard sample publishes one packed word, so a concurrent reader
     never sees seen=1/live=0 while the walk is still in progress.
@@ -32,7 +32,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from generate_nuwa_postevent import SBTH_PAINT, V1_ROWS
+from generate_nuwa_postevent import SBTH_PAINT, V1_ROWS, generate as generate_postevent
+from generate_r35_display_diag import (generate as generate_display, margin_compact_recipe,
+                                       margin_display_header)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -238,8 +240,8 @@ def critical_harness(renderer, systemos_globals):
         sbth = """
 unsigned nuwa_sbth_rows(char (*rows)[120], unsigned limit) {
   if (!limit) return 0;
-  snprintf(rows[0], 120, "SBTH none");
-  return 1;
+  for (unsigned i=0;i<limit && i<5;++i) snprintf(rows[i],120,"SBTH %u",i);
+  return limit<5?limit:5;
 }
 """ + SBTH_PAINT.decode()
     v1 = V1_ROWS.decode() in text
@@ -294,18 +296,55 @@ int main(void) {
       !bp_critical.image_base_valid || bp_critical.image_base != 0x100012340ULL) return 8;
 #endif
   boot_progress_critical_paint();
-  unsigned long top = 0, below = 0;
+  unsigned long top = 0, outside = 0;
+  unsigned cell=14u*display.scale;
   for (unsigned y = 0; y < 3200; ++y)
     for (unsigned x = 0; x < 1440; ++x) {
       uint32_t v = *(uint32_t *)(fb + (size_t)y * 5760 + x * 4);
       if (!v) continue;
-      if (y < 3200 / 8) top++; else below++;
+      if (y >= bp_row_y(&display,0) && y < 3200 / 8 &&
+          y < bp_row_y(&display,bp_safe_rows(&display))) top++; else outside++;
     }
-  printf("critical pixels: top=%lu below=%lu\\n", top, below);
-  free(fb);
+  printf("critical pixels: safe=%lu outside=%lu\\n", top, outside);
   if (!top) return 3;
-  if (below) return 4;            /* strict y < height/8 */
-  if (top != """ + str(2 + bool(sbth) + (3 if v1 else 0)) + """u * 42u * 1440u) return 5;
+  if (outside) return 4;
+  if (top != """ + str(2 + bool(sbth) + (3 if v1 else 0)) + """u * cell * 1440u) return 5;
+  unsigned limit=3200u/(8u*cell)-BP_MARGIN_ROWS;
+  unsigned data=limit>8u?7u:limit-2u, summary=data+1u;
+  for(unsigned row=0;row<limit;++row) {
+    int expected=(row==data || row==summary);
+#if EXPECT_SBTH
+    expected |= row==0;
+#endif
+#if EXPECT_V1
+    expected |= row>=data-3u && row<data;
+#endif
+    for(unsigned y=bp_row_y(&display,row);y<bp_row_y(&display,row+1);++y) {
+      uint32_t v=*(uint32_t *)(fb+(size_t)y*5760);
+      if (!!v != !!expected) return 9;
+    }
+  }
+#if EXPECT_SBTH
+  memset(fb,0,bytes);
+  display.bound=1;
+  bp_sbth_paint(0);
+  for(unsigned row=0;row<bp_safe_rows(&display);++row) {
+    int expected=(row==0 || (row>=48 && row<=51));
+    uint32_t v=*(uint32_t *)(fb+(size_t)bp_row_y(&display,row)*5760);
+    if (!!v != !!expected) return 10;
+  }
+  memset(fb,0,bytes);
+  display.height=(2u*BP_MARGIN_ROWS+50u)*cell+5u;
+  bp_sbth_paint(0);
+  if(bp_safe_rows(&display)!=50u) return 11;
+  for(unsigned y=0;y<display.height;++y) {
+    uint32_t v=*(uint32_t *)(fb+(size_t)y*5760);
+    if(v && (y<bp_row_y(&display,0) || y>=bp_row_y(&display,50))) return 12;
+  }
+  if(!*(uint32_t *)(fb+(size_t)bp_row_y(&display,49)*5760)) return 13;
+  if(*(uint32_t *)(fb+(size_t)bp_row_y(&display,50)*5760)) return 14;
+#endif
+  free(fb);
   return 0;
 }
 """
@@ -320,12 +359,151 @@ def test_critical_paint(renderer, cc, work, include_dirs):
     if not has_suffix or "#if defined(NUWA_DISPOSABLE_DATA)" in suffix:
         profiles.insert(0, ("non_disposable", []))
     for name, flags in profiles:
-        if "bp_xp_sample(" in text:
-            flags = flags + ["-DEXPECT_XP=1"]
-        rc = compile_and_run(cc, code, include_dirs, work, "test_critical_paint_" + name,
-                             extra=flags)
-        check("critical paint / " + name, rc == 0,
-              "DATA0/S and selected diagnostics above y<h/8")
+        flags = flags + (["-DEXPECT_XP=1"] if "bp_xp_sample(" in text else [])
+        flags += (["-DEXPECT_SBTH=1"] if SBTH_PAINT.decode() in text else [])
+        flags += (["-DEXPECT_V1=1"] if V1_ROWS.decode() in text else [])
+        for margin in (3, 1, 0):
+            rc = compile_and_run(cc, code, include_dirs, work,
+                                 f"test_critical_paint_{name}_{margin}",
+                                 extra=flags + [f"-DBP_MARGIN_ROWS={margin}"])
+            check(f"critical paint / {name} / margin {margin}", rc == 0,
+                  "DATA0/S and selected diagnostics inside margins and y<h/8")
+
+
+def test_margin_geometry(renderer, cc, work, include_dirs):
+    generated = renderer.read_text()
+    sources = [
+        ("base", (ROOT / "package/boot-progress/BootProgress.c").read_text()),
+        ("r12", (ROOT / "package/boot-progress-r12/BootProgress.c").read_text()),
+        ("generated", generated),
+    ]
+    for name, text in sources:
+        wrappers = extract_between(text, "static void line(unsigned row",
+                                   "static void draw(unsigned now)" if name == "base"
+                                   else "// nuwa r12 (N7)")
+        px = extract_braced(text, "static void px_text(unsigned x0")
+        harness = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "BootProgressCore.h"
+#include "DISPLAY_HEADER"
+static struct bp_display display;
+static struct { unsigned ready; } pulse;
+static void capture(unsigned row, const char *text) { (void)row; (void)text; }
+""" + wrappers + px + r"""
+static uint32_t *fb;
+static const unsigned width=120, height=3200;
+static const uint32_t sentinel=0x11223344;
+static void setup(unsigned h,unsigned scale) {
+  memset(&display,0,sizeof display);
+  display.frame=(uintptr_t)fb; display.width=width; display.height=h;
+  display.stride=width*4; display.scale=scale; display.bound=1;
+  for(unsigned i=0;i<width*height;++i) fb[i]=sentinel;
+}
+static int clean_edges(unsigned h,unsigned first,unsigned end) {
+  for(unsigned y=0;y<h;++y)
+    for(unsigned x=0;x<width;++x)
+      if((y<first || y>=end) && fb[y*width+x]!=sentinel) return 0;
+  return 1;
+}
+int main(void) {
+  fb=malloc((size_t)width*height*4);
+  if(!fb) return 1;
+  for(unsigned scale=1;scale<=3;++scale) {
+    unsigned cell=14u*scale, h=(2u*BP_MARGIN_ROWS+4u)*cell+(scale%2u?cell/2u:0u);
+    setup(h,scale);
+    if(bp_safe_rows(&display)!=4u || bp_row_y(&display,0)!=BP_MARGIN_ROWS*cell ||
+       bp_row_y(&display,3)!=(BP_MARGIN_ROWS+3u)*cell) return 2;
+    bp_clear(&display);
+    line(1,"A",0xffffffff); bar(2,"B",0xffffffff,0xff102030);
+    line(3,"C",0xffffffff); line(4,"D",0xffffffff);
+    px_text(0,bp_row_y(&display,3),"P",1,0xffffffff,0xff000000);
+    px_text(0,bp_row_y(&display,4),"X",1,0xffffffff,0xff000000);
+    if(!clean_edges(h,bp_row_y(&display,0),bp_row_y(&display,4))) return 3;
+    if(fb[bp_row_y(&display,1)*width]==sentinel ||
+       fb[bp_row_y(&display,3)*width]==sentinel) return 4;
+    if(BP_MARGIN_ROWS) {
+      setup(2u*BP_MARGIN_ROWS*cell-1u,scale);
+      if(bp_safe_rows(&display)) return 5;
+      bp_clear(&display); line(1,"Z",0xffffffff);
+      if(!clean_edges(display.height,0,0)) return 6;
+    }
+    setup(height,scale);
+    line(47,"Q",0xffffffff); line(48,"R",0xffffffff);
+    if(fb[bp_row_y(&display,47)*width]==sentinel ||
+       fb[bp_row_y(&display,48)*width]!=sentinel ||
+       !clean_edges(height,bp_row_y(&display,0),bp_row_y(&display,bp_safe_rows(&display)))) return 7;
+  }
+  setup(height,3);
+  struct bp_display p={0};
+  p.frame=(uintptr_t)(fb+(height-32u)*width);
+  p.bound=1;p.width=width;p.height=32;p.stride=width*4;p.scale=2;
+  bp_line(&p,0,"P",0xff00ff00);
+  if(!clean_edges(height,BP_MARGIN_ROWS*42u,height-BP_MARGIN_ROWS*42u)) return 8;
+  if(fb[(height-32u-BP_MARGIN_ROWS*42u)*width]==sentinel) return 9;
+  free(fb);
+  return 0;
+}
+"""
+        harness = harness.replace("DISPLAY_HEADER",
+                                  "BootProgressDisplay.h" if name == "generated"
+                                  else "BootProgressDisplayBase.h")
+        for margin in (3, 1, 0):
+            for bold in ((0, 1) if name == "generated" else (0,)):
+                rc = compile_and_run(cc, harness, include_dirs, work,
+                                     f"test_margin_{name}_{margin}_{bold}",
+                                     extra=[f"-DBP_MARGIN_ROWS={margin}",
+                                            f"-DNUWA_BOLD_GLYPHS={bold}"])
+                check(f"page/pulse / {name} / margin {margin} / bold {bold}", rc == 0,
+                      "scales 1..3; short, partial and last rows")
+        check(f"banner row conversion / {name}",
+              "bp_row_y(&display,fit-n-1)" in text and
+              "px_text(0,bp_row_y(&display,fit-n+i)" in text and
+              "bp_safe_rows(&display)" in text)
+
+    st_bar = extract_braced(generated, "static void st_bar(")
+    selftest = extract_braced(generated, "static void nuwa_glyph_selftest(")
+    harness = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "BootProgressCore.h"
+#include "BootProgressDisplay.h"
+#define ST_BAND_PAD 8
+static struct bp_display display;
+static unsigned bind_count=1,st_last,st_bound;
+""" + st_bar + selftest + r"""
+int main(void) {
+  unsigned width=1440,height=3200,cell=42;
+  uint32_t *fb=calloc((size_t)width*height,4);
+  if(!fb)return 1;
+  display.frame=(uintptr_t)fb;display.width=width;display.height=height;
+  display.stride=width*4;display.scale=3;display.bound=1;
+  nuwa_glyph_selftest(20);
+  unsigned top=bp_row_y(&display,48)+ST_BAND_PAD;
+  if(fb[(top+336)*width+4]!=0xffffffff) return 2;
+  for(unsigned y=0;y<height;++y)
+    if(y<bp_row_y(&display,0) || y>=bp_row_y(&display,bp_safe_rows(&display)))
+      for(unsigned x=0;x<width;++x) if(fb[y*width+x]) return 3;
+  memset(fb,0,(size_t)width*height*4);
+  st_bound=0;display.height=top+420+BP_MARGIN_ROWS*cell-1;
+  nuwa_glyph_selftest(30);
+  for(unsigned y=0;y<display.height;++y)
+    for(unsigned x=0;x<width;++x) if(fb[y*width+x]) return 4;
+  free(fb);
+  return 0;
+}
+"""
+    for margin in (3, 1, 0):
+        rc = compile_and_run(cc, harness, include_dirs, work, f"test_margin_comb_{margin}",
+                             extra=[f"-DBP_MARGIN_ROWS={margin}"])
+        check(f"self-test comb / margin {margin}", rc == 0,
+              "shifted pattern and short-panel suppression")
 
 
 def test_ppid(renderer, cc, work, include_dirs):
@@ -386,6 +564,7 @@ def test_sb_concurrency(systemos, renderer, cc, work, include_dirs):
 #define PROC_NOWAITTRANS 0
 typedef struct proc { char p_comm[17]; int p_pid; int p_stat; } *proc_t;
 static volatile uint64_t nuwa_sb_public;
+volatile uint32_t nuwa_container_ready __attribute__((weak));
 static volatile int walking;
 static volatile int present = 1;
 static int proc_iterate(int flags, int (*cb)(proc_t, void *), void *arg, void *a, void *b) {
@@ -539,22 +718,44 @@ def test_disassembly(kernel, objdump, cc):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--renderer", type=Path, default=ROOT / "out/nuwa-sb-banner-20261127-build-r2/BootProgress.c")
+    ap.add_argument("--renderer", type=Path, default=None,
+                    help="generated renderer; defaults to generating the current combined source")
     ap.add_argument("--systemos", type=Path, default=ROOT / "package/nuwa-systemos/nuwa_systemos.c")
-    ap.add_argument("--kernel", type=Path, default=ROOT / "out/nuwa-sb-banner-20261127-build-r2/native-with-stabs.macho")
+    ap.add_argument("--kernel", type=Path, default=None)
     ap.add_argument("--cc", default=os.environ.get("CC", "cc"))
     ap.add_argument("--objdump", default=os.environ.get("LLVM_OBJDUMP", "llvm-objdump"))
     ap.add_argument("--build-dir", type=Path, default=None)
+    ap.add_argument("--r35-dir", type=Path, default=ROOT / "out/nuwa-r35l-regs-full-20261121",
+                    help="pinned r35 renderer, header and compact recipe directory")
     ap.add_argument("--source-only", action="store_true",
                     help="test the generated source without auditing a linked kernel")
     a = ap.parse_args()
-    build_dir = (a.build_dir or a.renderer.parent).resolve()
-    include_dirs = [build_dir, ROOT / "package/boot-progress",
-                    ROOT / ".." / "uefi-nuwa/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib"]
+    if not a.source_only and a.kernel is None:
+        ap.error("a matching --kernel is required unless --source-only is specified")
+    r35 = a.r35_dir.resolve()
+    build_dir = (a.build_dir or (a.renderer.parent if a.renderer else r35)).resolve()
     work = Path(tempfile.mkdtemp(prefix="nuwa-postevent-test-"))
     try:
+        if a.renderer is None:
+            a.renderer = work / "BootProgress.c"
+            text = generate_display((r35 / "BootProgress.c").read_bytes(), mg_reset=True, pixsig=True)
+            text, _ = generate_postevent(text, sb_threads=True, v1_nodur=True)
+            a.renderer.write_bytes(text)
+        header = (build_dir / "BootProgressDisplay.h").read_bytes()
+        if b"#ifndef BP_MARGIN_ROWS\n" not in header:
+            header = margin_display_header(header)
+        (work / "BootProgressDisplay.h").write_bytes(header)
+        (work / "BootProgressDisplayBase.h").write_bytes(
+            (ROOT / "package/boot-progress/BootProgressDisplay.h").read_bytes())
+        recipe = margin_compact_recipe((r35 / "build-boot-progress-compact.py").read_bytes())
+        compile(recipe, "build-boot-progress-margin.py", "exec")
+        check("staged r35 compiler recipe", b"BP_MARGIN_ROWS" in header,
+              "current tracked header pin and generated bold header")
+        include_dirs = [work, build_dir, ROOT / "package/boot-progress",
+                        ROOT / ".." / "uefi-nuwa/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib"]
         test_data_row(a.renderer, a.cc, work, include_dirs)
         test_critical_paint(a.renderer, a.cc, work, include_dirs)
+        test_margin_geometry(a.renderer, a.cc, work, include_dirs)
         test_ppid(a.renderer, a.cc, work, include_dirs)
         test_sb_row(a.renderer, a.cc, work, include_dirs)
         test_row_set(a.renderer, a.systemos)

@@ -40,7 +40,8 @@ static void bgra(unsigned w, unsigned h, unsigned st, uint64_t ticks) {
 }
 
 int main(void) {
-  nuwa_pix_blank(&state);
+  struct nuwa_pix_signature unavailable={0}, before={0}, after={0};
+  nuwa_pix_blank(&state,111,&unavailable,&unavailable);
   show("blank only",0,0,0,0,0,0);
   memset(pixels,0x55,sizeof(pixels)); // outside window and row padding must not contribute
   for(unsigned y=2;y<18;++y)
@@ -90,6 +91,61 @@ int main(void) {
     assert(strlen(rows[i])<=78);
     printf("%zu %s\n",strlen(rows[i]),rows[i]);
   }
+  struct nuwa_pix_blank_event event;
+  uint32_t total=0;
+  assert(nuwa_pix_blank_read(&state,0,&event,&total));
+  assert(total==1 && event.ordinal==1 && event.ticks==111 && event.so==0 &&
+         !event.before.valid && !event.after.valid);
+  /* Scanout is aligned 32-bit device memory. Only the central window counts. */
+  uint32_t scanout[20*24]={0};
+  scanout[0]=0xff123456;
+  assert(nuwa_pix_scanout(scanout,sizeof(scanout),96,20,20,&before));
+  assert(before.valid && before.crc==CRC_BLACK && before.nz==0 && before.uc==1);
+  for(unsigned y=2;y<18;++y)
+    for(unsigned x=2;x<18;++x) scanout[y*24+x]=0xff123456;
+  assert(nuwa_pix_scanout(scanout,sizeof(scanout),96,20,20,&before));
+  assert(before.crc==CRC_SOLID && before.nz==256 && before.uc==1);
+  for(unsigned i=0;i<20*24;++i) scanout[i]=0xff000000;
+  assert(nuwa_pix_scanout(scanout,sizeof(scanout),96,20,20,&after));
+  assert(after.crc==CRC_BLACK && after.nz==0 && after.uc==1);
+  assert(!nuwa_pix_scanout(NULL,sizeof(scanout),96,20,20,&unavailable) && !unavailable.valid);
+  assert(!nuwa_pix_scanout((const char *)scanout+1,sizeof(scanout),96,20,20,&unavailable));
+  assert(!nuwa_pix_scanout(scanout,sizeof(scanout)-1,96,20,20,&unavailable));
+  assert(!nuwa_pix_scanout(scanout,sizeof(scanout),95,20,20,&unavailable));
+  assert(!nuwa_pix_scanout(scanout,sizeof(scanout),96,0,20,&unavailable));
+  assert(!nuwa_pix_scanout(scanout,sizeof(scanout),UINT64_MAX-3,20,20,&unavailable));
+  /* A nonempty sampled-black surface increments so, not bk. */
+  struct nuwa_pix_state events={0};
+  memset(pixels,0,sizeof(pixels));
+  nuwa_pix_surface(&events,pixels,sizeof(pixels),1,1,4,0x42475241,0,1000);
+  nuwa_pix_blank(&events,2000,&before,&after);
+  assert(nuwa_pix_blank_read(&events,0,&event,&total));
+  assert(total==1 && event.so==1 && event.before.valid && event.before.nz==256 &&
+         event.after.valid && !event.after.nz && event.after.crc==CRC_BLACK);
+  nuwa_pix_surface(&events,pixels,sizeof(pixels),1,1,4,0x42475241,0,3000);
+  nuwa_pix_blank(&events,4000,&unavailable,&after);
+  assert(nuwa_pix_blank_read(&events,0,&event,&total));
+  assert(total==2 && event.ticks==4000 && event.so==2 && event.so_changed &&
+         !event.before.valid && event.after.crc==CRC_BLACK);
+  for(unsigned i=0;i<8;++i) nuwa_pix_blank(&events,5000+i,&before,&after);
+  assert(nuwa_pix_blank_read(&events,0,&event,&total) && total==10 &&
+         event.ordinal==10 && event.ticks==5007);
+  assert(nuwa_pix_blank_read(&events,7,&event,&total) && event.ordinal==3);
+  assert(!nuwa_pix_blank_read(&events,8,&event,&total));
+  ++events.epoch;
+  assert(!nuwa_pix_blank_read(&events,0,&event,&total));
+  /* Successful opens only; no dispatch hook exists, so no so/bk is invented. */
+  struct nuwa_cli_state clients={0};
+  struct nuwa_cli_entry client;
+  assert(!nuwa_cli_read(&clients,0,&client));
+  nuwa_cli_record_open(&clients,71,"backboardd");
+  assert(clients.count==1 && nuwa_cli_read(&clients,0,&client));
+  assert(client.pid==71 && !strcmp(client.name,"backboardd"));
+  nuwa_cli_record_open(&clients,0,"");
+  assert(nuwa_cli_read(&clients,1,&client) && !client.pid && !client.name[0]);
+  for(unsigned i=2;i<NUWA_CLI_LIMIT+2;++i) nuwa_cli_record_open(&clients,100+i,"other");
+  assert(clients.count==NUWA_CLI_LIMIT+2 && nuwa_cli_read(&clients,7,&client));
+  assert(!nuwa_cli_read(&clients,NUWA_CLI_LIMIT,&client));
 }
 """
 
