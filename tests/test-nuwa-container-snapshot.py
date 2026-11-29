@@ -54,21 +54,21 @@ int main(void) {
   char row[120];
   clear(); add("SpringBoard",25,2); add("containermanagerd",44,2);
   assert(!nuwa_mcm_row(row,sizeof(row)));
-  nuwa_sb_sample(); assert(walks==1 && calls==2); expect("MCM 44:RUN");
+  nuwa_sb_sample(1); assert(walks==1 && calls==2); expect("MCM 44:RUN");
   assert(((nuwa_sb_public>>32)&0x3fffffff)==25);
-  processes[1].p_pid=99; calls=0; nuwa_sb_sample();
+  processes[1].p_pid=99; calls=0; nuwa_sb_sample(1);
   assert(walks==2 && calls==2); expect("MCM 99:RUN");
-  processes[1].p_comm[0]=0; calls=0; nuwa_sb_sample();
+  processes[1].p_comm[0]=0; calls=0; nuwa_sb_sample(1);
   assert(walks==3 && calls==2); expect("MCM NONE");
 
   clear(); add("containermanager",51,3); add("SpringBoard",25,2);
-  nuwa_container_ready=1; nuwa_sb_sample();
+  nuwa_container_ready=1; nuwa_sb_sample(1);
   assert(calls==2); expect("MCM 51:SLP");
   clear(); add("SpringBoard",25,2); add("unrelated",50,2);
-  nuwa_container_ready=1; nuwa_sb_sample();
+  nuwa_container_ready=1; nuwa_sb_sample(1);
   assert(calls==2); expect("MCM NONE");
   clear(); add("containermanager",44,2); nuwa_container_ready=1;
-  nuwa_sb_sample(); expect("MCM 44:RUN"); assert(!(nuwa_sb_public>>63));
+  nuwa_sb_sample(1); expect("MCM 44:RUN"); assert(!(nuwa_sb_public>>63));
   puts("MCM actual SB walk: latest RUN/NONE, either order, no mount gate self-checked");
 }
 """

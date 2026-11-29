@@ -40,13 +40,14 @@ nuwa_sbu_read(struct nuwa_sbu_reader *r, uint64_t address, void *out, unsigned s
 }
 
 static void
-nuwa_sbu_walk(struct nuwa_sbu_reader *r, uint64_t fp, struct nuwa_sbu_sample *out)
+nuwa_sbu_walk_limited(struct nuwa_sbu_reader *r, uint64_t fp,
+    struct nuwa_sbu_sample *out, unsigned limit)
 {
 	if (!fp) {
 		out->error = EINVAL;
 		return;
 	}
-	for (unsigned i = 0; i < NUWA_SBU_FRAMES; ++i) {
+	for (unsigned i = 0; i < limit && i < NUWA_SBU_FRAMES; ++i) {
 		struct { uint64_t previous, lr; } frame;
 		int error = nuwa_sbu_read(r, fp, &frame, sizeof(frame));
 		if (error) {
@@ -64,6 +65,12 @@ nuwa_sbu_walk(struct nuwa_sbu_reader *r, uint64_t fp, struct nuwa_sbu_sample *ou
 		fp = frame.previous;
 	}
 	out->more = 1;
+}
+
+static void
+nuwa_sbu_walk(struct nuwa_sbu_reader *r, uint64_t fp, struct nuwa_sbu_sample *out)
+{
+	nuwa_sbu_walk_limited(r, fp, out, NUWA_SBU_FRAMES);
 }
 
 /* Optional main-executable offsets. dyldImageLoadAddress is dyld, and

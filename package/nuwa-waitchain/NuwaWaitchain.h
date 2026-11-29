@@ -26,6 +26,8 @@ uint64_t nuwa_wc_task_id(void *);
 int nuwa_wc_pending(uint64_t, struct wc_snapshot *);
 int nuwa_wc_group(uint32_t, uint64_t);
 void nuwa_wc_thread_sample(void *, struct nuwa_wc_thread_sample *);
+void nuwa_wc_user_registers(void *, struct nuwa_wc_thread_sample *);
+char nuwa_wc_approx_mode(void *);
 void nuwa_wc_drain(void);
 void nuwa_wc_note_drop(void);
 uint64_t nuwa_wc_drops(unsigned *);

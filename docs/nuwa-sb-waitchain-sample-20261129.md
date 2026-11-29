@@ -85,6 +85,31 @@ RUN/RECV/SEND/WAIT/UNKNOWN；接收端口仍未知。`n` 是本次枚举数，
 PID 和进程是否存在不是原子全系统快照，进程可在显示前退出。
 发布期间或尚未采样不显示；实际列宽不足时为 `DSV trunc`。
 
+### DSV 单发布者修正
+
+本节记录源码阶段；后续构建与审查状态见
+[MADF 候选记录](nuwa-madf-candidate-20261130.md)。
+
+`nuwa_pid1_sample_internal(publish_dsv)` 沿用原采集及其他诊断工作；
+process monitor 经 `boot_process_capture()` → `nuwa_pid1_sample()` 传入
+`1`，是 DSV 的唯一发布入口。initproc 的 `nuwa_systemos_flush()` 传入
+`0`，仍做进程遍历、PID1/SB/MCM 等既有工作及同步绘制，但不写 DSV epoch
+或任何 PID。没有新增锁、try-acquire 或等待；不能让先开始的同步遍历在
+稍后覆盖 monitor 的新 DSV。原双写者若交错，可能在同一 epoch 下发布
+不同 PID，让读者接受混合 census；单写者按奇数/偶数 SC 序列发布。
+这里的单写者结论以当前 process monitor 只启动一次、外部没有额外调用
+`nuwa_pid1_sample()` 为调用合同；最终链接和执行仍须深审。
+
+`tests/test-nuwa-dsv-single-writer.py` 编译实际入口和 census 代码，host
+fixture 在 atomic store 后设置测试钩子：强制旧 initproc 遍历晚于 monitor
+发布、monitor 部分写入期间穿插 initproc，以及反向遍历顺序；检查同步
+入口不写 DSV、奇数期间读者拒绝、偶数代号每次递增 2 不重复、完整 PID
+组不混合。另有并发读取和 2000 次发布检查。测试钩子只存在于 fixture，
+不是内核代码，也不证明完整内核运行时序。
+
+本次只收敛 DSV：同步入口仍调用既有 SBTH 采集；SBTH 发布假设单写者，
+两个入口之间是否可能重叠及其影响仍须独立深审，不以 DSV 修正代替。
+
 空 surface 成功黑填充后，若诊断门获取成功，以 `mach_absolute_time`
 和当时 `so` 写入 8 项循环表。横幅按约两秒轮换：
 
@@ -170,12 +195,14 @@ CLI n=2 [c0/k1:p71(backboardd) so=? bk=?] [c1/k2:p? so=? bk=?]
 但用于区分空/非空 surface 的输入字段、dispatch 对象生命周期和最终
 request 对应合同尚未限定，不按创建顺序或 `kickOnce` 的当前 task 猜。
 
-当前已接行序是 D1–D3 → RG → SBW → SBU → SBF → SBT → CLI → DSV → BK → SGM →
+当前已接行序是 D1–D3 → RG → SBW → MADF → SBU → SBF → SBT → CLI → DSV → BK → SGM →
 SGT → SGD → MCM → XP；UCRT 降到 XP 后的可选行。CLI 目前只有连接清单，
 尚无分发层计数。
 已有 SBW 的两秒 worker 有 `proc_find`、`fill_taskthreadlist`、
 `task_findtid` 等可能等待的 helper；SBU 新增目标重验证和用户 VM 读取，
 不能把整条采样路径称为非阻塞。
+MADF 的撤销参数、采样限频、近似状态和深审边界见
+[MADF 记录](nuwa-disable-mad-candidate-20261129.md#2026-11-30下一候选撤销禁用并采样-madf)。
 
 ## 黑屏含义
 
@@ -216,7 +243,8 @@ backboardd PID，也不能据此断言 SpringBoard 直接提交 swap。
 
 ## 待深审及复跑
 
-需审查 process-monitor-only 调用、跨 task 栈和映像读取的 map/exec/
+需审查 DSV 唯一 monitor 入口及 SBTH 的双入口、MADF 无锁状态读与 scheduler 写入、
+跨 task 栈和映像读取的 map/exec/
 page-fault/锁序、采样墙钟上界及阻塞对其他诊断的影响；另审发布序列、
 单写者假设、事件覆盖/计数环、framebuffer 行预算、user client 身份
 及 request 生命周期。最终语法检查和 fixture 由独立
@@ -226,8 +254,12 @@ page-fault/锁序、采样墙钟上界及阻塞对其他诊断的影响；另审
 
 ```sh
 p=/home/wh1stl3/.local/bin/python3.11
-t=/mnt/c/Users/Administrator/AppData/Local/Temp/opencode/nuwa-sbu-final-renderer.c
+t=/mnt/c/Users/Administrator/AppData/Local/Temp/opencode/nuwa-madf-final-renderer.c
 r=out/nuwa-cfx-r35l-copy-20261128
+$p -B tests/test-nuwa-dsv-single-writer.py
+$p -B tests/test-nuwa-display-census.py
+$p -B tests/test-nuwa-container-snapshot.py
+$p -B tests/test-nuwa-madf.py
 $p -B tests/test-nuwa-sbu.py
 $p -B tests/test-nuwa-waitchain.py
 $p -B tests/test-nuwa-waitchain-renderer.py --write-renderer "$t"
@@ -236,10 +268,13 @@ $p -B scripts/test-nuwa-postevent.py --source-only --renderer "$t" --build-dir "
 $p -B scripts/test-nuwa-postevent.py --source-only --build-dir "$r" --r35-dir "$r"
 $p -B tests/test-nuwa-waitchain-core.py
 $p -B tests/test-nuwa-waitchain-hooks.py
+$p -B tests/test-nuwa-waitchain-task-id.py
+$p -B tests/test-nuwa-waitchain-package.py
 $p -B tests/test-nuwa-sb-threads.py
 $p -B tests/test-nuwa-ufs-neon.py
 $p -B tests/test-nuwa-pixsig.py
 $p -B tests/test-nuwa-scanout-cli.py
+$p -B scripts/test-nuwa-watchdog-policy.py
 git diff --check
 ```
 

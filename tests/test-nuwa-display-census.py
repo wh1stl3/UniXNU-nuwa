@@ -38,13 +38,13 @@ int main(void) {
   assert(!nuwa_dsv_row(row,sizeof(row)));
   set(0,"backboardd",71); set(1,"SpringBoard",26);
   set(2,"containermanagerd",61); set(3,"mobileactivationd",112);
-  nprocesses=4; nuwa_sb_sample();
+  nprocesses=4; nuwa_sb_sample(1);
   assert(nuwa_dsv_row(row,sizeof(row)));
   assert(!strcmp(row,"DSV bbd=71 sb=26 mcm=61 mad=112"));
-  nprocesses=2; nuwa_sb_sample();
+  nprocesses=2; nuwa_sb_sample(1);
   assert(nuwa_dsv_row(row,sizeof(row)));
   assert(!strcmp(row,"DSV bbd=71 sb=26 mcm=- mad=-"));
-  nprocesses=0; nuwa_sb_sample();
+  nprocesses=0; nuwa_sb_sample(1);
   assert(nuwa_dsv_row(row,sizeof(row)));
   assert(!strcmp(row,"DSV bbd=- sb=- mcm=- mad=-"));
   ++nuwa_dsv_epoch;

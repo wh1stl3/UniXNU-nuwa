@@ -193,6 +193,14 @@ nuwa_wc_thread_sample(void *opaque, struct nuwa_wc_thread_sample *out)
 	}
 	ml_set_interrupts_enabled(interrupts);
 
+	nuwa_wc_user_registers(thread, out);
+}
+
+/* Caller owns the thread reference. This part takes no scheduler lock. */
+void
+nuwa_wc_user_registers(void *opaque, struct nuwa_wc_thread_sample *out)
+{
+	thread_t thread = (thread_t)opaque;
 	/* The caller's thread reference pins the PCB, not the register values. */
 	const arm_saved_state_t *saved = get_user_regs(thread);
 	if (saved && is_saved_state64(saved)) {
@@ -203,4 +211,16 @@ nuwa_wc_thread_sample(void *opaque, struct nuwa_wc_thread_sample *out)
 		out->fp = __atomic_load_n(&regs->fp, __ATOMIC_RELAXED);
 		out->pc_valid = out->pc && PSR64_IS_USER64(cpsr);
 	}
+}
+
+/* One approximate state load while the caller holds a thread reference.
+ * Precedence follows xnu-8796 thread_basic_info; no scheduler lock is taken. */
+char
+nuwa_wc_approx_mode(void *opaque)
+{
+	thread_t thread = (thread_t)opaque;
+	uint32_t state = (uint32_t)__atomic_load_n(&thread->state, __ATOMIC_RELAXED);
+	return state & TH_TERMINATE ? 'H' : state & TH_RUN ? 'R' :
+	    state & TH_UNINT ? 'U' : state & TH_SUSP ? 'S' :
+	    state & TH_WAIT ? 'W' : '?';
 }

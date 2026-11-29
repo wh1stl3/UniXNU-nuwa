@@ -57,7 +57,7 @@ nuwa_sbu_publish(const struct nuwa_sbu_source *source, uint64_t stamp,
 }
 
 /* Called only after boot_process_capture(), in process_monitor's kernel
- * thread. The other nuwa_pid1_sample() caller is the synchronous init path. */
+ * thread. The synchronous init path uses the non-DSV sampling entry. */
 void nuwa_sbu_worker(void);
 void
 nuwa_sbu_worker(void)
