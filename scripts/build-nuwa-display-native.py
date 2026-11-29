@@ -69,6 +69,28 @@ START_RECORD_SHA = "889aef40dcdc5c9f97167f270b230603da85ff1f26862ae69e0bb5e0f36e
 ARMCPU_SOURCE_SHA = "7671ab15842f26db3081526e3e546faa8d48c7787f78edddc4815dc5b292845c"
 ARMCPU_RECORD_SHA = "5ac144f5734e33011f60997afaa1ade7f5d6b7a5f7db7cfce95a31f52790207e"
 ARMCPU_RECORDED_OBJECT_SHA = "c18059c1354a6012c878ae059145b2c2b4c57679cd8a1ea7aea4bc895d63b73f"
+WAITCHAIN_INPUTS = {
+    "mach_msg": (
+        "ipc",
+        "e3f442e76cfa3a7fd9efb5b8c86bc460d11f20ad9ceee5d78d247873eaa4c915",
+        "1e0b5f0a7eb03b932733b83678cf16463d8a24b0b77314239d04153ffdb9c08b",
+        "527db96ca23f2ad6947f662a513ef89fe2aebb2bd5dba22fa323bdaae9a2d03d"),
+    "ipc_kmsg": (
+        "ipc",
+        "c058076277cc8e62fc000f7999404df9f32fc249b7aeeffe6852205de9c3a996",
+        "b461a2e805419fb6e27b3faef75fcfd70a703ab2b5b5b7b03e64dcc19ff413da",
+        "8094b4a8ea0bc6726c07eeccc92d8f6b9894a3750834b09792fcdf19fda7f6cb"),
+    "ipc_mqueue": (
+        "ipc",
+        "9f3ed4a87bd55a5bd72f1a7c27317c84341ce5b1a9f4feffd66b69b1c1f6e6d4",
+        "e48264d2c733c08c9700e52317a67ca2744fe81337ce8d044c9b79355fc82a4a",
+        "89348661f777de75677c5da8896c63fbc233a0964a58d6c92a99eec09caf88d9"),
+    "task": (
+        "kern",
+        "ba1f9f7b0c78cbd8f3708ca6dd02e69a0a0f7b96ab436a6afe4e9960e20eba34",
+        "463d7784835e67a8299e05b77b2305182d355c45daf94ec34d9ec82435d64692",
+        "bcf2f80fb0830334d933d64f14e6f97d09504d56f6f5e419132bc5f7654680f2"),
+}
 
 
 def digest(path):
@@ -436,8 +458,9 @@ def candidate_link(r35, out, records, argv, env, *, bringup_diag, hid, mg_reset,
 
 def diag_archive(r35, out, *, hid, mg_reset, smp_observe, crashcap=False, pixsig=False,
                  data_persist=False, stage=False, post_event=False, fua_permissive=False,
-                 sb_threads=False, disposable=False, retained_persist=False):
-    from generate_r35_display_diag import generate, data_persist_row, stage_channel
+                 sb_threads=False, disposable=False, retained_persist=False, waitchain=False):
+    from generate_r35_display_diag import (generate, data_persist_row, stage_channel,
+                                           margin_compact_recipe, margin_display_header)
 
     source = out / "BootProgress.c"
     text = generate((r35 / "BootProgress.c").read_bytes(),
@@ -477,8 +500,12 @@ def diag_archive(r35, out, *, hid, mg_reset, smp_observe, crashcap=False, pixsig
                             b'      n += nuwa_ufs_mode_row(rows[n], sizeof rows[0]);\n')
     if stage:
         text = stage_channel(text)
+    if waitchain:
+        from generate_nuwa_waitchain import generate as generate_waitchain
+        text = generate_waitchain(text)
     source.write_bytes(text)
-    shutil.copyfile(r35 / "BootProgressDisplay.h", out / "BootProgressDisplay.h")
+    (out / "BootProgressDisplay.h").write_bytes(
+        margin_display_header((r35 / "BootProgressDisplay.h").read_bytes()))
     if pixsig:
         shutil.copyfile(ROOT / "package/NuwaPixelSig.h", out / "NuwaPixelSig.h")
     stubs = ROOT / "package/boot-progress-r13/nuwa_boot_progress_stubs.c"
@@ -486,7 +513,11 @@ def diag_archive(r35, out, *, hid, mg_reset, smp_observe, crashcap=False, pixsig
     hid_define = ["--define", "NUWA_HID_STANDIN=1"] if hid else []
     fua_define = ["--define", "NUWA_FUA_TRIAL=1"] if fua_permissive else []
     disposable_define = ["--define", "NUWA_DISPOSABLE_DATA=1"] if disposable else []
-    run([sys.executable, "-B", r35 / "build-boot-progress-compact.py",
+    original_recipe = r35 / "build-boot-progress-compact.py"
+    require_pin(original_recipe, R35L_PINS["build-boot-progress-compact.py"])
+    recipe = out / "build-boot-progress-margin.py"
+    recipe.write_bytes(margin_compact_recipe(original_recipe.read_bytes()))
+    run([sys.executable, "-B", recipe,
          "--out", out, "--tree", r35 / "tree", "--stubs", stubs, "--renderer", source,
          "--define", "NUWA_VIRTIO_STUBS=1", "--define", "NUWA_RENDER_FIXES=1",
          "--define", "NUWA_BOLD_GLYPHS=1", *hid_define, *fua_define, *disposable_define])
@@ -916,7 +947,7 @@ KERN_EXIT_PAINT_NEW = b"""\tproc_crash_coredump(p);
 \tif (p->p_exit_reason == OS_REASON_NULL) {"""
 
 
-def post_event_link(r35, out, records, argv, env, *, sb_threads=False):
+def post_event_link(r35, out, records, argv, env, *, sb_threads=False, waitchain=False):
     """Recompile only the three diagnostic TUs the post-event row needs.
 
     nuwa_data_mount.c latches the completed first mount attempt, nuwa_systemos.c
@@ -959,7 +990,9 @@ def post_event_link(r35, out, records, argv, env, *, sb_threads=False):
                if line.strip().endswith("/nuwa_systemos.o")]
     sm_obj = compile_record(sm_record, ROOT / "package/nuwa-systemos/nuwa_systemos.c",
                             out / "nuwa_systemos.o", "nuwa_systemos",
-                            ["-DNUWA_SB_THREADS=1"] if sb_threads else [])
+                            (["-DNUWA_SB_THREADS=1"] if sb_threads else []) +
+                            (["-DNUWA_WAITCHAIN=1", "-I",
+                              str(ROOT / "package/nuwa-waitchain")] if waitchain else []))
     replace_line(sm_old, sm_obj)
 
     kx_old, = [Path(line.strip()) for line in lines if line.strip().endswith("/kern_exit.o")]
@@ -1001,11 +1034,75 @@ def post_event_link(r35, out, records, argv, env, *, sb_threads=False):
     return argv
 
 
+def waitchain_link(out, argv, env):
+    """Stage the three pinned IPC objects, task setter and recorder."""
+    filelist = out / "link.filelist"
+    lines = filelist.read_text().splitlines(keepends=True)
+    stage = out / "waitchain-source"
+    for subdir in ("ipc", "kern"):
+        (stage / "osfmk" / subdir).mkdir(parents=True)
+    records = {}
+    inputs = {}
+    staged_sources = {}
+    for name, (subdir, source_pin, object_pin, recipe_pin) in WAITCHAIN_INPUTS.items():
+        old, = (Path(line.strip()) for line in lines if line.strip().endswith("/" + name + ".o"))
+        recipe_path = old.with_suffix(".o.json")
+        require_pin(old, object_pin)
+        require_pin(recipe_path, recipe_pin)
+        record = json.loads(recipe_path.read_text().strip().rstrip(","))
+        source = Path(record["file"])
+        require_pin(source, source_pin)
+        if (Path(record["directory"]) / record["output"]).resolve() != old.resolve():
+            raise SystemExit(f"waitchain: {name} recipe does not describe linked object")
+        staged = stage / "osfmk" / subdir / (name + ".c")
+        shutil.copyfile(source, staged)
+        staged_sources[name] = staged
+        records[name] = record
+        inputs[name] = {"source": str(source), "source_sha256": source_pin,
+                        "object": str(old), "object_sha256": object_pin,
+                        "recipe": str(recipe_path), "recipe_sha256": recipe_pin}
+    run(["patch", "--batch", "--fuzz=0", "--no-backup-if-mismatch", "-p1",
+         "-i", ROOT / "patches/xnu/8796-nuwa-waitchain.patch"], cwd=stage)
+
+    def compile_ipc(record, source, obj, label):
+        command = list(record["arguments"])
+        if command.count(record["file"]) != 1 or command.count("-o") != 1:
+            raise SystemExit(f"waitchain: unexpected {label} recipe")
+        command[command.index(record["file"])] = str(source)
+        command[command.index("-o") + 1] = str(obj)
+        command.extend(("-DNUWA_WAITCHAIN=1", "-I", str(ROOT / "package/nuwa-waitchain")))
+        with (out / ("compile-waitchain-" + label + ".log")).open("wb") as log:
+            done = subprocess.run(command, cwd=record["directory"], env=env,
+                                  stdout=log, stderr=subprocess.STDOUT)
+        if done.returncode:
+            raise SystemExit(f"waitchain: {label} exit {done.returncode}; see compile-waitchain-{label}.log")
+        return command
+
+    for name, record in records.items():
+        source = staged_sources[name]
+        obj = out / ("waitchain-" + name + ".o")
+        command = compile_ipc(record, source, obj, name)
+        old = inputs[name]["object"] + "\n"
+        if lines.count(old) != 1:
+            raise SystemExit(f"waitchain: expected one {name} in link.filelist")
+        lines[lines.index(old)] = str(obj) + "\n"
+        inputs[name].update(staged_sha256=digest(source), compiled=str(obj),
+                            compiled_sha256=digest(obj), argv=command)
+    core = out / "NuwaWaitchain.o"
+    command = compile_ipc(records["mach_msg"], ROOT / "package/nuwa-waitchain/NuwaWaitchain.c",
+                          core, "recorder")
+    lines.append(str(core) + "\n")
+    filelist.write_text("".join(lines))
+    inputs["recorder"] = {"path": str(core), "sha256": digest(core), "argv": command}
+    (out / "waitchain-inputs.json").write_text(json.dumps(inputs, indent=2) + "\n")
+    return argv
+
+
 def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
                keep_link_debug, bringup_diag=False, hid_objects=(), mg_reset=False,
                smp_gate=False, smp_observe=False, crashcap=False, pixsig=False,
                data_persist=False, data_gpt=None, disposable=False, stage=False,
-               post_event=False, fua_permissive=False, sb_threads=False,
+               post_event=False, fua_permissive=False, sb_threads=False, waitchain=False,
                 data_v1_direct=False, retained_persist=False, base=None):
     for name, pin in (R35L_PINS if bringup_diag else R35_PINS).items():
         require_pin(r35 / name, pin)
@@ -1078,9 +1175,10 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
             argv = list(argv)
             diag = diag_archive(r35, out, hid=bool(hid_objects), mg_reset=mg_reset,
                                  smp_observe=smp_observe, crashcap=crashcap, pixsig=pixsig,
-                                 data_persist=data_persist, stage=stage, post_event=post_event,
-                                 fua_permissive=fua_permissive, sb_threads=sb_threads,
-                                  disposable=disposable, retained_persist=retained_persist)
+                                  data_persist=data_persist, stage=stage, post_event=post_event,
+                                  fua_permissive=fua_permissive, sb_threads=sb_threads,
+                                   disposable=disposable, retained_persist=retained_persist,
+                                   waitchain=waitchain)
             argv[force_at] = f"-Wl,-force_load,{diag}"
         if data_persist:
             argv = persist_diag_link(r35, out, records, argv, env,
@@ -1088,7 +1186,10 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
                                      disposable=disposable, fua_permissive=fua_permissive,
                                      retained_persist=retained_persist)
         if post_event:
-            argv = post_event_link(r35, out, records, argv, env, sb_threads=sb_threads)
+            argv = post_event_link(r35, out, records, argv, env, sb_threads=sb_threads,
+                                   waitchain=waitchain)
+        if waitchain:
+            argv = waitchain_link(out, argv, env)
         if data_gpt is not None:
             argv = data_candidate_link(out, argv, env, data_gpt, disposable=disposable,
                                        retained_persist=retained_persist)
@@ -1354,6 +1455,8 @@ def main():
                    help="add the panic-safe pid 1/SpringBoard/exit-parent/Data-first-attempt summary")
     p.add_argument("--sb-threads", action="store_true",
                    help="sample SpringBoard user saved state using the --post-event process probe")
+    p.add_argument("--waitchain", action="store_true",
+                   help="stage the default-off Mach IPC wait-chain recorder (requires --sb-threads)")
     p.add_argument("--out", type=Path, required=True, help="new directory under out/")
     a = p.parse_args()
     base, cpo, linker, out = (x.resolve() for x in (a.base, a.cpo, a.linker_dir, a.out))
@@ -1389,6 +1492,8 @@ def main():
         p.error("--post-event requires --crashcap --data-persist-diag and excludes --smp-gate")
     if a.sb_threads and not a.post_event:
         p.error("--sb-threads requires --post-event")
+    if a.waitchain and not (a.sb_threads and a.data_v1_retained):
+        p.error("--waitchain requires --sb-threads and --data-v1-retained")
     if a.pixsig and not (a.crashcap and a.no_software_vsync):
         p.error("--pixsig requires --crashcap and --no-software-vsync")
     if a.stage_channel and not (a.pixsig and not a.data_persist_diag):
@@ -1440,7 +1545,7 @@ def main():
                                data_gpt=a.data_candidate_gpt, disposable=a.disposable_data,
                                 stage=a.stage_channel, post_event=a.post_event,
                                 fua_permissive=a.disposable_fua_permissive,
-                                 sb_threads=a.sb_threads, data_v1_direct=a.data_v1_direct,
+                                  sb_threads=a.sb_threads, waitchain=a.waitchain, data_v1_direct=a.data_v1_direct,
                                  retained_persist=a.data_v1_retained,
                                 base=base)
     else:

@@ -13,7 +13,8 @@ root = Path(__file__).resolve().parents[1]
 src = postevent(generate((root / "out/nuwa-r35l-regs-full-20261121/BootProgress.c").read_bytes(),
                          mg_reset=True, pixsig=True), v1_nodur=True, sb_threads=True)[0].decode()
 assert "line(4u+i,rows[i]" in src and "bp_rg_row(b,sizeof(b)); line(9,b" in src
-assert "px_text(0,0,rows[0]" in src and "px_text(0,(48u+i)*cell" in src
+assert "px_text(0,bp_row_y(&display,0),rows[0]" in src
+assert "px_text(0,bp_row_y(&display,48u+i)" in src
 selection = src[src.index("static unsigned bp_banner_priority("):
                 src.index("static unsigned bp_pix_rows(")]
 body = src.split("  // exit_lock already protects both rings; XR describes only exit_ring.\n", 1)[1].split(

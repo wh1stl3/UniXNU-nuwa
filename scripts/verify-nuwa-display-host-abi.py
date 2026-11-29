@@ -98,6 +98,7 @@ def pixsig_source(text, original):
 #include <machine/machine_routines.h>
 // XNU 8796 arm/cpu_data.h declares this under MACH_KERNEL_PRIVATE.
 extern "C" int get_preemption_level(void);
+extern "C" void nuwa_cli_client_open(task_t);
 extern "C" {
 volatile uint32_t nuwa_rg_entered,nuwa_rg_returned,nuwa_rg_returned_generation;
 }
@@ -112,9 +113,25 @@ struct nuwa_pix_state nuwa_pix_state;'''),
          '''        IOMobileFramebufferLegacy::completeCurrentSwap();
         nuwa_retire_returned(retirementGeneration);
         native_legacy_retirement_observed(this);'''),
+        ('''            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),''',
+         '''            struct nuwa_pix_signature blankBefore={};
+            nuwa_pix_scanout(reinterpret_cast<const volatile void *>(bootMapping->getVirtualAddress()),
+                bootMapping->getLength(),blank.v_rowBytes,bw,bh,&blankBefore);
+            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),'''),
+        ('''            __asm__ volatile("dsb sy" ::: "memory");
+            shadowValid=false;''',
+         '''            __asm__ volatile("dsb sy" ::: "memory");
+            struct nuwa_pix_signature blankAfter={};
+            nuwa_pix_scanout(reinterpret_cast<const volatile void *>(bootMapping->getVirtualAddress()),
+                bootMapping->getLength(),blank.v_rowBytes,bw,bh,&blankAfter);
+            shadowValid=false;'''),
         ('            native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);',
-         '''            nuwa_pix_blank(&nuwa_pix_state);
+         '''            nuwa_pix_blank(&nuwa_pix_state,mach_absolute_time(),&blankBefore,&blankAfter);
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);'''),
+        ('''        native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;''',
+         '''        native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);
+        if(status==kIOReturnSuccess && client && *client)nuwa_cli_client_open(task);
+        return status;'''),
         ('            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;',
          '''            observeCopiedSource(surface,source,allocation,width,height,sourceStride);
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;'''),
@@ -617,6 +634,8 @@ def main():
         provider_cmd.append('-DNUWA_DISPLAY_HOST_CPU_ONLY=1')
     if args.no_software_vsync:
         provider_cmd.append('-DNUWA_DISPLAY_HOST_NO_SOFTWARE_VSYNC=1')
+    if args.pixsig:
+        provider_cmd.append('-DNUWA_DISPLAY_HOST_PIXSIG=1')
     if args.bringup_diag:
         provider_cmd.append('-DNUWA_DISPLAY_BRINGUP_DIAG=1')
     if args.strip_debug:

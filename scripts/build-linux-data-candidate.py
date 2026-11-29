@@ -5,7 +5,7 @@ filesystem is not accepted as an iOS16 runtime seed by these host checks alone.
 """
 import argparse, datetime, hashlib, importlib.util, json, os, stat, subprocess, sys, uuid
 from pathlib import Path
-from linux_data_inputs import need, spec_from_os, validate_directory_only_spec
+from linux_data_inputs import legacy_systemgroup_guard, need, spec_from_os, validate_directory_only_spec
 ROOT=Path(__file__).resolve().parents[1]
 DEPS=ROOT.parent/'Toolchain-nuwa/data-seed-20261027'
 PACKER=Path('/mnt/d/Code/PortingiOSLegacy/common/sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py')
@@ -18,8 +18,15 @@ UTIL_SHA='1ad246148909835c180cd06bfa47c58c2f199a1ffe40e6103bcca3163aa8eddb'
 def sha(path): return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def make_parser():
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--work',type=Path,required=True); p.add_argument('--mount',type=Path,required=True); p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--forbid-legacy-systemgroup', choices=('0', '1'), default='0',
+                   help='fail if the read-back seed has identifier-named SystemGroup directories')
+    return p
+
+
 def main():
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--work',type=Path,required=True); p.add_argument('--mount',type=Path,required=True); p.add_argument('--output',type=Path,required=True); a=p.parse_args()
+    a=make_parser().parse_args()
     work=a.work.resolve(); mount=a.mount.resolve(); output=a.output.resolve()
     need(os.name!='nt' and work.is_relative_to(ROOT/'out') and not work.exists() and mount.parent==Path('/var/tmp') and not mount.exists(),'Fresh host candidate paths required')
     need(output.is_relative_to(ROOT/'reports') and not output.exists(),'Fresh report required')
@@ -65,6 +72,8 @@ def main():
         need(volume in text and 'No specific role' in text and 'Case-sensitive' in text,'Independent volume identity differs')
         run([APFS,'-o','ro',raw,mount],'independent-mount'); mounted=True; run(['mountpoint','-q',mount],'mountpoint')
         root=mount/'root' if (mount/'root').is_dir() else mount; actual=[]
+        legacy=legacy_systemgroup_guard(root, forbid=a.forbid_legacy_systemgroup=='1')
+        result['legacy_systemgroup_guard']=dict(forbid=a.forbid_legacy_systemgroup=='1', directories=legacy)
         for path,uid,gid,mode in spec['directories']:
             # The specification contains only validated relative directory paths.
             st=(root/path).lstat()

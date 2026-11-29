@@ -33,10 +33,30 @@
 #include <sys/mount_internal.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
+#include <sys/vnode_if.h>
+#include <sys/dirent.h>
+#include <sys/uio.h>
+#include <sys/uio_internal.h>
+#include <sys/namei.h>
 #include <sys/sysproto.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
+
+#include "NuwaContainerUcrt.h"
+#define NUWA_UCRT_VISIT nuwa_ucrt_visit
+#define NUWA_UCRT_FINISH nuwa_ucrt_finish
+#include "NuwaContainerSnapshot.h"
+
+unsigned
+nuwa_ucrt_row(char *row, size_t size)
+{
+	if (!__atomic_load_n(&nuwa_container_ready, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	nuwa_ucrt_format(row, size, nuwa_sgd.extra, nuwa_sgd.truncated);
+	return 1;
+}
 
 #ifndef XNU_NUWA_DATA_VOLUME_UUID
 /* Data seed volume of out/nuwa-data-seed-linux-20261115-r1/data.dbr (APSB +0xC0). */
@@ -551,6 +571,7 @@ nuwa_data_mount_prepare(proc_t p, user_addr_t scratch)
 		vp = NULLVP;
 		goto done;
 	}
+	nuwa_container_capture(vp);
 	vnode_put(vp);
 	vp = NULLVP;
 	nuwa_data_stage = 3;

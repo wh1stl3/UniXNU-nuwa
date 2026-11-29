@@ -3,8 +3,110 @@
 """Add the display bring-up status to the pinned r35l diagnostic renderer."""
 
 from hashlib import sha256
+from pathlib import Path
+import runpy
 
 RENDERER_SHA = "bdfa725105977af83a9917be0209fe6701914587808d7f1b9c04a6fb4adb0c3e"
+
+
+def margin_compact_recipe(src):
+    """Stage the pinned compiler recipe with the current tracked header pin."""
+    root = Path(__file__).resolve().parents[1]
+    pins = runpy.run_path(str(root / "scripts/build-boot-progress-nuwa.py"))["PINS"]
+    pin = pins["BootProgressDisplay.h"]
+    if sha256((root / "package/boot-progress/BootProgressDisplay.h").read_bytes()).hexdigest() != pin:
+        raise ValueError("tracked display header pin mismatch")
+    src = replace_once(src,
+        b"'BootProgressDisplay.h': '231f580758e4e98592fd7f41203be00ca5670b912508a520bf83fb82d3af10d9'",
+        b"'BootProgressDisplay.h': '" + pin.encode() + b"'")
+    return replace_once(src, b"ROOT = Path(__file__).resolve().parents[2]",
+                        b"ROOT = Path(" + repr(str(root)).encode() + b")")
+
+
+def margin_display_header(src):
+    """Apply the tracked display geometry to the pinned r35 bold-glyph fork."""
+    shared = (Path(__file__).resolve().parents[1] /
+              "package/boot-progress/BootProgressDisplay.h").read_bytes()
+    helpers = shared[shared.index(b"#ifndef BP_MARGIN_ROWS\n"):
+                     shared.index(b"static void bp_clear(")]
+    wrappers = shared[shared.index(b"static void bp_page_line_bg("):
+                      shared.rindex(b"#endif\n")]
+    src = replace_once(src, b"static void bp_clear(", helpers + b"static void bp_clear(")
+    src = replace_once(src, b"  if (!d->bound) return;\n  for(unsigned y=0;y<d->height;++y) {",
+                       b"  unsigned rows=bp_safe_rows(d);\n"
+                       b"  if (!d->bound || !rows) return;\n"
+                       b"  for(unsigned y=bp_row_y(d,0);y<bp_row_y(d,rows);++y) {")
+    src = replace_once(src,
+        b"static void bp_line_bg(struct bp_display *d, unsigned row, const char *text, uint32_t color, uint32_t background) {",
+        b"static void bp_line_bg_at(struct bp_display *d, unsigned row, const char *text, uint32_t color, uint32_t background, uintptr_t frame) {")
+    src = replace_once(src, b"(row+1)*14*d->scale >= d->height",
+                       b"(row+1)*14*d->scale > d->height")
+    src = replace_once(src, b"uintptr_t at = d->frame +", b"uintptr_t at = frame +")
+    src = replace_once(src, b"*(volatile uint32_t *)(d->frame +\n",
+                       b"*(volatile uint32_t *)(frame +\n")
+    return replace_once(src,
+        b"static void bp_line(struct bp_display *d, unsigned row, const char *text, uint32_t color) {\n"
+        b"  bp_line_bg(d, row, text, color, 0);\n}\n", wrappers)
+
+
+def margin_renderer(src):
+    """Move every diagnostic painter into the shared logical row area."""
+    for old, new in (
+        (b"bp_line(&display,row,text,color);", b"bp_page_line(&display,row,text,color);"),
+        (b"bp_line_bg(&display,row,text,color,background);",
+         b"bp_page_line_bg(&display,row,text,color,background);"),
+        (b"""  if(!display.bound || !display.frame)return;
+  if(x1>=display.width)x1=display.width-1;
+  if(y1>=display.height)y1=display.height-1;""",
+         b"""  if(!display.bound || !display.frame)return;
+  unsigned rows=bp_safe_rows(&display);
+  if(!rows)return;
+  unsigned first=bp_row_y(&display,0),end=bp_row_y(&display,rows);
+  if(y1<first || y0>=end)return;
+  if(y0<first)y0=first;
+  if(x1>=display.width)x1=display.width-1;
+  if(y1>=end)y1=end-1;"""),
+        (b"""    unsigned top=(13+slot)*14*display.scale;
+    if(top+14*display.scale>=display.height)continue;""",
+         b"""    unsigned row=13+slot;
+    if(row>=bp_safe_rows(&display))continue;
+    unsigned top=bp_row_y(&display,row);"""),
+        (b"""static void px_text(unsigned x0,unsigned top,const char *text,unsigned cols,uint32_t color,uint32_t background) {
+  unsigned len=(unsigned)strlen(text);""",
+         b"""static void px_text(unsigned x0,unsigned top,const char *text,unsigned cols,uint32_t color,uint32_t background) {
+  unsigned rows=bp_safe_rows(&display),cell=14u*display.scale;
+  if(!rows || top<bp_row_y(&display,0) || top>bp_row_y(&display,rows)-cell)return;
+  unsigned len=(unsigned)strlen(text);"""),
+        (b"""  unsigned cell=14*display.scale,cols=display.width/(6*display.scale);if(cols>119)cols=119;
+  unsigned half=display.height/2;
+  if(half<8+2*cell)return;
+  unsigned budget=(half-8)/cell-2;""",
+         b"""  unsigned cols=display.width/(6*display.scale);if(cols>119)cols=119;
+  unsigned fit=bp_safe_rows(&display),half=fit/2;
+  if(half<2)return;
+  unsigned budget=half-2;"""),
+        (b"  if(!n || display.height<(n+2)*cell+8)return;",
+         b"  if(!n || fit<n+2)return;"),
+        (b"""  unsigned top=display.height-(n+1)*cell-8,title=top-cell;
+  if(banner_top && banner_top<title && banner_top<display.height)
+    for(unsigned y=banner_top;y<title;++y) {""",
+         b"""  unsigned title=bp_row_y(&display,fit-n-1);
+  unsigned clear_top=banner_top>bp_row_y(&display,0)?banner_top:bp_row_y(&display,0);
+  if(banner_top && clear_top<title)
+    for(unsigned y=clear_top;y<title;++y) {"""),
+        (b"px_text(0,top+i*cell,r,cols,color,0xff0d1117);",
+         b"px_text(0,bp_row_y(&display,fit-n+i),r,cols,color,0xff0d1117);"),
+        (b"unsigned top=48u*14u*display.scale+ST_BAND_PAD;",
+         b"unsigned top=bp_row_y(&display,48u)+ST_BAND_PAD;"),
+        (b"if(top+420u>display.height)return;",
+         b"if(!bp_safe_rows(&display) || top+420u>bp_row_y(&display,bp_safe_rows(&display)))return;"),
+        (b"""  unsigned padH=(unsigned)((uint64_t)padW*20320/30480),padY=display.height*45/100;
+  if(padY+padH+8>=display.height)return;""",
+         b"""  unsigned padH=(unsigned)((uint64_t)padW*20320/30480),padY=display.height*45/100+bp_row_y(&display,0);
+  if(!bp_safe_rows(&display) || padY+padH+8>=bp_row_y(&display,bp_safe_rows(&display)))return;"""),
+    ):
+        src = replace_once(src, old, new)
+    return src
 
 BANNER_SELECTION = b"""
 // Stable within each priority class; continuation rows inherit their header.
@@ -937,4 +1039,4 @@ void boot_progress_prop_set(uint16_t properties) {
                        b'"t=%us m=%llu np=%d i=%us q=%llu l=%u r=%d f=%u"')
     src = replace_once(src, b'"[nuwa-r35] t=%us m=%llu np=%d"',
                        b'"t=%us m=%llu np=%d"')
-    return src
+    return margin_renderer(src)

@@ -1,0 +1,185 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -103,6 +103,9 @@
+ #include <ipc/ipc_port.h>
+ #include <ipc/ipc_pset.h>
+ #include <ipc/ipc_space.h>
++#if NUWA_WAITCHAIN
++#include "NuwaWaitchain.h"
++#endif
+ #include <ipc/ipc_entry.h>
+ #include <ipc/ipc_importance.h>
+ #include <ipc/ipc_voucher.h>
+@@ -399,6 +402,9 @@
+ 	} else {
+ 		mr = mach_msg_receive_results();
+ 	}
++#if NUWA_WAITCHAIN
++	nuwa_wc_end((uint32_t)mr);
++#endif
+ 	thread_syscall_return(mr);
+ }
+ 
+@@ -926,6 +932,9 @@
+ 	self->ith_receiver_name = MACH_PORT_NULL;
+ 	self->ith_knote = ITH_KNOTE_NULL;
+ 
++#if NUWA_WAITCHAIN
++	nuwa_wc_receive_enter();
++#endif
+ 	ipc_mqueue_receive(io_waitq(object),
+ 	    option64, max_msg_rcv_size,
+ 	    max_aux_rcv_size, msg_timeout,
+@@ -995,11 +1004,18 @@
+ 		}
+ 	}
+ 
++#if NUWA_WAITCHAIN
++	nuwa_wc_begin((option32 & MACH_RCV_MSG) != 0, (uint32_t)user_header.msgh_remote_port);
++#endif
++
+ 	if (option32 & MACH_SEND_MSG) {
+ 		/* send_size is bound checked */
+ 		mr = mach_msg_trap_send(msg_addr, 0, (mach_msg_option64_t)option32,
+ 		    msg_timeout, priority, filter_nonfatal,
+ 		    user_header, send_size, 0, desc_count);
++#if NUWA_WAITCHAIN
++		nuwa_wc_send_result((uint32_t)mr);
++#endif
+ 	}
+ 
+ 	/* If send failed, skip receive */
+@@ -1031,6 +1047,9 @@
+ end:
+ 	/* unblock call is idempotent */
+ 	ipc_port_thread_group_unblocked();
++#if NUWA_WAITCHAIN
++	nuwa_wc_end((uint32_t)mr);
++#endif
+ 	return mr;
+ #else
+ 	(void)args;
+@@ -1091,6 +1110,9 @@
+ 	mach_msg_size_t   desc_count;
+ 	mach_msg_priority_t priority;
+ 	bool filter_nonfatal, vector_msg;
++#if NUWA_WAITCHAIN
++	bool nuwa_wc_started = false;
++#endif
+ 
+ 	mach_vm_address_t data_addr = args->data;
+ 	mach_msg_option64_t option64 = args->options;
+@@ -1188,10 +1210,17 @@
+ 		}
+ 
+ 		/* for scalar send: msg_send_size (from mb_ss) has not been bound checked */
++#if NUWA_WAITCHAIN
++		nuwa_wc_begin((option64 & MACH64_RCV_MSG) != 0, (uint32_t)user_header.msgh_remote_port);
++		nuwa_wc_started = true;
++#endif
+ 		mr = mach_msg_trap_send(msg_addr, aux_addr, option64,
+ 		    msg_timeout, priority, filter_nonfatal,
+ 		    user_header, msg_send_size,
+ 		    aux_send_size, desc_count);
++#if NUWA_WAITCHAIN
++		nuwa_wc_send_result((uint32_t)mr);
++#endif
+ 	}
+ 
+ 	/* if send failed, skip receive */
+@@ -1229,6 +1258,12 @@
+ 			sync_send = MACH_PORT_NULL;
+ 		}
+ 
++#if NUWA_WAITCHAIN
++		if (!nuwa_wc_started) {
++			nuwa_wc_begin(1, 0);
++			nuwa_wc_started = true;
++		}
++#endif
+ 		mr = mach_msg_trap_receive(msg_addr, aux_addr, option64,
+ 		    msg_timeout, sync_send, max_msg_rcv_size,
+ 		    max_aux_rcv_size, rcv_name);
+@@ -1237,6 +1272,11 @@
+ end:
+ 	/* unblock call is idempotent */
+ 	ipc_port_thread_group_unblocked();
++#if NUWA_WAITCHAIN
++	if (nuwa_wc_started) {
++		nuwa_wc_end((uint32_t)mr);
++	}
++#endif
+ 	return mr;
+ }
+ 
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -110,6 +110,9 @@
+ #include <ipc/ipc_notify.h>
+ #include <ipc/ipc_object.h>
+ #include <ipc/ipc_space.h>
++#if NUWA_WAITCHAIN
++#include "NuwaWaitchain.h"
++#endif
+ #include <ipc/ipc_port.h>
+ #include <ipc/ipc_right.h>
+ #include <ipc/ipc_hash.h>
+@@ -2879,6 +2882,9 @@
+ 	thread_t th = current_thread();
+ 	mach_msg_return_t error = MACH_MSG_SUCCESS;
+ 	boolean_t kernel_reply = FALSE;
++#if NUWA_WAITCHAIN
++	bool nuwa_wc_peer_seen = false;
++#endif
+ 	mach_msg_header_t *hdr;
+ 
+ 	/* Check if honor qlimit flag is set on thread. */
+@@ -2961,6 +2967,12 @@
+ 		return MACH_MSG_SUCCESS;
+ 	}
+ 
++#if NUWA_WAITCHAIN
++	if (!nuwa_wc_peer_seen && !(option64 & MACH64_SEND_KERNEL)) {
++		nuwa_wc_peer_seen = true;
++		nuwa_wc_peer_locked(port, (uint32_t)hdr->msgh_id);
++	}
++#endif
+ 	if (ip_in_space(port, ipc_space_kernel)) {
+ 		require_ip_active(port);
+ 		port->ip_messages.imq_seqno++;
+--- a/osfmk/ipc/ipc_mqueue.c
++++ b/osfmk/ipc/ipc_mqueue.c
+@@ -91,6 +91,9 @@
+ #include <ipc/ipc_port.h>
+ #include <ipc/ipc_pset.h>
+ #include <ipc/ipc_space.h>
++#if NUWA_WAITCHAIN
++#include "NuwaWaitchain.h"
++#endif
+ 
+ #if MACH_FLIPC
+ #include <ipc/flipc.h>
+@@ -887,8 +890,11 @@
+ 	}
+ 
+ 	if (wresult == THREAD_WAITING) {
+ 		if (has_continuation) {
++#if NUWA_WAITCHAIN
++			nuwa_wc_receive_armed();
++#endif
+ 			wresult = thread_block(ipc_mqueue_receive_continue);
+ 			/* NOTREACHED */
+ 		}
+ 		wresult = thread_block(THREAD_CONTINUE_NULL);
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -2480,7 +2480,8 @@
+ void
+ task_set_uniqueid(task_t task)
+ {
+-	task->task_uniqueid = OSIncrementAtomic64(&next_taskuniqueid);
++	__atomic_store_n(&task->task_uniqueid,
++	    OSIncrementAtomic64(&next_taskuniqueid), __ATOMIC_RELAXED);
+ }
+ 
+ /*
