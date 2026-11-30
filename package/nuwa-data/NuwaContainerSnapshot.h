@@ -92,9 +92,9 @@ nuwa_sg_seed_name(const char *name)
 
 /* root is borrowed: every component obtained here has its own matching put. */
 static int
-nuwa_sgd_parent(vnode_t root, vfs_context_t ctx, vnode_t *out)
+nuwa_container_parent(vnode_t root, vfs_context_t ctx, const char *const *components,
+    size_t count, vnode_t *out)
 {
-	static const char *const components[] = { "containers", "Shared", "SystemGroup" };
 	vnode_t parent = root;
 	mount_t mp = vnode_mount(root);
 	int error = 0, owned = 0;
@@ -103,7 +103,7 @@ nuwa_sgd_parent(vnode_t root, vfs_context_t ctx, vnode_t *out)
 	if (vnode_vtype(root) != VDIR) {
 		return ENOTDIR;
 	}
-	for (unsigned i = 0; i < sizeof(components) / sizeof(components[0]); ++i) {
+	for (size_t i = 0; i < count; ++i) {
 		vnode_t child = NULLVP;
 		error = vnode_lookupat(components[i], VNODE_LOOKUP_NOFOLLOW, &child, ctx, parent);
 		if (error) {
@@ -133,6 +133,14 @@ nuwa_sgd_parent(vnode_t root, vfs_context_t ctx, vnode_t *out)
 	return 0;
 }
 
+static int
+nuwa_sgd_parent(vnode_t root, vfs_context_t ctx, vnode_t *out)
+{
+	static const char *const components[] = { "containers", "Shared", "SystemGroup" };
+	return nuwa_container_parent(root, ctx, components,
+	    sizeof(components) / sizeof(components[0]), out);
+}
+
 /* A DT_UNKNOWN record is resolved without following its link; another mount is rejected. */
 static int
 nuwa_sgd_isdir(vnode_t parent, const char *name, unsigned type, vfs_context_t ctx, int *isdir)
@@ -157,14 +165,43 @@ nuwa_sgd_isdir(vnode_t parent, const char *name, unsigned type, vfs_context_t ct
 	return error;
 }
 
+typedef void (*nuwa_dir_visitor)(vnode_t, const char *, size_t, int, vfs_context_t,
+    void *);
+
+static void
+nuwa_sgd_visit(vnode_t parent, const char *name, size_t length, int isdir,
+    vfs_context_t ctx, void *unused)
+{
+	(void)unused;
+	nuwa_sgd.total += (unsigned)isdir;
+	if (!nuwa_sg_seed_name(name)) {
+		++nuwa_sgd.extra;
+		if (!nuwa_sgd.example[0]) {
+			unsigned i = 0;
+			while (i < 12 && i < length) {
+				unsigned char c = (unsigned char)name[i];
+				nuwa_sgd.example[i++] = c >= 33 && c <= 126 ? (char)c : '?';
+			}
+			nuwa_sgd.example[i] = 0;
+		}
+	}
+#ifdef NUWA_UCRT_VISIT
+	NUWA_UCRT_VISIT(parent, name, length, isdir, ctx);
+#else
+	(void)parent;
+	(void)ctx;
+#endif
+}
+
 static int
-nuwa_sgd_records(vnode_t parent, vfs_context_t ctx, const char *buf, size_t bytes,
-    unsigned *processed, int eof)
+nuwa_dir_records(vnode_t parent, vfs_context_t ctx, const char *buf, size_t bytes,
+    unsigned *processed, int eof, unsigned limit, nuwa_dir_visitor visit, void *arg,
+    unsigned *truncated)
 {
 	size_t at = 0;
 	const size_t head = __builtin_offsetof(struct dirent, d_name);
 
-	while (at < bytes && *processed < NUWA_SGD_LIMIT) {
+	while (at < bytes && *processed < limit) {
 		__typeof__(((struct dirent *)0)->d_ino) ino;
 		__typeof__(((struct dirent *)0)->d_reclen) reclen;
 		__typeof__(((struct dirent *)0)->d_namlen) namlen;
@@ -199,55 +236,31 @@ nuwa_sgd_records(vnode_t parent, vfs_context_t ctx, const char *buf, size_t byte
 		if (error) {
 			return error;
 		}
-		nuwa_sgd.total += (unsigned)isdir;
-		if (!nuwa_sg_seed_name(name)) {
-			++nuwa_sgd.extra;
-			if (!nuwa_sgd.example[0]) {
-				unsigned i = 0;
-				while (i < 12 && i < length) {
-					unsigned char c = (unsigned char)name[i];
-					nuwa_sgd.example[i++] = c >= 33 && c <= 126 ? (char)c : '?';
-				}
-				nuwa_sgd.example[i] = 0;
-			}
-		}
-#ifdef NUWA_UCRT_VISIT
-		NUWA_UCRT_VISIT(parent, name, length, isdir, ctx);
-#endif
+		visit(parent, name, length, isdir, ctx, arg);
 	}
-	if (*processed == NUWA_SGD_LIMIT && (at < bytes || !eof)) {
-		nuwa_sgd.truncated = 1;
+	if (*processed == limit && (at < bytes || !eof)) {
+		*truncated = 1;
 	}
 	return 0;
 }
 
-static void
-nuwa_sgd_capture(vnode_t root, vfs_context_t ctx)
+static int
+nuwa_dir_scan(vnode_t parent, vfs_context_t ctx, unsigned limit,
+    nuwa_dir_visitor visit, void *arg, unsigned *processed, unsigned *truncated)
 {
-	/* Both buffers have fixed size. No vnode_open/VNOP_OPEN is performed. */
 	union { uint64_t align; char data[NUWA_SGD_BUF]; } buffer;
 	UIO_STACKBUF(uio_buffer, 1);
 	uio_t uio = NULL;
-	vnode_t parent = NULLVP;
-	unsigned processed = 0;
 	off_t offset = 0;
 	int error, eof = 0;
 
-	error = nuwa_sgd_parent(root, ctx, &parent);
-	if (error) {
-		goto done;
-	}
-	error = nuwa_sg_attrs(parent, ctx, &nuwa_sgd.uid, &nuwa_sgd.gid, &nuwa_sgd.mode);
-	if (error) {
-		goto done;
-	}
 	uio = uio_createwithbuffer(1, 0, UIO_SYSSPACE, UIO_READ,
 	    &uio_buffer[0], sizeof(uio_buffer));
 	if (!uio) {
 		error = ENOMEM;
 		goto done;
 	}
-	while (!eof && processed < NUWA_SGD_LIMIT) {
+	while (!eof && *processed < limit) {
 		int nentries = 0;
 		user_ssize_t resid;
 		size_t bytes;
@@ -272,7 +285,8 @@ nuwa_sgd_capture(vnode_t root, vfs_context_t ctx)
 			break;
 		}
 		offset = uio_offset(uio);
-		error = nuwa_sgd_records(parent, ctx, buffer.data, bytes, &processed, eof);
+		error = nuwa_dir_records(parent, ctx, buffer.data, bytes, processed, eof,
+		    limit, visit, arg, truncated);
 		if (error) {
 			break;
 		}
@@ -281,11 +295,27 @@ done:
 	if (uio) {
 		uio_free(uio);
 	}
+	return error;
+}
+
+static void
+nuwa_sgd_capture(vnode_t root, vfs_context_t ctx)
+{
+	vnode_t parent = NULLVP;
+	int error = nuwa_sgd_parent(root, ctx, &parent);
+
+	if (!error) {
+		error = nuwa_sg_attrs(parent, ctx, &nuwa_sgd.uid, &nuwa_sgd.gid,
+		    &nuwa_sgd.mode);
+	}
+	if (!error) {
+		error = nuwa_dir_scan(parent, ctx, NUWA_SGD_LIMIT, nuwa_sgd_visit, NULL,
+		    &nuwa_sgd.budget_used, &nuwa_sgd.truncated);
+	}
 	if (parent) {
 		vnode_put(parent);
 	}
 	nuwa_sgd.error = error;
-	nuwa_sgd.budget_used = processed;
 }
 
 /* The mountpoint is still held and its APFS/device/direction already verified. */
@@ -350,6 +380,9 @@ nuwa_container_capture(vnode_t root)
 #ifdef NUWA_UCRT_FINISH
 	NUWA_UCRT_FINISH(ctx, nuwa_sgd.error, nuwa_sgd.truncated,
 	    &nuwa_sgd.budget_used, NUWA_SGD_LIMIT);
+#endif
+#ifdef NUWA_ARK_CAPTURE
+	NUWA_ARK_CAPTURE(root, ctx);
 #endif
 	__atomic_store_n(&nuwa_container_ready, 1, __ATOMIC_RELEASE);
 }

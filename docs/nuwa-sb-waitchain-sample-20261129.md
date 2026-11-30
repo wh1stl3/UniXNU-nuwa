@@ -1,5 +1,139 @@
 # SpringBoard / 空 surface 采样增量 — 2026-11-29
 
+2026-11-30：当前源码按用户要求将 ARK 移到 UCRT 之后、SGD 之前；
+ARK 仍占一个正文槽，SBW 保留槽和含标题最多 12 行不变。直接覆盖方案及
+旧文件字段的 60 列优先级见 `nuwa-ucrt-container-fix-20261129.md`；
+尚无新内核或设备结果。
+
+## 2026-11-30 紧凑横幅与闪烁调查
+
+用户报告本轮 `mobileactivationd` 反复退出；横幅闪烁，且横幅可见时也未见
+`XP`/`XR`。主控转述 reviewer 退回 outer `69cf3259…`：原紧凑布局可裁掉
+`SBW`，使等待链 worker 不开始采样，且多进程 EXIT 会突破 12 行。本次修改
+横幅行选择及可见标记的触发条件，不修改 worker、退出记录或显示驱动；
+未构建内核或镜像、未操作设备。以下为源码和宿主 fixture，实机面板、
+deep_reviewer 及独立 verifier 均未验证。
+
+默认显示顺序及合成示例（地址、PID 和次数不是设备实测）：
+
+```text
+UniXNU t=123s crashes=8 exits=11
+EXIT p195 mobileactivationd sig=5 st=5 xN=8 other=3
+XP p195 pc=0000000100123456
+XR p195 b=0000000100000000
+SBW 25 RECV pc=abc age=123ms chain=12
+MADF p195 W pc=123 0:456
+UCRT uuid=12345678 plist=1/1 act=mk err=0
+ARK c=a u=2DE17A60 act=attrs fmt=x len=452
+SGD hit=9/34 ucrt=- tot=16 ext=7 ex=EEF75A41
+DSV bbd=54 sb=25:RUN mcm=61:RUN mad=195
+D1 st=4 h=1 pres=1 why=window rst=read
+DATA0 st=4 err=0 ro=0 dev=1234 seed=1 dur=?
+```
+
+标题后第一条 EXIT 与 XP/XR 指向可用的最近崩溃；XP 为保存的 PC，XR 为
+image base，二者各自无效时独立显示 `-`。没有失败时显示 `EXIT -`；
+没有可用崩溃时显示 `XP -`、`XR -`，EXIT 仍可显示其他失败。
+其他进程不再单独占行；`other=N` 是已保留的其他进程名称分组数，不是
+退出次数。分组淘汰或失败记录溢出后 `other=N+` 只表示下界。最新崩溃
+进程仍优先于较新的非崩溃退出；宽度不足时先缩短名称，再省略 `sig/st`
+以保留计数，仍不足时行末以 `~` 截断。
+有四个正文槽时，EXIT、XP、XR、SBW 固定依次排列，XP/XR 分别位于标题后
+第二、第三行；不足四槽时先保留 SBW，再按 EXIT、XP、XR 顺序取其余槽。
+
+标题计入总上限，正文预算最多 11 行，因而无论 EXIT 分组数或 verbose
+选择均不超过 12 行。令 `fit` 为 `bp_safe_rows` 的安全文本行数，
+`cols=min(119,width/(6*scale))`；可绘制的几何下限是 `fit>=1`、
+`cols>=5`。正文预算为 `min(11,max(1,floor(fit/2)-2))`：
+
+- `fit=1`：只画 `SBW`，不画标题；`fit=2..7`：标题 + `SBW`。
+- `fit=8..9`：标题 + EXIT + `SBW`（正文预算 2）。
+- `fit=10..11`：标题 + EXIT + XP + `SBW`；`fit>=12` 才有 XR 槽。
+- `fit>=26` 时才可容纳上述全部 12 行；行数仍受 framebuffer、锁和 yield 约束。
+
+默认 `BP_MARGIN_ROWS=3` 时，`fit=1` 要求高度至少 `7*14*scale` 像素，
+五列要求宽度至少 `5*6*scale` 像素。`fit=0` 或不足五列无法绘出完整
+`SBW -`，本次不画横幅、不置位可见标记。
+
+`xN` 只统计显示层从既有失败记录中观察到的事件，按该记录中最多 24 字符的
+进程名称分组，重复重绘不增加计数；同名不同实例合并。
+原记录只有最近三次失败，若两次显示读取间多于三条、或四个显示分组
+发生淘汰，无法恢复未观察内容，`+` 表示下界；EXIT 采样本身还可能因
+既有锁争用被丢弃。XP/XR 的原始四槽异常环可被后续异常覆盖，故不能
+保证超过该保留范围后仍找到更早崩溃。EXIT/XP/XR 三行必须有至少四个
+正文槽（另一个留给 SBW）；
+原有 yield、两秒限频及 framebuffer 覆盖仍可使实际画面不完整或消失。
+这些限制不能仅靠重新排列行消除。
+
+`DSV` 的 SB/MCM 状态仅在各自 PID 与 DSV PID 匹配时附加，来源是独立
+快照，不是同一时刻的原子状态。`SBW` 保留等待链原有状态和过期标记，
+`chain` 来自已有 SBU 行，未知时为 `?`；它不证明等待因果关系。没有可用行
+或列宽为 5–9 时显示 `SBW -`。所有行
+最多 60 个字符或屏幕列宽，两者取较小值，截断用 `~` 标记。`SGD` 中
+`ucrt=e5` 等表示原 SGT 的错误码。`D1` 的 `why` 保留
+`window rst=...`，不再另占一行。
+`SBW` 必须保留槽位：worker 在 `nuwa_wc_banner_visible` 置位前只发布
+PENDING，不进行后续线程采样。标记仅在该槽的 `px_text` 返回后发布；
+`SBW -` 和 `SBW trunc` 也计为已绘制，不再以六行预算或 40 列为门槛。
+显示所有权、framebuffer、render/exit 锁或绘制前 yield 阻止绘制时不
+新增置位；标记一旦置位仍保持原有粘滞语义。实际绘制不保证画面持续可见，
+worker 还须找到对应 SpringBoard 主线程才开始采样窗口。
+
+默认不选择 `PIX`、`PIX+`、`BK`、`CLI`、`GPU1/2`、`SCHED`、独立
+`SGM`/`SGT`/`SB`/`MCM`/`PROC`、`SBT`/`SBF`/`SBU` 及独立窗口行。
+需要重新查看旧细节时，编译渲染器时设置 `NUWA_BANNER_VERBOSE=1`
+（生成的 `build-boot-progress-margin.py` 可接受
+`--define NUWA_BANNER_VERBOSE=1`）；默认值为 0。普通
+`build-nuwa-display-native.py` 目前不透传该选项，之后若确需开启应在
+其渲染器编译调用添加该 `--define`。启用时紧凑优先区最多九行，
+正文预算为 10 或 11 时留一或两行给 verbose 选择；低预算仍优先紧凑区，
+verbose 行不能挤占 SBW，且总行数仍不超过 12。
+
+### XP/XR 原因与证据
+
+本轮已刷包对应的 `out/nuwa-ark-daily-20261130-build/BootProgress.c:2101-2132`
+先把 D1–D3、RG、SBW、MADF、SBU、SBF、SBT、CLI、DSV、BK、UCRT、ARK 和
+容器行放进优先区；`:2135-2169` 随后生成 EXIT/XR/XP；
+`:2271-2274` 只在剩余预算内选择后者。优先区填满预算时，XP/XR 即使
+已生成也会被排除；现场每次实际 `priority/budget` 没有独立记录，不能把
+此源码上的充分条件称为该帧唯一已实测原因。
+
+`package/boot-progress/BootProgressLifecycle.h:6-22` 的失败和 crash 分别
+各保留三条；原始渲染器最多生成三条独立 EXIT，不是 EXIT 占满的八槽表。
+`BootProgress.c:1381-1425` 的异常环有四槽，按 PID、名称、信号、
+namespace、code 区分；`IOMFB_FDR_Loader` 被排除。原来的 XR 和 XP
+均读取同一 `exit_ring[0]`，只要求 `exit_ring_count>0`；XP 的 PC 或 base
+独立无效时输出 `-`，并不要求两者同时有效，也没有计时清除。
+`bp_xp_sample` 使用退出当时的当前线程和 task，PID 不匹配或寄存器不可用
+则相应字段无效，不依赖 waitchain 采样线程。新布局直接使用既有记录，
+提前保留三行；不新增或挪用异常环槽位。
+
+### 闪烁：源码支持的解释
+
+- `out/nuwa-ark-daily-20261130-build/BootProgress.c:1212-1221` 将固件
+  vinfo 映射存入 `display.frame`；`:2404-2432` 的 `touch_monitor` 每约
+  30 ms 调用 `touch_overlay`，`:2315-2328` 在既有 render_busy 保护下
+  调用 `crash_banner`。`:2072-2095` 在显示交接后限频至少两秒，并用
+  计数/时间签名决定重画；`:2299-2311` 的 `px_text` 直接写该映射。
+  不是每个 swap 或显示帧都重画，yield/忙时可跳过。
+- 同一包的
+  `out/nuwa-ark-daily-20261130-build/archive/NativeLegacyDisplay.cpp:275-305,323-340,350-405`
+  在通过 `native_legacy_prepare_scanout` 后，把黑帧或 IOSurface 复制到
+  `bootMapping`；`package/NuwaLegacyDisplay.cpp:253-259,268-276`
+  验证该映射物理地址与 GOP console 一致并接入交接。该路径可覆盖横幅，
+  下一次定时重画再出现，是最符合现有代码的解释；本轮未记录覆盖事件
+  的时间关联或其客户端，不能断言具体由 SpringBoard 或 backboardd 导致。
+- 该实际构建的 staged driver 没有独立的 direct-scanout/flip 路径；不能从
+  用户态可能有多个 IOSurface 推导面板在两块物理扫描缓冲间切换。
+  没有同时记录 UI 动画与横幅时间戳，也无法证明拍频。
+
+建议暂时接受闪烁，使用行压缩和多次拍摄：零新增显示路径成本，不会改变
+尚未验收的显示交换。若仍无法取证，备选是每次成功复制/清屏后安排一次
+有界横幅重画：可缩短遮挡窗口，但增加慢速 framebuffer 写入与交接争用，
+需审查既有 yield/所有权及启动延迟。再提高到每帧或与显示同步代价更高，
+依赖尚未闭合的交换/刷新通知，可能拖慢启动并扩大到 defer 的显示路径；
+本轮均未实施。
+
 状态：**仅 host self-checked，禁止打包或上机**。同一候选加入 worker
 上的 `SBU` FP 链和固定主线程的 `SBT`；client 分发层的 swap 计数与请求
 归属仍未实现，79 列不能保证 32 线程八帧覆盖。没有构建、设备操作或

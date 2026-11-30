@@ -277,16 +277,14 @@ nuwa_bp_validate(struct nuwa_bp_parser *p)
 	return 0;
 }
 
-/* Return zero only for a supported unambiguous plist with a string identifier. */
 static int
-nuwa_ucrt_plist_match(const char *bytes, size_t size, int *matched)
+nuwa_bp_plist_parse(const char *bytes, size_t size, unsigned *root_index)
 {
 	struct nuwa_bp_parser *p = &nuwa_bp;
 	uint64_t count, top, table, offset;
 	size_t trailer;
-	unsigned offsize, refsize, found = 0;
+	unsigned offsize, refsize;
 
-	*matched = 0;
 	if (size < 42 || size > NUWA_UCRT_MAX_PLIST || memcmp(bytes, "bplist00", 8)) {
 		return EINVAL;
 	}
@@ -331,6 +329,51 @@ nuwa_ucrt_plist_match(const char *bytes, size_t size, int *matched)
 	if (p->object[top].kind != 13 || nuwa_bp_validate(p)) {
 		return EINVAL;
 	}
+	*root_index = (unsigned)top;
+	return 0;
+}
+
+static inline void
+nuwa_bp_plist_string(unsigned root_index, const char *name, char *out, size_t size)
+{
+	struct nuwa_bp_parser *p = &nuwa_bp;
+	const struct nuwa_bp_object *root = &p->object[root_index];
+
+	if (!size) {
+		return;
+	}
+	out[0] = 0;
+	for (unsigned i = 0; i < root->count; ++i) {
+		unsigned key, value;
+		(void)nuwa_bp_ref(p, root, i, &key);
+		if (!nuwa_bp_literal(p, key, name, strlen(name))) {
+			continue;
+		}
+		(void)nuwa_bp_ref(p, root, root->count + i, &value);
+		const struct nuwa_bp_object *o = &p->object[value];
+		if (nuwa_bp_string(o)) {
+			unsigned j = 0;
+			while (j < o->count && j < size - 1) {
+				unsigned c = nuwa_bp_char(p, o, j);
+				out[j++] = c >= 33 && c <= 126 ? (char)c : '?';
+			}
+			out[j] = 0;
+		}
+		return;
+	}
+}
+
+/* Return zero only for a supported unambiguous plist with a string identifier. */
+static int
+nuwa_bp_plist_match(const char *bytes, size_t size, const char *identifier, int *matched)
+{
+	struct nuwa_bp_parser *p = &nuwa_bp;
+	unsigned top, found = 0;
+
+	*matched = 0;
+	if (nuwa_bp_plist_parse(bytes, size, &top)) {
+		return EINVAL;
+	}
 	const struct nuwa_bp_object *root = &p->object[top];
 	for (unsigned i = 0; i < root->count; ++i) {
 		unsigned key, value;
@@ -342,7 +385,7 @@ nuwa_ucrt_plist_match(const char *bytes, size_t size, int *matched)
 		if (++found != 1 || !nuwa_bp_string(&p->object[value])) {
 			return EINVAL;
 		}
-		*matched = nuwa_bp_literal(p, value, NUWA_UCRT_ID, sizeof(NUWA_UCRT_ID) - 1);
+		*matched = nuwa_bp_literal(p, value, identifier, strlen(identifier));
 	}
 	return found == 1 ? 0 : EINVAL;
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-/* Host fixture for the actual UCRT lookup, read and relative mkdir code. */
+/* Host fixture for the actual UCRT lookup and read-only directory checks. */
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>
@@ -65,6 +65,7 @@ static struct mock_vnode nodes[8];
 static unsigned gets, puts_count, reads, creates, names_done, lookup_count, fallback_lookups;
 static int lookup_error, metadata_error, getattr_error, size_supported, read_error, short_read;
 static int mkdir_error_at, mkdir_attempts, mkdir_race_at, namei_error, authorize_error;
+static int tree_error_at;
 static int unresolved_existing, keep_mode, keep_pending, keep_seen, keep_names_done;
 static unsigned last_budget_used;
 static vnode_t mkdir_root;
@@ -111,6 +112,7 @@ static int vnode_lookupat(const char *name, int flags, vnode_t *out,
 		return 0;
 	}
 	++fallback_lookups;
+	if (fallback_lookups == (unsigned)tree_error_at) return EACCES;
 	vnode_t target = named_all(parent, name);
 	assert(target);
 	if (!target->exists) return ENOENT;
@@ -233,11 +235,13 @@ static void reset(void) {
 	internal_node.mount = 1;
 	internal_node.type = VDIR;
 	nodes[2].type = nodes[7].type = VREG;
+	nodes[3].exists = nodes[4].exists = nodes[5].exists = internal_node.exists = 1;
 	size_supported = 1;
 	use_plist(plist_ascii, sizeof(plist_ascii));
 	gets = puts_count = reads = creates = names_done = lookup_count = fallback_lookups = 0;
 	lookup_error = metadata_error = getattr_error = read_error = short_read = 0;
 	mkdir_error_at = mkdir_attempts = mkdir_race_at = namei_error = authorize_error = 0;
+	tree_error_at = 0;
 	unresolved_existing = keep_mode = keep_pending = keep_seen = keep_names_done = 0;
 	last_budget_used = 0;
 	mkdir_root = NULLVP;
@@ -280,6 +284,34 @@ static void test_uuid_and_match(void) {
 	nuwa_ucrt_visit(&nodes[0], uuid, 36, 0, &nodes);
 	assert(!lookup_count && !reads && !creates);
 }
+static void test_plist_strings(void) {
+	const unsigned char *fixtures[] = { plist_ark_values, plist_ark_utf16 };
+	const size_t sizes[] = { sizeof(plist_ark_values), sizeof(plist_ark_utf16) };
+	const char *keys[] = { "-BuildVersion", "-ProductVersion", "-ActivationState" };
+	const char *expected[] = { "20H392", "16.7.16", "Activated" };
+	unsigned root;
+	char value[25];
+	for (unsigned i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); ++i) {
+		assert(!nuwa_bp_plist_parse((const char *)fixtures[i], sizes[i], &root));
+		for (unsigned j = 0; j < sizeof(keys) / sizeof(keys[0]); ++j) {
+			nuwa_bp_plist_string(root, keys[j], value, sizeof(value));
+			assert(!strcmp(value, expected[j]));
+		}
+	}
+	assert(!nuwa_bp_plist_parse((const char *)plist_ark_partial, sizeof(plist_ark_partial), &root));
+	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+		strcpy(value, "previous");
+		nuwa_bp_plist_string(root, keys[i], value, sizeof(value));
+		assert(!value[0]);
+	}
+	assert(!nuwa_bp_plist_parse((const char *)plist_ark_long, sizeof(plist_ark_long), &root));
+	nuwa_bp_plist_string(root, "-ActivationState", value, sizeof(value));
+	assert(strlen(value) == 24 && !strcmp(value, "AAAAAAAAAAAAAAAAAAAAAAAA"));
+	nuwa_bp_plist_string(root, "-ActivationState", value, 5);
+	assert(!strcmp(value, "AAAA"));
+	assert(nuwa_bp_plist_parse((const char *)plist_duplicate_key,
+	    sizeof(plist_duplicate_key), &root) == EINVAL);
+}
 static void test_plist(void) {
 	const struct {
 		const unsigned char *data;
@@ -307,10 +339,10 @@ static void test_plist(void) {
 	}
 	reset(); use_plist(plist_utf16, sizeof(plist_utf16)); visit();
 	assert(reads == 2 && nuwa_ucrt.readable == 1 &&
-	    nuwa_ucrt.matches == 1 && creates == 4 && !nuwa_ucrt.error);
+	    nuwa_ucrt.matches == 1 && !creates && !nuwa_ucrt.error);
 	reset(); use_plist(plist_limit, sizeof(plist_limit)); visit();
 	assert(metadata_size == 4096 && reads == 2 && nuwa_ucrt.readable == 1 &&
-	    creates == 4 && !nuwa_ucrt.error);
+	    !creates && !nuwa_ucrt.error);
 	for (size_t i = 0; i < sizeof(plist_ascii); ++i) {
 		int matched = 1;
 		assert(nuwa_ucrt_plist_match((const char *)plist_ascii, i, &matched) == EINVAL);
@@ -360,8 +392,8 @@ static void test_scan_gate(void) {
 	use_plist(plist_ascii, sizeof(plist_ascii)); visit_name(uuid2);
 	assert(nuwa_ucrt.matches == 1 && !creates && !mkdir_attempts);
 	finish(0, 0);
-	assert(mkdir_root == &nodes[6] && creates == 4 && !nuwa_ucrt.error);
-	expect_row("UCRT uuid=87654321 plist=2/1 act=mk err=0");
+	assert(mkdir_root == &nodes[6] && !creates && !nuwa_ucrt.error);
+	expect_row("UCRT uuid=87654321 plist=2/1 act=ok err=0");
 
 	reset(); visit_name(uuid);
 	assert(nuwa_ucrt.matches == 1 && !creates && !mkdir_attempts);
@@ -390,9 +422,9 @@ static void test_reverify(void) {
 	reset(); visit_name(uuid);
 	assert(reads == 1 && !creates && !mkdir_attempts);
 	finish_budget(0, 0, 1);
-	assert(reads == 2 && nuwa_ucrt.readable == 1 && creates == 4 &&
+	assert(reads == 2 && nuwa_ucrt.readable == 1 && !creates &&
 	    last_budget_used == 128 && !nuwa_ucrt.reverify && !nuwa_ucrt.error);
-	expect_row("UCRT uuid=12345678 plist=1/1 act=mk err=0");
+	expect_row("UCRT uuid=12345678 plist=1/1 act=ok err=0");
 
 	reset(); visit_name(uuid); read_error = EIO; finish_budget(0, 0, 1);
 	assert(reads == 2 && nuwa_ucrt.readable == 1 && !creates && !mkdir_attempts &&
@@ -428,17 +460,14 @@ static void test_reverify(void) {
 	snprintf(expected, sizeof(expected), "UCRT uuid=12345678 reverify=%d act=-", EOVERFLOW);
 	expect_row(expected);
 }
-static void test_create(void) {
+static void test_readonly_tree(void) {
 	char original[4096], small[20];
 	reset(); memcpy(original, metadata, sizeof(original)); visit();
-	assert(reads == 2 && nuwa_ucrt.readable == 1 && creates == 4 && names_done == 4);
+	assert(reads == 2 && nuwa_ucrt.readable == 1 && !creates && !mkdir_attempts &&
+	    !names_done && fallback_lookups == 4);
 	assert(nodes[3].exists && nodes[4].exists && nodes[5].exists && internal_node.exists);
-	assert(nodes[3].mode == 0755 && !nodes[3].uid && !nodes[3].gid);
-	assert(nodes[4].mode == 0755 && !nodes[4].uid && !nodes[4].gid);
-	assert(nodes[5].mode == 0755 && !nodes[5].uid && !nodes[5].gid);
-	assert(internal_node.mode == 0755 && !internal_node.uid && !internal_node.gid);
 	assert(!memcmp(original, metadata, sizeof(original)));
-	expect_row("UCRT uuid=12345678 plist=1/1 act=mk err=0");
+	expect_row("UCRT uuid=12345678 plist=1/1 act=ok err=0");
 	nuwa_ucrt_format(small, sizeof(small), 1, 0);
 	assert(strlen(small) == sizeof(small) - 1 && !strncmp(small, "UCRT uuid=12345678", 18));
 	{
@@ -454,53 +483,41 @@ static void test_create(void) {
 	    nodes[3].uid == 501 && nodes[3].gid == 502);
 	expect_row("UCRT uuid=12345678 plist=1/1 act=ok err=0");
 
-	reset(); mkdir_race_at = 1; visit();
-	assert(creates == 3 && nodes[3].exists && nodes[3].mode == 0700 &&
-	    nodes[3].uid == 501 && !nuwa_ucrt.error);
-	expect_row("UCRT uuid=12345678 plist=1/1 act=mk err=0");
+	for (unsigned i = 0; i < 4; ++i) {
+		reset();
+		vnode_t child = i == 3 ? &internal_node : &nodes[3 + i];
+		child->exists = 0;
+		visit();
+		assert(!child->exists && !creates && !mkdir_attempts && !names_done &&
+		    nuwa_ucrt.error == ENOENT);
+		expect_row("UCRT uuid=12345678 plist=1/1 act=- err=2");
 
-	reset(); mkdir_error_at = 3; visit();
-	assert(creates == 2 && nodes[3].exists && nodes[4].exists &&
-	    !nodes[5].exists && !internal_node.exists && nuwa_ucrt.error == EACCES);
-	expect_row("UCRT uuid=12345678 plist=1/1 act=mk err=13");
-	reset(); mkdir_error_at = 1; visit();
-	assert(!creates && nuwa_ucrt.error == EACCES);
-	expect_row("UCRT uuid=12345678 plist=1/1 act=- err=13");
-	reset(); namei_error = EIO; visit();
-	assert(!creates && !names_done && nuwa_ucrt.error == EIO);
-	reset(); authorize_error = EACCES; visit();
-	assert(!creates && names_done == 1 && nuwa_ucrt.error == EACCES);
-	assert(fallback_lookups == 1 && !mkdir_attempts);
-	reset(); nodes[3].exists = nodes[4].exists = nodes[5].exists = internal_node.exists = 1;
-	unresolved_existing = 1; authorize_error = EACCES; visit();
-	assert(!creates && !mkdir_attempts && fallback_lookups == 4 && !nuwa_ucrt.error);
-	expect_row("UCRT uuid=12345678 plist=1/1 act=ok err=0");
-	reset(); nodes[3].exists = nodes[4].exists = nodes[5].exists = internal_node.exists = 1;
-	unresolved_existing = 1; authorize_error = EPERM; visit();
-	assert(!creates && !mkdir_attempts && fallback_lookups == 4 && !nuwa_ucrt.error);
-	reset(); nodes[3].exists = 1; unresolved_existing = 1; authorize_error = EPERM;
-	nodes[3].type = VLNK; visit();
-	assert(!creates && !mkdir_attempts && fallback_lookups == 1 && nuwa_ucrt.error == EPERM);
-	reset(); nodes[3].exists = 1; unresolved_existing = 1; authorize_error = EACCES;
-	nodes[3].mount = 2; visit();
-	assert(!creates && !mkdir_attempts && fallback_lookups == 1 && nuwa_ucrt.error == EACCES);
-	reset(); keep_mode = 1; visit();
-	assert(keep_seen == 1 && !keep_pending && creates == 3 && names_done == 4 &&
-	    !nuwa_ucrt.error);
-	reset(); keep_mode = 2; visit();
-	assert(keep_seen == 1 && !keep_pending && !creates && !names_done && nuwa_ucrt.error == EIO);
-	reset(); nodes[3].exists = 1; nodes[3].type = VLNK; visit();
-	assert(!creates && nuwa_ucrt.error == ENOTDIR);
-	reset(); nodes[3].exists = 1; nodes[3].mount = 2; visit();
-	assert(!creates && nuwa_ucrt.error == EXDEV);
+		reset();
+		child = i == 3 ? &internal_node : &nodes[3 + i];
+		child->type = VLNK;
+		visit();
+		assert(!creates && !mkdir_attempts && nuwa_ucrt.error == ENOTDIR);
+
+		reset();
+		child = i == 3 ? &internal_node : &nodes[3 + i];
+		child->mount = 2;
+		visit();
+		assert(!creates && !mkdir_attempts && nuwa_ucrt.error == EXDEV);
+
+		reset(); tree_error_at = (int)i + 1; visit();
+		assert(!creates && !mkdir_attempts && nuwa_ucrt.error == EACCES);
+	}
 }
 int main(void) {
+	(void)namei; (void)nameidone; (void)vn_authorize_mkdir;
+	(void)vn_create; (void)vnode_update_identity;
 	test_uuid_and_match();
+	test_plist_strings();
 	test_plist();
 	test_read_boundaries();
 	test_scan_gate();
 	test_reverify();
-	test_create();
-	puts("UCRT fixture: scan budget, reverify, bplist, kernel cred, mkdir and refs self-checked");
+	test_readonly_tree();
+	puts("UCRT fixture: scan budget, reverify, bplist, read-only directories and refs self-checked");
 	return 0;
 }

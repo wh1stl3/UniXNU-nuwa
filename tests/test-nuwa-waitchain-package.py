@@ -2,6 +2,8 @@
 """Check opt-in arguments and marker rejection without creating an image."""
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 m = runpy.run_path(str(ROOT / "scripts/package-nuwa-crashcap.py"))
@@ -55,4 +57,32 @@ for bad in (b"SBW", *(marker + item for item in m["WAITCHAIN_OLD_ROWS"])):
         pass
     else:
         raise AssertionError("accepted a missing marker or removed row")
-print("wait-chain package arguments: opt-in, no reset, marker and removed-row negatives")
+packer = ROOT / "scripts/package-nuwa-crashcap.py"
+common = [sys.executable, "-B", str(packer), "--base", str(ROOT),
+          "--kernel", str(ROOT / "out/missing/kernel.macho"),
+          "--out", str(ROOT / "out/nuwa-waitchain-invalid-must-not-exist"),
+          "--v1-retained-template", "unused", "--post-event"]
+for extra, expected in (
+        (["--waitchain", "--v1-reset"], "excludes --v1-reset without"),
+        (["--allow-reset-with-waitchain"], "requires --waitchain and --v1-reset"),
+        (["--waitchain", "--allow-reset-with-waitchain"], "requires --waitchain and --v1-reset")):
+    result = subprocess.run(common + extra, text=True, capture_output=True)
+    assert result.returncode == 2 and expected in result.stderr, result.stderr
+without_retained = common[:-3]
+result = subprocess.run(without_retained + ["--reset-seed", "unused"], text=True, capture_output=True)
+assert result.returncode == 2 and "--reset-seed requires --v1-retained-template" in result.stderr
+result = subprocess.run(common + ["--waitchain", "--reset-seed", "unused"],
+                        text=True, capture_output=True)
+assert result.returncode != 2 and "missing/kernel.macho" in result.stderr, result.stderr
+assert not (ROOT / "out/nuwa-waitchain-invalid-must-not-exist").exists()
+for identity, other in ((m["DISPOSABLE_SEED_ID"], m["RESET_SEED_ID"]),
+                        (m["RESET_SEED_ID"], m["DISPOSABLE_SEED_ID"])):
+    m["require_retained_seed"](b"kernel" + bytes.fromhex(identity), identity)
+    for bad_kernel in (b"kernel", b"kernel" + bytes.fromhex(other)):
+        try:
+            m["require_retained_seed"](bad_kernel, identity)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"accepted kernel without selected seed identity: {identity}")
+print("wait-chain package arguments: reset opt-in gate, marker and removed-row negatives")

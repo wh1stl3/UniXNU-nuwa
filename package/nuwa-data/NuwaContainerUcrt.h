@@ -9,6 +9,12 @@
 
 #include "NuwaContainerBplist.h"
 
+static int
+nuwa_ucrt_plist_match(const char *bytes, size_t size, int *matched)
+{
+	return nuwa_bp_plist_match(bytes, size, NUWA_UCRT_ID, matched);
+}
+
 struct nuwa_ucrt_result {
 	unsigned readable, matches;
 	int error, reverify;
@@ -50,120 +56,35 @@ nuwa_ucrt_error(int error)
 	}
 }
 
-/*
- * One-component mkdir anchored at a held directory.  This follows xnu-8796's
- * mkdir1at namei/authorization/vn_create sequence, without pathname re-walks
- * from / or changes to an existing vnode.  Caller owns the returned iocount.
- */
 static int
-nuwa_ucrt_mkdir(vnode_t parent, const char *name, vfs_context_t ctx,
-    vnode_t *out, int *created)
-{
-	struct nameidata nd = { 0 };
-	struct vnode_attr va;
-	vnode_t dvp, vp;
-	int error, auth_error = 0, update = 0;
-
-	*out = NULLVP;
-	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT | NOFOLLOW | USEDVP,
-	    UIO_SYSSPACE, CAST_USER_ADDR_T(name), ctx);
-	nd.ni_cnd.cn_flags |= WILLBEDIR;
-	nd.ni_dvp = parent;
-	nd.ni_flag = NAMEI_COMPOUNDMKDIR;
-continue_lookup:
-	error = namei(&nd);
-	if (error) {
-		return error;
-	}
-	dvp = nd.ni_dvp;
-	vp = nd.ni_vp;
-	if (dvp != parent || vnode_mount(dvp) != vnode_mount(parent)) {
-		error = EXDEV;
-		goto done;
-	}
-	if (vp) {
-		if (vnode_mount(vp) != vnode_mount(parent)) {
-			error = EXDEV;
-		} else if (vnode_vtype(vp) != VDIR) {
-			error = ENOTDIR;
-		}
-		goto done;
-	}
-
-	VATTR_INIT(&va);
-	VATTR_SET(&va, va_type, VDIR);
-	VATTR_SET(&va, va_mode, 0755);
-	VATTR_SET(&va, va_uid, 0);
-	VATTR_SET(&va, va_gid, 0);
-	error = vn_authorize_mkdir(dvp, &nd.ni_cnd, &va, ctx, NULL);
-	if (error == EACCES || error == EPERM) {
-		auth_error = error;
-	}
-	if (!error) {
-		error = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
-		if (error == EKEEPLOOKING) {
-			nd.ni_vp = vp;
-			goto continue_lookup;
-		}
-	}
-	if (!error) {
-		*created = 1;
-		if (vp->v_name == NULL) {
-			update |= VNODE_UPDATE_NAME;
-		}
-		if (vp->v_parent == NULLVP) {
-			update |= VNODE_UPDATE_PARENT;
-		}
-		if (update) {
-			vnode_update_identity(vp, dvp, nd.ni_cnd.cn_nameptr,
-			    nd.ni_cnd.cn_namelen, nd.ni_cnd.cn_hash, update);
-		}
-	}
-done:
-	nameidone(&nd);
-	if (dvp) {
-		vnode_put(dvp);
-	}
-	if (error && vp) {
-		vnode_put(vp);
-		vp = NULLVP;
-	}
-	if (error == EEXIST || auth_error) {
-		int lookup_error = vnode_lookupat(name, VNODE_LOOKUP_NOFOLLOW, &vp, ctx, parent);
-		if (!lookup_error && vnode_mount(vp) != vnode_mount(parent)) {
-			lookup_error = EXDEV;
-		} else if (!lookup_error && vnode_vtype(vp) != VDIR) {
-			lookup_error = ENOTDIR;
-		}
-		if (lookup_error && vp) {
-			vnode_put(vp);
-			vp = NULLVP;
-		}
-		error = lookup_error && auth_error ? auth_error : lookup_error;
-	}
-	*out = vp;
-	return error;
-}
-
-static int
-nuwa_ucrt_make_tree(vnode_t uuid, vfs_context_t ctx, int *created)
+nuwa_ucrt_check_tree(vnode_t uuid, vfs_context_t ctx)
 {
 	static const char *const children[] = { "ucrt", "dcrt", "internal" };
 	vnode_t library = NULLVP, child = NULLVP;
 	int error;
 
-	error = nuwa_ucrt_mkdir(uuid, "Library", ctx, &library, created);
+	error = vnode_lookupat("Library", VNODE_LOOKUP_NOFOLLOW, &library, ctx, uuid);
 	if (error) {
+		if (library) {
+			vnode_put(library);
+		}
 		return error;
 	}
-	for (unsigned i = 0; i < sizeof(children) / sizeof(children[0]); ++i) {
-		error = nuwa_ucrt_mkdir(library, children[i], ctx, &child, created);
+	if (vnode_mount(library) != vnode_mount(uuid)) {
+		error = EXDEV;
+	} else if (vnode_vtype(library) != VDIR) {
+		error = ENOTDIR;
+	}
+	for (unsigned i = 0; !error && i < sizeof(children) / sizeof(children[0]); ++i) {
+		error = vnode_lookupat(children[i], VNODE_LOOKUP_NOFOLLOW, &child, ctx, library);
+		if (!error && vnode_mount(child) != vnode_mount(uuid)) {
+			error = EXDEV;
+		} else if (!error && vnode_vtype(child) != VDIR) {
+			error = ENOTDIR;
+		}
 		if (child) {
 			vnode_put(child);
 			child = NULLVP;
-		}
-		if (error) {
-			break;
 		}
 	}
 	vnode_put(library);
@@ -172,7 +93,8 @@ nuwa_ucrt_make_tree(vnode_t uuid, vfs_context_t ctx, int *created)
 
 /* The scan and the single pre-create check use the same bounded read. */
 static int
-nuwa_ucrt_read_metadata(vnode_t uuid, vfs_context_t ctx, int *matched, int scan)
+nuwa_ucrt_read_metadata(vnode_t uuid, vfs_context_t ctx, int *matched, int scan,
+    const char *identifier)
 {
 	struct vnode_attr va;
 	vnode_t plist = NULLVP;
@@ -216,7 +138,12 @@ nuwa_ucrt_read_metadata(vnode_t uuid, vfs_context_t ctx, int *matched, int scan)
 	if (scan) {
 		++nuwa_ucrt.readable;
 	}
-	error = nuwa_ucrt_plist_match(nuwa_ucrt_bytes, (size_t)va.va_data_size, matched);
+	if (identifier) {
+		error = nuwa_bp_plist_match(nuwa_ucrt_bytes, (size_t)va.va_data_size,
+		    identifier, matched);
+	} else {
+		error = nuwa_ucrt_plist_match(nuwa_ucrt_bytes, (size_t)va.va_data_size, matched);
+	}
 done:
 	if (plist) {
 		vnode_put(plist);
@@ -224,20 +151,23 @@ done:
 	return error;
 }
 
-/* Called for validated SGD records, using the same bounded readdir pass. */
 static void
-nuwa_ucrt_visit(vnode_t parent, const char *name, size_t length, int isdir,
-    vfs_context_t ctx)
+nuwa_ucrt_find_visit(struct nuwa_ucrt_result *result, const char *identifier,
+    vnode_t parent, const char *name, size_t length, int isdir, vfs_context_t ctx)
 {
 	vnode_t uuid = NULLVP;
 	int error = 0, matched = 0;
 
-	if (!strncmp(name, "systemgroup.", sizeof("systemgroup.") - 1) ||
-	    !isdir || !nuwa_ucrt_uuid(name, length)) {
+	if (result == &nuwa_ucrt &&
+	    (!strncmp(name, "systemgroup.", sizeof("systemgroup.") - 1) ||
+	    !isdir || !nuwa_ucrt_uuid(name, length))) {
 		return;
 	}
 	error = vnode_lookupat(name, VNODE_LOOKUP_NOFOLLOW, &uuid, ctx, parent);
 	if (error) {
+		goto done;
+	}
+	if (result != &nuwa_ucrt && vnode_vtype(uuid) != VDIR) {
 		goto done;
 	}
 	if (vnode_mount(uuid) != vnode_mount(parent)) {
@@ -248,33 +178,48 @@ nuwa_ucrt_visit(vnode_t parent, const char *name, size_t length, int isdir,
 		error = ENOTDIR;
 		goto done;
 	}
-	error = nuwa_ucrt_read_metadata(uuid, ctx, &matched, 1);
+	error = nuwa_ucrt_read_metadata(uuid, ctx, &matched, result == &nuwa_ucrt,
+	    identifier);
 	if (error || !matched) {
 		goto done;
 	}
-	++nuwa_ucrt.matches;
-	if (nuwa_ucrt.matches == 1) {
-		memcpy(nuwa_ucrt.uuid, name, 8);
-		nuwa_ucrt.uuid[8] = 0;
-		nuwa_ucrt.target = uuid;
-		nuwa_ucrt.target_mount = vnode_mount(uuid);
+	if (!nuwa_ucrt_uuid(name, length)) {
+		error = EINVAL;
+		goto done;
+	}
+	++result->matches;
+	if (result->matches == 1) {
+		memcpy(result->uuid, name, 8);
+		result->uuid[8] = 0;
+		result->target = uuid;
+		result->target_mount = vnode_mount(uuid);
 		uuid = NULLVP;
 	} else {
 		error = EEXIST;
 	}
 done:
-	nuwa_ucrt_error(error);
+	if (error && !result->error) {
+		result->error = error;
+	}
 	if (uuid) {
 		vnode_put(uuid);
 	}
 }
 
-/* Only after the complete read-only scan may the unique held vnode be changed. */
+/* Called for validated SGD records, using the same bounded readdir pass. */
+static void
+nuwa_ucrt_visit(vnode_t parent, const char *name, size_t length, int isdir,
+    vfs_context_t ctx)
+{
+	nuwa_ucrt_find_visit(&nuwa_ucrt, NULL, parent, name, length, isdir, ctx);
+}
+
+/* Only after the complete scan may the unique held vnode be inspected. */
 static void
 nuwa_ucrt_finish(vfs_context_t ctx, int scan_error, unsigned truncated,
     unsigned *budget_used, unsigned budget_limit)
 {
-	int error = 0, created = 0, matched = 0;
+	int error = 0, matched = 0;
 
 	nuwa_ucrt_error(scan_error);
 	if (truncated) {
@@ -290,16 +235,14 @@ nuwa_ucrt_finish(vfs_context_t ctx, int scan_error, unsigned truncated,
 		} else {
 			/* Count this attempt against the same budget as readdir records. */
 			++*budget_used;
-			error = nuwa_ucrt_read_metadata(nuwa_ucrt.target, ctx, &matched, 0);
+			error = nuwa_ucrt_read_metadata(nuwa_ucrt.target, ctx, &matched, 0, NULL);
 		}
 		if (error || !matched) {
 			nuwa_ucrt.reverify = error ? error : -1;
 			nuwa_ucrt_error(error ? error : EINVAL);
 		} else {
-			error = nuwa_ucrt_make_tree(nuwa_ucrt.target, ctx, &created);
-			if (created) {
-				nuwa_ucrt.action = 'm';
-			} else if (!error) {
+			error = nuwa_ucrt_check_tree(nuwa_ucrt.target, ctx);
+			if (!error) {
 				nuwa_ucrt.action = 'o';
 			}
 			nuwa_ucrt_error(error);
