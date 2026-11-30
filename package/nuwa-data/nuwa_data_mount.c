@@ -38,15 +38,19 @@
 #include <sys/uio.h>
 #include <sys/uio_internal.h>
 #include <sys/namei.h>
+#include <sys/fcntl.h>
 #include <sys/sysproto.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 
 #include "NuwaContainerUcrt.h"
+static void nuwa_ark_capture(vnode_t, vfs_context_t);
 #define NUWA_UCRT_VISIT nuwa_ucrt_visit
 #define NUWA_UCRT_FINISH nuwa_ucrt_finish
+#define NUWA_ARK_CAPTURE nuwa_ark_capture
 #include "NuwaContainerSnapshot.h"
+#include "NuwaContainerArk.h"
 
 unsigned
 nuwa_ucrt_row(char *row, size_t size)
@@ -55,6 +59,16 @@ nuwa_ucrt_row(char *row, size_t size)
 		return 0;
 	}
 	nuwa_ucrt_format(row, size, nuwa_sgd.extra, nuwa_sgd.truncated);
+	return 1;
+}
+
+unsigned
+nuwa_ark_row(char *row, size_t size)
+{
+	if (!__atomic_load_n(&nuwa_container_ready, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	nuwa_ark_format(row, size);
 	return 1;
 }
 

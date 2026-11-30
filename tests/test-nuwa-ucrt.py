@@ -19,7 +19,7 @@ def fixture_header(directory):
     # encoding in one positive case to exercise an ASCII-valued UTF-16 object.
     class Utf16Writer(plistlib._BinaryPlistWriter):
         def _write_object(self, value):
-            if isinstance(value, str) and value in (IDENTIFIER, KEY):
+            if isinstance(value, str) and value in (IDENTIFIER, KEY, "-BuildVersion", "20H392"):
                 self._object_offsets[self._getrefnum(value)] = self._fp.tell()
                 encoded = value.encode("utf-16be")
                 self._write_size(0x60, len(encoded) // 2)
@@ -35,6 +35,15 @@ def fixture_header(directory):
     Utf16Writer(stream, sort_keys=False, skipkeys=False).write(data)
     utf16 = stream.getvalue()
     assert plistlib.loads(utf16) == data
+    ark_values = {
+        "-BuildVersion": "20H392",
+        "-ProductVersion": "16.7.16",
+        "-ActivationState": "Activated",
+    }
+    stream = io.BytesIO()
+    Utf16Writer(stream, sort_keys=False, skipkeys=False).write(ark_values)
+    ark_utf16 = stream.getvalue()
+    assert plistlib.loads(ark_utf16) == ark_values
 
     # Two root keys referencing the same string are ambiguous, even if both
     # values happen to agree. This mutation is deliberately not a valid dict.
@@ -73,6 +82,14 @@ def fixture_header(directory):
         "duplicate_offset": duplicate_offset,
         "cycle": cycle,
         "non_dict": binary([KEY, IDENTIFIER]),
+        "ark_values": binary(ark_values),
+        "ark_utf16": ark_utf16,
+        "ark_partial": binary({
+            "-BuildVersion": 17,
+            "-ProductVersion": "",
+            "nested": {"-ActivationState": "not-top-level"},
+        }),
+        "ark_long": binary({"-ActivationState": "A" * 32}),
     }
     header = []
     for name, contents in fixtures.items():
@@ -90,7 +107,8 @@ def main():
                         help="run host fixture with ASan and UBSan")
     args = parser.parse_args()
     code = (ROOT / "package/nuwa-data/NuwaContainerUcrt.h").read_text()
-    for forbidden in ("vnode_open(", "VNOP_OPEN(", "VNOP_WRITE(", "UIO_WRITE"):
+    for forbidden in ("vnode_open(", "VNOP_OPEN(", "VNOP_WRITE(", "UIO_WRITE",
+                      "nuwa_ucrt_mkdir(", "vn_create(", "namei("):
         assert forbidden not in code, forbidden
     mount = (ROOT / "package/nuwa-data/nuwa_data_mount.c").read_text()
     assert mount.index("if (!nuwa_data_verify_result)") < mount.index("nuwa_container_capture(vp)")

@@ -459,8 +459,13 @@ int main(void) {
                                             f"-DNUWA_BOLD_GLYPHS={bold}"])
                 check(f"page/pulse / {name} / margin {margin} / bold {bold}", rc == 0,
                       "scales 1..3; short, partial and last rows")
+        legacy_title = "bp_row_y(&display,fit-n-1)" in text
+        optional_title = ("unsigned title_rows=fit>1;" in text and
+                          "if(fit<n+title_rows)return;" in text and
+                          "bp_row_y(&display,fit-n-title_rows)" in text and
+                          "if(title_rows) {\n    px_text(0,title,head,cols" in text)
         check(f"banner row conversion / {name}",
-              "bp_row_y(&display,fit-n-1)" in text and
+              (legacy_title or optional_title) and
               "px_text(0,bp_row_y(&display,fit-n+i)" in text and
               "bp_safe_rows(&display)" in text)
 

@@ -203,6 +203,113 @@ def fixture():
     print("SBTH host fixtures: none, exact identity, 128 threads, top four, denied, panic/geometry margins 0/1/3")
 
 
+def compact_exit_fixture(renderer):
+    reserved = b"unsigned sbw_slot=n++;" in renderer
+    start = renderer.index(b"struct bp_exit_group {")
+    end = renderer.index(b"static void bp_compact_sgd(", start) if reserved else \
+        renderer.index(b"static unsigned bp_exit_other(", start)
+    helpers = renderer[start:end]
+    banner = renderer.index(b"static void crash_banner(")
+    start = renderer.index(b"  char rows[64][120];", banner)
+    end = renderer.index(b"  if(n<compact_budget) {", start) if reserved else \
+        renderer.index(b"  if(n<budget) {", start)
+    prefix = renderer[start:end]
+    start = renderer.index(b"  bp_exit_update(failed,exit_records.failures);", banner)
+    end = renderer.index(b"  __atomic_store_n(&exit_lock,0,__ATOMIC_RELEASE);", start) if reserved else \
+        renderer.index(b"  char other[3][120];", start)
+    selection = renderer[start:end].replace(b"exit_records.failures", b"failures")
+    prelude = br"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+static const char *strnstr(const char *text, const char *key, size_t limit) {
+  const char *p = strstr(text, key);
+  return p && (size_t)(p - text) + strlen(key) <= limit ? p : NULL;
+}
+struct bp_exit_ring_entry {
+  char comm[33];
+  unsigned pid, sig, pc_valid;
+  uint64_t pc, image_base;
+  unsigned image_base_valid;
+};
+static struct bp_exit_ring_entry exit_ring[4];
+static unsigned exit_ring_count;
+"""
+    if reserved:
+        prelude += br"""
+#define NUWA_BANNER_VERBOSE 0
+static void bp_compact_sbw(char row[120], unsigned cols, unsigned now) {
+  (void)cols; (void)now; snprintf(row,120,"SBW -");
+}
+"""
+    program = br"""
+static void render(char out[3][120], unsigned failed, char failures[3][120]) {
+""" + (b"  unsigned cols=79, budget=4, now=0;\n" if reserved else
+       b"  unsigned cols=79, budget=3;\n") + prefix + (
+       b"  (void)compact_budget;\n" if reserved else b"") + selection + (
+       b"" if reserved else b"  (void)primary;\n") + (
+       b"  assert(n==4);\n" if reserved else b"  assert(n==3);\n") + br"""
+  memcpy(out,rows,3*120);
+}
+int main(void) {
+  char rows[3][120], failures[3][120]={{0}};
+  render(rows,0,failures);
+  assert(!strcmp(rows[0],"EXIT -") && !strcmp(rows[1],"XP -") &&
+         !strcmp(rows[2],"XR -"));
+
+  exit_ring_count=2;
+  exit_ring[0]=(struct bp_exit_ring_entry){
+    .comm="beta", .pid=99, .sig=6, .pc_valid=1, .pc=0x1111111111111111ULL,
+    .image_base=0x2222222222222222ULL, .image_base_valid=1};
+  exit_ring[1]=(struct bp_exit_ring_entry){
+    .comm="alpha", .pid=42, .sig=5, .pc_valid=1, .pc=0x0123456789abcdefULL,
+    .image_base=0xfedcba9876543210ULL, .image_base_valid=1};
+  strcpy(failures[0],"p42 alpha status=5 sig=5");
+  render(rows,1,failures);
+  assert(!strcmp(rows[0],"EXIT p42 alpha sig=5 st=5 xN=1"));
+  assert(!strcmp(rows[1],"XP p42 pc=0123456789abcdef"));
+  assert(!strcmp(rows[2],"XR p42 b=fedcba9876543210"));
+
+  exit_ring[1].pc_valid=0;
+  render(rows,1,failures);
+  assert(!strcmp(rows[1],"XP -"));
+  assert(!strcmp(rows[2],"XR p42 b=fedcba9876543210"));
+  exit_ring[1].pc_valid=1;
+  exit_ring[1].image_base_valid=0;
+  render(rows,1,failures);
+  assert(!strcmp(rows[1],"XP p42 pc=0123456789abcdef"));
+  assert(!strcmp(rows[2],"XR -"));
+  exit_ring[1].pc_valid=0;
+  render(rows,1,failures);
+  assert(!strcmp(rows[1],"XP -") && !strcmp(rows[2],"XR -"));
+
+  exit_ring[1].pc_valid=exit_ring[1].image_base_valid=1;
+  exit_ring[1].pc=exit_ring[1].image_base=0;
+  render(rows,1,failures);
+  assert(!strcmp(rows[1],"XP p42 pc=0000000000000000"));
+  assert(!strcmp(rows[2],"XR p42 b=0000000000000000"));
+
+  strcpy(failures[1],"p99 beta status=6 sig=6");
+  render(rows,2,failures);
+  assert(!strcmp(rows[0],"EXIT p99 beta sig=6 st=6 xN=1"));
+  assert(!strcmp(rows[1],"XP p99 pc=1111111111111111"));
+  assert(!strcmp(rows[2],"XR p99 b=2222222222222222"));
+  return 0;
+}
+"""
+    if reserved:
+        program = program.replace(b"EXIT p99 beta sig=6 st=6 xN=1",
+                                  b"EXIT p99 beta sig=6 st=6 xN=1 other=1")
+    with tempfile.TemporaryDirectory(prefix="nuwa-sbth-compact-exit-") as tmp:
+        src, exe = Path(tmp) / "fixture.c", Path(tmp) / "fixture"
+        src.write_bytes(prelude + helpers + program)
+        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra",
+                        "-Werror", src, "-o", exe], check=True)
+        subprocess.run([exe], check=True)
+    print("SBTH compact EXIT/XP/XR: paired pids, values and independent placeholders self-checked")
+
+
 def audit(build, baseline, normal_build=False):
     renderer = (build / "BootProgress.c").read_bytes()
     for part in (SBTH_DECL, SBTH_PAINT, b"  bp_sbth_paint(1);\n",
@@ -215,7 +322,10 @@ def audit(build, baseline, normal_build=False):
     else:
         assert b'line(4u+i,rows[i]' in renderer
         assert b'bp_rg_row(b,sizeof(b)); line(9,b' in renderer
-        assert b'"XP p%u pc=%s b=%s"' in renderer
+        if b"static unsigned bp_exit_primary(" in renderer:
+            compact_exit_fixture(renderer)
+        else:
+            assert b'"XP p%u pc=%s b=%s"' in renderer
     obj = build / "nuwa_systemos.o"
     assert not re.search(r"^\s*U _thread_info$", subprocess.check_output(
         ["llvm-nm", "-u", obj], text=True), re.M)

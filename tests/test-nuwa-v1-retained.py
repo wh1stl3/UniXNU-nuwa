@@ -23,7 +23,7 @@ def main():
              "reset-legacy-0", "reset2-legacy-0", "reset-legacy-blank",
              "reset-legacy-1", "reset-legacy-sb1-garbage", "reset-legacy-sb1-garbage-only",
              "reset-legacy-sb1-tail", "reset-legacy-torn",
-             "reset-legacy-magic", "reset-legacy-seed-conflict", "reset-legacy-slot-conflict",
+             "reset-legacy-magic", "reset-legacy-seed-conflict", "reset-legacy-old-seed", "reset-legacy-slot-conflict",
              "reset-legacy-header-crc", "reset-legacy-block-crc", "reset-legacy-fields",
              "reset-legacy-noninitial-gen", "reset-legacy-noninitial-head",
              "reset-legacy-noninitial-count", "reset-legacy-noninitial-mapcrc",
