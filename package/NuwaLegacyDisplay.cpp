@@ -40,6 +40,9 @@
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
 #include <kern/task.h>
+#if defined(NUWA_DISPLAY_HOST_PIXSIG)
+#include "NuwaPixelSig.h"
+#endif
 extern "C" {
 void proc_selfname(char *, int);
 int pid_from_task(task_t);
@@ -313,6 +316,20 @@ void native_legacy_client_enter(task_t task, uint32_t type) {
   } while (!__atomic_compare_exchange_n(&nuwa_cli_enter, &old, next, false,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
 }
+#if defined(NUWA_DISPLAY_HOST_PIXSIG)
+struct nuwa_cli_state nuwa_cli_state;
+void nuwa_cli_client_open(task_t task) {
+  uint32_t pid = 0;
+  char name[16] = {};
+  if (task == current_task()) {
+    int observed = pid_from_task(task);
+    if (observed > 0) pid = (uint32_t)observed;
+    proc_selfname(name, sizeof(name));
+  }
+  /* Only scalar identity is retained; no client/task pointer escapes. */
+  nuwa_cli_record_open(&nuwa_cli_state, pid, name);
+}
+#endif
 void native_legacy_client_observed(IOReturn result, IOUserClient *) {
   if (result == kIOReturnSuccess)
     __atomic_fetch_add(&nuwa_dsp_cli, 1u, __ATOMIC_RELAXED);

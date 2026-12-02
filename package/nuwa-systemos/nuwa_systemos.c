@@ -71,6 +71,22 @@
 #include <mach/arm/thread_status.h>
 #include "NuwaSbThreads.h"
 #endif
+#if NUWA_WAITCHAIN
+#if !NUWA_SB_THREADS
+#error NUWA_WAITCHAIN requires NUWA_SB_THREADS
+#endif
+#include <pexpert/pexpert.h>
+#include <mach/task_info.h>
+#include <mach-o/loader.h>
+#include <kdp/kdp_dyld.h>
+#include <vm/vm_map.h>
+#include <vm/vm_protos.h>
+/* xnu-8796 bsd/dev/dtrace/dtrace_glue.c:107-108: not exported by vm_map.h
+ * for this compilation mode; caller must be able to block on a page fault. */
+extern kern_return_t vm_map_read_user(vm_map_t, vm_map_address_t, void *, vm_size_t);
+#include "NuwaWaitchainWorker.h"
+#include "NuwaSbuWorker.h"
+#endif
 
 #ifndef NUWA_SYSTEMOS_VOLUME_UUID
 /* Measured from the SystemOS window of 087-86593-047.dmg (APSB block, +240):
@@ -229,6 +245,7 @@ static const char nuwa_pid1_stat_names[] = "?IDL RUN SLP STP ZMB";
 /* Prototypes for the entry points (kern_exec.c and the boot progress stubs call them). */
 int nuwa_systemos_prepare(proc_t, user_addr_t, user_addr_t *);
 void nuwa_pid1_sample(void);
+static void nuwa_pid1_sample_internal(unsigned);
 const char *nuwa_systemos_row(void);
 const char *nuwa_systemos_row2(void);
 const char *nuwa_systemos_row3(void);
@@ -238,7 +255,7 @@ const char *nuwa_systemos_row3(void);
 static void
 nuwa_systemos_flush(void)
 {
-	nuwa_pid1_sample();
+	nuwa_pid1_sample_internal(0);
 	if (&boot_progress_sync_draw) {
 		boot_progress_sync_draw();
 	}
@@ -519,10 +536,72 @@ struct nuwa_sb_local {
 	uint32_t pid;
 	uint32_t state;
 	int found;
+	int mcm_found;
+	uint32_t mcm_pid, mcm_state;
+	uint32_t bbd_pid, mad_pid;
 #if NUWA_SB_THREADS
 	task_t task;
 #endif
 };
+
+/* One packed publication: bit 63 sampled, bit 62 found, pid and p_stat. */
+volatile uint64_t nuwa_mcm_public;
+unsigned nuwa_mcm_row(char *, size_t);
+
+/* Only the process monitor publishes DSV; readers never wait. */
+volatile uint64_t nuwa_dsv_epoch;
+static uint32_t nuwa_dsv_pid[4];
+#if NUWA_WAITCHAIN
+#include "NuwaMadfWorker.h"
+#endif
+unsigned nuwa_dsv_row(char *, size_t);
+
+unsigned
+nuwa_dsv_row(char *row, size_t size)
+{
+	uint64_t seq = __atomic_load_n(&nuwa_dsv_epoch, __ATOMIC_SEQ_CST);
+	uint32_t pid[4];
+	char value[4][12];
+
+	if (!seq || (seq & 1)) {
+		return 0;
+	}
+	for (unsigned i = 0; i < 4; ++i) {
+		pid[i] = __atomic_load_n(&nuwa_dsv_pid[i], __ATOMIC_SEQ_CST);
+	}
+	if (seq != __atomic_load_n(&nuwa_dsv_epoch, __ATOMIC_SEQ_CST)) {
+		return 0;
+	}
+	for (unsigned i = 0; i < 4; ++i) {
+		if (pid[i]) {
+			snprintf(value[i], sizeof(value[i]), "%u", pid[i]);
+		} else {
+			snprintf(value[i], sizeof(value[i]), "-");
+		}
+	}
+	snprintf(row, size, "DSV bbd=%s sb=%s mcm=%s mad=%s",
+	    value[0], value[1], value[2], value[3]);
+	return 1;
+}
+
+unsigned
+nuwa_mcm_row(char *row, size_t size)
+{
+	static const char *const names[] = { "IDL", "RUN", "SLP", "STP", "ZMB" };
+	uint64_t word = __atomic_load_n(&nuwa_mcm_public, __ATOMIC_ACQUIRE);
+	unsigned state = (unsigned)word;
+
+	if (!(word & (1ull << 63))) {
+		return 0;
+	}
+	if (!(word & (1ull << 62))) {
+		snprintf(row, size, "MCM NONE");
+	} else {
+		snprintf(row, size, "MCM %u:%s", (unsigned)((word >> 32) & 0x3fffffffu),
+		    state >= 1 && state <= 5 ? names[state - 1] : "?");
+	}
+	return 1;
+}
 
 #if NUWA_SB_THREADS
 /* Keep the task alive across proc_iterate's release of the proc reference.
@@ -578,7 +657,7 @@ nuwa_sb_cb(proc_t candidate, void *arg)
 {
 	struct nuwa_sb_local *sb = arg;
 
-	if (!strncmp(candidate->p_comm, "SpringBoard", sizeof("SpringBoard"))) {
+	if (!sb->found && !strncmp(candidate->p_comm, "SpringBoard", sizeof("SpringBoard"))) {
 		sb->pid = (uint32_t)candidate->p_pid;
 		sb->state = (uint32_t)(uint8_t)candidate->p_stat;
 		sb->found = 1;
@@ -588,25 +667,60 @@ nuwa_sb_cb(proc_t candidate, void *arg)
 			task_reference(sb->task);
 		}
 #endif
+	}
+	/* p_comm holds only 16 name bytes: this is a truncated-name match. */
+	if (!sb->mcm_found &&
+	    !strncmp(candidate->p_comm, "containermanager", sizeof("containermanager"))) {
+		sb->mcm_pid = (uint32_t)candidate->p_pid;
+		sb->mcm_state = (uint32_t)(uint8_t)candidate->p_stat;
+		sb->mcm_found = 1;
+	}
+	if (!sb->bbd_pid && !strncmp(candidate->p_comm, "backboardd", sizeof("backboardd"))) {
+		sb->bbd_pid = (uint32_t)candidate->p_pid;
+	}
+	/* Both long daemon names are truncated to 16 bytes in p_comm. */
+	if (!sb->mad_pid &&
+	    !strncmp(candidate->p_comm, "mobileactivation", sizeof("mobileactivation"))) {
+		sb->mad_pid = (uint32_t)candidate->p_pid;
+	}
+	if (sb->found && sb->mcm_found && sb->bbd_pid && sb->mad_pid) {
 		return PROC_RETURNED_DONE;
 	}
 	return PROC_RETURNED;
 }
 
-/* Diagnostic only: one allproc walk on the existing two-second probe.  The walk
+/* Diagnostic only: one allproc walk on the existing two-second probe, publishing
+ * the latest MCM sample from that same walk as well as SpringBoard.  The walk
  * fills a stack-local result; only after it returns is one packed word
  * published with release semantics.  A reader that acquires the word sees a
  * complete seen/live/pid/state tuple, never a transient cleared "live" from an
  * in-progress sample.  seen persists across samples; live=0 with seen=1 means
  * SpringBoard started and is no longer present. */
 static void
-nuwa_sb_sample(void)
+nuwa_sb_sample(unsigned publish_dsv)
 {
 	struct nuwa_sb_local sb = { 0 };
 	uint64_t old, word;
-
 	old = __atomic_load_n(&nuwa_sb_public, __ATOMIC_ACQUIRE);
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, nuwa_sb_cb, &sb, NULL, NULL);
+	if (publish_dsv) {
+		/* Two writers can publish different PIDs under one epoch and make
+		 * a reader accept a mixed census. The initproc sync path collects
+		 * but never enters this process-monitor-only publication. */
+		uint64_t seq = __atomic_load_n(&nuwa_dsv_epoch, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nuwa_dsv_epoch, seq + 1, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nuwa_dsv_pid[0], sb.bbd_pid, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nuwa_dsv_pid[1], sb.pid, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nuwa_dsv_pid[2], sb.mcm_pid, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nuwa_dsv_pid[3], sb.mad_pid, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nuwa_dsv_epoch, seq + 2, __ATOMIC_SEQ_CST);
+	}
+	word = 1ull << 63;
+	if (sb.mcm_found) {
+		word |= (1ull << 62) | (((uint64_t)sb.mcm_pid & 0x3fffffffu) << 32) |
+		    sb.mcm_state;
+	}
+	__atomic_store_n(&nuwa_mcm_public, word, __ATOMIC_RELEASE);
 	word = old & (1ull << 63);
 	if (sb.found) {
 		word |= (1ull << 63) | (1ull << 62) |
@@ -617,10 +731,20 @@ nuwa_sb_sample(void)
 #if NUWA_SB_THREADS
 	nuwa_sbth_sample(sb.task, sb.found);
 #endif
+#if NUWA_WAITCHAIN
+	nuwa_wc_worker(sb.pid);
+#endif
 }
 
 void
 nuwa_pid1_sample(void)
+{
+	nuwa_pid1_sample_internal(1);
+}
+
+/* The synchronous initproc refresh uses the same collection without DSV. */
+static void
+nuwa_pid1_sample_internal(unsigned publish_dsv)
 {
 	proc_t p = proc_find(1);
 	char state[4] = "?";
@@ -650,7 +774,7 @@ nuwa_pid1_sample(void)
 	}
 	memcpy(nuwa_pid1_row, head, used);
 	nuwa_systemos_fields1(nuwa_pid1_row + used, sizeof(nuwa_pid1_row) - used);
-	nuwa_sb_sample();
+	nuwa_sb_sample(publish_dsv);
 	/* r30: same 2 s cadence: time bsd_init -> keybagd for the watchdog question. */
 	nuwa_keybagd_sample();
 }

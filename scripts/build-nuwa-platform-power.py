@@ -133,8 +133,10 @@ def late_transform(src, dst, init_name):
     dst.write_bytes(bytes(blob))
 
 
-def verify_late(blob):
+def verify_late(blob, init_name=None):
     """Check symbol/partition consistency, no auto-init, initializer resolvable."""
+    if init_name is None:
+        init_name = INIT_NAME
     symoff, nsyms, stroff, strsize, dysym_off = symtab_meta(blob)
     strings = bytes(blob[stroff:stroff + strsize])
     d = dysymtab(blob, dysym_off)
@@ -153,7 +155,7 @@ def verify_late(blob):
     init_in_ext = False
     for i in range(nsyms):
         name, kind = symbol_at(blob, symoff, strings, i)
-        if name == INIT_NAME:
+        if name == init_name:
             init_kind = kind
             init_in_ext = iextdefsym <= i < iextdefsym + nextdefsym
     require(init_kind is not None and init_kind & 0x01 and init_in_ext,

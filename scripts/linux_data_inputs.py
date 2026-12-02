@@ -1,11 +1,35 @@
 """Safe archive intake and a Data directory spec traced to fixed iOS16 metadata."""
-import json, shutil, tarfile
+import json, os, shutil, stat, sys, tarfile
 from pathlib import Path, PurePosixPath
 
 
 def need(ok,message):
     if not ok:
         raise ValueError(message)
+
+
+def legacy_systemgroup_guard(root, *, forbid=False, stream=None):
+    """Check actual directory entries in an already read-only-mounted Data seed."""
+    parent = Path(root)
+    for component in ('containers', 'Shared', 'SystemGroup'):
+        parent = parent / component
+        try:
+            mode = parent.lstat().st_mode
+        except FileNotFoundError:
+            return []
+        need(stat.S_ISDIR(mode), 'Seed SystemGroup ancestor is not a directory: ' + str(parent))
+    with os.scandir(parent) as entries:
+        names = sorted(entry.name for entry in entries
+                       if entry.name.startswith('systemgroup.com.apple.')
+                       and entry.is_dir(follow_symlinks=False))
+    if names:
+        message = ('Seed contains legacy SystemGroup directories: ' + ', '.join(names) +
+                   '. 历史预置目录无 metadata，会被 MCM 当孤儿删除；'
+                   '本检查只识别目录名，未验证 metadata 或实际删除。')
+        print(('ERROR: ' if forbid else 'WARNING: ') + message,
+              file=sys.stderr if stream is None else stream)
+        need(not forbid, 'Legacy SystemGroup directories forbidden')
+    return names
 
 
 def validate_directory_only_spec(spec):

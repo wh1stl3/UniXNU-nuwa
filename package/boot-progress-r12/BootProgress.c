@@ -237,7 +237,7 @@ static void line(unsigned row, const char *text, uint32_t color) {
   capture(row,text);
   // Reserve the last diagnostic row for a readable independent pulse.
   if(row==47 && __atomic_load_n(&pulse.ready,__ATOMIC_ACQUIRE))return;
-  bp_line(&display,row,text,color);
+  bp_page_line(&display,row,text,color);
 }
 // Title bar and section headings: same grid, a tinted row background.
 #define BP_BAR_LIVE 0xff1f3a68
@@ -246,7 +246,7 @@ static void line(unsigned row, const char *text, uint32_t color) {
 static void bar(unsigned row, const char *text, uint32_t color, uint32_t background) {
   capture(row,text);
   if(row==47 && __atomic_load_n(&pulse.ready,__ATOMIC_ACQUIRE))return;
-  bp_line_bg(&display,row,text,color,background);
+  bp_page_line_bg(&display,row,text,color,background);
 }
 // nuwa r12 (N7): draw `text` at `row`; when it does not fit the visible column budget the
 // remainder goes to `spare` (a row the r12 layout leaves free) instead of being cut at the
@@ -855,8 +855,13 @@ static void process_monitor(void *arg, wait_result_t result) {
 // persistent dot trail for every contact, so a photograph taken after the finger is gone still shows where it went.
 static void touch_fill(unsigned x0,unsigned y0,unsigned x1,unsigned y1,uint32_t color) {
   if(!display.bound || !display.frame)return;
+  unsigned rows=bp_safe_rows(&display);
+  if(!rows)return;
+  unsigned first=bp_row_y(&display,0),end=bp_row_y(&display,rows);
+  if(y1<first || y0>=end)return;
+  if(y0<first)y0=first;
   if(x1>=display.width)x1=display.width-1;
-  if(y1>=display.height)y1=display.height-1;
+  if(y1>=end)y1=end-1;
   for(unsigned y=y0;y<=y1;++y)
     for(unsigned x=x0;x<=x1;++x) {
       if(__atomic_load_n(&display.yield_requested,__ATOMIC_ACQUIRE))return;
@@ -906,8 +911,9 @@ static void ext_overlay_locked(void) {
     char text[48];
     for(unsigned i=0;i<47;++i)text[i]=boot_progress_ext[slot][i];text[47]=0;
     if(!strcmp(text,ext_drawn[slot]))continue;
-    unsigned top=(13+slot)*14*display.scale;
-    if(top+14*display.scale>=display.height)continue;
+    unsigned row=13+slot;
+    if(row>=bp_safe_rows(&display))continue;
+    unsigned top=bp_row_y(&display,row);
     uint32_t color=slot<4?0xff80ffff:0xffffa0ff;
     unsigned len=(unsigned)strlen(text);
     for(unsigned x=0;x<cols;++x) {
@@ -931,6 +937,8 @@ static void ext_overlay_locked(void) {
 // fault PC/LR/ESR/FAR) drawn at the bottom of the screen once the OS owns the display, repainted every second, so a restart of
 // SpringBoard or backboardd leaves its cause readable on the live screen without waiting for the diagnostic page.
 static void px_text(unsigned x0,unsigned top,const char *text,unsigned cols,uint32_t color,uint32_t background) {
+  unsigned rows=bp_safe_rows(&display),cell=14u*display.scale;
+  if(!rows || top<bp_row_y(&display,0) || top>bp_row_y(&display,rows)-cell)return;
   unsigned len=(unsigned)strlen(text);
   for(unsigned x=0;x<cols;++x) {
     unsigned c=x<len?(unsigned char)text[x]:' ';if(c<32||c>126)c='?';
@@ -1051,7 +1059,7 @@ static void crash_banner(unsigned now) {
   // They take only what the panel's height leaves after the rows below (load, UFS, scheduler, CPU, eight GPU rows, three panic rows).
   unsigned stack_rows=0;
   if(&boot_ui_trace_role_rows) {
-    unsigned fit=(display.height-8)/(14*display.scale),cap=fit>2?fit-2:0;if(cap>48)cap=48;
+    unsigned fit=bp_safe_rows(&display),cap=fit>2?fit-2:0;if(cap>48)cap=48;
     static const unsigned roles[3]={1,3,0},limit[3]={8,7,6};
     for(unsigned k=0;k<3 && n+15+6<=cap;++k){unsigned room=cap-15-n;unsigned got=boot_ui_trace_role_rows(roles[k],rows+n,room<limit[k]?room:limit[k],k==0);n+=got;stack_rows+=got;}
   }
@@ -1104,13 +1112,15 @@ static void crash_banner(unsigned now) {
     snprintf(rows[n++],120,"%s%s",part?"      ":"PANIC ",piece);
   }
   if(!n)return;
-  unsigned cell=14*display.scale,cols=display.width/(6*display.scale);if(cols>119)cols=119;
-  if(display.height<(n+2)*cell+8)return;
+  unsigned cols=display.width/(6*display.scale);if(cols>119)cols=119;
+  unsigned fit=bp_safe_rows(&display);
+  if(fit<n+2)return;
   // A title row above the panel; the panel grows upwards from the bottom edge. When it shrank since the last paint, the rows it
   // left behind are cleared so no stale line stays above the new title.
-  unsigned top=display.height-(n+1)*cell-8,title=top-cell;
-  if(banner_top && banner_top<title && banner_top<display.height)
-    for(unsigned y=banner_top;y<title;++y) {
+  unsigned title=bp_row_y(&display,fit-n-1);
+  unsigned clear_top=banner_top>bp_row_y(&display,0)?banner_top:bp_row_y(&display,0);
+  if(banner_top && clear_top<title)
+    for(unsigned y=clear_top;y<title;++y) {
       if(__atomic_load_n(&display.yield_requested,__ATOMIC_ACQUIRE))return;
       for(unsigned x=0;x<cols*6*display.scale;++x)*(volatile uint32_t *)(display.frame+(uintptr_t)y*display.stride+x*4)=0xff000000;
     }
@@ -1127,7 +1137,7 @@ static void crash_banner(unsigned now) {
     // Colour by row kind: failures red, exit records yellow, GPU results cyan, timing and load rows grey.
     uint32_t color=!strncmp(r,"CRASH",5)||!strncmp(r,"PANIC",5)?0xffff5a5a:!strncmp(r,"REASON",6)?0xffff9a70:
       !strncmp(r,"EXIT",4)?0xffffe066:!strncmp(r,"GPU",3)?0xff66e0ff:r[0]==' '?0xffff8a8a:0xffb4bcc6;
-    px_text(0,top+i*cell,r,cols,color,0xff0d1117);
+    px_text(0,bp_row_y(&display,fit-n+i),r,cols,color,0xff0d1117);
   }
 }
 static void touch_overlay_locked(void);
@@ -1154,8 +1164,8 @@ static void touch_overlay_locked(void) {
   unsigned padX=textEnd,padW=display.width>textEnd+40?display.width-textEnd-24:0;
   touch_pad_w=padW;
   if(padW<200)return;
-  unsigned padH=(unsigned)((uint64_t)padW*20320/30480),padY=display.height*45/100;
-  if(padY+padH+8>=display.height)return;
+  unsigned padH=(unsigned)((uint64_t)padW*20320/30480),padY=display.height*45/100+bp_row_y(&display,0);
+  if(!bp_safe_rows(&display) || padY+padH+8>=bp_row_y(&display,bp_safe_rows(&display)))return;
   // Frame, corner markers and heartbeat about once a second (they are tens of thousands of uncached stores, far too much
   // for every 30 ms pass); dots are never erased, so the trail persists in between.
   static unsigned decor_pass;

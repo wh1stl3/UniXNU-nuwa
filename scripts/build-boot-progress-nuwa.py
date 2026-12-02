@@ -27,9 +27,9 @@ SOURCE = ROOT / 'package/boot-progress'
 RENDERER = SOURCE / 'BootProgress.c'
 STUBS = SOURCE / 'nuwa_boot_progress_stubs.c'
 PINS = {
-    'BootProgress.c': '31411c57a01917c19f97f91e67cd3b6c10c83c628a49bcbb96957d36f16c8972',
+    'BootProgress.c': 'f1dd1aad172aaf953463d31568f10613ca2a77bade1482c80a940832696dbd3b',
     'BootProgressCore.h': 'b336397b7aa1e903705ecc78f668f67dd31d7136e8a47acfc801322ada30ee04',
-    'BootProgressDisplay.h': '231f580758e4e98592fd7f41203be00ca5670b912508a520bf83fb82d3af10d9',
+    'BootProgressDisplay.h': '3a4a691431f6424cbd733b7c72f81b2b443862e80aafb969cb36b88f13d75dc1',
     'BootProgressLifecycle.h': 'a885fceac1215b4d18ae4e96d141586a257b734bd6a88d8945786f00d8a6b272',
     'BootProgressPulse.h': '25700a256b60329dc297c85f36f2397d21062536342affa42568e4cfef1adcd4',
 }
