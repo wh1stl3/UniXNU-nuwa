@@ -46,11 +46,14 @@
 
 #include "NuwaContainerUcrt.h"
 static void nuwa_ark_capture(vnode_t, vfs_context_t);
+static void nuwa_crash_capture(vnode_t, vfs_context_t);
 #define NUWA_UCRT_VISIT nuwa_ucrt_visit
 #define NUWA_UCRT_FINISH nuwa_ucrt_finish
 #define NUWA_ARK_CAPTURE nuwa_ark_capture
+#define NUWA_CRASH_CAPTURE nuwa_crash_capture
 #include "NuwaContainerSnapshot.h"
 #include "NuwaContainerArk.h"
+#include "NuwaCrashLog.h"
 
 unsigned
 nuwa_ucrt_row(char *row, size_t size)
