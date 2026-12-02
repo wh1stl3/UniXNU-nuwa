@@ -215,6 +215,35 @@ nuwa_bp_literal(struct nuwa_bp_parser *p, unsigned index, const char *text, size
 	return 1;
 }
 
+static inline int
+nuwa_bp_boolean(unsigned index, int *value)
+{
+	const struct nuwa_bp_object *o = &nuwa_bp.object[index];
+	unsigned marker = nuwa_bp.data[o->offset];
+
+	if (o->kind != 0 || (marker != 0x08 && marker != 0x09)) {
+		return 0;
+	}
+	*value = marker == 0x09;
+	return 1;
+}
+
+static inline void
+nuwa_bp_copy_string(unsigned index, char *out, size_t size)
+{
+	const struct nuwa_bp_object *o = &nuwa_bp.object[index];
+	unsigned i = 0;
+
+	if (!size) return;
+	if (nuwa_bp_string(o)) {
+		while (i < o->count && i < size - 1) {
+			unsigned c = nuwa_bp_char(&nuwa_bp, o, i);
+			out[i++] = c >= 33 && c <= 126 ? (char)c : '?';
+		}
+	}
+	out[i] = 0;
+}
+
 /* Complete structural validation, with an iterative bounded cycle check. */
 static int
 nuwa_bp_validate(struct nuwa_bp_parser *p)
@@ -350,15 +379,7 @@ nuwa_bp_plist_string(unsigned root_index, const char *name, char *out, size_t si
 			continue;
 		}
 		(void)nuwa_bp_ref(p, root, root->count + i, &value);
-		const struct nuwa_bp_object *o = &p->object[value];
-		if (nuwa_bp_string(o)) {
-			unsigned j = 0;
-			while (j < o->count && j < size - 1) {
-				unsigned c = nuwa_bp_char(p, o, j);
-				out[j++] = c >= 33 && c <= 126 ? (char)c : '?';
-			}
-			out[j] = 0;
-		}
+		nuwa_bp_copy_string(value, out, size);
 		return;
 	}
 }

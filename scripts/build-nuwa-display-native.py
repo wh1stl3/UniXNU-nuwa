@@ -1378,6 +1378,58 @@ def post_event_link(r35, out, records, argv, env, *, sb_threads=False, waitchain
     return argv
 
 
+def halt_restart_link(r35, out, records, argv, env):
+    record, = (r for r in records if r["label"] == "compile-IOPlatformExpert" and r["exit"] == 0)
+    command = list(record["argv"])
+    source, = (Path(x) for x in command if x.endswith("/iokit/Kernel/IOPlatformExpert.cpp"))
+    original = Path(command[command.index("-o") + 1])
+    require_pin(source, "6e3b32cdf381a6ed8b9c6b3a10696213396c7023714427a60bd61396330c1fab")
+    require_pin(original, "b070818ee1e0d9f296aac4a8e3b77247baca8ff70c0679a8c50a8a9e2947d99d")
+    require_pin(r35 / "IOPlatformExpert.cpo", digest(original))
+    data = source.read_bytes()
+    declaration = b'extern "C" void nuwa_pmgr_run(IOService *publicationParent);'
+    call = b"\tnuwa_pmgr_run(this);"
+    if data.count(declaration) != 1 or data.count(call) != 1:
+        raise SystemExit("halt restart: platform hook anchor changed")
+    data = data.replace(declaration, b'extern "C" void nuwa_halt_install(IOService *);\n' + declaration, 1)
+    data = data.replace(call, b"\tnuwa_halt_install(this);\n" + call, 1)
+    staged = out / "halt-platform/IOPlatformExpert.cpp"
+    staged.parent.mkdir()
+    staged.write_bytes(data)
+
+    def compile_source(src, obj):
+        args = list(command)
+        args[args.index(str(source))] = str(src)
+        args[args.index("-o") + 1] = str(obj)
+        with (out / ("compile-" + obj.name + ".log")).open("wb") as log:
+            done = subprocess.run(args, cwd=record["cwd"], env=env, stdout=log, stderr=subprocess.STDOUT)
+        if done.returncode:
+            raise SystemExit(f"halt restart: compile {src.name} exit {done.returncode}; see {log.name}")
+
+    replacement = out / "IOPlatformExpert-halt.cpo"
+    driver = out / "NuwaHaltRestart.cpo"
+    late = out / "NuwaHaltRestart.late.cpo"
+    install = out / "NuwaHaltInstall.cpo"
+    compile_source(staged, replacement)
+    compile_source(ROOT / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", driver)
+    compile_source(ROOT / "package/nuwa-halt-restart/NuwaHaltInstall.cpp", install)
+    spec = importlib.util.spec_from_file_location("nuwa_power_late", ROOT / "scripts/build-nuwa-platform-power.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    name = "__GLOBAL__sub_I_NuwaHaltRestart.cpp"
+    module.late_transform(driver, late, name)
+    module.verify_late(late.read_bytes(), name)
+    filelist = out / "link.filelist"
+    lines = filelist.read_text().splitlines(keepends=True)
+    old = str(original) + "\n"
+    if lines.count(old) != 1:
+        raise SystemExit("halt restart: expected one platform expert object")
+    lines[lines.index(old)] = str(replacement) + "\n"
+    lines.extend((str(late) + "\n", str(install) + "\n"))
+    filelist.write_text("".join(lines))
+    return argv
+
+
 def waitchain_link(out, argv, env):
     """Stage the three pinned IPC objects, task setter and recorder."""
     filelist = out / "link.filelist"
@@ -1447,7 +1499,7 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
                smp_gate=False, smp_observe=False, crashcap=False, pixsig=False,
                data_persist=False, data_gpt=None, disposable=False, stage=False,
                post_event=False, fua_permissive=False, sb_threads=False, waitchain=False,
-                data_v1_direct=False, retained_persist=False, base=None, inputs_rebuilt=False):
+                data_v1_direct=False, retained_persist=False, base=None, inputs_rebuilt=False, halt_restart=False):
     for name, pin in (R35L_PINS if bringup_diag else R35_PINS).items():
         require_pin(r35 / name, pin)
     require_pin(cpo, R35_CPO_SHA)
@@ -1552,6 +1604,8 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
                                    waitchain=waitchain)
         if waitchain:
             argv = waitchain_link(out, argv, env)
+        if halt_restart:
+            argv = halt_restart_link(r35, out, records, argv, env)
         if data_gpt is not None:
             argv = data_candidate_link(out, argv, env, data_gpt, disposable=disposable,
                                        retained_persist=retained_persist,
@@ -1827,6 +1881,8 @@ def main():
                    help="stage the default-off Mach IPC wait-chain recorder (requires --sb-threads)")
     p.add_argument("--inputs-rebuilt", action="store_true",
                    help="audit the three explicitly selected archives as a new, non-byte-equivalent baseline")
+    p.add_argument("--halt-restart", action="store_true",
+                   help="link the nuwa PSCI halt/restart service")
     p.add_argument("--out", type=Path, required=True, help="new directory under out/")
     a = p.parse_args()
     base, cpo, linker, out = (x.resolve() for x in (a.base, a.cpo, a.linker_dir, a.out))
@@ -1883,6 +1939,8 @@ def main():
         p.error("--disposable-fua-permissive requires --disposable-data --post-event")
     if a.inputs_rebuilt and not (a.r35l_dir and a.data_v1_retained):
         p.error("--inputs-rebuilt requires --r35l-dir and --data-v1-retained")
+    if a.halt_restart and not (a.r35l_dir and a.data_v1_retained):
+        p.error("--halt-restart requires --r35l-dir and --data-v1-retained")
     if a.inputs_rebuilt:
         print(REBUILT_WARNING, flush=True)
     out.mkdir(parents=True, exist_ok=False)
@@ -1921,7 +1979,7 @@ def main():
                                 fua_permissive=a.disposable_fua_permissive,
                                    sb_threads=a.sb_threads, waitchain=a.waitchain, data_v1_direct=a.data_v1_direct,
                                   retained_persist=a.data_v1_retained,
-                                 base=base, inputs_rebuilt=a.inputs_rebuilt)
+                                  base=base, inputs_rebuilt=a.inputs_rebuilt, halt_restart=a.halt_restart)
     else:
         # Replay XNU's exported link inputs, without its historical map output.
         stem = "mach.development.bcm2837"

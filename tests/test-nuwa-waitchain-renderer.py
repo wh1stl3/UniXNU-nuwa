@@ -72,7 +72,15 @@ static struct bp_exits exit_records;
 static struct bp_exit_ring_entry exit_ring[4];
 static unsigned exit_ring_count;
 volatile uint32_t nuwa_wc_banner_visible;
-static unsigned fixture_stale,fixture_missing,fixture_mismatch,fixture_sgd_error,fixture_no_wait;
+static unsigned fixture_stale,fixture_missing,fixture_mismatch,fixture_sgd_error,fixture_no_wait,fixture_cr_full,fixture_ucrt_reverify;
+uint64_t native_data_persist_writes __attribute__((weak))=123456;
+uint64_t native_data_persist_errors __attribute__((weak))=0;
+static uint32_t processor_avail_count=1;
+struct nuwa_pix { unsigned so,bk; };
+static struct nuwa_pix nuwa_pix_state={7,2};
+static int nuwa_pix_read(const struct nuwa_pix *state,struct nuwa_pix *out) {
+  *out=*state; return 1;
+}
 static void bp_v1_rows(char rows[3][BP_COLS]) {
   strcpy(rows[0],"D1 st=4 h=1 pres=1 why=window rst=read");
   strcpy(rows[1],"D2"); strcpy(rows[2],"D3");
@@ -125,11 +133,21 @@ static void bp_sb_row(char *row,size_t size) {
 volatile uint32_t nuwa_container_ready __attribute__((weak)) = 1;
 unsigned nuwa_ucrt_row(char *,size_t) __attribute__((weak));
 unsigned nuwa_ucrt_row(char *row,size_t size) {
-  snprintf(row,size,"UCRT uuid=12345678 plist=1/1 act=mk err=0"); return 1;
+  snprintf(row,size,fixture_ucrt_reverify?"UCRT uuid=12345678 reverify=mismatch act=-":
+           "UCRT uuid=12345678 plist=1/1 act=mk err=0"); return 1;
 }
 unsigned nuwa_ark_row(char *,size_t) __attribute__((weak));
 unsigned nuwa_ark_row(char *row,size_t size) {
   snprintf(row,size,"ARK c=a u=12345678 act=attrs fmt=x len=452"); return 1;
+}
+unsigned nuwa_crash_rows(char (*)[120],unsigned,unsigned) __attribute__((weak));
+unsigned nuwa_crash_rows(char (*rows)[120],unsigned cap,unsigned now) {
+  (void)now;
+  assert(cap>0 && cap<=4);
+  if(!fixture_cr_full) { strcpy(rows[0],"CR n=0 sb=-"); return 1; }
+  strcpy(rows[0],"CR n=1 sz=300 f=SpringBo sb=300/12");
+  for(unsigned i=1;i<cap;++i) snprintf(rows[i],120,"CR p1/6 field%u=value",i);
+  return cap;
 }
 unsigned nuwa_container_snapshot_row(unsigned, char *) __attribute__((weak));
 unsigned nuwa_container_snapshot_row(unsigned i, char *row) {
@@ -208,18 +226,35 @@ int main(void) {
   assert(n==(NUWA_BANNER_VERBOSE?9u:11u) && !strcmp(rows[0],"EXIT -") && !strcmp(rows[1],"XP -") &&
          !strcmp(rows[2],"XR -"));
   assert(!strcmp(rows[3],"SBW 25 RECV pc=abc age=123ms chain=12"));
-  assert(!strncmp(rows[4],"MADF ",5) && !strncmp(rows[5],"UCRT ",5) &&
-         !strncmp(rows[6],"ARK ",4));
-  assert(!strcmp(rows[7],"SGD hit=32/34 ucrt=1 tot=34 ext=1 ex=EEF75A41"));
-  assert(!strcmp(rows[8],"DSV bbd=71 sb=25:RUN mcm=44:RUN mad=-"));
+  assert(!strcmp(rows[4],"D2 wr=123456 er=0") && !strcmp(rows[5],"PIX so=7 bk=2") &&
+         !strcmp(rows[6],"CPU n=1 UCRT p=1/1 e=0") && !strcmp(rows[7],"CR n=0 sb=-") &&
+         !strncmp(rows[8],"MADF ",5));
   if(!NUWA_BANNER_VERBOSE)
-    assert(strstr(rows[9],"why=window rst=read") && !strncmp(rows[10],"DATA0 ",6));
+    assert(!strcmp(rows[9],"DSV bbd=71 sb=25:RUN mcm=44:RUN mad=-") &&
+           !strncmp(rows[10],"ARK ",4));
+  fixture_cr_full=1; n=compact(rows,11,79);
+  assert(!strcmp(rows[7],"CR n=1 sz=300 f=SpringBo sb=300/12") &&
+         !strcmp(rows[4],"D2 wr=123456 er=0") &&
+         !strcmp(rows[5],"PIX so=7 bk=2") && !strcmp(rows[6],"CPU n=1 UCRT p=1/1 e=0"));
+  assert(!strncmp(rows[0],"EXIT ",5) && !strncmp(rows[1],"XP ",3) &&
+         !strncmp(rows[2],"XR ",3) && !strncmp(rows[3],"SBW ",4));
+  if(!NUWA_BANNER_VERBOSE)
+    assert(!strncmp(rows[8],"MADF ",5) && !strncmp(rows[9],"DSV ",4) &&
+           !strncmp(rows[10],"ARK ",4));
+  fixture_cr_full=0;
+  fixture_ucrt_reverify=1; compact(rows,11,79);
+  assert(!strcmp(rows[6],"CPU n=1 UCRT rv=mismatch"));
+  fixture_ucrt_reverify=0;
   fixture_stale=fixture_missing=1; compact(rows,11,79);
-  assert(!strcmp(rows[4],"MADF -") && strstr(rows[3],"chain=12 stale"));
+  assert(!strcmp(rows[8],"MADF -") && strstr(rows[3],"chain=12 stale"));
   fixture_stale=fixture_missing=0;
   fixture_mismatch=fixture_sgd_error=1; compact(rows,11,79);
-  assert(!strcmp(rows[7],"SGD hit=32/34 ucrt=e5 err=13"));
-  assert(!strcmp(rows[8],"DSV bbd=71 sb=25 mcm=44 mad=-"));
+  char auxiliary[120];
+  bp_compact_sgd(auxiliary);
+  assert(!strcmp(auxiliary,"SGD hit=32/34 ucrt=e5 err=13"));
+  bp_compact_dsv(auxiliary);
+  assert(!strcmp(auxiliary,"DSV bbd=71 sb=25 mcm=44 mad=-"));
+  if(!NUWA_BANNER_VERBOSE) assert(!strcmp(rows[9],auxiliary));
   fixture_mismatch=fixture_sgd_error=0;
   n=compact(rows,2,39);
   assert(n==2 && !strcmp(rows[1],"SBW trunc"));
@@ -340,6 +375,8 @@ def main():
     assert old[old.index(exit_start):old.index(exit_end)] == new[new.index(exit_start):new.index(exit_end)]
     assert b"NUWA_BANNER_VERBOSE?budget-priority:0" in new
     assert b"if(NUWA_BANNER_VERBOSE)" in new
+    assert b"(now-banner_second<2 && now/3==banner_second/3)" in new
+    assert b"signature+=(now/3)*153079ULL;" in new
     assert b"i<cr_start || i>=cr_start+cr || bp_cr_check_yield(i-cr_start,cr)" in new
     start = new.index(b"static unsigned bp_banner_select(")
     end = new.index(b"\n}\n", start) + 3

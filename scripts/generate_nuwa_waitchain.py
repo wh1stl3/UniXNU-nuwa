@@ -29,19 +29,50 @@ PREFIX = b"""  char rows[64][120];
   unsigned compact_budget=budget;
   if(NUWA_BANNER_VERBOSE && compact_budget>9)compact_budget=9;
   if(n<compact_budget) {
-    if(!nuwa_madf_row(rows[n],cols,now)) snprintf(rows[n],120,"MADF -");
+    if(&native_data_persist_writes && &native_data_persist_errors)
+      snprintf(rows[n],120,"D2 wr=%llu er=%llu",
+        (unsigned long long)__atomic_load_n(&native_data_persist_writes,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_data_persist_errors,__ATOMIC_RELAXED));
+    else snprintf(rows[n],120,"D2 -");
     ++n;
   }
   if(n<compact_budget) {
-    if(!&nuwa_ucrt_row || !nuwa_ucrt_row(rows[n],120)) snprintf(rows[n],120,"UCRT -");
+    struct nuwa_pix p;
+    if(nuwa_pix_read(&nuwa_pix_state,&p))
+      snprintf(rows[n],120,"PIX so=%u bk=%u",p.so,p.bk);
+    else snprintf(rows[n],120,"PIX -");
     ++n;
   }
+  if(n<compact_budget) {
+    char ucrt[120]="",plist[16]="",error[16]="",reverify[16]="";
+    if(&nuwa_ucrt_row) (void)nuwa_ucrt_row(ucrt,sizeof(ucrt));
+    bp_token(plist,sizeof(plist),ucrt,"plist=");
+    bp_token(error,sizeof(error),ucrt,"err=");
+    bp_token(reverify,sizeof(reverify),ucrt,"reverify=");
+    if(reverify[0])
+      snprintf(rows[n],120,"CPU n=%u UCRT rv=%.15s",
+        __atomic_load_n(&processor_avail_count,__ATOMIC_RELAXED),reverify);
+    else
+      snprintf(rows[n],120,"CPU n=%u UCRT p=%.15s e=%.15s",
+        __atomic_load_n(&processor_avail_count,__ATOMIC_RELAXED),
+        plist[0]?plist:"-",error[0]?error:"-");
+    ++n;
+  }
+  if(n<compact_budget) {
+    unsigned used=&nuwa_crash_rows?nuwa_crash_rows(rows+n,1,now):0;
+    if(!used) { snprintf(rows[n],120,"CR -"); used=1; }
+    n+=used;
+  }
+  if(n<compact_budget) {
+    if(!nuwa_madf_row(rows[n],cols,now)) snprintf(rows[n],120,"MADF -");
+    ++n;
+  }
+  if(n<compact_budget) bp_compact_dsv(rows[n++]);
   if(n<compact_budget) {
     if(!&nuwa_ark_row || !nuwa_ark_row(rows[n],120)) snprintf(rows[n],120,"ARK -");
     ++n;
   }
   if(n<compact_budget) bp_compact_sgd(rows[n++]);
-  if(n<compact_budget) bp_compact_dsv(rows[n++]);
   char data_rows[3][BP_COLS];
   bp_v1_rows(data_rows);
   if(n<compact_budget) snprintf(rows[n++],120,"%.119s",data_rows[0]);
@@ -295,8 +326,9 @@ def generate(src):
                         b"extern unsigned nuwa_dsv_row(char *,size_t) __attribute__((weak_import));\n"
                         b"extern volatile uint32_t nuwa_container_ready __attribute__((weak_import));\n"
                         b"extern volatile uint64_t nuwa_mcm_public __attribute__((weak_import));\n"
-                        b"extern unsigned nuwa_ucrt_row(char *,size_t) __attribute__((weak_import));\n"
-                          b"extern unsigned nuwa_ark_row(char *,size_t) __attribute__((weak_import));\n"
+                         b"extern unsigned nuwa_ucrt_row(char *,size_t) __attribute__((weak_import));\n"
+                           b"extern unsigned nuwa_ark_row(char *,size_t) __attribute__((weak_import));\n"
+                         b"extern unsigned nuwa_crash_rows(char (*)[120],unsigned,unsigned) __attribute__((weak_import));\n"
                          b"extern unsigned nuwa_container_snapshot_row(unsigned,char *) __attribute__((weak_import));\n"
                          b"extern unsigned nuwa_mcm_row(char *,size_t) __attribute__((weak_import));\n"
                          + COMPACT +
@@ -379,10 +411,14 @@ static unsigned bp_cli_row(char *row,unsigned cols) {
                         b"    __atomic_store_n(&nuwa_wc_banner_visible,1,__ATOMIC_RELEASE);\n"
                         b"}\n"
                         b"static void crash_banner(unsigned now) {")
+    src = replace_once(src,
+                        b"now-banner_second<2)return;",
+                        b"(now-banner_second<2 && now/3==banner_second/3))return;")
     src = replace_once(src, b"  if(signature==banner_signature)return;",
                         b"  signature+=__atomic_load_n(&nuwa_wc_epoch,__ATOMIC_ACQUIRE)*16777213ULL;\n"
                         b"  if(&nuwa_dsv_epoch) signature+=__atomic_load_n(&nuwa_dsv_epoch,__ATOMIC_SEQ_CST)*123457ULL;\n"
-                        b"  signature+=(now/2)*76543ULL;\n"
+                         b"  signature+=(now/2)*76543ULL;\n"
+                         b"  signature+=(now/3)*153079ULL;\n"
                         b"  if(&nuwa_container_ready) signature+=__atomic_load_n(&nuwa_container_ready,__ATOMIC_ACQUIRE)*33554393ULL;\n"
                         b"  if(&nuwa_mcm_public) signature+=__atomic_load_n(&nuwa_mcm_public,__ATOMIC_ACQUIRE)*67108859ULL;\n"
                         b"  if(signature==banner_signature)return;")

@@ -229,6 +229,9 @@ nuwa_dir_records(vnode_t parent, vfs_context_t ctx, const char *buf, size_t byte
 		}
 		++*processed;
 		at += step;
+		if (*processed == limit && (at < bytes || !eof)) {
+			*truncated = 1;
+		}
 		if (!ino || !strcmp(name, ".") || !strcmp(name, "..")) {
 			continue;
 		}
@@ -237,9 +240,6 @@ nuwa_dir_records(vnode_t parent, vfs_context_t ctx, const char *buf, size_t byte
 			return error;
 		}
 		visit(parent, name, length, isdir, ctx, arg);
-	}
-	if (*processed == limit && (at < bytes || !eof)) {
-		*truncated = 1;
 	}
 	return 0;
 }
@@ -383,6 +383,9 @@ nuwa_container_capture(vnode_t root)
 #endif
 #ifdef NUWA_ARK_CAPTURE
 	NUWA_ARK_CAPTURE(root, ctx);
+#endif
+#ifdef NUWA_CRASH_CAPTURE
+	NUWA_CRASH_CAPTURE(root, ctx);
 #endif
 	__atomic_store_n(&nuwa_container_ready, 1, __ATOMIC_RELEASE);
 }
