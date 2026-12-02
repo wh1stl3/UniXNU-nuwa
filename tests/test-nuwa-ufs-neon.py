@@ -16,7 +16,76 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from generate_nuwa_postevent import generate as generate_postevent
-from generate_r35_display_diag import generate
+from generate_r35_display_diag import generate, margin_display_header
+
+
+def test_waitchain_layout(renderer, header, tmp):
+    """Keep UFS page output and the opt-in banner path inside the margins."""
+    banner = renderer.index("static void crash_banner(")
+    header_start = header.index("#ifndef BP_MARGIN_ROWS\n")
+    header_end = header.index("static void bp_clear(", header_start)
+    assert "if(NUWA_BANNER_VERBOSE)" in renderer[banner:]
+    assert "n+=nuwa_ufs_neon_rows(rows+n,64-n);" in renderer[banner:]
+    assert "NUWA_BANNER_VERBOSE?budget-priority:0" in renderer[banner:]
+    assert "bp_row_y(&display,fit-n+i)" in renderer
+    assert "line(37+i,evidence[i]" in renderer
+    geometry_start = renderer.index("  unsigned cols=", banner)
+    geometry_end = renderer.index("  char rows[64][120];", geometry_start)
+    geometry = renderer[geometry_start:geometry_end]
+    title_rows = "title_rows" if "unsigned title_rows=fit>1;" in geometry else "1"
+    prelude = r'''
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "Provider.h"
+#include "Neon.h"
+#define BP_COLS 120
+static int PE_parse_boot_argn(const char *, void *out, size_t) {
+  *static_cast<uint32_t *>(out) = 1;
+  return 1;
+}
+extern "C" unsigned nuwa_ufs_neon_rows(char (*)[120], unsigned) __attribute__((weak));
+#define NUWA_NEON_SETUP
+#include "RetainedNeon.inc"
+#undef NUWA_NEON_SETUP
+ #include "RetainedNeon.inc"
+ struct bp_display { unsigned width, height, scale; };
+ '''
+    body = r'''
+static_assert(BP_MARGIN_ROWS == 3u);
+static void test(unsigned requested_fit) {
+  struct bp_display display = {1422, (requested_fit+6)*42, 3};
+  /* GEOMETRY */
+  unsigned n=budget<11?budget:11;
+  assert(fit==requested_fit && fit>=n+TITLE_ROWS);
+  unsigned cell=14u*display.scale;
+  unsigned title=bp_row_y(&display,fit-n-TITLE_ROWS);
+  unsigned first=bp_row_y(&display,fit-n);
+  assert(title >= 3u*cell && first == title+TITLE_ROWS*cell);
+  for (unsigned i=0; i<n; ++i) {
+    unsigned y=bp_row_y(&display,fit-n+i);
+    assert(y == first+i*cell && y+cell <= display.height-3u*cell);
+  }
+  if (fit > 37) {
+    assert(bp_row_y(&display,37) == 40u*cell);
+    assert(bp_row_y(&display,37)+cell <= display.height-3u*cell);
+  }
+}
+int main() {
+  assert(neonBegin());
+  test(1); test(2); test(4); test(8); test(20); test(22); test(70);
+  puts("UFS page / banner: generated geometry and 3-row margins");
+}
+'''
+    body = body.replace("  /* GEOMETRY */", geometry.rstrip()).replace("TITLE_ROWS", title_rows)
+    source = prelude + header[header_start:header_end] + body
+    src, exe = tmp / "waitchain-layout.cpp", tmp / "waitchain-layout"
+    src.write_text(source)
+    subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-I", ROOT / "package/nuwa-data-write", src, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
 
 
 def main(build=None):
@@ -40,15 +109,23 @@ def main(build=None):
         assert gone not in driver, gone
     assert "probeUfsDescriptors();" in driver
     if build is not None:
-        renderer = (build / "BootProgress.c").read_text()
-        assert "nuwa_ufs_neon_rows(evidence,6)" in renderer and "line(37+i,evidence[i]" in renderer
-        assert "nuwa_ufs_neon_rows(rows,budget)" in renderer
-        assert "bp_cr_rows(rows+neon,budget-neon)" in renderer
-        assert not re.search(r'"NEON (HC|DEV|LU|MS|PL)', renderer)
-        assert '"[nuwa-r35] t=' not in renderer
-        assert '"[%s] %s",build_tag' not in renderer
+        build_renderer = (build / "BootProgress.c").read_text()
+        assert "nuwa_ufs_neon_rows(evidence,6)" in build_renderer and "line(37+i,evidence[i]" in build_renderer
+        if "NUWA_BANNER_VERBOSE" in build_renderer:
+            assert "nuwa_ufs_neon_rows(rows+n,64-n)" in build_renderer
+            assert "bp_cr_rows(rows+n,budget-n)" in build_renderer
+        elif "nuwa_waitchain_rows(rows+n,budget-n,cols)" in build_renderer:
+            assert "nuwa_ufs_neon_rows(rows+n,64-n)" in build_renderer
+            assert "bp_cr_rows(rows+n,budget-n)" in build_renderer
+        else:
+            assert "nuwa_ufs_neon_rows(rows,budget)" in build_renderer
+            assert "bp_cr_rows(rows+neon,budget-neon)" in build_renderer
+        assert not re.search(r'"NEON (HC|DEV|LU|MS|PL)', build_renderer)
+        assert '"[nuwa-r35] t=' not in build_renderer
+        assert '"[%s] %s",build_tag' not in build_renderer
 
-    source = (ROOT / "out/nuwa-r35l-regs-full-20261121/BootProgress.c").read_bytes()
+    r35 = ROOT / "out/nuwa-cfx-r35l-copy-20261128"
+    source = (r35 / "BootProgress.c").read_bytes()
     for smp in (False, True):
         for pix in (False, True):
             renderer = generate(source, mg_reset=True, smp_observe=smp, pixsig=pix)
@@ -126,6 +203,13 @@ int main() {
 '''
     with tempfile.TemporaryDirectory(prefix="nuwa-status-test-") as directory:
         tmp = Path(directory)
+        if build is not None and "NUWA_BANNER_VERBOSE" in build_renderer:
+            layout, header = build_renderer, (build / "BootProgressDisplay.h").read_text()
+        else:
+            fixture = runpy.run_path(str(ROOT / "tests/test-nuwa-waitchain-renderer.py"))
+            layout = fixture["renderer"]()[1].decode()
+            header = margin_display_header((r35 / "BootProgressDisplay.h").read_bytes()).decode()
+        test_waitchain_layout(layout, header, tmp)
         src, exe = tmp / "status.cpp", tmp / "status"
         src.write_text(harness)
         subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -136,8 +220,8 @@ int main() {
         for text in texts:
             renderer.write_bytes(text)
             subprocess.run([sys.executable, "-B", ROOT / "scripts/test-nuwa-postevent.py",
-                            "--renderer", renderer, "--build-dir",
-                            ROOT / "out/nuwa-r35l-regs-full-20261121", "--source-only"], check=True)
+                            "--renderer", renderer, "--build-dir", r35,
+                            "--r35-dir", r35, "--source-only"], check=True)
     print("status row and generated diagnostic labels: PASS")
 
 

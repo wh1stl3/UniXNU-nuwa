@@ -33,9 +33,15 @@ DISPOSABLE_TEMPLATE_CHMH = bytes.fromhex(
     "e78df504dfaad23a15627d2651ce9c2bce7a1790e652dcfb2df24413ba3e37e96c4623008b8201a984d2ce43efccbc43")
 DISPOSABLE_RAW_SHA = "26957263676b0312f3bebe213c2985deb8ce5652ac2ce3e99d59da77aba89584"
 DISPOSABLE_SEED_ID = "a106b0ce026771e221f578125e104a4854c2cbcda7c1b8390f6e056a47c63743"
+RESET_SEED_SHA = "2744980ab4627f18539e10996500788132e2345134fcb99c64bd4c6286415cb3"
+RESET_SEED_ID = "f42781b4fc9871dd35854090761b4f0f67a4f862f97b4f266836f7e74ceb8cd4"
 DISPOSABLE_ARG = b"nuwa-disposable-data=1"
 V1_ARG = b"nuwa-data-write=1"
 V1_NODUR = b"V1-NODUR"
+WAITCHAIN_MARKER = b"NUWA-WAITCHAIN-20261129\0"
+MADF_MARKER = b"NUWA-MADF-20261130\0"
+WAITCHAIN_OLD_ROWS = (b"SHOT lsd n=", b"SHOT pending ", b"SHOT2 ks=",
+                      b"T%u %s U=%s f=%s%s", b"T%u+%u U=%s")
 PAYLOAD = "EFI/UniXNU/Payloads/"
 KERNEL, ADT, TRUST, SCRATCH = (PAYLOAD + name for name in
     ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "scratch-data.img"))
@@ -75,6 +81,53 @@ def require_retained_diagnostics(kernel, *, audit_only):
         raise SystemExit("retained v1 template requires the v1 diagnostic marker")
 
 
+def require_retained_seed(kernel, seed_id):
+    if bytes.fromhex(seed_id) not in kernel:
+        raise SystemExit("retained kernel does not contain the selected seed identity")
+
+
+def waitchain_boot_args(args):
+    tokens = args.split(b" ")
+    if (not all(tokens) or tokens.count(b"nuwa-sb-stack=900") != 1 or
+            any(t.split(b"=", 1)[0] in (b"nuwa-waitchain", b"sheng-data-reset") for t in tokens)):
+        raise ValueError("waitchain requires one old stack option, no existing waitchain or reset")
+    tokens.remove(b"nuwa-sb-stack=900")
+    tokens.append(b"nuwa-waitchain=1")
+    result = b" ".join(tokens)
+    if len(result) >= 608:
+        raise ValueError("waitchain arguments exceed the 8796 command-line buffer")
+    return result
+
+
+def mad_sample_boot_args(args):
+    """Remove the experimental MAD disable for the next waitchain candidate."""
+    icon = b"com.apple.iconservices.iconservicesagent"
+    mad = b"com.apple.mobileactivationd"
+    tokens = args.split(b" ")
+    if not all(tokens) or any(t.split(b"=", 1)[0] == b"sheng-disable-jobs" for t in tokens):
+        raise ValueError("MAD sampling requires one unambiguous disable-jobs option")
+    indices = [i for i, t in enumerate(tokens) if t.split(b"=", 1)[0] == b"disable-jobs"]
+    if len(indices) != 1:
+        raise ValueError("MAD sampling requires exactly one disable-jobs option")
+    labels = tokens[indices[0]].partition(b"=")[2].split(b",")
+    if labels not in ([icon], [icon, mad], [mad, icon]):
+        raise ValueError("MAD sampling permits only IconServices and the old MAD disable")
+    tokens[indices[0]] = b"disable-jobs=" + icon
+    return b" ".join(tokens)
+
+
+def require_waitchain_kernel(kernel):
+    if WAITCHAIN_MARKER not in kernel:
+        raise SystemExit("waitchain kernel lacks its recorder marker")
+    if any(marker in kernel for marker in WAITCHAIN_OLD_ROWS):
+        raise SystemExit("waitchain kernel retains a removed stackshot row format")
+
+
+def require_madf_kernel(kernel):
+    if MADF_MARKER not in kernel:
+        raise SystemExit("MADF candidate kernel lacks its sampler marker")
+
+
 def require_ufs_status(kernel, *, audit_only):
     marker = b"IO cid=N261126A\0"
     legacy = b"NEON build=ufs-neon-20261126 cid=N261126A\0"
@@ -110,7 +163,7 @@ def files(fs):
     return result
 
 
-def disposable_seed(base, seed):
+def disposable_seed(base, seed, *, expected_id=DISPOSABLE_SEED_ID, expected_raw=DISPOSABLE_RAW_SHA):
     # Decode the bytes parsed from this outer, not an independently named seed.
     decoder = runpy.run_path(str(base / "drivers/DarwinBoot/Test/packed_ramdisk.py"))
     size, extents = decoder["regions"](seed)
@@ -133,7 +186,7 @@ def disposable_seed(base, seed):
     pad(size - end)
     out = {"seed_logical_bytes": size, "seed_raw_sha256": logical.hexdigest(),
            "seed_identity": decoder["seed_identity"](size, extents), "seed_extents": len(extents)}
-    if (out["seed_raw_sha256"], out["seed_identity"]) != (DISPOSABLE_RAW_SHA, DISPOSABLE_SEED_ID):
+    if out["seed_identity"] != expected_id or (expected_raw and out["seed_raw_sha256"] != expected_raw):
         raise SystemExit(f"disposable FAT seed decoded identity mismatch: {out}")
     return out
 
@@ -158,6 +211,12 @@ def main():
                     help="add sheng-data-reset=1 to a separate retained v1 host package")
     ap.add_argument("--post-event", action="store_true",
                     help="require the panic-safe post-event summary marker; pairs with a Data template")
+    ap.add_argument("--waitchain", action="store_true",
+                    help="enable the wait-chain probe in a daily retained v1 package")
+    ap.add_argument("--allow-reset-with-waitchain", action="store_true",
+                    help="explicitly allow reset with waitchain for first-boot MADF/SBW observations")
+    ap.add_argument("--reset-seed", type=Path,
+                    help="use the pinned 2026-11-30 seed in a retained v1 reset or daily package")
     ap.add_argument("--ufs-desc", action="store_true", help="append the read-only UFS descriptor opt-in")
     ap.add_argument("--ufs-neon", action="store_true", help="append the staged read-only UFS evidence opt-in")
     ap.add_argument("--audit-only", action="store_true", help="read an existing outer and compare all FAT files")
@@ -173,6 +232,14 @@ def main():
         ap.error("--v1-reset requires --v1-retained-template")
     if a.post_event and not data_template:
         ap.error("--post-event requires a Data template")
+    if a.waitchain and not (retained and a.post_event):
+        ap.error("--waitchain requires --v1-retained-template --post-event")
+    if a.waitchain and a.v1_reset and not a.allow_reset_with_waitchain:
+        ap.error("--waitchain excludes --v1-reset without --allow-reset-with-waitchain")
+    if a.allow_reset_with_waitchain and not (a.waitchain and a.v1_reset):
+        ap.error("--allow-reset-with-waitchain requires --waitchain and --v1-reset")
+    if a.reset_seed and not retained:
+        ap.error("--reset-seed requires --v1-retained-template")
     out = a.out.resolve()
     assert out.is_relative_to(ROOT / "out") and out not in (ROOT / "out", OLD, DSP_OUTER, FRAME_OUTER, PIX_OUTER)
     kernel = a.kernel.resolve()
@@ -180,6 +247,9 @@ def main():
     new_kernel = kernel.read_bytes()
     if a.post_event and b"NUWA-POSTEVENT-20261127" not in new_kernel:
         raise SystemExit("--post-event kernel lacks the post-event summary marker")
+    if a.waitchain:
+        require_waitchain_kernel(new_kernel)
+        require_madf_kernel(new_kernel)
     if data_template:
         if disposable:
             if b"_native_ufs_store_order\0" not in new_kernel:
@@ -208,6 +278,13 @@ def main():
     assert before[KERNEL] != new_kernel
     assert sha(before[SCRATCH]) == SEED
     seed_report = disposable_seed(a.base.resolve(), before[SCRATCH]) if data_template else {}
+    new_seed = None
+    if a.reset_seed:
+        new_seed = pinned(a.reset_seed.resolve(), RESET_SEED_SHA)
+        seed_report = disposable_seed(a.base.resolve(), new_seed,
+                                      expected_id=RESET_SEED_ID, expected_raw=None)
+    if retained:
+        require_retained_seed(new_kernel, RESET_SEED_ID if new_seed is not None else DISPOSABLE_SEED_ID)
     entry, = (e for e in tomllib.loads(before[CONFIG].decode())["entry"] if e["id"] == "xnu")
     args = entry["args"].encode()
     tokens = args.split()
@@ -233,6 +310,8 @@ def main():
     bound["kernel"] = new_kernel
     expected_config = before[CONFIG]
     changed = {KERNEL, ADT}
+    if new_seed is not None:
+        changed.add(SCRATCH)
     if data_template:
         assert DISPOSABLE_ARG not in tokens and V1_ARG not in tokens
         assert b"nuwa-ufs-neon=1" in tokens and tokens.count(b"build-tag=nuwa-r35") == 1
@@ -242,6 +321,8 @@ def main():
         assert expected_config.count(prefix) == 1
         if retained:
             args = args.replace(b"build-tag=nuwa-r35", b"build-tag=" + V1_NODUR)
+            if a.waitchain:
+                args = mad_sample_boot_args(waitchain_boot_args(args))
             if a.v1_reset:
                 args += b" sheng-data-reset=1"
         else:
@@ -279,6 +360,8 @@ def main():
         new_adt = out / "kernel.macho.adt"
         new_adt.write_bytes(expected_adt)
         payloads = [(kernel, KERNEL), (new_adt, ADT)]
+        if new_seed is not None:
+            payloads.append((a.reset_seed.resolve(), SCRATCH))
         if CONFIG in changed:
             config_file = out / "unixnu.toml"
             config_file.write_bytes(expected_config)
@@ -300,6 +383,10 @@ def main():
     assert before.keys() == after.keys()
     assert {path for path in before if before[path] != after[path]} == changed
     assert after[KERNEL] == new_kernel and after[ADT] == expected_adt and after[CONFIG] == expected_config
+    if new_seed is not None:
+        assert after[SCRATCH] == new_seed
+        assert disposable_seed(a.base.resolve(), after[SCRATCH], expected_id=RESET_SEED_ID,
+                               expected_raw=None) == seed_report
     entry_after, = (e for e in tomllib.loads(after[CONFIG].decode())["entry"] if e["id"] == "xnu")
     assert entry_after["args"].encode() == args
     chosen = parse_adt(after[ADT])["/chosen"]
@@ -319,7 +406,7 @@ def main():
                       template_outer_sha256=template_sha, device_release=False)
         if retained:
             report.update(data_profile="v1-retained", durability=V1_NODUR.decode(),
-                          reset=a.v1_reset, args=args.decode())
+                          reset=a.v1_reset, waitchain=a.waitchain, args=args.decode())
         else:
             report["diagnostic_arg"] = (DISPOSABLE_ARG if disposable else V1_ARG).decode()
         if not disposable and not retained:

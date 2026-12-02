@@ -1,9 +1,10 @@
 """Add the nuwa post-event summary row to the r35 diagnostic renderer.
 
-Diagnostic only.  Row 8 is drawn into the panic-safe band (page rows 0-8 at
-scale 3, below the panic screen's y = h/8 clear), and row 7 carries the Data
-first-attempt result.  Row 0 is left empty because the renderer's line()/bar()
-guard drops row 0.  A photograph taken after the critical-process panic still
+Diagnostic only. Page row 8 carries the summary and row 7 the Data
+first-attempt result. Row 0 is left empty because the renderer's line()/bar()
+guard drops row 0. The critical paint compacts these rows when necessary to
+fit both the vertical margin and the panic screen's y = h/8 clear. A photograph
+taken after the critical-process panic still
 carries the last user-space state:
 
     row 7: DATA0 st=4 err=0 ro=0 dev=12345678 seed=1 first-attempt fua=N flush=N
@@ -30,7 +31,7 @@ called immediately before boot_progress_exit() in proc_prepareexit(), and
 paints the two lines synchronously from proc_handle_critical_exit() after
 proc_crash_coredump()/sync() and immediately before panic_with_options().
 The critical paint writes directly through px_text() into the existing
-display.frame rows 7 and 8; it does not require display.bound, render_busy or
+display.frame logical rows; it does not require display.bound, render_busy or
 exit_lock.  No boot, storage, authentication or write path reads any of this
 state.
 """
@@ -201,11 +202,14 @@ void boot_progress_critical_paint(void) {
   unsigned cell=14u*display.scale;
   unsigned cols=display.width/(6u*display.scale);
   if(cols>BP_COLS-1) cols=BP_COLS-1;
-  unsigned limit=display.height/8u;
+  unsigned limit=display.height/(8u*cell),fit=bp_safe_rows(&display);
+  limit=limit>BP_MARGIN_ROWS?limit-BP_MARGIN_ROWS:0;
+  if(limit>fit) limit=fit;
+  if(limit<2u) return;
   unsigned row_data=7u,row_summary=8u;
-  if((row_summary+1u)*cell>limit) { row_summary=7u; row_data=6u; }
-  if((row_data+1u)*cell<=limit) px_text(0,row_data*cell,data,cols,0xffffaa00,0xff000000);
-  if((row_summary+1u)*cell<=limit) px_text(0,row_summary*cell,summary,cols,0xffffff00,0xff000000);
+  if(row_summary>=limit) { row_summary=limit-1u; row_data=limit-2u; }
+  px_text(0,bp_row_y(&display,row_data),data,cols,0xffffaa00,0xff000000);
+  px_text(0,bp_row_y(&display,row_summary),summary,cols,0xffffff00,0xff000000);
   __asm__ volatile("dsb sy" ::: "memory");
 }
 """
@@ -260,8 +264,8 @@ DRAW_END = b"""  {
 
 SBTH_DECL = b"static void bp_sbth_paint(int);\n"
 SBTH_PAINT = b"""extern unsigned nuwa_sbth_rows(char (*)[120], unsigned);
-// The unused top row survives the panic clear. Detail rows occupy the
-// removed glyph-example area, before the retained comb (48*cell+344).
+// The unused logical top row survives the panic clear. Detail rows occupy the
+// removed glyph-example area, before the retained comb.
 static void bp_sbth_paint(int critical) {
   if(!display.frame || !display.scale || !display.stride ||
      !display.width || !display.height) return;
@@ -271,12 +275,12 @@ static void bp_sbth_paint(int critical) {
   unsigned used=nuwa_sbth_rows(rows,critical?1:5);
   unsigned cell=14u*display.scale, cols=display.width/(6u*display.scale);
   if(cols>BP_COLS-1) cols=BP_COLS-1;
-  if(cell<=display.height/8u)
-    px_text(0,0,rows[0],cols,0xff00ffcc,0xff000000);
+  if(bp_safe_rows(&display) && bp_row_y(&display,1)<=display.height/8u)
+    px_text(0,bp_row_y(&display,0),rows[0],cols,0xff00ffcc,0xff000000);
   if(critical) return;
-  for(unsigned i=0;i<4 && (49u+i)*cell<=display.height && (i+1u)*cell<=344u;++i) {
+  for(unsigned i=0;i<4 && 48u+i<bp_safe_rows(&display) && (i+1u)*cell<=344u;++i) {
     if(__atomic_load_n(&display.yield_requested,__ATOMIC_ACQUIRE)) return;
-    px_text(0,(48u+i)*cell,i+1<used?rows[i+1]:"",cols,0xff00ffcc,0xff000000);
+    px_text(0,bp_row_y(&display,48u+i),i+1<used?rows[i+1]:"",cols,0xff00ffcc,0xff000000);
   }
 }
 """
@@ -326,13 +330,13 @@ def generate(src, *, sb_threads=False, v1_nodur=False):
         declaration = CRITICAL_PAINT.splitlines(keepends=True)[0]
         text = replace_once(text, declaration, declaration + V1_ROWS)
         text = replace_once(text, b"  unsigned row_data=7u,row_summary=8u;\n"
-                                  b"  if((row_summary+1u)*cell>limit) { row_summary=7u; row_data=6u; }",
+                                  b"  if(row_summary>=limit) { row_summary=limit-1u; row_data=limit-2u; }",
                             b"  unsigned row_data=7u,row_summary=8u;\n"
-                            b"  if((row_summary+1u)*cell>limit) { row_summary=7u; row_data=6u; }\n"
-                            b"  if(row_data>=3u && (row_data+1u)*cell<=limit) {\n"
+                            b"  if(row_summary>=limit) { row_summary=limit-1u; row_data=limit-2u; }\n"
+                            b"  if(row_data>=3u) {\n"
                             b"    char rows[3][BP_COLS]; bp_v1_rows(rows);\n"
                             b"    for(unsigned i=0;i<3;++i)\n"
-                            b"      px_text(0,(row_data-3u+i)*cell,rows[i],cols,0xff00ffcc,0xff000000);\n"
+                            b"      px_text(0,bp_row_y(&display,row_data-3u+i),rows[i],cols,0xff00ffcc,0xff000000);\n"
                             b"  }")
         text = replace_once(text, b"    char data[BP_COLS];",
                             b"    char rows[3][BP_COLS]; bp_v1_rows(rows);\n"

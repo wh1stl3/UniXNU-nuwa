@@ -46,13 +46,14 @@ typedef struct { char p_comm[17]; int p_pid, p_stat; task_t task; } *proc_t;
 #define PROC_ALLPROCLIST 1
 #define PROC_NOWAITTRANS 2
 static uint64_t nuwa_sb_public;
+volatile uint32_t nuwa_container_ready __attribute__((weak));
 static __typeof__(*(proc_t)0) targets[2];
 static unsigned find_calls, refs_live;
 static void proc_iterate(unsigned flags, int (*cb)(proc_t, void *), void *arg,
                          void *filter, void *filterarg) {
   assert(flags == 3 && !filter && !filterarg);
   assert(cb(&targets[0], arg) == PROC_RETURNED);
-  if (targets[1].p_comm[0]) assert(cb(&targets[1], arg) == PROC_RETURNED_DONE);
+  if (targets[1].p_comm[0]) assert(cb(&targets[1], arg) == PROC_RETURNED);
 }
 static task_t proc_task(proc_t p) { return p->task; }
 static void task_reference(task_t task) { ++task->refs; }
@@ -81,8 +82,8 @@ static const arm_saved_state64_t *const_saved_state64(const arm_saved_state_t *s
   return &s->regs;
 }
 
-static struct { uintptr_t frame; unsigned scale, stride, width, height, bound, yield_requested; }
-    display = { 1, 3, 5760, 1440, 3200, 1, 0 };
+struct bp_display { uintptr_t frame; unsigned scale, stride, width, height, bound, yield_requested; };
+static struct bp_display display = { 1, 3, 5760, 1440, 3200, 1, 0 };
 #define BP_COLS 120
 static unsigned painted_y[5], painted, painted_empty;
 static void px_text(unsigned x, unsigned y, const char *s, unsigned cols,
@@ -96,7 +97,7 @@ static void px_text(unsigned x, unsigned y, const char *s, unsigned cols,
 CASES = r"""
 static char rows[5][120];
 static void one(const char *expected) {
-  nuwa_sb_sample();
+  nuwa_sb_sample(1);
   assert(nuwa_sbth_rows(rows, 5) == 1);
   assert(!strcmp(rows[0], expected));
 }
@@ -121,7 +122,7 @@ int main(void) {
     unsigned group = (i % 4 == 0) ? 0 : i % 7 + 1;
     t->saved.regs = (arm_saved_state64_t){ 0x10000 + group, 0x20000 + i, 0x30000 + i, 0 };
   }
-  nuwa_sb_sample();
+  nuwa_sb_sample(1);
   assert(!refs_live && !task.refs && find_calls == 128);
   assert(nuwa_sbth_rows(rows, 5) == 5);
   assert(!strcmp(rows[0], "SBTH n=128"));
@@ -131,15 +132,17 @@ int main(void) {
   for (unsigned i = 1; i < 5; ++i) assert(strstr(rows[i], " non-atomic "));
   assert(nuwa_sbth_rows(rows, 2) == 2);
   assert(nuwa_sbth_rows(NULL, 0) == 0);
+  assert(bp_safe_rows(&display) == 3200u / 42u - 2u * BP_MARGIN_ROWS);
   bp_sbth_paint(0);
-  assert(painted == 5 && painted_y[0] == 0 && painted_y[1] == 2016 &&
-         painted_y[4] == 2142 && !painted_empty);
+  assert(painted == 5 && painted_y[0] == BP_MARGIN_ROWS * 42u &&
+         painted_y[1] == (48u + BP_MARGIN_ROWS) * 42u &&
+         painted_y[4] == (51u + BP_MARGIN_ROWS) * 42u && !painted_empty);
   painted = 0;
   display.bound = 0;
   bp_sbth_paint(0);
   assert(!painted);
   bp_sbth_paint(1);
-  assert(painted == 1 && painted_y[0] == 0);
+  assert(painted == 1 && painted_y[0] == BP_MARGIN_ROWS * 42u);
   display.bound = 1;
   display.yield_requested = 1;
   painted = 0;
@@ -165,6 +168,12 @@ int main(void) {
   task.thread[2].saved.regs.cpsr = 0;
   task.thread[2].saved.regs.pc = 0;
   one("SBTH denied");
+  task.thread[2].saved.regs.pc = 0x10002;
+  uint64_t dsv_before = nuwa_dsv_epoch;
+  unsigned finds_before = find_calls;
+  nuwa_sb_sample(0); /* initproc still collects SBTH without publishing DSV */
+  assert(nuwa_dsv_epoch == dsv_before && find_calls == finds_before + SBTH_LIMIT);
+  assert(nuwa_sbth_rows(rows, 5) == 5 && !strcmp(rows[0], "SBTH n=128"));
   targets[1].p_comm[0] = '\0';
   one("SBTH none");
   assert(nuwa_sb_public == (1ull << 63) && !refs_live && !task.refs);
@@ -181,13 +190,124 @@ int main(void) {
 def fixture():
     source = (ROOT / "package/nuwa-systemos/nuwa_systemos.c").read_text()
     walk = source[source.index("struct nuwa_sb_local {"):source.index("void\nnuwa_pid1_sample(void)")]
+    header = (ROOT / "package/boot-progress/BootProgressDisplay.h").read_text()
+    geometry = header[header.index("#ifndef BP_MARGIN_ROWS\n"):header.index("static void bp_clear(")]
     with tempfile.TemporaryDirectory(prefix="nuwa-sbth-") as tmp:
         src, exe = Path(tmp) / "fixture.c", Path(tmp) / "fixture"
-        src.write_text(C + walk + SBTH_PAINT.decode() + CASES)
-        subprocess.run([os.getenv("CC", "cc"), "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-I", str(ROOT / "package/nuwa-systemos"), src, "-o", exe], check=True)
+        src.write_text(C + geometry + walk + SBTH_PAINT.decode() + CASES)
+        for margin in (0, 1, 3):
+            subprocess.run([os.getenv("CC", "cc"), "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            f"-DBP_MARGIN_ROWS={margin}", "-Wno-type-limits",
+                            "-I", str(ROOT / "package/nuwa-systemos"), src, "-o", exe], check=True)
+            subprocess.run([exe], check=True)
+    print("SBTH host fixtures: none, exact identity, 128 threads, top four, denied, panic/geometry margins 0/1/3")
+
+
+def compact_exit_fixture(renderer):
+    reserved = b"unsigned sbw_slot=n++;" in renderer
+    start = renderer.index(b"struct bp_exit_group {")
+    end = renderer.index(b"static void bp_compact_sgd(", start) if reserved else \
+        renderer.index(b"static unsigned bp_exit_other(", start)
+    helpers = renderer[start:end]
+    banner = renderer.index(b"static void crash_banner(")
+    start = renderer.index(b"  char rows[64][120];", banner)
+    end = renderer.index(b"  if(n<compact_budget) {", start) if reserved else \
+        renderer.index(b"  if(n<budget) {", start)
+    prefix = renderer[start:end]
+    start = renderer.index(b"  bp_exit_update(failed,exit_records.failures);", banner)
+    end = renderer.index(b"  __atomic_store_n(&exit_lock,0,__ATOMIC_RELEASE);", start) if reserved else \
+        renderer.index(b"  char other[3][120];", start)
+    selection = renderer[start:end].replace(b"exit_records.failures", b"failures")
+    prelude = br"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+static const char *strnstr(const char *text, const char *key, size_t limit) {
+  const char *p = strstr(text, key);
+  return p && (size_t)(p - text) + strlen(key) <= limit ? p : NULL;
+}
+struct bp_exit_ring_entry {
+  char comm[33];
+  unsigned pid, sig, pc_valid;
+  uint64_t pc, image_base;
+  unsigned image_base_valid;
+};
+static struct bp_exit_ring_entry exit_ring[4];
+static unsigned exit_ring_count;
+"""
+    if reserved:
+        prelude += br"""
+#define NUWA_BANNER_VERBOSE 0
+static void bp_compact_sbw(char row[120], unsigned cols, unsigned now) {
+  (void)cols; (void)now; snprintf(row,120,"SBW -");
+}
+"""
+    program = br"""
+static void render(char out[3][120], unsigned failed, char failures[3][120]) {
+""" + (b"  unsigned cols=79, budget=4, now=0;\n" if reserved else
+       b"  unsigned cols=79, budget=3;\n") + prefix + (
+       b"  (void)compact_budget;\n" if reserved else b"") + selection + (
+       b"" if reserved else b"  (void)primary;\n") + (
+       b"  assert(n==4);\n" if reserved else b"  assert(n==3);\n") + br"""
+  memcpy(out,rows,3*120);
+}
+int main(void) {
+  char rows[3][120], failures[3][120]={{0}};
+  render(rows,0,failures);
+  assert(!strcmp(rows[0],"EXIT -") && !strcmp(rows[1],"XP -") &&
+         !strcmp(rows[2],"XR -"));
+
+  exit_ring_count=2;
+  exit_ring[0]=(struct bp_exit_ring_entry){
+    .comm="beta", .pid=99, .sig=6, .pc_valid=1, .pc=0x1111111111111111ULL,
+    .image_base=0x2222222222222222ULL, .image_base_valid=1};
+  exit_ring[1]=(struct bp_exit_ring_entry){
+    .comm="alpha", .pid=42, .sig=5, .pc_valid=1, .pc=0x0123456789abcdefULL,
+    .image_base=0xfedcba9876543210ULL, .image_base_valid=1};
+  strcpy(failures[0],"p42 alpha status=5 sig=5");
+  render(rows,1,failures);
+  assert(!strcmp(rows[0],"EXIT p42 alpha sig=5 st=5 xN=1"));
+  assert(!strcmp(rows[1],"XP p42 pc=0123456789abcdef"));
+  assert(!strcmp(rows[2],"XR p42 b=fedcba9876543210"));
+
+  exit_ring[1].pc_valid=0;
+  render(rows,1,failures);
+  assert(!strcmp(rows[1],"XP -"));
+  assert(!strcmp(rows[2],"XR p42 b=fedcba9876543210"));
+  exit_ring[1].pc_valid=1;
+  exit_ring[1].image_base_valid=0;
+  render(rows,1,failures);
+  assert(!strcmp(rows[1],"XP p42 pc=0123456789abcdef"));
+  assert(!strcmp(rows[2],"XR -"));
+  exit_ring[1].pc_valid=0;
+  render(rows,1,failures);
+  assert(!strcmp(rows[1],"XP -") && !strcmp(rows[2],"XR -"));
+
+  exit_ring[1].pc_valid=exit_ring[1].image_base_valid=1;
+  exit_ring[1].pc=exit_ring[1].image_base=0;
+  render(rows,1,failures);
+  assert(!strcmp(rows[1],"XP p42 pc=0000000000000000"));
+  assert(!strcmp(rows[2],"XR p42 b=0000000000000000"));
+
+  strcpy(failures[1],"p99 beta status=6 sig=6");
+  render(rows,2,failures);
+  assert(!strcmp(rows[0],"EXIT p99 beta sig=6 st=6 xN=1"));
+  assert(!strcmp(rows[1],"XP p99 pc=1111111111111111"));
+  assert(!strcmp(rows[2],"XR p99 b=2222222222222222"));
+  return 0;
+}
+"""
+    if reserved:
+        program = program.replace(b"EXIT p99 beta sig=6 st=6 xN=1",
+                                  b"EXIT p99 beta sig=6 st=6 xN=1 other=1")
+    with tempfile.TemporaryDirectory(prefix="nuwa-sbth-compact-exit-") as tmp:
+        src, exe = Path(tmp) / "fixture.c", Path(tmp) / "fixture"
+        src.write_bytes(prelude + helpers + program)
+        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra",
+                        "-Werror", src, "-o", exe], check=True)
         subprocess.run([exe], check=True)
-    print("SBTH host fixtures: none, exact identity, 128 threads, top four, denied, panic/geometry")
+    print("SBTH compact EXIT/XP/XR: paired pids, values and independent placeholders self-checked")
 
 
 def audit(build, baseline, normal_build=False):
@@ -202,7 +322,10 @@ def audit(build, baseline, normal_build=False):
     else:
         assert b'line(4u+i,rows[i]' in renderer
         assert b'bp_rg_row(b,sizeof(b)); line(9,b' in renderer
-        assert b'"XP p%u pc=%s b=%s"' in renderer
+        if b"static unsigned bp_exit_primary(" in renderer:
+            compact_exit_fixture(renderer)
+        else:
+            assert b'"XP p%u pc=%s b=%s"' in renderer
     obj = build / "nuwa_systemos.o"
     assert not re.search(r"^\s*U _thread_info$", subprocess.check_output(
         ["llvm-nm", "-u", obj], text=True), re.M)
@@ -220,12 +343,14 @@ def audit(build, baseline, normal_build=False):
     symbols = subprocess.check_output(["llvm-nm", "-P", kernel], text=True)
     assert re.search(r"^_nuwa_sbth_rows [ST] ", symbols, re.M)
     linked = subprocess.check_output(["llvm-objdump", "-d", "--disassemble-symbols="
-                                      "_nuwa_pid1_sample,_nuwa_sb_cb,_nuwa_sbth_sample,_get_user_regs",
+                                      "_nuwa_pid1_sample,_nuwa_pid1_sample_internal,"
+                                      "_nuwa_sb_cb,_nuwa_sbth_sample,_get_user_regs",
                                       kernel], text=True)
     linked_sample = re.split(r"\n[0-9a-f]+ <", linked.split("<_nuwa_sbth_sample>:\n", 1)[1], 1)[0]
     linked_calls = set(re.findall(r"\bb(?:l)?\s+0x[0-9a-f]+\s+<(_[\w.]+)>", linked_sample))
     assert "_thread_info" not in linked and expected <= linked_calls <= allowed, linked_calls
-    assert re.search(r"\bbl\s+0x[0-9a-f]+\s+<_nuwa_sbth_sample>", linked)
+    pid1 = runpy.run_path(str(ROOT / "scripts/test-nuwa-postevent.py"))["linked_pid1_body"](linked)
+    assert pid1 is not None and re.search(r"\bbl\s+0x[0-9a-f]+\s+<_nuwa_sbth_sample>", pid1)
     assert not re.search(r"\b(?:blr|br|msr|svc|hvc|smc)\s", linked_sample)
     pcb = re.split(r"\n[0-9a-f]+ <", linked.split("<_get_user_regs>:\n", 1)[1], 1)[0]
     assert re.search(r"\bldr\s+x0,\s*\[x0,", pcb) and not re.search(r"\bstr\b", pcb)

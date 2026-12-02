@@ -1,5 +1,13 @@
 # UniXNU-nuwa
 
+**2026-12-02 halt/restart、keychain seed 与首启停滞；写入分析更正（主控转述 / self-checked）：** [记录](docs/nuwa-halt-20261202.md)。
+
+**2026-12-01 crash-log package3 单次刷写后 reboot 请求被拒，设备状态未复查（device/self-checked）：** [记录](docs/nuwa-crashlog-probe-20261201.md)。
+
+**2026-12-01 ARK6 启动观察与 SpringBoard/`homed` 新阻塞（主控转述 / self-checked）：** [观察](docs/nuwa-ark6-activation-passes-20261201-observation.md)。
+
+**2026-11-30 MADF 候选单次刷写、未启动（主控转述 / self-checked）：** [记录](docs/nuwa-madf-candidate-20261130.md)。
+
 **2026-11-28 retained v1 与 V1-NODUR 失败观察（主控转述 vision / self-checked）：** [观察](docs/nuwa-v1-nodur-failure-20261128-observation.md)。
 
 **2026-11-28 A 槽恢复后 reset r2 单次 reboot（device/self-checked；屏幕与 reset 结果未知）：** [观察](docs/nuwa-v1-nodur-reset-slot-restored-reboot-20261128-observation.md)。

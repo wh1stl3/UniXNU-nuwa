@@ -1,0 +1,92 @@
+Nuwa wait-chain ABI; baseline evidence only; rederive after any final link.
+donor sha256: 2ec297bac95bcba01046fd0148e97e7e5885c05a6c18827f39f534ba375c1221
+native sha256: c7194843965385d3082ff06b3b3aaeab1edfd9a8a999559f49b98910939dabad
+kernel sha256: d2a673dc5b7c91f7cddafd8b33c54097815ad71cbab091b1444afee04098729c
+link-map sha256: 72efff0fa0a43861853c8fd65d04690bd4e56ca65da50e8ff4dfe8730e652de4
+
+ipc_port.ip_receiver: offset=64, width=8
+  probe _wc_probe_ip_receiver: 0:	00 20 40 f9	ldr	x0, [x0, #64]
+  final _ipc_port_get_receiver_task_locked: fffffff00725e85c: 68 22 40 f9  	ldr	x8, [x19, #64]
+
+ipc_space.is_task: offset=40, width=8
+  probe _wc_probe_is_task: 8:	00 14 40 f9	ldr	x0, [x0, #40]
+  final _ipc_port_get_receiver_task_locked: fffffff00725e860: 13 15 40 f9  	ldr	x19, [x8, #40]
+
+task.bsd_info_ro: offset=960, width=8
+  probe _wc_probe_bsd_info_ro: 10:	00 e0 41 f9	ldr	x0, [x0, #960]
+  final _task_pid: fffffff0072c6394: 14 e0 41 f9  	ldr	x20, [x0, #960]
+
+task.threads: offset=128, width=16
+  probe _wc_probe_threads: 18:	00 00 02 91	add	x0, x0, #128
+  final _task_findtid: fffffff0072cc1c8: 14 0d 48 f8  	ldr	x20, [x8, #128]!
+
+thread.state: offset=496, width=4
+  probe _wc_probe_state: 20:	00 f0 81 b9	ldrsw	x0, [x0, #496]
+  final _thread_invoke: fffffff0072b2bdc: 68 f2 41 b9  	ldr	w8, [x19, #496]
+
+thread.wait_event: offset=32, width=8
+  probe _wc_probe_wait_event: 28:	00 10 40 f9	ldr	x0, [x0, #32]
+  final _waitq_assert_wait64_locked: fffffff0072ea1bc: b9 12 00 f9  	str	x25, [x21, #32]
+
+thread.ith_object: offset=904, width=8
+  probe _wc_probe_ith_object: 30:	00 c4 41 f9	ldr	x0, [x0, #904]
+  final _mach_msg_trap_receive: fffffff00726b608: a8 c6 01 f9  	str	x8, [x21, #904]
+
+thread.c_switch: offset=780, width=4
+  probe _wc_probe_c_switch: 38:	00 0c 43 b9	ldr	w0, [x0, #780]
+  final _thread_invoke: fffffff0072b2d38: 88 0e 03 b9  	str	w8, [x20, #780]
+
+proc.p_pid: offset=96, width=4
+  probe _wc_probe_p_pid: 0:	00 60 80 b9	ldrsw	x0, [x0, #96]
+  final _nuwa_sb_cb: fffffff00799c660: 88 62 40 b9  	ldr	w8, [x20, #96]
+
+proc.p_comm: offset=1464, width=17
+  probe _wc_probe_p_comm: 8:	00 e0 16 91	add	x0, x0, #1464
+  final _nuwa_sb_cb: fffffff00799c648: 00 e0 16 91  	add	x0, x0, #1464
+
+thread.thread_id: offset=1232, width=8
+  probe _wc_probe_thread_id: 40:	00 68 42 f9	ldr	x0, [x0, #1232]
+  final _thread_tid: fffffff0072d4d48: 00 68 42 f9  	ldr	x0, [x0, #1232]
+
+thread.task_threads: offset=1040, width=16
+  probe _wc_probe_task_threads: 48:	00 40 10 91	add	x0, x0, #1040
+  final _task_findtid: fffffff0072cc1e0: 94 0a 42 f9  	ldr	x20, [x20, #1040]
+
+proc.p_comm additional final _proc_best_name:
+  fffffff0076fca8c: 0a e0 16 91  	add	x10, x0, #1464
+
+_mach_msg_trap -> _mach_msg_overwrite_trap:
+  fffffff00726b698: 1b fe ff 17  	b	0xfffffff00726af04 <_mach_msg_overwrite_trap>
+
+_mach_msg_overwrite_trap -> _mach_msg_trap_send:
+  fffffff00726b254: 13 00 00 94  	bl	0xfffffff00726b2a0 <_mach_msg_trap_send>
+
+_mach_msg_overwrite_trap -> _mach_msg_trap_receive:
+  fffffff00726afa4: 5a 01 00 94  	bl	0xfffffff00726b50c <_mach_msg_trap_receive>
+
+_mach_msg2_trap -> _mach_msg_trap_send:
+  fffffff00726b87c: 89 fe ff 97  	bl	0xfffffff00726b2a0 <_mach_msg_trap_send>
+
+_mach_msg2_trap -> _mach_msg_trap_receive:
+  fffffff00726b80c: 40 ff ff 97  	bl	0xfffffff00726b50c <_mach_msg_trap_receive>
+
+_mach_msg_trap_send -> _ipc_kmsg_send:
+  fffffff00726b414: 5d a1 ff 97  	bl	0xfffffff007253988 <_ipc_kmsg_send>
+
+_mach_msg_trap_receive -> _ipc_mqueue_receive:
+  fffffff00726b634: 13 ba ff 97  	bl	0xfffffff007259e80 <_ipc_mqueue_receive>
+
+_mach_msg_trap_receive -> _mach_msg_receive_results_kevent:
+  fffffff00726b658: a0 fc ff 97  	bl	0xfffffff00726a8d8 <_mach_msg_receive_results_kevent>
+
+_ipc_mqueue_receive_continue -> _mach_msg_receive_continue:
+  fffffff007259d88: 4c 44 00 14  	b	0xfffffff00726aeb8 <_mach_msg_receive_continue>
+
+_mach_msg_receive_continue -> _mach_msg_receive_results_kevent:
+  fffffff00726aef4: 79 fe ff 97  	bl	0xfffffff00726a8d8 <_mach_msg_receive_results_kevent>
+
+_mach_msg_receive_continue -> _thread_syscall_return:
+  fffffff00726af00: 9e 52 06 14  	b	0xfffffff0073ff978 <_thread_syscall_return>
+
+Complete disassembly command:
+llvm-objdump -d --disassemble-symbols=_ipc_kmsg_send,_ipc_mqueue_receive,_ipc_mqueue_receive_continue,_ipc_mqueue_receive_on_thread_and_unlock,_ipc_port_get_receiver_task_locked,_mach_msg2_trap,_mach_msg_overwrite_trap,_mach_msg_receive_continue,_mach_msg_receive_results_kevent,_mach_msg_trap,_mach_msg_trap_receive,_mach_msg_trap_send,_nuwa_sb_cb,_proc_best_name,_task_findtid,_task_pid,_thread_invoke,_thread_syscall_return,_thread_tid,_waitq_assert_wait64_locked /mnt/d/Code/PortingiOS/nuwa/worktree-ufs-owner-api-20261126/out/nuwa-sbth-20261128-build-r5/kernel.macho

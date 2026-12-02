@@ -383,6 +383,16 @@ int main(int argc, char **argv) {
       memcpy(a.data(), "NUWAXSB3", 8);
     }
     if (scenario == "reset-legacy-seed-conflict") { a[32] ^= 1; sealFixture(a); }
+    if (scenario == "reset-legacy-old-seed") {
+      const uint8_t oldSeed[32] = {
+        0xa1, 0x06, 0xb0, 0xce, 0x02, 0x67, 0x71, 0xe2, 0x21, 0xf5, 0x78, 0x12, 0x5e, 0x10, 0x4a, 0x48,
+        0x54, 0xc2, 0xcb, 0xcd, 0xa7, 0xc1, 0xb8, 0x39, 0x0f, 0x6e, 0x05, 0x6a, 0x47, 0xc6, 0x37, 0x43,
+      };
+      memcpy(a.data() + 32, oldSeed, sizeof oldSeed);
+      sealFixture(a);
+      assert(Disposable::Overlay::validSuperblockForSeed(a.data(), 0, oldSeed));
+      assert(!Disposable::Overlay::validSuperblockForSeed(a.data(), 0, Disposable::Seed));
+    }
     if (scenario == "reset-legacy-slot-conflict") { putLE(a.data() + 12, 1, 4); sealFixture(a); }
     if (scenario == "reset-legacy-fields") { putLE(a.data() + 64, 1, 4); sealFixture(a); }
     if (scenario == "reset-legacy-noninitial-gen") {
@@ -468,7 +478,8 @@ int main(int argc, char **argv) {
       scenario == "reset-legacy-v3" || scenario == "reset-legacy-mixed" ||
       scenario == "reset-legacy-mixed-reverse" || scenario == "reset-legacy-ambiguous" ||
       scenario == "reset-legacy-torn" || scenario == "reset-legacy-magic" ||
-      scenario == "reset-legacy-seed-conflict" || scenario == "reset-legacy-slot-conflict" ||
+      scenario == "reset-legacy-seed-conflict" || scenario == "reset-legacy-old-seed" ||
+      scenario == "reset-legacy-slot-conflict" ||
       scenario == "reset-legacy-header-crc" || scenario == "reset-legacy-block-crc" ||
       scenario == "reset-legacy-fields" || scenario == "reset-legacy-second-invalid" ||
       scenario == "reset-legacy-noninitial-gen" || scenario == "reset-legacy-noninitial-head" ||
@@ -494,7 +505,8 @@ int main(int argc, char **argv) {
         scenario == "reset-legacy-v3" || scenario == "reset-legacy-mixed" ||
         scenario == "reset-legacy-mixed-reverse" || scenario == "reset-legacy-ambiguous" ? "legacy-v3" :
         scenario == "reset-legacy-torn" || scenario == "reset-legacy-magic" ||
-        scenario == "reset-legacy-seed-conflict" || scenario == "reset-legacy-slot-conflict" ||
+        scenario == "reset-legacy-seed-conflict" || scenario == "reset-legacy-old-seed" ||
+        scenario == "reset-legacy-slot-conflict" ||
         scenario == "reset-legacy-header-crc" || scenario == "reset-legacy-block-crc" ||
         scenario == "reset-legacy-fields" ||
         scenario == "reset-legacy-noninitial-gen" || scenario == "reset-legacy-noninitial-head" ||
@@ -651,7 +663,7 @@ int main(int argc, char **argv) {
     assert(e[bb + 1].op == 0x2a && e[bb + 1].lba == First && e[bb + 1].n == 1);
     assert(e[bb + 2].op == 0x2a && e[bb + 2].lba == First && e[bb + 2].n == 1);
     checkSync(ram, kIOReturnSuccess);
-    if (cleanupCase || scenario == "reset-recover") {
+    if (cleanupCase || scenario == "reset-recover" || scenario == "reset-legacy-blank") {
       // Model a new boot's unopened adapter on the same host media.
       const auto count = hw.events.size();
       persistWindow = {};

@@ -69,6 +69,84 @@ START_RECORD_SHA = "889aef40dcdc5c9f97167f270b230603da85ff1f26862ae69e0bb5e0f36e
 ARMCPU_SOURCE_SHA = "7671ab15842f26db3081526e3e546faa8d48c7787f78edddc4815dc5b292845c"
 ARMCPU_RECORD_SHA = "5ac144f5734e33011f60997afaa1ade7f5d6b7a5f7db7cfce95a31f52790207e"
 ARMCPU_RECORDED_OBJECT_SHA = "c18059c1354a6012c878ae059145b2c2b4c57679cd8a1ea7aea4bc895d63b73f"
+WAITCHAIN_INPUTS = {
+    "mach_msg": (
+        "ipc",
+        "e3f442e76cfa3a7fd9efb5b8c86bc460d11f20ad9ceee5d78d247873eaa4c915",
+        "1e0b5f0a7eb03b932733b83678cf16463d8a24b0b77314239d04153ffdb9c08b",
+        "527db96ca23f2ad6947f662a513ef89fe2aebb2bd5dba22fa323bdaae9a2d03d"),
+    "ipc_kmsg": (
+        "ipc",
+        "c058076277cc8e62fc000f7999404df9f32fc249b7aeeffe6852205de9c3a996",
+        "b461a2e805419fb6e27b3faef75fcfd70a703ab2b5b5b7b03e64dcc19ff413da",
+        "8094b4a8ea0bc6726c07eeccc92d8f6b9894a3750834b09792fcdf19fda7f6cb"),
+    "ipc_mqueue": (
+        "ipc",
+        "9f3ed4a87bd55a5bd72f1a7c27317c84341ce5b1a9f4feffd66b69b1c1f6e6d4",
+        "e48264d2c733c08c9700e52317a67ca2744fe81337ce8d044c9b79355fc82a4a",
+        "89348661f777de75677c5da8896c63fbc233a0964a58d6c92a99eec09caf88d9"),
+    "task": (
+        "kern",
+        "ba1f9f7b0c78cbd8f3708ca6dd02e69a0a0f7b96ab436a6afe4e9960e20eba34",
+        "463d7784835e67a8299e05b77b2305182d355c45daf94ec34d9ec82435d64692",
+        "bcf2f80fb0830334d933d64f14e6f97d09504d56f6f5e419132bc5f7654680f2"),
+}
+
+REBUILT_WARNING = ("WARNING: rebuilt inputs create a NEW BASELINE; "
+                   "this kernel must not be treated as byte-equivalent to the previously verified kernel")
+REBUILT_INPUTS = {
+    "libObserveNativeUfs.a": {
+        "historical_sha256": "150bc8439d365249a884033011ef255537618909f97c42fc9bdfad6476a89c75",
+        "sha256": "a2fc296d63d7840a79a897052ab6eb0726e0267296c44a02befd117f12709425",
+        "bytes": 522416,
+        "source": "copy: out/nuwa-cfx-sbw-20261130-build/nuwa-retained-persist/libObserveNativeUfs.a",
+        "source_path": "out/nuwa-cfx-sbw-20261130-build/nuwa-retained-persist/libObserveNativeUfs.a",
+    },
+    "libNuwaPlatformPower.a": {
+        "historical_sha256": "d7141f5f6139bef7756caf49b5f3838fa8458167e1881bb8d1ae32c2ac55983a",
+        "sha256": "91127cc9973a732246107685ffbb7edea47ccf5196fb0699a8716c05ce83522e",
+        "bytes": 244984,
+        "source": "rebuilt: scripts/build-nuwa-platform-power.py --out out/nuwa-power-restore-20261130",
+        "source_path": "out/nuwa-power-restore-20261130/libNuwaPlatformPower.a",
+    },
+    "libNativeRamBlock.a": {
+        "historical_sha256": "fe0c663a1fd9ec6346d0498b11e7f0228c18e9cf743242fc69378b5d490ef6fa",
+        "sha256": "330db715be981edcfab6744272ee7887bf0a953988c2c126b70909e975728f9c",
+        "bytes": 324848,
+        "source": "retained build: out/nuwa-cfx-sbw-20261130-build/libNativeRamBlock.a",
+        "source_path": "out/nuwa-cfx-sbw-20261130-build/libNativeRamBlock.a",
+    },
+}
+R35L_REBUILT_RECORDS = {
+    "machine.o": "eb13567a6fe5f9201527bf36ed524542c6f4b242840189bb5d51481a51ccb09b",
+    "arm_init.o": "82e19fbc0475b6b81f13e0e26b15a9070504a2921f4de3484b8e4f7e66d53e99",
+    "vfs_lookup.o": "3e142c78f5eeac978dd6dd94e582b3d327c1686019859ab0cebef6054e61b414",
+    "bsd_init.o": "2085554ea03484907fe0e1a4778a33e329ae194da687746f2d4e712d545664be",
+    "kern_shutdown.o": "9318d6f9fd4ef38c333b9ec898be20e716305846f2ba04c497518b1423669a02",
+    "kern_codesigning.o": "2b9b5f52fbbdb207ca34851d1d2453624d49549bcf5f81439316afdb7fef0bb9",
+    "kern_xxx.o": "548197a1ef5851f88547f0bf1b818076e20df0910416c95ac06af975a5023c55",
+    "ubc_subr.o": "7b2f269624c2dffd01c8bec3bfcaf5a88a12a1109edaa615e455cd3e86c7d8d0",
+    "ux_exception.o": "57f24e42112d3dbf465b15534ce082adb21eea5e9d593eb6f054498580790c9f",
+    "nuwa_aks.o": "4b4d1300543808194ec9535d2697078d55d1b8db3109fb9ec4fa1c88ae648e6c",
+    "nuwa_watchdog_policy.o": "9f658f687761a8b1a460128b9bf46ad09f16e34482b8e1d4d78ffec6b1885a80",
+}
+REBUILT_EXTRA_PINS = {
+    "all-alias.exp": "774fb1f5502a2279d7427f688f96412b2c31d2b67733cde8e2c8e14e9da5f21a",
+    "symbolsets.plist": "54203691fcfea7118aa0ed8b2bee0f9677e5fa4c0f5a860ad1a41065ddf07f14",
+    "libAppleKeyStoreState.a": "a49f28328134d14b9104d1a8a5a7078052d932972bc0f13082c64ad124655ba4",
+    "libfirehose_kernel.a": "c7161778824d37ce7f51fff1d34bcecf5be66111935d22711e580741abe9ca9d",
+}
+REBUILT_TOOL_PINS = {
+    "clang++": "1bd96563baa554c95cf87afd8ff9c26c64c6c6bca22be562e2a600000057faa4",
+    "clang": "f9374d4fee38f59f73f6f19c0fad2b0bf4bb5f65a6f74afb8820502368b4a96a",
+    "cross-clang": "ef33ad671b357e1542747fd6776e32c36b01c8ad08aa29fe9f95ff7804cca8f0",
+    "llvm-nm": "7fa17b45f0ca7cf3599cc5fbb133a3ced8f41af0f67ace03664c4a65b8a445b3",
+}
+REBUILT_REQUIRED_SYMBOLS = (
+    "__start", "_machine_startup", "_boot_progress_prepare_scanout",
+    "_nuwa_pmgr_run", "_nuwa_ufs_handoff_init", "_verified_root_policies",
+    "_load_static_trust_cache", "_OSKextLoadKextWithIdentifier",
+)
 
 
 def digest(path):
@@ -110,6 +188,299 @@ def nm_rows(path):
 
 def definitions(path):
     return Counter(row[0] for row in nm_rows(path) if row[1] != "U")
+
+
+def required_ufs_symbols(retained_persist):
+    names = ("_nuwa_ufs_desc_row", "_nuwa_ufs_mode_row", "_nuwa_ufs_neon_rows")
+    return (*names, "_nuwa_v1_ufs_write_failure") if retained_persist else names
+
+
+def link_symbol_inputs(argv, cwd, required):
+    paths, directories, libraries = [], [], []
+
+    def absolute(value):
+        path = Path(value)
+        return path if path.is_absolute() else cwd / path
+
+    args = iter(argv[1:])
+    for arg in args:
+        if arg in ("-o", "-arch"):
+            next(args)
+        elif arg == "-filelist":
+            filelist = next(args)
+            if "," in filelist:
+                raise SystemExit("symbol audit does not support a filelist directory suffix")
+            paths.extend(absolute(line) for line in absolute(filelist).read_text().splitlines())
+        elif arg == "-L":
+            directories.append(absolute(next(args)))
+        elif arg.startswith("-L"):
+            directories.append(absolute(arg[2:]))
+        elif arg == "-l":
+            libraries.append(next(args))
+        elif arg.startswith("-l"):
+            libraries.append(arg[2:])
+        elif arg.startswith("-Wl,-force_load,"):
+            paths.append(absolute(arg.removeprefix("-Wl,-force_load,")))
+        elif arg.startswith("-Wl,-alias_list,"):
+            alias_file = absolute(arg.removeprefix("-Wl,-alias_list,"))
+            for line in alias_file.read_text().splitlines():
+                if set(line.split()) & set(required):
+                    raise SystemExit(f"{alias_file}: alias involves an audited UFS symbol")
+        elif arg.startswith("-Wl,"):
+            parts = arg.split(",")[1:]
+            if (any(x in ("-filelist", "-force_load", "-weak_library", "-lazy_library",
+                          "-reexport_library", "-upward_library", "-bundle_loader",
+                          "-framework", "-weak_framework", "-dylib_file") or x.startswith("-l")
+                    for x in parts)
+                    or ("-alias" in parts and set(parts) & set(required))):
+                raise SystemExit(f"unsupported symbol-bearing linker option: {arg}")
+        elif arg.startswith("@") or arg in ("-Xlinker", "-force_load"):
+            raise SystemExit(f"unsupported symbol-bearing linker argument: {arg}")
+        elif not arg.startswith("-"):
+            paths.append(absolute(arg))
+    if libraries and "-Wl,-static" not in argv:
+        raise SystemExit("symbol audit requires static named libraries")
+    for name in libraries:
+        if not name or "/" in name:
+            raise SystemExit(f"unsupported named library: {name}")
+        for directory in directories:
+            for suffix in (".dylib", ".tbd"):
+                alternative = directory / ("lib" + name + suffix)
+                if alternative.exists():
+                    raise SystemExit(f"{alternative}: ambiguous named-library input")
+        library = next((directory / ("lib" + name + ".a") for directory in directories
+                        if (directory / ("lib" + name + ".a")).is_file()), None)
+        if library is None:
+            raise SystemExit(f"symbol audit cannot resolve -l{name}")
+        paths.append(library)
+    for path in paths:
+        if not path.is_file():
+            raise SystemExit(f"symbol audit input missing: {path}")
+    return paths
+
+
+def audit_link_input_symbols(argv, cwd, required, ufs_archive):
+    inputs = link_symbol_inputs(argv, cwd, required)
+    output = subprocess.check_output(
+        ["llvm-nm", "-A", "-P", "--defined-only", *map(str, inputs)], text=True)
+    sources = {name: [] for name in required}
+    expected_source = f"{ufs_archive}[NativeUfs.late.o]"
+    for line in output.splitlines():
+        source, separator, fields = line.rpartition(": ")
+        row = fields.split()
+        if not separator or len(row) < 2:
+            raise SystemExit(f"unexpected llvm-nm input row: {line}")
+        if row[0] in sources:
+            sources[row[0]].append(source)
+    for name, definitions_for_name in sources.items():
+        if len(definitions_for_name) != 1:
+            found = ", ".join(definitions_for_name) if definitions_for_name else "none"
+            raise SystemExit(f"{name}: expected exactly one input definition; "
+                             f"found {len(definitions_for_name)}: {found}")
+        if definitions_for_name[0] != expected_source:
+            raise SystemExit(f"{name}: expected source {expected_source}; "
+                             f"actual source: {definitions_for_name[0]}")
+    return {"input_count": len(inputs), "definitions": sources}
+
+
+def audit_final_ufs_symbols(path, required):
+    found = definitions(path)
+    for name in required:
+        if found[name] != 1:
+            raise SystemExit(f"{path}: expected one final kernel definition of {name}, found {found[name]}")
+    return {name: found[name] for name in required}
+
+
+def audit_other_ufs_definitions(original, candidate, retained_persist, disposable):
+    expected, actual = definitions(original), definitions(candidate)
+    for name in required_ufs_symbols(retained_persist):
+        expected.pop(name, None)
+        actual.pop(name, None)
+    if disposable:
+        expected["_native_ufs_store_order"] += 1
+    if actual != expected:
+        raise SystemExit("restricted provider changed the retained archive export inventory")
+
+
+def rebuilt_input(path, spec, enabled):
+    if not enabled:
+        require_pin(path, spec["historical_sha256"])
+        return None
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if len(data) != spec["bytes"] or actual != spec["sha256"]:
+        raise SystemExit(f"{path}: not the approved rebuilt input")
+    return {"path": str(path), "bytes": len(data), "sha256": actual,
+            "historical_sha256": spec["historical_sha256"], "source": spec["source"]}
+
+
+def recorded_hashes(value, records):
+    if isinstance(value, dict):
+        if (isinstance(value.get("path"), str) and isinstance(value.get("bytes"), int)
+                and isinstance(value.get("sha256"), str)):
+            path = os.path.normpath(value["path"])
+            records.setdefault(path, set()).add((value["bytes"], value["sha256"]))
+        for child in value.values():
+            recorded_hashes(child, records)
+    elif isinstance(value, list):
+        for child in value:
+            recorded_hashes(child, records)
+
+
+def validate_locked_input(path, records):
+    records_for_path = records.get(os.path.normpath(str(path)), set())
+    if len(records_for_path) != 1:
+        raise SystemExit(f"{path}: missing or ambiguous historical input record")
+    size, expected = next(iter(records_for_path))
+    if path.stat().st_size != size:
+        raise SystemExit(f"{path}: historical size mismatch")
+    require_pin(path, expected)
+
+
+def validate_rebuilt_tools(linker):
+    if os.environ.get("XNU_CLANG_DROP_FLAGS", "-mno-implicit-sme") != "-mno-implicit-sme":
+        raise SystemExit("rebuilt control requires the default XNU_CLANG_DROP_FLAGS")
+    nm = shutil.which("llvm-nm")
+    if nm is None:
+        raise SystemExit("rebuilt control is missing llvm-nm")
+    for name, path in (("clang++", linker / "clang++"), ("clang", linker / "clang"),
+                       ("cross-clang", linker.parents[2] / "llvm/bin/clang"), ("llvm-nm", Path(nm))):
+        require_pin(path, REBUILT_TOOL_PINS[name])
+
+
+def rebuilt_control_inputs(r35, argv, cwd):
+    filelist = Path(argv[argv.index("-filelist") + 1])
+    entries = [Path(line) for line in filelist.read_text().splitlines()]
+    if any(not path.is_absolute() for path in entries):
+        raise SystemExit("rebuilt inputs require the pinned absolute r35l filelist")
+    startup, = (path for path in entries
+                if path.name == "startup.o" and path.parent.name == "nuwa-bootprogress-20261115-r1")
+    sources = (
+        (ROOT / "out/nuwa-ufs-apfs-root-integration-20261114/run-r5-visible-candidate/provenance.json",
+         R35_PROVENANCE_SHA),
+        (startup.parent / "provenance.json", "5ec1a44536f73c9d94fb69f6f5962a2ce681118f863c14a61472956e23a2baa8"),
+        (r35 / "provenance.json", "0ba732e22cdf089bc3d68d48fd57c21c73d9ff20c0a2cd5ca64355b2b83d5f74"),
+    )
+    records = {}
+    for path, pin in sources:
+        require_pin(path, pin)
+        recorded_hashes(json.loads(path.read_text()), records)
+    for path in entries:
+        if path.parent.name == "nuwa-r35l-regs-full-20261121" and path.name in R35L_REBUILT_RECORDS:
+            require_pin(path, R35L_REBUILT_RECORDS[path.name])
+            require_pin(r35 / path.name, R35L_REBUILT_RECORDS[path.name])
+        else:
+            validate_locked_input(path, records)
+
+    inputs, directories, libraries = [], [], []
+    for index, arg in enumerate(argv):
+        if arg.startswith("-L"):
+            directories.append(Path(arg[2:]))
+        elif arg.startswith("-l"):
+            libraries.append(arg[2:])
+        elif arg.startswith(("-Wl,-sectcreate,", "-Wl,-alias_list,", "-Wl,-force_load,")):
+            inputs.append(Path(arg.split(",")[-1]))
+        elif arg.startswith("/") and index and argv[index - 1] not in ("-o", "-filelist"):
+            inputs.append(Path(arg))
+        elif arg.endswith(".o") and not arg.startswith("-"):
+            inputs.append(cwd / arg)
+    if libraries != ["firehose_kernel"]:
+        raise SystemExit("rebuilt control has unexpected named libraries")
+    candidates = [directory / "libfirehose_kernel.a" for directory in directories]
+    for directory in directories:
+        for suffix in (".dylib", ".tbd"):
+            alternative = directory / ("libfirehose_kernel" + suffix)
+            if alternative.exists():
+                raise SystemExit(f"{alternative}: unexpected named-library alternative")
+    library = next((path for path in candidates if path.is_file()), None)
+    if library is None:
+        raise SystemExit("rebuilt control is missing libfirehose_kernel.a")
+    inputs.append(library)
+    rebuilt = {}
+    for path in dict.fromkeys(inputs):
+        if path == Path("/dev/null"):
+            continue
+        if path.name == "libNativeRamBlock.a":
+            spec = REBUILT_INPUTS[path.name]
+            rebuilt_input(path, spec, False)
+            rebuilt[path.name] = rebuilt_input(ROOT / spec["source_path"], spec, True)
+            rebuilt[path.name]["historical_path"] = str(path)
+        elif path.name in REBUILT_INPUTS:
+            expected_parent = ROOT.parent / "UniXNU-nuwa/out/nuwa-ufs-apfs-root-integration-20261114/run-r5-visible-candidate"
+            if path.parent != expected_parent:
+                raise SystemExit(f"{path}: unexpected rebuilt input location")
+            rebuilt[path.name] = rebuilt_input(path, REBUILT_INPUTS[path.name], True)
+            source = ROOT / REBUILT_INPUTS[path.name]["source_path"]
+            rebuilt_input(source, REBUILT_INPUTS[path.name], True)
+        elif path.name in REBUILT_EXTRA_PINS:
+            require_pin(path, REBUILT_EXTRA_PINS[path.name])
+        else:
+            validate_locked_input(path, records)
+    if set(rebuilt) != set(REBUILT_INPUTS):
+        raise SystemExit("rebuilt control must use exactly the three approved archives")
+    return rebuilt, len(entries), len(set(inputs))
+
+
+def audit_rebuilt_structure(reference, current, reference_rows, current_rows, reference_size, current_size):
+    if reference["kind"] != 2 or current["kind"] != reference["kind"]:
+        raise SystemExit("rebuilt control is not the expected Mach-O executable")
+
+    def layout(image):
+        return [(seg["name"], seg["maxprot"], seg["initprot"],
+                 tuple(section["name"] for section in seg["sections"]))
+                for seg in image["segments"]]
+
+    if layout(reference) != layout(current):
+        raise SystemExit("rebuilt control segment, section or protection layout differs")
+    for image, size in ((reference, reference_size), (current, current_size)):
+        for segment in image["segments"]:
+            if segment["fileoff"] + segment["filesize"] > size or segment["filesize"] > segment["size"]:
+                raise SystemExit(f"rebuilt control segment bounds invalid: {segment['name']}")
+        ranges = sorted((seg["va"], seg["va"] + seg["size"], seg["name"])
+                        for seg in image["segments"] if seg["size"])
+        for left, right in zip(ranges, ranges[1:]):
+            if left[1] > right[0]:
+                raise SystemExit(f"rebuilt control segments overlap: {left[2]}, {right[2]}")
+    for name in ("__TEXT", "__PRELINK_TEXT"):
+        old, = (seg for seg in reference["segments"] if seg["name"] == name)
+        new, = (seg for seg in current["segments"] if seg["name"] == name)
+        if old["va"] != new["va"]:
+            raise SystemExit(f"rebuilt control moved fixed segment {name}")
+    reference_defs = Counter(row[0] for row in reference_rows if row[1] != "U")
+    current_defs = Counter(row[0] for row in current_rows if row[1] != "U")
+    critical = {}
+    for name in REBUILT_REQUIRED_SYMBOLS:
+        if reference_defs[name] != 1 or current_defs[name] != 1:
+            raise SystemExit(f"rebuilt control missing or duplicate critical symbol {name}")
+        locations = []
+        for image, rows in ((reference, reference_rows), (current, current_rows)):
+            row, = (row for row in rows if row[0] == name and row[1] != "U")
+            address = int(row[2], 16)
+            sections = [(seg["name"], section["name"])
+                        for seg in image["segments"] for section in seg["sections"]
+                        if section["va"] <= address < section["va"] + section["size"]]
+            if len(sections) != 1:
+                raise SystemExit(f"rebuilt control critical symbol outside one section: {name}")
+            locations.append((row[1], *sections[0]))
+        if locations[0] != locations[1]:
+            raise SystemExit(f"rebuilt control changed critical symbol type or section: {name}")
+        critical[name] = dict(zip(("type", "segment", "section"), locations[1]))
+    for name, count in reference_defs.items():
+        if current_defs[name] != count:
+            raise SystemExit(f"rebuilt control changed existing symbol count: {name}")
+    return {"segments": len(current["segments"]), "baseline_definitions": sum(reference_defs.values()),
+            "critical_symbols": list(REBUILT_REQUIRED_SYMBOLS),
+            "critical_symbol_layout": critical,
+            "byte_equivalence_checked": False}
+
+
+def write_rebuilt_reports(out, inputs, file_count, argument_count, structure):
+    report = {"warning": REBUILT_WARNING, "inputs_rebuilt": True,
+              "byte_equivalence_checked": False, "inputs": inputs,
+              "locked_filelist_entries": file_count, "checked_argument_inputs": argument_count,
+              "control_structure": structure}
+    for name in ("build-report.json", "rebuilt-inputs-audit.json"):
+        (out / name).write_text(json.dumps(report, indent=2) + "\n")
 
 
 def audit_debug_strip(full, compact):
@@ -436,8 +807,9 @@ def candidate_link(r35, out, records, argv, env, *, bringup_diag, hid, mg_reset,
 
 def diag_archive(r35, out, *, hid, mg_reset, smp_observe, crashcap=False, pixsig=False,
                  data_persist=False, stage=False, post_event=False, fua_permissive=False,
-                 sb_threads=False, disposable=False, retained_persist=False):
-    from generate_r35_display_diag import generate, data_persist_row, stage_channel
+                 sb_threads=False, disposable=False, retained_persist=False, waitchain=False):
+    from generate_r35_display_diag import (generate, data_persist_row, stage_channel,
+                                           margin_compact_recipe, margin_display_header)
 
     source = out / "BootProgress.c"
     text = generate((r35 / "BootProgress.c").read_bytes(),
@@ -477,8 +849,12 @@ def diag_archive(r35, out, *, hid, mg_reset, smp_observe, crashcap=False, pixsig
                             b'      n += nuwa_ufs_mode_row(rows[n], sizeof rows[0]);\n')
     if stage:
         text = stage_channel(text)
+    if waitchain:
+        from generate_nuwa_waitchain import generate as generate_waitchain
+        text = generate_waitchain(text)
     source.write_bytes(text)
-    shutil.copyfile(r35 / "BootProgressDisplay.h", out / "BootProgressDisplay.h")
+    (out / "BootProgressDisplay.h").write_bytes(
+        margin_display_header((r35 / "BootProgressDisplay.h").read_bytes()))
     if pixsig:
         shutil.copyfile(ROOT / "package/NuwaPixelSig.h", out / "NuwaPixelSig.h")
     stubs = ROOT / "package/boot-progress-r13/nuwa_boot_progress_stubs.c"
@@ -486,7 +862,11 @@ def diag_archive(r35, out, *, hid, mg_reset, smp_observe, crashcap=False, pixsig
     hid_define = ["--define", "NUWA_HID_STANDIN=1"] if hid else []
     fua_define = ["--define", "NUWA_FUA_TRIAL=1"] if fua_permissive else []
     disposable_define = ["--define", "NUWA_DISPOSABLE_DATA=1"] if disposable else []
-    run([sys.executable, "-B", r35 / "build-boot-progress-compact.py",
+    original_recipe = r35 / "build-boot-progress-compact.py"
+    require_pin(original_recipe, R35L_PINS["build-boot-progress-compact.py"])
+    recipe = out / "build-boot-progress-margin.py"
+    recipe.write_bytes(margin_compact_recipe(original_recipe.read_bytes()))
+    run([sys.executable, "-B", recipe,
          "--out", out, "--tree", r35 / "tree", "--stubs", stubs, "--renderer", source,
          "--define", "NUWA_VIRTIO_STUBS=1", "--define", "NUWA_RENDER_FIXES=1",
          "--define", "NUWA_BOLD_GLYPHS=1", *hid_define, *fua_define, *disposable_define])
@@ -562,7 +942,8 @@ def persist_diag_link(r35, out, records, argv, env, data_candidate=False, dispos
     return args
 
 
-def data_candidate_link(out, argv, env, gpt, disposable=False, retained_persist=False):
+def data_candidate_link(out, argv, env, gpt, disposable=False, retained_persist=False,
+                        inputs_rebuilt=False):
     root = ROOT / "out/nuwa-ufs-apfs-root-integration-20261114/run-r5-visible-candidate"
     source = root / "source/NativeUfs.cpp"
     require_pin(source, "bb994c583382755ddfae954b23aff94d77a97428c7c933232b574ad3cd64b2bf")
@@ -860,16 +1241,10 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
     late.verify_late(late_obj.read_bytes())
     rec, = (r for r in records if r["label"] == "ufs-archive" and r["exit"] == 0)
     ar, mode, original, _, *members = rec["argv"]
-    require_pin(Path(original), "150bc8439d365249a884033011ef255537618909f97c42fc9bdfad6476a89c75")
+    rebuilt_input(Path(original), REBUILT_INPUTS["libObserveNativeUfs.a"], inputs_rebuilt)
     dst = private / Path(original).name
     run([ar, mode, dst, late_obj, *members])
-    added = Counter({"_nuwa_ufs_desc_row": 1, "_nuwa_ufs_mode_row": 1, "_nuwa_ufs_neon_rows": 1})
-    if disposable:
-        added["_native_ufs_store_order"] = 1
-    if retained_persist:
-        added["_nuwa_v1_ufs_write_failure"] = 1
-    if definitions(dst) != definitions(Path(original)) + added:
-        raise SystemExit("restricted provider changed the retained archive export inventory")
+    audit_other_ufs_definitions(Path(original), dst, retained_persist, disposable)
     args = list(argv)
     at, = (i for i, arg in enumerate(args) if arg == f"-Wl,-force_load,{original}")
     args[at] = f"-Wl,-force_load,{dst}"
@@ -916,7 +1291,7 @@ KERN_EXIT_PAINT_NEW = b"""\tproc_crash_coredump(p);
 \tif (p->p_exit_reason == OS_REASON_NULL) {"""
 
 
-def post_event_link(r35, out, records, argv, env, *, sb_threads=False):
+def post_event_link(r35, out, records, argv, env, *, sb_threads=False, waitchain=False):
     """Recompile only the three diagnostic TUs the post-event row needs.
 
     nuwa_data_mount.c latches the completed first mount attempt, nuwa_systemos.c
@@ -959,7 +1334,9 @@ def post_event_link(r35, out, records, argv, env, *, sb_threads=False):
                if line.strip().endswith("/nuwa_systemos.o")]
     sm_obj = compile_record(sm_record, ROOT / "package/nuwa-systemos/nuwa_systemos.c",
                             out / "nuwa_systemos.o", "nuwa_systemos",
-                            ["-DNUWA_SB_THREADS=1"] if sb_threads else [])
+                            (["-DNUWA_SB_THREADS=1"] if sb_threads else []) +
+                            (["-DNUWA_WAITCHAIN=1", "-I",
+                              str(ROOT / "package/nuwa-waitchain")] if waitchain else []))
     replace_line(sm_old, sm_obj)
 
     kx_old, = [Path(line.strip()) for line in lines if line.strip().endswith("/kern_exit.o")]
@@ -1001,12 +1378,128 @@ def post_event_link(r35, out, records, argv, env, *, sb_threads=False):
     return argv
 
 
+def halt_restart_link(r35, out, records, argv, env):
+    record, = (r for r in records if r["label"] == "compile-IOPlatformExpert" and r["exit"] == 0)
+    command = list(record["argv"])
+    source, = (Path(x) for x in command if x.endswith("/iokit/Kernel/IOPlatformExpert.cpp"))
+    original = Path(command[command.index("-o") + 1])
+    require_pin(source, "6e3b32cdf381a6ed8b9c6b3a10696213396c7023714427a60bd61396330c1fab")
+    require_pin(original, "b070818ee1e0d9f296aac4a8e3b77247baca8ff70c0679a8c50a8a9e2947d99d")
+    require_pin(r35 / "IOPlatformExpert.cpo", digest(original))
+    data = source.read_bytes()
+    declaration = b'extern "C" void nuwa_pmgr_run(IOService *publicationParent);'
+    call = b"\tnuwa_pmgr_run(this);"
+    if data.count(declaration) != 1 or data.count(call) != 1:
+        raise SystemExit("halt restart: platform hook anchor changed")
+    data = data.replace(declaration, b'extern "C" void nuwa_halt_install(IOService *);\n' + declaration, 1)
+    data = data.replace(call, b"\tnuwa_halt_install(this);\n" + call, 1)
+    staged = out / "halt-platform/IOPlatformExpert.cpp"
+    staged.parent.mkdir()
+    staged.write_bytes(data)
+
+    def compile_source(src, obj):
+        args = list(command)
+        args[args.index(str(source))] = str(src)
+        args[args.index("-o") + 1] = str(obj)
+        with (out / ("compile-" + obj.name + ".log")).open("wb") as log:
+            done = subprocess.run(args, cwd=record["cwd"], env=env, stdout=log, stderr=subprocess.STDOUT)
+        if done.returncode:
+            raise SystemExit(f"halt restart: compile {src.name} exit {done.returncode}; see {log.name}")
+
+    replacement = out / "IOPlatformExpert-halt.cpo"
+    driver = out / "NuwaHaltRestart.cpo"
+    late = out / "NuwaHaltRestart.late.cpo"
+    install = out / "NuwaHaltInstall.cpo"
+    compile_source(staged, replacement)
+    compile_source(ROOT / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", driver)
+    compile_source(ROOT / "package/nuwa-halt-restart/NuwaHaltInstall.cpp", install)
+    spec = importlib.util.spec_from_file_location("nuwa_power_late", ROOT / "scripts/build-nuwa-platform-power.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    name = "__GLOBAL__sub_I_NuwaHaltRestart.cpp"
+    module.late_transform(driver, late, name)
+    module.verify_late(late.read_bytes(), name)
+    filelist = out / "link.filelist"
+    lines = filelist.read_text().splitlines(keepends=True)
+    old = str(original) + "\n"
+    if lines.count(old) != 1:
+        raise SystemExit("halt restart: expected one platform expert object")
+    lines[lines.index(old)] = str(replacement) + "\n"
+    lines.extend((str(late) + "\n", str(install) + "\n"))
+    filelist.write_text("".join(lines))
+    return argv
+
+
+def waitchain_link(out, argv, env):
+    """Stage the three pinned IPC objects, task setter and recorder."""
+    filelist = out / "link.filelist"
+    lines = filelist.read_text().splitlines(keepends=True)
+    stage = out / "waitchain-source"
+    for subdir in ("ipc", "kern"):
+        (stage / "osfmk" / subdir).mkdir(parents=True)
+    records = {}
+    inputs = {}
+    staged_sources = {}
+    for name, (subdir, source_pin, object_pin, recipe_pin) in WAITCHAIN_INPUTS.items():
+        old, = (Path(line.strip()) for line in lines if line.strip().endswith("/" + name + ".o"))
+        recipe_path = old.with_suffix(".o.json")
+        require_pin(old, object_pin)
+        require_pin(recipe_path, recipe_pin)
+        record = json.loads(recipe_path.read_text().strip().rstrip(","))
+        source = Path(record["file"])
+        require_pin(source, source_pin)
+        if (Path(record["directory"]) / record["output"]).resolve() != old.resolve():
+            raise SystemExit(f"waitchain: {name} recipe does not describe linked object")
+        staged = stage / "osfmk" / subdir / (name + ".c")
+        shutil.copyfile(source, staged)
+        staged_sources[name] = staged
+        records[name] = record
+        inputs[name] = {"source": str(source), "source_sha256": source_pin,
+                        "object": str(old), "object_sha256": object_pin,
+                        "recipe": str(recipe_path), "recipe_sha256": recipe_pin}
+    run(["patch", "--batch", "--fuzz=0", "--no-backup-if-mismatch", "-p1",
+         "-i", ROOT / "patches/xnu/8796-nuwa-waitchain.patch"], cwd=stage)
+
+    def compile_ipc(record, source, obj, label):
+        command = list(record["arguments"])
+        if command.count(record["file"]) != 1 or command.count("-o") != 1:
+            raise SystemExit(f"waitchain: unexpected {label} recipe")
+        command[command.index(record["file"])] = str(source)
+        command[command.index("-o") + 1] = str(obj)
+        command.extend(("-DNUWA_WAITCHAIN=1", "-I", str(ROOT / "package/nuwa-waitchain")))
+        with (out / ("compile-waitchain-" + label + ".log")).open("wb") as log:
+            done = subprocess.run(command, cwd=record["directory"], env=env,
+                                  stdout=log, stderr=subprocess.STDOUT)
+        if done.returncode:
+            raise SystemExit(f"waitchain: {label} exit {done.returncode}; see compile-waitchain-{label}.log")
+        return command
+
+    for name, record in records.items():
+        source = staged_sources[name]
+        obj = out / ("waitchain-" + name + ".o")
+        command = compile_ipc(record, source, obj, name)
+        old = inputs[name]["object"] + "\n"
+        if lines.count(old) != 1:
+            raise SystemExit(f"waitchain: expected one {name} in link.filelist")
+        lines[lines.index(old)] = str(obj) + "\n"
+        inputs[name].update(staged_sha256=digest(source), compiled=str(obj),
+                            compiled_sha256=digest(obj), argv=command)
+    core = out / "NuwaWaitchain.o"
+    command = compile_ipc(records["mach_msg"], ROOT / "package/nuwa-waitchain/NuwaWaitchain.c",
+                          core, "recorder")
+    lines.append(str(core) + "\n")
+    filelist.write_text("".join(lines))
+    inputs["recorder"] = {"path": str(core), "sha256": digest(core), "argv": command}
+    (out / "waitchain-inputs.json").write_text(json.dumps(inputs, indent=2) + "\n")
+    return argv
+
+
 def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
                keep_link_debug, bringup_diag=False, hid_objects=(), mg_reset=False,
                smp_gate=False, smp_observe=False, crashcap=False, pixsig=False,
                data_persist=False, data_gpt=None, disposable=False, stage=False,
-               post_event=False, fua_permissive=False, sb_threads=False,
-                data_v1_direct=False, retained_persist=False, base=None):
+               post_event=False, fua_permissive=False, sb_threads=False, waitchain=False,
+                data_v1_direct=False, retained_persist=False, base=None, inputs_rebuilt=False, halt_restart=False):
     for name, pin in (R35L_PINS if bringup_diag else R35_PINS).items():
         require_pin(r35 / name, pin)
     require_pin(cpo, R35_CPO_SHA)
@@ -1028,6 +1521,15 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
                  if arg.startswith("-Wl,-force_load,") and arg.endswith("/libBootProgress.a")]
     require_pin(Path(argv[force_at].removeprefix("-Wl,-force_load,")), digest(renderer))
     output_at = argv.index("-o") + 1
+    control_argv = argv
+    if inputs_rebuilt:
+        validate_rebuilt_tools(linker)
+        rebuilt, locked_files, locked_args = rebuilt_control_inputs(r35, argv, cwd)
+        control_argv = list(argv)
+        ram_at, = (i for i, arg in enumerate(control_argv)
+                   if arg.startswith("-Wl,-force_load,") and arg.endswith("/libNativeRamBlock.a"))
+        control_argv[ram_at] = "-Wl,-force_load," + rebuilt["libNativeRamBlock.a"]["path"]
+        write_rebuilt_reports(out, rebuilt, locked_files, locked_args, None)
     # r35 build.py's run_factory env; clang++ is the CLT wrapper, not host clang.
     env = dict(os.environ, DARWIN_TRIPLE="arm64-apple-ios17.0",
                CROSS_CLANG=str(linker.parents[2] / "llvm/bin/clang"),
@@ -1051,12 +1553,21 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
         return mapfile
 
     control = out / "HOST-ONLY-r35-control.unstripped"
-    control_map = link("r35-control", control, argv)
-    if (without_uuid(control.read_bytes()) != without_uuid((r35 / "native.macho").read_bytes())
-            or control_map.read_bytes().partition(b"\n")[2] !=
-            original_map.read_bytes().partition(b"\n")[2]):
-        raise SystemExit("r35 link replay differs beyond LC_UUID or map output path")
-    print("r35 control matches native and map except output UUID/path", flush=True)
+    control_map = link("r35-control", control, control_argv)
+    if inputs_rebuilt:
+        from native_prelink import macho
+        reference, current = (r35 / "native.macho").read_bytes(), control.read_bytes()
+        structure = audit_rebuilt_structure(macho(reference), macho(current),
+                                            nm_rows(r35 / "native.macho"), nm_rows(control),
+                                            len(reference), len(current))
+        write_rebuilt_reports(out, rebuilt, locked_files, locked_args, structure)
+        print("r35 control structural audit passed; not compared byte-for-byte", flush=True)
+    else:
+        if (without_uuid(control.read_bytes()) != without_uuid((r35 / "native.macho").read_bytes())
+                or control_map.read_bytes().partition(b"\n")[2] !=
+                original_map.read_bytes().partition(b"\n")[2]):
+            raise SystemExit("r35 link replay differs beyond LC_UUID or map output path")
+        print("r35 control matches native and map except output UUID/path", flush=True)
 
     display = definitions(archive)
     baseline = definitions(control)
@@ -1078,9 +1589,10 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
             argv = list(argv)
             diag = diag_archive(r35, out, hid=bool(hid_objects), mg_reset=mg_reset,
                                  smp_observe=smp_observe, crashcap=crashcap, pixsig=pixsig,
-                                 data_persist=data_persist, stage=stage, post_event=post_event,
-                                 fua_permissive=fua_permissive, sb_threads=sb_threads,
-                                  disposable=disposable, retained_persist=retained_persist)
+                                  data_persist=data_persist, stage=stage, post_event=post_event,
+                                  fua_permissive=fua_permissive, sb_threads=sb_threads,
+                                   disposable=disposable, retained_persist=retained_persist,
+                                   waitchain=waitchain)
             argv[force_at] = f"-Wl,-force_load,{diag}"
         if data_persist:
             argv = persist_diag_link(r35, out, records, argv, env,
@@ -1088,11 +1600,22 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
                                      disposable=disposable, fua_permissive=fua_permissive,
                                      retained_persist=retained_persist)
         if post_event:
-            argv = post_event_link(r35, out, records, argv, env, sb_threads=sb_threads)
+            argv = post_event_link(r35, out, records, argv, env, sb_threads=sb_threads,
+                                   waitchain=waitchain)
+        if waitchain:
+            argv = waitchain_link(out, argv, env)
+        if halt_restart:
+            argv = halt_restart_link(r35, out, records, argv, env)
         if data_gpt is not None:
             argv = data_candidate_link(out, argv, env, data_gpt, disposable=disposable,
-                                       retained_persist=retained_persist)
+                                       retained_persist=retained_persist,
+                                       inputs_rebuilt=inputs_rebuilt)
         argv = [*argv, "-Wl,-ignore_optimization_hints", f"-Wl,-force_load,{archive}", *map(str, hid_objects)]
+        if data_gpt is not None:
+            ufs_archive = out / ("nuwa-retained-persist" if retained_persist else "nuwa-data-provider") / "libObserveNativeUfs.a"
+            symbol_inventory = audit_link_input_symbols(argv, cwd, required_ufs_symbols(retained_persist),
+                                                        ufs_archive)
+            (out / "link-symbol-inventory.json").write_text(json.dumps(symbol_inventory, indent=2) + "\n")
         if not candidate or keep_link_debug:
             return link("native-link", native, argv)
         full = out / "native-with-stabs.macho"
@@ -1354,6 +1877,12 @@ def main():
                    help="add the panic-safe pid 1/SpringBoard/exit-parent/Data-first-attempt summary")
     p.add_argument("--sb-threads", action="store_true",
                    help="sample SpringBoard user saved state using the --post-event process probe")
+    p.add_argument("--waitchain", action="store_true",
+                   help="stage the default-off Mach IPC wait-chain recorder (requires --sb-threads)")
+    p.add_argument("--inputs-rebuilt", action="store_true",
+                   help="audit the three explicitly selected archives as a new, non-byte-equivalent baseline")
+    p.add_argument("--halt-restart", action="store_true",
+                   help="link the nuwa PSCI halt/restart service")
     p.add_argument("--out", type=Path, required=True, help="new directory under out/")
     a = p.parse_args()
     base, cpo, linker, out = (x.resolve() for x in (a.base, a.cpo, a.linker_dir, a.out))
@@ -1389,6 +1918,8 @@ def main():
         p.error("--post-event requires --crashcap --data-persist-diag and excludes --smp-gate")
     if a.sb_threads and not a.post_event:
         p.error("--sb-threads requires --post-event")
+    if a.waitchain and not (a.sb_threads and a.data_v1_retained):
+        p.error("--waitchain requires --sb-threads and --data-v1-retained")
     if a.pixsig and not (a.crashcap and a.no_software_vsync):
         p.error("--pixsig requires --crashcap and --no-software-vsync")
     if a.stage_channel and not (a.pixsig and not a.data_persist_diag):
@@ -1406,6 +1937,12 @@ def main():
         p.error("--disposable-data requires the pinned single-core Data GPT candidate")
     if a.disposable_fua_permissive and not (a.disposable_data and a.post_event):
         p.error("--disposable-fua-permissive requires --disposable-data --post-event")
+    if a.inputs_rebuilt and not (a.r35l_dir and a.data_v1_retained):
+        p.error("--inputs-rebuilt requires --r35l-dir and --data-v1-retained")
+    if a.halt_restart and not (a.r35l_dir and a.data_v1_retained):
+        p.error("--halt-restart requires --r35l-dir and --data-v1-retained")
+    if a.inputs_rebuilt:
+        print(REBUILT_WARNING, flush=True)
     out.mkdir(parents=True, exist_ok=False)
     donor = base / "out/ipsw/20H392/kernelcache.decompressed"
     hid_objects = []
@@ -1440,9 +1977,9 @@ def main():
                                data_gpt=a.data_candidate_gpt, disposable=a.disposable_data,
                                 stage=a.stage_channel, post_event=a.post_event,
                                 fua_permissive=a.disposable_fua_permissive,
-                                 sb_threads=a.sb_threads, data_v1_direct=a.data_v1_direct,
-                                 retained_persist=a.data_v1_retained,
-                                base=base)
+                                   sb_threads=a.sb_threads, waitchain=a.waitchain, data_v1_direct=a.data_v1_direct,
+                                  retained_persist=a.data_v1_retained,
+                                  base=base, inputs_rebuilt=a.inputs_rebuilt, halt_restart=a.halt_restart)
     else:
         # Replay XNU's exported link inputs, without its historical map output.
         stem = "mach.development.bcm2837"
@@ -1499,6 +2036,13 @@ def main():
     (out / "prelink.macho").write_bytes(emitted)
     (out / "prelink.json").write_text(json.dumps(report, indent=2) + "\n")
     final = render_candidate(r35, out, native, mapfile)
+    if a.data_candidate_gpt:
+        required = required_ufs_symbols(a.data_v1_retained)
+        found = audit_final_ufs_symbols(final, required)
+        symbol_path = out / "link-symbol-inventory.json"
+        symbol_inventory = json.loads(symbol_path.read_text())
+        symbol_inventory["final_kernel"] = {"path": str(final), "sha256": digest(final), "definitions": found}
+        symbol_path.write_text(json.dumps(symbol_inventory, indent=2) + "\n")
     if a.r35l_dir and any(definitions(image)[DSP_SET] != 1 for image in (native, final)):
         raise SystemExit("DSP setter must have one linked definition")
     if (audit_linked_metaclass(final.read_bytes(), abi["metaclass"]) != got
