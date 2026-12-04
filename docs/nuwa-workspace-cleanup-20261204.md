@@ -4,20 +4,52 @@
 
 ## 删除范围与释放空间
 
-主控转述本轮删除工作树 15 个（12 + 3），工作树释放约 18.3 GiB，seed 释放约 80 GiB。现存备份或链接审计提及以下已不存在的工作树；其是否全部属于本轮、其他 7 个名称和逐项删除理由尚待主控确认：
+主控转述共删除工作树 19 个（6 + 6 + 3 + 4）；前轮另释放 seed 约 80 GiB。以下空间为工作树释放量，不含 seed。
 
-- `worktree-cold-read-decision-20261126`
-- `worktree-dualbank`
-- `worktree-gpu-adreno740`
-- `worktree-keychain-20261201`
-- `worktree-keychain2-20261201`
-- `worktree-skeleton-20261201`
-- `worktree-ufs-neon-20261126`
-- `worktree-ufs-owner-api-20261126`
+### 批次 1（2026-12-03，6 个）
+
+批次 1 和批次 2 合计释放约 2.16 GiB。
+
+1. `worktree-seed-owner-b-20261128`：干净，HEAD 已在 main，无独有产物。
+2. `out/display-20h392-astra`：分支已推送，无独有产物。
+3. `out/display-20h392-libm`：分支已推送，无独有产物。
+4. `out/display-20h392-libm-entry`：分支已推送，无独有产物。
+5. `out/display-20h392-real-libm`：分支已推送，无独有产物。
+6. `out/display-gate-forensics`：分支已推送，无独有产物。
+
+### 批次 2（2026-12-03，6 个）
+
+与批次 1 合计释放约 2.16 GiB。
+
+7. `worktree-keychain-20261201`：独有文档和配置已备份。
+8. `worktree-keychain2-20261201`：独有文档和配置已备份。
+9. `worktree-skeleton-20261201`：独有文档和配置已备份。
+10. `worktree-cold-read-decision-20261126`：两份研究文档已备份。
+11. `worktree-gpu-adreno740`：配置和嵌套仓独有文件已备份。
+12. `out/display-20h392-lifecycle`：寄存器和日志证据已备份。
+
+### 批次 3（2026-12-04，3 个）
+
+释放约 16.17 GiB。
+
+13. `worktree-dualbank`：未提交文档已备份，内核已搬入主仓，测试脚本路径已修改。
+14. `worktree-ufs-neon-20261126`：产物与日志已备份。
+15. `worktree-ufs-owner-api-20261126`：35 个 96 MiB 镜像、35 个 64 MiB 回读镜像、sbth-r5 内核文件和设备日志已搬入主仓。
+
+### 批次 4（2026-12-04，4 个）
+
+释放约 19.45 GiB；逐树数据见下文阶段 4。
+
+16. `worktree-sb0-wr-20261126`：8 个本地提交已推送后删除。
+17. `worktree-lineage-host-20261126`：提交已在 `origin/display/20h392-abi`。
+18. `worktree-linec-merge-20261128`：提交已推送。
+19. `worktree-container-owner-20261128`：1135 个独有产物（6.427 GiB）已搬入主仓。
+
+最终保留 3 个工作树：`UniXNU-nuwa`、`worktree-display-dsp`、`worktree-halt-keychain-20261202`。
 
 ## 备份与路径
 
-- 备份位置：`out/backup-20261203/`。主控转述原 manifest 为 99 条、`shared-inputs.sha256` 为 1886 条，均已通过校验；本次未重跑校验。当前 `manifest.sha256` 有 133 行，包含 97 条备份项、35 条外层镜像和 1 条内核记录。
+- 备份位置：`out/backup-20261203/`。主控转述原 manifest 为 99 条、`shared-inputs.sha256` 为 1886 条，均已通过校验；本次未重跑校验。当前 `manifest.sha256` 有 1268 行，包含 97 条备份项、35 条外层镜像、1 条内核记录及续轮追加的 1135 条记录。
 - 主控转述链接改指：159 个文件链接、48 个目录链接和 16 个浅层链接。审计表保留在 `out/backup-20261203/`。
 - 主控转述已复制到主仓 `out/` 的产物包括 35 个 96 MiB 镜像、35 个 64 MiB readback，以及 sbth-r5 内核文件等；其中 `out/nuwa-dualbank-20261126-build/kernel.macho` 是 v3 内核测试的默认输入。
 - `tests/test-nuwa-v1-build.py` 的 v3 内核默认路径改为主仓，并可通过 `--v3-kernel` 显式指定其他输入。
@@ -31,6 +63,8 @@
 本记录整理未构建、未操作设备；实际构建与独立验证均未在本次执行。
 
 ## 2026-12-04 续轮：阶段 1–6
+
+续轮从 `container-owner` 搬入 1135 个文件、6.427 GiB；`display-dsp` 删除 8.000 GiB raw；删除 4 个工作树释放 19.453 GiB，并删除 6 个已合入的本地分支，最终剩余 3 个工作树。逐项记录见下文；删除的 4 个工作树对应上文批次 4。
 
 ### 阶段 1：保全推送
 
@@ -103,4 +137,3 @@
 - 本续轮删除 27.453 GiB（工作树 19.453 + seed 8.000），搬入主仓 `out/` 6.427 GiB，相抵净释放约 21.03 GiB；当前 D 盘可用 296.40 GiB。
 - 遗留：两个 stash 未动（`margin-3rows + fixup-draft 20261128 (parked)`、`nuwa-postevent-20261127-preexisting-20261128`）；`worktree-display-dsp` 按阶段 3/4 保留，未列入阶段 4 删除清单；`final-fat-roundtrip.raw` 与 `peer-edited.raw` 共 16 GiB 保留；所有未合入分支保留。
 - 本续轮未构建、未操作设备；`adb kill-server` 仅停止本机 adb 服务。以上均为 self-checked，独立 verifier 尚未复跑。
-
