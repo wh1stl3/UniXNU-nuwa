@@ -10,6 +10,7 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+V3_KERNEL = ROOT.parent / "UniXNU-nuwa/out/nuwa-dualbank-20261126-build/kernel.macho"
 FORBIDDEN = ("NUWA_DATA_CANDIDATE", "NUWA_DISPOSABLE_DATA",
              "NUWA_DISPOSABLE_FUA_PERMISSIVE", "NUWA_DATA_WRITE_OPT_IN", "NUWA_FUA_TRIAL")
 
@@ -46,7 +47,7 @@ def invalid_cli():
     print("PASS incompatible or missing v1 options rejected before output creation")
 
 
-def main(build, package, baseline):
+def main(build, package, baseline, v3_kernel):
     invalid_cli()
     old_build = ROOT / "out/nuwa-no-glyph-20261128-build"
     packer = ROOT / "scripts/package-nuwa-crashcap.py"
@@ -61,7 +62,7 @@ def main(build, package, baseline):
     assert not reject_out.exists()
     print("PASS package rejects mismatched v1 and disposable kernels before creating output")
     require_v1_kernel = runpy.run_path(str(packer))["require_v1_kernel"]
-    v3 = (ROOT.parent / "worktree-dualbank/out/nuwa-dualbank-20261126-build/kernel.macho").read_bytes()
+    v3 = v3_kernel.read_bytes()
     try:
         require_v1_kernel(v3)
     except SystemExit as error:
@@ -121,5 +122,8 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path)
     parser.add_argument("package", type=Path)
     parser.add_argument("baseline", type=Path)
+    parser.add_argument("--v3-kernel", type=Path, default=V3_KERNEL,
+                        help="v3 kernel to check (default: %(default)s)")
     options = parser.parse_args()
-    main(options.build.resolve(), options.package.resolve(), options.baseline.resolve())
+    main(options.build.resolve(), options.package.resolve(), options.baseline.resolve(),
+         options.v3_kernel.resolve())
