@@ -95,6 +95,10 @@ Apple logo、运行到 ≥692 s、Data 挂载 `pub=1`，采样中 tzinit 未再�
 
 **r35b 瘦身候选（仅主机，未上机）：** [构建与审计记录](docs/nuwa-r35b-compact-20261120-observation.md)。
 
+**Recovery 只读采集（2026-11-26）：**[六 LU 主备 GPT、FDT 与缺项结账](docs/nuwa-recovery-readonly-20261126-observation.md)；[触控能力、显示及 pstore 补充](docs/nuwa-recovery-final-fields-20261126.md)（self-checked）。
+
+**UFS 事实汇总（2026-11-25）：**[GPT/LUN/OSS 平台/provider/未知项](docs/nuwa-ufs-info-20261125.md)（self-checked，未上机；写授权前须 live 重读 GPT）。
+
 **当前（2026-11-15）：原生 UFS 根卷挂载成功，launchd 进入用户态；交互目标未达成。**
 `userdata` 前 8446279680 B 写入并整镜像回读 `sha256=da429da6…68d7`；根卷
 `boot-uuid=DADD93F8-DBBF-4B17-A1DF-0F11E64172F7`、`native-ufs-root=1`、无 ramdisk。

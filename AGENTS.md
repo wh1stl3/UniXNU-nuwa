@@ -44,6 +44,8 @@
 - 2026-11-23 **SpringBoard 重启后仍无新帧，原因未证，交互未达**（主控转述 / self-checked）：[记录](docs/nuwa-sb-stall-20261123.md)。
 - 2026-11-22 **六进程在场，mobileactivationd 迁移失败候选待查，交互未达**（主控转述 / self-checked）：[观察](docs/nuwa-mobileactivation-migration-20261122.md)。
 - 2026-11-22 **Apple logo 里程碑**（主控转述实机、self-checked；持久交互未达成）：见 [记录](docs/nuwa-logo-milestone-20261122.md)。
+- 2026-11-26 recovery 只读 GPT/FDT 及缺项：[实测记录](docs/nuwa-recovery-readonly-20261126-observation.md)，self-checked。
+- 2026-11-25 UFS 事实汇总（主 GPT/LUN/OSS 平台配置/provider/未知项）：[记录](docs/nuwa-ufs-info-20261125.md)，self-checked，未上机；写授权前须 live 重读主备 GPT。
 - 2026-11-20 **FAT 计数更正（主机 self-checked，未上机）**：ON 通过，原 r35 OFF 低于原门槛；见 [本轮记录](docs/nuwa-r35-display-fat-correction-20261120-observation.md)。
 - 2026-11-21 **r35f 首次实机观察（用户录像及 vision 转录，非独立 verifier）**：见 [本轮记录](docs/nuwa-r35f-first-boot-20261121-observation.md)；主机构建及深审见 [原记录](docs/nuwa-r35f-thread-ready-20261121-observation.md)。
 - 2026-11-20 **r35e IRQ 绘制门禁（仅主机，未上机，待复审）**：见 [本轮记录](docs/nuwa-r35e-irqguard-20261120-observation.md)。
