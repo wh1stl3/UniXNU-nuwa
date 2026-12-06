@@ -161,3 +161,22 @@ after `8542980d02b4d2cc5c32ee3542de1760b2562aac`, not adopted. The replay
 reuses the in-repository late object transform from
 `scripts/build-nuwa-platform-power.py` and checks that it reproduces the
 historical RamBlock late object before accepting the new one.
+
+
+## Public UFS survey
+
+No ready-to-integrate fix was found that addresses timeout poison, root-read
+recovery and range sync together. Survey findings (self-checked):
+
+- [UniXNU/ShengUfs@f020bd69](https://github.com/UniXNU/ShengUfs/tree/f020bd69)
+  (BSD-2-Clause): the window limits and WRITE(10) FUA write path can be
+  reused, but global poison and full-LUN sync remain.
+- [FFT-infra/NativeUfs-alioth@336680c353](https://github.com/FFT-infra/NativeUfs-alioth/tree/336680c353):
+  try-lock for writes and sync only avoids lock waiting; it does not recover
+  root reads.
+- Linux `ufshcd.c` recovery ordering is a design reference only (GPL); do
+  not copy its code.
+
+Reuse only the FUA write command, not the entire provider. Storage remains
+subject to offline safety design; display takes priority. No write has been
+started.

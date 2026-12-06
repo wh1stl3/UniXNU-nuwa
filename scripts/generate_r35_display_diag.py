@@ -541,43 +541,59 @@ def stage_channel(src):
 static LCK_GRP_DECLARE(stage_group, "nuwa-display-stage");
 static LCK_MTX_DECLARE(stage_lock, &stage_group);
 static thread_t stage_thread;
+static task_t stage_owner;
 static unsigned stage_pid;
 
-void boot_progress_stage_publish(unsigned pid, struct thread *thread);
-void boot_progress_stage_publish(unsigned pid, struct thread *thread) {
+void boot_progress_stage_thread(unsigned pid, struct thread *thread);
+void boot_progress_stage_thread(unsigned pid, struct thread *thread) {
   thread_reference(thread);
   lck_mtx_lock(&stage_lock);
   thread_t old=stage_thread;
   stage_thread=thread;
+  // The retained thread itself keeps this exact task alive.
+  stage_owner=get_threadtask(thread);
   __atomic_store_n(&stage_pid,pid,__ATOMIC_RELEASE);
   lck_mtx_unlock(&stage_lock);
   if(old) thread_deallocate(old);
 }
 
-static unsigned bp_stage_name(char name[MAXTHREADNAMESIZE]) {
-  if(!__atomic_load_n(&stage_pid,__ATOMIC_ACQUIRE)) return 0;
+void boot_progress_stage_owner_exit(unsigned pid, struct task *owner);
+void boot_progress_stage_owner_exit(unsigned pid, struct task *owner) {
+  if(!pid || pid!=__atomic_load_n(&stage_pid,__ATOMIC_ACQUIRE)) return;
+  thread_t old=THREAD_NULL;
   lck_mtx_lock(&stage_lock);
-  unsigned pid=__atomic_load_n(&stage_pid,__ATOMIC_RELAXED);
-  if(pid) thread_get_thread_name(stage_thread,name);
+  if(stage_owner && stage_owner==owner && pid==__atomic_load_n(&stage_pid,__ATOMIC_RELAXED)) {
+    old=stage_thread;
+    stage_thread=THREAD_NULL;
+    stage_owner=NULL;
+    __atomic_store_n(&stage_pid,0,__ATOMIC_RELEASE);
+  }
   lck_mtx_unlock(&stage_lock);
-  // XNU thread names are best-effort samples; hash and print the same prefix.
-  name[40]='\\0';
-  for(unsigned i=0;name[i];++i)
-    if((unsigned char)name[i]<32 || (unsigned char)name[i]>126) name[i]='?';
-  return name[0] ? pid : 0;
+  if(old) thread_deallocate(old);
 }
 
-""" + exit_hook + b"""  if((unsigned)pid==__atomic_load_n(&stage_pid,__ATOMIC_ACQUIRE) && pid>0) {
-    lck_mtx_lock(&stage_lock);
-    thread_t old=stage_thread;
-    stage_thread=THREAD_NULL;
-    __atomic_store_n(&stage_pid,0,__ATOMIC_RELEASE);
-    lck_mtx_unlock(&stage_lock);
-    if(old) thread_deallocate(old);
-  }
-""")
-    src = replace_once(src, b"  if(signature==banner_signature)return;\n", b"""  char stage_name[MAXTHREADNAMESIZE]={0};
-  unsigned stage=bp_stage_name(stage_name);
+static unsigned bp_stage_name(const char **name) {
+  static const char *const known[]={
+    "MAIN","SERVICE_ERR","SURFACE_ERR","BEGIN_ERR","LAYER_ERR","SUBMIT_ERR",
+    "WAIT_ENTER","WAIT_ERR","WAIT_OK"
+  };
+  _Static_assert(MAXTHREADNAMESIZE==64,"stage name snapshot size");
+  if(!__atomic_load_n(&stage_pid,__ATOMIC_ACQUIRE)) return 0;
+  char snapshot[MAXTHREADNAMESIZE]={0};
+  lck_mtx_lock(&stage_lock);
+  unsigned pid=__atomic_load_n(&stage_pid,__ATOMIC_RELAXED);
+  if(pid) thread_get_thread_name(stage_thread,snapshot);
+  lck_mtx_unlock(&stage_lock);
+  snapshot[63]='\\0';
+  *name="?";
+  for(unsigned i=0;i<sizeof(known)/sizeof(known[0]);++i)
+    if(!strcmp(snapshot,known[i])) { *name=known[i]; break; }
+  return pid;
+}
+
+""" + exit_hook)
+    src = replace_once(src, b"  if(signature==banner_signature)return;\n", b"""  const char *stage_name;
+  unsigned stage=bp_stage_name(&stage_name);
   if(stage) {
     uint64_t stage_sig=stage;
     for(unsigned i=0;stage_name[i];++i)

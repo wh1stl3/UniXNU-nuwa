@@ -51,6 +51,10 @@ R35_BUILD_SHA = "c2e8bcc0aae8a6736592079b4f0bd1fba9032490ddfa432f30df9e6fbc61997
 R35_PROVENANCE_SHA = "1183fe650735557053d09ef8de36ce9d689fe0b5b2f85acc677a0fb544a8d62d"
 R35L_EXEC_SHA = "18943db0ecb642fdf64626b489a6657ea53ab39baa078c126b184cf9a8e7bd1b"
 R35L_EXEC_OBJECT_SHA = "e9d5f1552d1606ba8f6a7ad4f288cde700c61c23daa7c997b19911da5cff7ca3"
+STAGE_EXIT_INPUT = "nuwa-bootprogress-20261115-r1"
+STAGE_EXIT_RECORD_SHA = "3dc45c43fb9ae09ea9ef1a0430fe99e26a38234c1a64c79bf8069307e29362bb"
+STAGE_EXIT_SOURCE_SHA = "72073bac1f8df8e664eba539e7568229e2c863848808ffc9c349826e3e7fc691"
+STAGE_EXIT_OBJECT_SHA = "5ca355185b3e2b19adbdf6000015e67d3a49a7a07a3b1c7a75db7879964a5fef"
 STAGE_PATCH = ROOT / "patches/xnu/8796-nuwa-boot-progress.patch"
 EARLY_COUNTERS = ("_native_legacy_early_failures", "_native_legacy_early_retires")
 HOOKS = ("8796-offline-legacy-display-early.patch", "8796-offline-legacy-display-late.patch")
@@ -261,64 +265,86 @@ def smp_gate_link(base, out, cwd, filelist, argv, *, smp_observe):
     return filelist
 
 
-def stage_sources(patch, source, header):
-    """Replay only the new additions onto the already-patched r35l tree."""
+def stage_sources(patch, exec_src, exit_src, header):
+    """Replay only the stage additions onto the two recorded source trees."""
     from generate_r35_display_diag import replace_once
 
-    def addition(start, end):
-        first = patch.splitlines(keepends=True)
-        a, = (i for i, line in enumerate(first) if line == b"+" + start + b"\n")
-        b = first.index(b"+" + end + b"\n", a + 1)
-        if not all(line.startswith(b"+") for line in first[a:b + 1]):
-            raise ValueError("stage-channel patch block contains non-additions")
-        return b"".join(line[1:] for line in first[a:b + 1])
+    lines = patch.splitlines(keepends=True)
+    guard = b"#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS && defined(XNU_NUWA_STAGE_CHANNEL)"
 
-    hook = addition(b"#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS && defined(XNU_NUWA_STAGE_CHANNEL)",
-                    b"#endif /* XNU_NUWA_STAGE_CHANNEL */")
-    declaration = addition(b"#if defined(XNU_NUWA_STAGE_CHANNEL)", b"#endif")
-    point = b"\t\terror = proc_process_signature(p, &signature_failure_reason);\n"
-    return (replace_once(source, point, hook + point),
+    def addition(start, end):
+        if end is None:
+            a = lines.index(b"+" + start + b"\n")
+            b = lines.index(b"+#endif\n", a + 1)
+        else:
+            b, = (i for i, line in enumerate(lines) if line == b"+" + end + b"\n")
+            a = max(i for i in range(b) if lines[i] == b"+" + start + b"\n")
+        if not all(line.startswith(b"+") for line in lines[a:b + 1]):
+            raise ValueError("stage-channel patch block contains non-additions")
+        return b"".join(line[1:] for line in lines[a:b + 1])
+
+    publish = addition(guard, b"#endif /* XNU_NUWA_STAGE_CHANNEL_EXEC */")
+    retire = addition(guard, b"#endif /* XNU_NUWA_STAGE_CHANNEL_EXIT */")
+    declaration = addition(b"#if defined(XNU_NUWA_STAGE_CHANNEL)", None)
+    bank = b"\t\ttask_bank_init(new_task);\n\t\tproc_transend(p, 0);\n"
+    exit_point = b"\tboot_progress_exit(proc_getpid(p),p->p_name,rv,\n"
+    return (replace_once(exec_src, bank, bank.splitlines(keepends=True)[0] + publish +
+                         b"\t\tproc_transend(p, 0);\n"),
+            replace_once(exit_src, exit_point, retire + exit_point),
             replace_once(header, b"#else\n", declaration + b"#else\n"))
 
 
-def stage_exec_link(r35, out, records, filelist, env):
-    recipe, = (r for r in records if r["label"] == "compile-kern_exec" and r["exit"] == 0)
-    command = list(recipe["argv"])
-    source_at, = (i for i, arg in enumerate(command) if arg.endswith("/tree/bsd/kern/kern_exec.c"))
-    original = Path(command[source_at])
-    recorded_tree = original.parents[2]
-    output_at = command.index("-o") + 1
-    old_obj = Path(command[output_at])
-    for location in (original, r35 / original.relative_to(recorded_tree.parent)):
-        require_pin(location, R35L_EXEC_SHA)
-    for location in (old_obj, r35 / old_obj.name):
-        require_pin(location, R35L_EXEC_OBJECT_SHA)
-    old_line = str(old_obj) + "\n"
-    if filelist.splitlines(keepends=True).count(old_line) != 1:
-        raise SystemExit("expected one pinned kern_exec.o in the native filelist")
-
+def stage_link(r35, out, records, filelist, env):
+    exit_dir = r35.parent / STAGE_EXIT_INPUT
+    exit_records_file = exit_dir / "commands.json"
+    require_pin(exit_records_file, STAGE_EXIT_RECORD_SHA)
+    targets = (
+        ("kern_exec", r35, records, R35L_EXEC_SHA, R35L_EXEC_OBJECT_SHA),
+        ("kern_exit", exit_dir, json.loads(exit_records_file.read_text()),
+         STAGE_EXIT_SOURCE_SHA, STAGE_EXIT_OBJECT_SHA),
+    )
     work = out / "tree"
-    header = Path("osfmk/kern/boot_progress.h")
-    staged_source = work / original.relative_to(recorded_tree)
-    staged_header = work / header
-    staged_source.parent.mkdir(parents=True, exist_ok=True)
+    staged_header = work / "osfmk/kern/boot_progress.h"
     staged_header.parent.mkdir(parents=True, exist_ok=True)
-    require_pin(recorded_tree / header, digest(r35 / "tree" / header))
-    src, hdr = stage_sources(STAGE_PATCH.read_bytes().replace(b"\r\n", b"\n"), original.read_bytes(),
-                             (recorded_tree / header).read_bytes())
-    staged_source.write_bytes(src)
-    staged_header.write_bytes(hdr)
+    sources, commands = [], []
+    for stem, inputs, recipes, source_pin, object_pin in targets:
+        recipe, = (r for r in recipes if r["label"] == f"compile-{stem}" and r["exit"] == 0)
+        command = list(recipe["argv"])
+        path = Path(f"bsd/kern/{stem}.c")
+        source_at, = (i for i, arg in enumerate(command) if arg.endswith(f"/tree/{path}"))
+        original = Path(command[source_at])
+        recorded_tree = original.parents[2]
+        output_at = command.index("-o") + 1
+        old_obj = Path(command[output_at])
+        for location in (original, inputs / "tree" / path):
+            require_pin(location, source_pin)
+        for location in (old_obj, inputs / old_obj.name):
+            require_pin(location, object_pin)
+        old_line = str(old_obj) + "\n"
+        if filelist.splitlines(keepends=True).count(old_line) != 1:
+            raise SystemExit(f"expected one pinned {old_obj.name} in the native filelist")
+        staged = work / path
+        obj = out / old_obj.name
+        command[source_at] = str(staged)
+        command[output_at] = str(obj)
+        include_at, = (i for i in range(1, len(command)) if command[i - 1] == "-I"
+                       and command[i] == str(recorded_tree / "osfmk"))
+        command[include_at - 1:include_at - 1] = ["-I", str(work / "osfmk")]
+        command += [f"-ffile-prefix-map={work}={recorded_tree}", "-DXNU_NUWA_STAGE_CHANNEL=1"]
+        sources.append(original.read_bytes())
+        commands.append((stem, staged, command, recipe["cwd"]))
+        filelist = filelist.replace(old_line, str(obj) + "\n", 1)
 
-    obj = out / old_obj.name
-    command[source_at] = str(staged_source)
-    command[output_at] = str(obj)
-    include_at, = (i for i in range(1, len(command)) if command[i - 1] == "-I"
-                   and command[i] == str(recorded_tree / "osfmk"))
-    command[include_at - 1:include_at - 1] = ["-I", str(work / "osfmk")]
-    command += [f"-ffile-prefix-map={work}={recorded_tree}", "-DXNU_NUWA_STAGE_CHANNEL=1"]
-    (out / "kern-exec-argv.json").write_text(json.dumps(command, indent=2) + "\n")
-    subprocess.run(command, cwd=recipe["cwd"], env=env, check=True)
-    return filelist.replace(old_line, str(obj) + "\n", 1)
+    header = r35 / "tree/osfmk/kern/boot_progress.h"
+    exec_text, exit_text, hdr = stage_sources(
+        STAGE_PATCH.read_bytes().replace(b"\r\n", b"\n"), *sources, header.read_bytes())
+    staged_header.write_bytes(hdr)
+    for (stem, staged, command, cwd), text in zip(commands, (exec_text, exit_text), strict=True):
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(text)
+        (out / f"{stem.replace('_', '-')}-argv.json").write_text(json.dumps(command, indent=2) + "\n")
+        subprocess.run(command, cwd=cwd, env=env, check=True)
+    return filelist
 
 
 def candidate_link(r35, out, records, argv, env, *, bringup_diag, hid, mg_reset,
@@ -426,7 +452,7 @@ def candidate_link(r35, out, records, argv, env, *, bringup_diag, hid, mg_reset,
             raise SystemExit("--smp-gate requires the base checkout and the XNU build cwd")
         filelist = smp_gate_link(base, out, cwd, filelist, argv, smp_observe=smp_observe)
     if stage:
-        filelist = stage_exec_link(r35, out, records, filelist, env)
+        filelist = stage_link(r35, out, records, filelist, env)
     dest = out / "link.filelist"
     dest.write_text(filelist)
     adjusted = list(argv)
@@ -475,7 +501,7 @@ def diag_archive(r35, out, *, hid, mg_reset, smp_observe, crashcap=False, pixsig
     if crashcap:
         expected["_boot_progress_lsd_crash"] = 1
     if stage:
-        expected["_boot_progress_stage_publish"] = 1
+        expected.update(("_boot_progress_stage_thread", "_boot_progress_stage_owner_exit"))
     if hid:
         for name in ("seq", "count", "xs", "ys"):
             require = expected.pop(f"_native_touch_{name}", 0)
