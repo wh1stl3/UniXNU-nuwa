@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Compile dts/nuwa.dts and generate the parent Apple DeviceTree (ADT)."""
+
+import argparse
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tomllib
+
+
+DEVICE = Path(__file__).resolve().parents[2]
+WORKSPACE = DEVICE.parent
+BASE = WORKSPACE.parent / "UniXNU"
+SOC_DTS = WORKSPACE / "UniXNU-sm8550-common/dts"
+OS_PROFILE = BASE / "profiles/os/ios-16.7.16-20H392/profile.toml"
+BOARD_TOML = DEVICE / "board.toml"
+
+
+def merge_tables(base, override):
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_tables(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def build(output):
+    output.mkdir(parents=True, exist_ok=True)
+    dtb = output / "nuwa.dtb"
+    dts = DEVICE / "dts/nuwa.dts"
+    preprocessed = output / "nuwa.dts.pp"
+    subprocess.run(
+        ["clang", "-E", "-nostdinc", "-undef", "-x", "assembler-with-cpp",
+         "-I", str(SOC_DTS), "-I", str(dts.parent), str(dts), "-o", str(preprocessed)],
+        check=True,
+    )
+    subprocess.run(
+        ["dtc", "-i", str(SOC_DTS), "-i", str(dts.parent), "-I", "dts", "-O", "dtb", "-o", str(dtb), str(preprocessed)],
+        check=True,
+    )
+
+    sys.path.insert(0, str(BASE / "scripts"))
+    from unixnu import devicetree as dt
+    sys.path.insert(0, str(DEVICE / "scripts"))
+    import nuwa_launch_context as launch_ctx
+
+    board = tomllib.loads(BOARD_TOML.read_text(encoding="utf-8"))
+    os_cfg = tomllib.loads(OS_PROFILE.read_text(encoding="utf-8"))
+    override_adt = board.get("os_overrides", {}).get("ios-16.7.16-20H392", {}).get("adt", {})
+    merged_adt = merge_tables(os_cfg.get("adt", {}), override_adt)
+    chosen_u32 = dict(merged_adt.get("chosen", {}).get("u32", {}))
+    chosen_u32["chip-id"] = int(board["payload"]["adt"]["chip_id"], 16)
+    chosen_u32["display-scale"] = 3
+    merged_adt["chosen"] = merge_tables(merged_adt.get("chosen", {}), {"u32": chosen_u32})
+    defaults_u32 = dict(merged_adt.get("defaults", {}).get("u32", {}))
+    defaults_u32["no-effaceable-storage"] = 1
+    merged_adt["defaults"] = merge_tables(merged_adt.get("defaults", {}), {"u32": defaults_u32})
+
+    payload_cfg = dict(board.get("payload", {}))
+    adt_opts = dict(payload_cfg.get("adt", {}))
+    adt_opts["packed_data_ramdisk"] = True
+    adt_opts["root_match_volume_uuid"] = "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7"
+    payload_cfg["adt"] = adt_opts
+    config = {"payload": payload_cfg, "adt": merged_adt}
+    root_adt = dt.generate(dtb, config, data=True, trust=True)
+    tree = launch_ctx.parse(root_adt)
+    manifest = launch_ctx.find(tree, "/chosen/manifest-properties")
+    manifest["properties"] = [p for p in manifest["properties"] if p[0] != "BNCH"]
+    manifest["properties"].append(("BNCH", 0, bytes(48)))
+    (output / "parent.adt").write_bytes(launch_ctx.encode(tree))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    build(parser.parse_args().output.resolve())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Build 64 MiB FAT32 payload.img with CHMH-rebound ADT, trustcache, seed, and unixnu.toml."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tomllib
+
+
+DEVICE = Path(__file__).resolve().parents[2]
+BOARD_TOML = DEVICE / "board.toml"
+TRUSTCACHE = DEVICE / "out/apple-inputs/087-86698-044.dmg.trustcache.bundle"
+SEED = DEVICE / "out/apple-inputs/scratch-data.img"
+PAYLOAD_MIB = 64
+EPOCH = 315532800
+BOOT_ARGS = (
+    "-v serial=3 native-ufs-root=1 native-ufs-lun=0 nuwa-pmgr=2 rd=uuid "
+    "boot-uuid=DADD93F8-DBBF-4B17-A1DF-0F11E64172F7 boot-progress=2 aks=1 "
+    "disable-watchdogd=1 build-tag=nuwa-r35 boot-progress-scale=3 sheng-data-persist=2 "
+    "sheng-log-reserve=1024 offline-mobile-graphics-load=1 offline-legacy-register=1 "
+    "offline-legacy-gop=1 offline-legacy-pm=1 offline-legacy-phase=4 offline-legacy-validate=1 "
+    "offline-legacy-transfer=1 offline-legacy-cpu-present=1 nuwa-lite=1 nuwa-mg-reset=1 "
+    "nuwa-hid-standin=1"
+)
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def chmh_digest(kernel, loader, trust, args_bytes, parent_adt):
+    out = bytearray(b"Nuwa.HostBootSetIdentity.v1\0")
+    for label, data in (
+        (b"kernel", kernel),
+        (b"loader", loader),
+        (b"trust", trust),
+        (b"args", args_bytes),
+        (b"parent-adt", parent_adt),
+    ):
+        out.extend(bytes([len(label)]) + label + hashlib.sha256(data).digest())
+    return hashlib.sha384(bytes(out)).digest()
+
+
+def embed_chmh(parent_adt, digest):
+    sys.path.insert(0, str(DEVICE / "scripts"))
+    import nuwa_launch_context as C
+
+    tree = C.parse(parent_adt)
+    chosen = C.find(tree, "/chosen")
+    chosen["properties"] = [p for p in chosen["properties"] if p[0] != "boot-manifest-hash"]
+    chosen["properties"].append(("boot-manifest-hash", 0, digest))
+    return C.encode(tree)
+
+
+def build(prelink_dir, adt_dir, firmware_dir, output):
+    output.mkdir(parents=True, exist_ok=True)
+    work = output / "work"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+
+    kernel_bytes = (prelink_dir / "kernel.macho").read_bytes()
+    parent_adt_bytes = (adt_dir / "parent.adt").read_bytes()
+    loader_bytes = (firmware_dir / "boot-loader.img").read_bytes()
+    trust_bytes = TRUSTCACHE.read_bytes()
+    seed_bytes = SEED.read_bytes()
+
+    board = tomllib.loads(BOARD_TOML.read_text(encoding="utf-8"))
+    payload_cfg = board.get("payload", {})
+    payload_mib = int(payload_cfg.get("size_mib", PAYLOAD_MIB))
+    volume_label = str(payload_cfg.get("volume", "NUWAESP"))
+    title = str(payload_cfg.get("title", "UniXNU"))
+
+    args_str = BOOT_ARGS
+    digest = chmh_digest(kernel_bytes, loader_bytes, trust_bytes, args_str.encode("ascii"), parent_adt_bytes)
+    final_adt_bytes = embed_chmh(parent_adt_bytes, digest)
+
+    toml_text = (
+        f'title = "{title}"\n'
+        'default = "xnu"\n\n'
+        '[[entry]]\n'
+        'id = "xnu"\n'
+        'kernel = "Payloads/kernel.macho"\n'
+        'adt = "Payloads/kernel.macho.adt"\n'
+        'trustcache = "Payloads/kernel.macho.trustcache"\n'
+        'initrd = "Payloads/scratch-data.img"\n'
+        f'args = "{args_str}"\n'
+    )
+
+    stage = work / "fat"
+    payloads = stage / "EFI/UniXNU/Payloads"
+    boot_efi = stage / "EFI/BOOT"
+    payloads.mkdir(parents=True)
+    boot_efi.mkdir(parents=True)
+
+    (payloads / "kernel.macho").write_bytes(kernel_bytes)
+    (payloads / "kernel.macho.adt").write_bytes(final_adt_bytes)
+    (payloads / "kernel.macho.trustcache").write_bytes(trust_bytes)
+    (payloads / "scratch-data.img").write_bytes(seed_bytes)
+    (stage / "EFI/UniXNU/unixnu.toml").write_text(toml_text, encoding="utf-8")
+    (boot_efi / "BOOTAA64.EFI").write_bytes(loader_bytes)
+
+    image = output / "payload.img"
+    image.unlink(missing_ok=True)
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
+    with image.open("wb") as f:
+        f.truncate(payload_mib * 1024 * 1024)
+    subprocess.run(["mformat", "-i", str(image), "-F", "-v", volume_label, "::"], env=env, check=True)
+    subprocess.run(["mcopy", "-i", str(image), "-s", str(stage / "EFI"), "::/"], env=env, check=True)
+
+    record = {
+        "scope": "nuwa-payload",
+        "payload_sha256": sha256_bytes(image.read_bytes()),
+        "payload_bytes": image.stat().st_size,
+        "chmh_sha384": digest.hex(),
+        "kernel_sha256": sha256_bytes(kernel_bytes),
+        "trust_sha256": sha256_bytes(trust_bytes),
+        "seed_sha256": sha256_bytes(seed_bytes),
+        "adt_sha256": sha256_bytes(final_adt_bytes),
+    }
+    (output / "payload.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prelink", type=Path, nargs="+", required=True)
+    parser.add_argument("--adt", type=Path, nargs="+", required=True)
+    parser.add_argument("--firmware", type=Path, nargs="+", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    build(args.prelink[0].parent.resolve(), args.adt[0].parent.resolve(), args.firmware[0].parent.resolve(), args.output.resolve())
+
+
+if __name__ == "__main__":
+    main()

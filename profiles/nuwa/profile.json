@@ -1,0 +1,657 @@
+{
+  "root": "../..",
+  "board": "board.toml",
+  "capabilities": {
+    "images": [
+      "vendor_boot"
+    ]
+  },
+  "toolchain": "unixnu-linux LLVM 24",
+  "parameters": {
+    "xnu_revision": "1b191cb58250d0705d8a51287127505aa4bc0789",
+    "os_profile": "ios-16.7.16-20H392",
+    "config": "ARM64 BCM2837 DEVELOPMENT iOS 16.7.16 BUILD_LTO=0"
+  },
+  "source_trees": {
+    "xnu": {
+      "path": "../offline-sources/xnu-1b191cb5"
+    }
+  },
+  "nodes": {
+    "headers": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/headers.py",
+        "--output",
+        "{out}/headers.tar"
+      ],
+      "inputs": [
+        {
+          "path": "profiles/nuwa/headers.py",
+          "kind": "source"
+        },
+        {
+          "tree": "xnu"
+        },
+        {
+          "path": "../offline-sources/apple/nuwa-core/AvailabilityVersions-933f9360.tar",
+          "sha256": "cf2661f507fd99f3f0eeb57ff05f15cd3c030df594805b4386767a3c9d6263b5",
+          "kind": "external"
+        },
+        {
+          "path": "../offline-sources/apple/nuwa-core/IOStorageFamily-e45fbe30.tar",
+          "sha256": "33b6e03eb6efb6d9588cf65b5e68881dbf377ae95943c479c8d5e6b906db6966",
+          "kind": "external"
+        },
+        {
+          "path": "../offline-sources/apple/nuwa-core/libplatform-a00a4cc3.tar",
+          "sha256": "d242dc751014c3c75f11b2474a631ccf40034367cf8902829e7b45f0f6653b14",
+          "kind": "external"
+        },
+        {
+          "path": "../offline-sources/apple/nuwa-core/libdispatch-30fe6a7d.tar",
+          "sha256": "c481aa89356a809ff04a51300ceb863da5080611839ab1e254e70e39e6bdd97e",
+          "kind": "external"
+        },
+        {
+          "path": "../../UniXNU/scripts/linux/TargetConditionals.h",
+          "kind": "source"
+        },
+        {
+          "path": "patches/xnu",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/series",
+          "kind": "source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-root-auth-skip.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-trust-cache-init.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-exec-policy-skip.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-boot-progress.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-systemos-mount.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-r14-data-mount.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-pmgr-root-publication.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-ufs-handoff-observe.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-r13-ram-block-init.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "../../UniXNU/patches/xnu",
+          "kind": "patched-source"
+        },
+        {
+          "path": "scripts/derive-nuwa-display-abi.py",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/kits/XnuPrelink",
+          "kind": "source"
+        },
+        {
+          "path": "out/apple-inputs/kernelcache.decompressed",
+          "sha256": "2ec297bac95bcba01046fd0148e97e7e5885c05a6c18827f39f534ba375c1221",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "iPhone10,3 iOS 16.7.16 20H392 IPSW donor KernelCache (d22ap Erase identity)",
+            "generation": "Previously decompressed from IPSW kernelcache.release.iphone10b and staged in out/apple-inputs/kernelcache.decompressed",
+            "irreproducible": "The original encrypted/compressed IPSW container is not declared by this profile."
+          }
+        }
+      ],
+      "outputs": [
+        "{out}/headers.tar"
+      ]
+    },
+    "xnu-objects": {
+      "relocatable": true,
+      "incremental_tree": "xnu",
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/xnu-objects.py",
+        "--headers",
+        "{node:headers}",
+        "--output",
+        "{out}/result"
+      ],
+      "inputs": [
+        {
+          "node": "headers",
+          "kind": "generated"
+        },
+        {
+          "tree": "xnu"
+        },
+        {
+          "path": "profiles/nuwa/xnu-objects.py",
+          "kind": "source"
+        },
+        {
+          "path": "patches/xnu",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/series",
+          "kind": "source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-root-auth-skip.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-trust-cache-init.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-exec-policy-skip.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-boot-progress.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-systemos-mount.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-r14-data-mount.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-pmgr-root-publication.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-ufs-handoff-observe.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-r13-ram-block-init.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "../../UniXNU/patches/xnu",
+          "kind": "patched-source"
+        }
+      ],
+      "outputs": [
+        "{out}/result/xnu-objects.tar",
+        "{out}/result/link.filelist",
+        "{out}/result/objects.json"
+      ]
+    },
+    "archives": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/archives.py",
+        "--headers",
+        "{node:headers}",
+        "--xnu",
+        "{node:xnu-objects}",
+        "--output",
+        "{out}/result"
+      ],
+      "inputs": [
+        {
+          "node": "headers",
+          "kind": "generated"
+        },
+        {
+          "node": "xnu-objects",
+          "kind": "generated"
+        },
+        {
+          "path": "profiles/nuwa/archives.py",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/drivers/ArmDTPlatform",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/drivers/ArmCpu",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/drivers/GopFramebuffer",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaLegacyDisplay.cpp",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaPlatformPower.cpp",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaHidStandin.cpp",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-data-write",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-ramblock",
+          "kind": "source"
+        },
+        {
+          "path": "package/boot-progress",
+          "kind": "source"
+        },
+        {
+          "path": "package/boot-progress-r13",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-aks",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-data",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-systemos",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-watchdog",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-halt-restart",
+          "kind": "source"
+        },
+        {
+          "path": "../offline-sources/nuwa-core/ShengUfs-99d8bcd3-git-archive.tar",
+          "sha256": "c07456f1f14cda51428e0d24b95747d4ad464f0d5937e171fc4f81307aea1569",
+          "kind": "external"
+        },
+        {
+          "path": "../offline-sources/apple/nuwa-core/corecrypto-2023-11fba65b.tar",
+          "sha256": "7aeb2ab1283b74032cf63b991a06c03a40bd36cca394c6ebe69880ed49cedb55",
+          "kind": "external"
+        },
+        {
+          "path": "../offline-sources/apple/nuwa-core/libdispatch-30fe6a7d.tar",
+          "sha256": "c481aa89356a809ff04a51300ceb863da5080611839ab1e254e70e39e6bdd97e",
+          "kind": "external"
+        },
+        {
+          "path": "../../UniXNU/scripts/pbxproj.py",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/kits/XnuPrelink",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/kits/VerifiedRoot",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/drivers/VirtioMmioBlock/VerifiedBlockPolicy.h",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/drivers/RamBlock",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/derive-nuwa-hid-abi.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/verify-nuwa-display-host-abi.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/host/NuwaDisplayRefresh.cpp",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/host/NuwaDisplayRefresh.h",
+          "kind": "source"
+        },
+        {
+          "path": "out/apple-inputs/kernelcache.decompressed",
+          "sha256": "2ec297bac95bcba01046fd0148e97e7e5885c05a6c18827f39f534ba375c1221",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "iPhone10,3 iOS 16.7.16 20H392 IPSW donor KernelCache (d22ap Erase identity)",
+            "generation": "Previously decompressed from IPSW kernelcache.release.iphone10b and staged in out/apple-inputs/kernelcache.decompressed",
+            "irreproducible": "The original encrypted/compressed IPSW container is not declared by this profile."
+          }
+        },
+        {
+          "path": "../uefi-nuwa/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h",
+          "kind": "source"
+        }
+      ],
+      "outputs": [
+        "{out}/result/archives.tar",
+        "{out}/result/archives.json"
+      ]
+    },
+    "kernel-link": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/kernel-link.py",
+        "--xnu",
+        "{node:xnu-objects}",
+        "--archives",
+        "{node:archives}",
+        "--output",
+        "{out}/result"
+      ],
+      "inputs": [
+        {
+          "node": "xnu-objects",
+          "kind": "generated"
+        },
+        {
+          "node": "archives",
+          "kind": "generated"
+        },
+        {
+          "path": "profiles/nuwa/kernel-link.py",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/kits/XnuPrelink",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/derive-nuwa-hid-abi.py",
+          "kind": "source"
+        }
+      ],
+      "outputs": [
+        "{out}/result/native.macho",
+        "{out}/result/native-link.map",
+        "{out}/result/link.json"
+      ]
+    },
+    "prelink": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/prelink.py",
+        "--native",
+        "{node:kernel-link}",
+        "--output",
+        "{out}/result"
+      ],
+      "inputs": [
+        {
+          "node": "kernel-link",
+          "kind": "generated"
+        },
+        {
+          "path": "profiles/nuwa/prelink.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/scoped_libm_emitter.py",
+          "kind": "source"
+        },
+        {
+          "path": "board.toml",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/profiles/os/ios-16.7.16-20H392/profile.toml",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/kits/XnuPrelink",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/derive-nuwa-hid-abi.py",
+          "kind": "source"
+        },
+        {
+          "path": "out/apple-inputs/kernelcache.decompressed",
+          "sha256": "2ec297bac95bcba01046fd0148e97e7e5885c05a6c18827f39f534ba375c1221",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "iPhone10,3 iOS 16.7.16 20H392 IPSW donor KernelCache (d22ap Erase identity)",
+            "generation": "Previously decompressed from IPSW kernelcache.release.iphone10b and staged in out/apple-inputs/kernelcache.decompressed",
+            "irreproducible": "The original encrypted/compressed IPSW container is not declared by this profile."
+          }
+        }
+      ],
+      "outputs": [
+        "{out}/result/kernel.macho",
+        "{out}/result/prelink.json"
+      ]
+    },
+    "adt": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/adt.py",
+        "--output",
+        "{out}/result"
+      ],
+      "inputs": [
+        {
+          "path": "profiles/nuwa/adt.py",
+          "kind": "source"
+        },
+        {
+          "path": "dts/nuwa.dts",
+          "kind": "source"
+        },
+        {
+          "path": "../UniXNU-sm8550-common/dts",
+          "kind": "source"
+        },
+        {
+          "path": "board.toml",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/profiles/os/ios-16.7.16-20H392/profile.toml",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/scripts/unixnu/devicetree.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/nuwa_launch_context.py",
+          "kind": "source"
+        }
+      ],
+      "outputs": [
+        "{out}/result/parent.adt",
+        "{out}/result/nuwa.dtb"
+      ]
+    },
+    "firmware": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/firmware.py",
+        "--output",
+        "{out}/result"
+      ],
+      "inputs": [
+        {
+          "path": "profiles/nuwa/firmware.py",
+          "kind": "source"
+        },
+        {
+          "path": "../uefi-nuwa/Platforms/Xiaomi/nuwaPkg/FdtBlob/sm8550-xiaomi-nuwa.dtb",
+          "sha256": "a7931407f09bf3d7aba4956ce92f7ef8d33b239c82e16af6c2c779bb78a97bd9",
+          "kind": "external"
+        },
+        {
+          "path": "../uefi-nuwa/Build/nuwaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd",
+          "sha256": "85bb651a746304343f5baf0d2e1f158405b4054e7886a2815e568fde59fd9256",
+          "kind": "external"
+        },
+        {
+          "path": "out/apple-inputs/boot-stage12-v4-r4.img",
+          "sha256": "692cfcca51af81230fecbba15425cf598182fbe53abb362b6046dec0f24dc2e5",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "nuwa DarwinBoot stage12-v4-r4 EFI loader binary",
+            "generation": "Previously built and staged in .cache/boot-stage12-v4-r4.img; copied to out/apple-inputs/boot-stage12-v4-r4.img",
+            "irreproducible": "The original EDKII/DarwinBoot build environment for stage12-v4-r4 is not declared by this profile."
+          }
+        }
+      ],
+      "outputs": [
+        "{out}/result/SILICIUM_UEFI.fd",
+        "{out}/result/sm8550-xiaomi-nuwa.dtb",
+        "{out}/result/boot-loader.img"
+      ]
+    },
+    "payload": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/payload.py",
+        "--prelink",
+        "{node:prelink}",
+        "--adt",
+        "{node:adt}",
+        "--firmware",
+        "{node:firmware}",
+        "--output",
+        "{out}/result"
+      ],
+      "inputs": [
+        {
+          "node": "prelink",
+          "kind": "generated"
+        },
+        {
+          "node": "adt",
+          "kind": "generated"
+        },
+        {
+          "node": "firmware",
+          "kind": "generated"
+        },
+        {
+          "path": "profiles/nuwa/payload.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/nuwa_launch_context.py",
+          "kind": "source"
+        },
+        {
+          "path": "board.toml",
+          "kind": "source"
+        },
+        {
+          "path": "out/apple-inputs/087-86698-044.dmg.trustcache.bundle",
+          "sha256": "367e051548f9f0407fa9fe9d40007fa4e7c5ff27c45f5a7a30cedf344e24d98e",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "iPhone10,3 iOS 16.7.16 20H392 IPSW StaticTrustCache (087-86698-044.dmg.trustcache)",
+            "generation": "Bundled into DarwinBoot trustcache bundle format and staged in out/apple-inputs/087-86698-044.dmg.trustcache.bundle",
+            "irreproducible": "The original IPSW trustcache member and bundle generation step are not declared by this profile."
+          }
+        },
+        {
+          "path": "out/apple-inputs/scratch-data.img",
+          "sha256": "2744980ab4627f18539e10996500788132e2345134fcb99c64bd4c6286415cb3",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "iOS 16.7.16 20H392 OS Data volume seed (Keychains uid=64); see docs/nuwa-halt-20261202.md",
+            "generation": "DBRDISK1-encoded seed staged from out/session-halt-keychain-20261202/scratch-data-uid.img",
+            "irreproducible": "The macOS APFS seed image and VM transaction state are not declared by this profile."
+          }
+        }
+      ],
+      "outputs": [
+        "{out}/result/payload.img",
+        "{out}/result/payload.json"
+      ]
+    },
+    "vendor-boot": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa/vendor-boot.py",
+        "--payload",
+        "{node:payload}",
+        "--output",
+        "{out}/result"
+      ],
+      "inputs": [
+        {
+          "node": "payload",
+          "kind": "generated"
+        },
+        {
+          "path": "profiles/nuwa/vendor-boot.py",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/scripts/unixnu/vendor_boot.py",
+          "kind": "source"
+        },
+        {
+          "path": "out/apple-inputs/vendor_boot_b.img",
+          "sha256": "5ad2a9dc751870fa3c367fa2833582147541f5b62b880dcbdf525003ad68cc23",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "Xiaomi 13 Pro (nuwa) stock vendor_boot_b partition dump",
+            "generation": "Read-only stock partition backup staged at out/apple-inputs/vendor_boot_b.img",
+            "irreproducible": "The OEM stock vendor_boot partition image cannot be generated from source."
+          }
+        }
+      ],
+      "outputs": [
+        "{out}/result/vendor_boot.img",
+        "{out}/result/vendor_boot.json"
+      ]
+    }
+  }
+}
