@@ -44,7 +44,7 @@ def load_mod(name, path):
 
 def cflags_common(sdk, xnu_src, storage_hdr):
     return [
-        "-target", "arm64-apple-ios17.0",
+        "-target", "arm64-apple-ios16.0",
         "-arch", "arm64",
         "-isysroot", str(sdk),
         "-mkernel", "-ffreestanding", "-fno-builtin", "-fno-stack-check",
@@ -248,13 +248,18 @@ def build(headers_archive, xnu_dir, output):
             )):
                 tf.extract(member, xnu_extract, filter="data")
 
+    base_path = [f"{TOOL}/CommandLineTools/usr/bin", f"{TOOL}/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    env_path = os.environ.get("PATH", "")
+    extra_prefix = [p for p in env_path.split(os.pathsep) if p and p not in base_path]
     env = dict(
         os.environ,
-        PATH=f"{TOOL}/CommandLineTools/usr/bin:{TOOL}/bin:/usr/local/bin:/usr/bin:/bin",
+        PATH=os.pathsep.join([*extra_prefix, *base_path]),
+        CCACHE_BASEDIR=os.environ.get("CCACHE_BASEDIR") or str(work),
         LC_ALL="C",
         TZ="UTC",
         PYTHONDONTWRITEBYTECODE="1",
     )
+    cc_wrapper = os.environ.get("BK_OBJECT_CACHE_WRAPPER")
 
     built_archives = {}
     base_flags = cflags_common(sdk, xnu_src, storage_hdr)
@@ -268,15 +273,17 @@ def build(headers_archive, xnu_dir, output):
             f"-fdebug-prefix-map={work}=/__nuwa_archives__",
         ]
         cmd = [str(compiler), *pre, *base_flags, *cxx_flags, *prefix_flags, *extra, "-c", str(src), "-o", str(obj)]
+        if cc_wrapper:
+            cmd = [cc_wrapper, *cmd]
         subprocess.run(cmd, env=env, check=True)
         return obj
 
     def compile_asm(src, obj):
         obj.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [str(CLANG), "-target", "arm64-apple-ios17.0", "-arch", "arm64", "-c", str(src), "-o", str(obj)],
-            env=env, check=True,
-        )
+        cmd = [str(CLANG), "-target", "arm64-apple-ios16.0", "-arch", "arm64", "-c", str(src), "-o", str(obj)]
+        if cc_wrapper:
+            cmd = [cc_wrapper, *cmd]
+        subprocess.run(cmd, env=env, check=True)
         return obj
 
     def make_archive(name, objs):
@@ -314,7 +321,7 @@ def build(headers_archive, xnu_dir, output):
                 i += 1
             elif a == "-MJ" and i + 1 < len(raw_args):
                 i += 1
-            elif a.startswith("-fsanitize-ignorelist="):
+            elif a.startswith("-fsanitize"):
                 pass
             elif a.startswith("-ffile-prefix-map="):
                 argv.append(f"-ffile-prefix-map={work}=/__nuwa_archives__")
@@ -340,6 +347,8 @@ def build(headers_archive, xnu_dir, output):
                 argv.append(a)
             i += 1
         argv.extend(["-Wno-error", "-w", *extra])
+        if cc_wrapper:
+            argv = [cc_wrapper, *argv]
         subprocess.run(argv, env=env, check=True)
         return obj
 
@@ -352,25 +361,24 @@ def build(headers_archive, xnu_dir, output):
     def replay_xnu_cpp(src, obj, extra=()):
         return replay_record(iokit_rec, conf_iokit, src, obj, extra)
 
-    # 1. ArmDTPlatform & ArmCpu
-    armdt_o = compile_obj(CLANGXX, BASE / "drivers/ArmDTPlatform/ArmDTPlatform.cpp", work / "obj/ArmDTPlatform.o")
+    # 1. ArmDTPlatform & ArmCpu (must replay IOPlatformExpert.cpo.json for XNU IOKit ABI/meta_features.h)
+    armdt_o = replay_xnu_cpp(BASE / "drivers/ArmDTPlatform/ArmDTPlatform.cpp", work / "obj/ArmDTPlatform.o")
     make_archive("libArmDTPlatform.a", [armdt_o])
 
-    armcpu_src = work / "src/ArmCpu"
-    shutil.copytree(BASE / "drivers/ArmCpu", armcpu_src, symlinks=True)
-    armcpu_o = compile_obj(CLANGXX, armcpu_src / "ArmCpu.cpp", work / "obj/ArmCpu.o")
+    armcpu_o = replay_xnu_cpp(BASE / "drivers/ArmCpu/ArmCpu.cpp", work / "obj/ArmCpu.o")
     make_archive("libArmCpu.a", [armcpu_o])
 
-    # 2. BootProgress (r13 stubs + post-event/sync-draw hooks)
+    # 2. BootProgress (r12 renderer with boot-progress-scale=3 + r13 stubs + post-event/sync-draw hooks)
     bp_dir = DEVICE / "package/boot-progress"
+    bp_r12_dir = DEVICE / "package/boot-progress-r12"
     bp_src = work / "src/BootProgress.c"
     bp_src.parent.mkdir(parents=True, exist_ok=True)
-    bp_src.write_text(inject_boot_progress_hooks((bp_dir / "BootProgress.c").read_text()))
-    bp_o = replay_xnu_c(bp_src, work / "obj/BootProgress.o", ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-I", str(FONT_DIR), "-I", str(bp_dir)])
+    bp_src.write_text(inject_boot_progress_hooks((bp_r12_dir / "BootProgress.c").read_text()))
+    bp_o = replay_xnu_c(bp_src, work / "obj/BootProgress.o", ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-mgeneral-regs-only", "-I", str(FONT_DIR), "-I", str(bp_r12_dir), "-I", str(bp_dir)])
     bp_stubs_o = replay_xnu_c(
         DEVICE / "package/boot-progress-r13/nuwa_boot_progress_stubs.c",
         work / "obj/nuwa_boot_progress_stubs.o",
-        ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-DNUWA_VIRTIO_STUBS=1", "-DNUWA_HID_STANDIN=1", "-I", str(bp_dir)],
+        ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-DNUWA_VIRTIO_STUBS=1", "-DNUWA_HID_STANDIN=1", "-mgeneral-regs-only", "-I", str(bp_r12_dir), "-I", str(bp_dir)],
     )
     make_archive("libBootProgress.a", [bp_o, bp_stubs_o])
 
@@ -417,11 +425,48 @@ def build(headers_archive, xnu_dir, output):
     ufs_src.mkdir(parents=True)
     with tarfile.open(SHENGUFS_TAR, "r:") as tf:
         tf.extractall(ufs_src, filter="data")
+    smmu_h = ufs_src / "SmmuTakeover.h"
+    smmu_txt = smmu_h.read_text()
+    smmu_txt = smmu_txt.replace(
+        "    if (match) {\n"
+        "      ++matches;\n"
+        "      if (matches > 1 || mask || !ourBank) {\n"
+        "        p.slot = i; p.smr = smr; p.s2cr = s2cr;\n"
+        '        p.error = "conflicting UFS stream mapping"; return p;\n'
+        "      }\n"
+        "      p.reuse = true; p.slot = i;\n"
+        "    }",
+        "    if (match) {\n"
+        "      ++matches;\n"
+        "      if (matches == 1 && !mask && ((s2cr >> 16) & 3) == 0 && (s2cr & 255) < banks &&\n"
+        "          !(read((p.pages + (s2cr & 255)) * 4096) & 1)) {\n"
+        "        p.bank = s2cr & 255;\n"
+        "        p.reuse = true; p.slot = i;\n"
+        "      } else if (matches > 1 || mask || !ourBank) {\n"
+        "        p.slot = i; p.smr = smr; p.s2cr = s2cr;\n"
+        '        p.error = "conflicting UFS stream mapping"; return p;\n'
+        "      } else {\n"
+        "        p.reuse = true; p.slot = i;\n"
+        "      }\n"
+        "    }",
+        1,
+    ).replace(
+        "  if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||\n"
+        "                                (read(0x1800 + 4 * p.bank) & ~1U)))) {\n",
+        "  if (sctlr & 1) {\n",
+        1,
+    ).replace(
+        "  if (p.error) return p.error;\n",
+        "  if (p.error) return p.error;\n"
+        "  if (p.reuse) return nullptr;\n",
+        1,
+    )
+    smmu_h.write_text(smmu_txt)
     vr_inc = BASE / "kits/VerifiedRoot/include"
     ufs_o = replay_xnu_cpp(
         ufs_src / "NativeUfs.cpp",
         work / "obj/NativeUfs.o",
-        ["-DNATIVE_VERIFIED_BLOCK=1",
+        ["-DNATIVE_VERIFIED_BLOCK=1", "-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1", "-mgeneral-regs-only",
          "-I", str(headers / "storage-headers"),
          "-I", str(ufs_src), "-I", str(DEVICE / "package/nuwa-data-write"),
          "-I", str(vr_inc), "-I", str(BASE / "drivers/VirtioMmioBlock")],
@@ -434,6 +479,7 @@ def build(headers_archive, xnu_dir, output):
         'extern "C" {\n'
         'extern kmod_info_t g_kernel_kmod_info;\n'
         'kern_return_t OSKextLoadKextWithIdentifier(const char *);\n'
+        'void boot_progress_stage(const char *);\n'
         'void nuwa_ufs_static_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");\n'
         '}\n'
         'extern "C" void nuwa_ufs_handoff_init(void)\n'
@@ -448,20 +494,21 @@ def build(headers_archive, xnu_dir, output):
         '  OSMetaClass::postModLoad(handle);\n'
         '}\n'
     )
-    ufs_init_o = compile_obj(CLANGXX, ufs_init_cpp, work / "obj/NuwaUfsInit.o")
+    ufs_init_o = replay_xnu_cpp(ufs_init_cpp, work / "obj/NuwaUfsInit.o")
     vr_o = compile_obj(CLANG, BASE / "kits/VerifiedRoot/src/verified_root.c", work / "obj/verified_root.o", ["-std=gnu99", "-I", str(vr_inc)])
+    storage_slide = -0x1000000
     storage_bindings = {
-        "__ZN20IOBlockStorageDevice10gMetaClassE": 0xfffffff007a091d0,
-        "__ZTV20IOBlockStorageDevice": 0xfffffff006c73f50,
-        "__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass": 0xfffffff0055d9d98,
-        "__ZN20IOBlockStorageDeviceD2Ev": 0xfffffff0055d9d94,
-        "__ZN20IOBlockStorageDevice4initEP12OSDictionary": 0xfffffff0055d9e30,
-        "__ZNK20IOBlockStorageDevice11getPropertyEPK8OSSymbol": 0xfffffff0055d9e88,
-        "__ZN20IOBlockStorageDevice13setPropertiesEP8OSObject": 0xfffffff0055d9f38,
-        "__ZN20IOBlockStorageDevice11requestIdleEv": 0xfffffff0055da050,
-        "__ZN20IOBlockStorageDevice7doUnmapEP26IOBlockStorageDeviceExtentjj": 0xfffffff0055da05c,
-        "__ZN20IOBlockStorageDevice13doSetPriorityEP26IOBlockStorageDeviceExtentjh": 0xfffffff0055da068,
-        "__ZN20IOBlockStorageDevice20doGetProvisionStatusEyyPjP35IOBlockStorageProvisionDeviceExtenty": 0xfffffff0055da08c,
+        "__ZN20IOBlockStorageDevice10gMetaClassE": 0xfffffff007a091d0 + storage_slide,
+        "__ZTV20IOBlockStorageDevice": 0xfffffff006c73f50 + storage_slide,
+        "__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass": 0xfffffff0055d9d98 + storage_slide,
+        "__ZN20IOBlockStorageDeviceD2Ev": 0xfffffff0055d9d94 + storage_slide,
+        "__ZN20IOBlockStorageDevice4initEP12OSDictionary": 0xfffffff0055d9e30 + storage_slide,
+        "__ZNK20IOBlockStorageDevice11getPropertyEPK8OSSymbol": 0xfffffff0055d9e88 + storage_slide,
+        "__ZN20IOBlockStorageDevice13setPropertiesEP8OSObject": 0xfffffff0055d9f38 + storage_slide,
+        "__ZN20IOBlockStorageDevice11requestIdleEv": 0xfffffff0055da050 + storage_slide,
+        "__ZN20IOBlockStorageDevice7doUnmapEP26IOBlockStorageDeviceExtentjj": 0xfffffff0055da05c + storage_slide,
+        "__ZN20IOBlockStorageDevice13doSetPriorityEP26IOBlockStorageDeviceExtentjh": 0xfffffff0055da068 + storage_slide,
+        "__ZN20IOBlockStorageDevice20doGetProvisionStatusEyyPjP35IOBlockStorageProvisionDeviceExtenty": 0xfffffff0055da08c + storage_slide,
     }
     storage_s = work / "storage-bindings.S"
     write_bindings_asm(storage_s, storage_bindings)
@@ -493,7 +540,7 @@ def build(headers_archive, xnu_dir, output):
     cc_phase = next(pbx_objs[k] for k in cc_target["buildPhases"] if pbx_objs[k]["isa"] == "PBXSourcesBuildPhase")
     cc_sources = [pbx_resolve(pbx_objs[k]["fileRef"]) for k in cc_phase["files"] if pbx_objs[pbx_objs[k]["fileRef"]].get("path", "").endswith(".c")]
     cc_flags = [
-        "-target", "arm64-apple-ios17.0", "-arch", "arm64", "-isysroot", str(sdk),
+        "-target", "arm64-apple-ios16.0", "-arch", "arm64", "-isysroot", str(sdk),
         "-mkernel", "-ffreestanding", "-fno-builtin", "-fno-stack-check",
         "-std=gnu99", "-fblocks", "-O2", "-fno-vectorize", "-fno-slp-vectorize",
         "-mno-implicit-float", "-DKERNEL=1", "-DKERNEL_PRIVATE=1", "-DBUILDKERNEL=1",
@@ -511,7 +558,10 @@ def build(headers_archive, xnu_dir, output):
         def run_one(item):
             idx, src, obj = item
             obj.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([str(CLANG), *cc_flags, *extra_flags, "-c", str(src), "-o", str(obj)], env=env, check=True)
+            cmd = [str(CLANG), *cc_flags, *extra_flags, "-c", str(src), "-o", str(obj)]
+            if cc_wrapper:
+                cmd = [cc_wrapper, *cmd]
+            subprocess.run(cmd, env=env, check=True)
             return idx, obj
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -552,14 +602,21 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/xnu_crypto.o",
         ["-std=gnu99", "-I", str(vr_inc), "-I", str(cc_inc.parent)],
     )
-    make_archive("libShengUfs.a", [ufs_late_o, ufs_init_o, vr_o, vr_crypto_o, storage_bind_o])
+    root_inputs_ar = DEVICE / "out/root-external-policies-20261113/libNuwaRootInputs.a"
+    root_inputs_dir = work / "obj/root-inputs"
+    root_inputs_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(AR), "x", str(root_inputs_ar)], cwd=root_inputs_dir, env=env, check=True)
+    make_archive("libShengUfs.a", [
+        ufs_late_o, ufs_init_o, vr_o, vr_crypto_o, storage_bind_o,
+        root_inputs_dir / "RootAnchor.o", root_inputs_dir / "RootPolicies.o",
+    ])
 
     # 6. NativeRamBlock (late_transform + nuwa_ram_block_init + watchdog policy)
-    ram_o = compile_obj(
-        CLANGXX,
+    ram_o = replay_xnu_cpp(
         DEVICE / "package/nuwa-ramblock/NativeRamBlock.cpp",
         work / "obj/NativeRamBlock.o",
         ["-DNUWA_DATA_CANDIDATE=1",
+         "-I", str(storage_hdr),
          "-I", str(DEVICE / "package/nuwa-ramblock"),
          "-I", str(DEVICE / "package/nuwa-data-write"),
          "-I", str(BASE / "drivers/RamBlock")],
@@ -622,7 +679,7 @@ def build(headers_archive, xnu_dir, output):
         "__ZN9ApplePMGR10gMetaClassE": 0xfffffff006a0b410,
         "__ZN9ApplePMGR7readAonEv": 0xfffffff004681e04,
         "__ZN9ApplePMGR8writeAonEy": 0xfffffff004681e0c,
-        "_nuwa_original_pmgr_nub_create": 0xfffffff0046856e0,
+        "_nuwa_original_pmgr_nub_create": 0xfffffff0046832d4,
         "_nuwa_original_pmgr_nub_read": 0xfffffff004685734,
         "_nuwa_original_pmgr_nub_write": 0xfffffff004683dbc,
     }
@@ -633,12 +690,12 @@ def build(headers_archive, xnu_dir, output):
 
     # 8. AppleKeyStoreState
     aks_dir = DEVICE / "package/nuwa-aks"
-    aks_raw_o = compile_obj(CLANGXX, aks_dir / "NativeKeyStoreEvents.cpp", work / "obj/NativeKeyStoreEvents.o", ["-I", str(aks_dir)])
+    aks_raw_o = replay_xnu_cpp(aks_dir / "NativeKeyStoreEvents.cpp", work / "obj/NativeKeyStoreEvents.o", ["-I", str(aks_dir)])
     aks_late_o = late_transform(aks_raw_o, work / "obj/NativeKeyStoreEvents.late.o", "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp")
     aks_objs = [
         aks_late_o,
         compile_obj(CLANG, aks_dir / "nuwa_aks.c", work / "obj/nuwa_aks.o", ["-I", str(aks_dir)]),
-        compile_obj(CLANGXX, aks_dir / "nuwa_aks_wrap.cpp", work / "obj/nuwa_aks_wrap.o", ["-I", str(aks_dir)]),
+        replay_xnu_cpp(aks_dir / "nuwa_aks_wrap.cpp", work / "obj/nuwa_aks_wrap.o", ["-I", str(aks_dir)]),
     ]
     make_archive("libAppleKeyStoreState.a", aks_objs)
 
@@ -651,7 +708,7 @@ def build(headers_archive, xnu_dir, output):
         a = raw_iokit_args[i]
         if a == iokit_rec["file"]:
             hid_cpo_args.append(str(xnu_src / "iokit/Kernel/IOPlatformExpert.cpp"))
-        elif a.startswith("-fsanitize-ignorelist="):
+        elif a.startswith("-fsanitize"):
             pass
         elif a.startswith("-ffile-prefix-map="):
             hid_cpo_args.append(f"-ffile-prefix-map={work}=/__nuwa_archives__")
@@ -686,16 +743,13 @@ def build(headers_archive, xnu_dir, output):
     hid_abi = json.loads((work / "hid/hid-abi.json").read_text())
     make_archive("libNuwaHidStandin.a", hid_objs)
 
-    # 10. NuwaSupport (NuwaHaltRestart late_transform + NuwaHaltInstall + cc_kext PGO stubs + empty VerifiedRoot policy symbols)
+    # 10. NuwaSupport (NuwaHaltRestart late_transform + NuwaHaltInstall + cc_kext PGO stubs)
     stubs_c = work / "nuwa_link_stubs.c"
     stubs_c.write_text(
         "#include <stdbool.h>\n"
         "#include <stdint.h>\n"
         "uint64_t __llvm_profile_get_size_for_buffer_internal(void) { return 0; }\n"
         "int __llvm_profile_write_buffer_internal(void) { return 0; }\n"
-        "const unsigned char verified_root_key[1] = {0};\n"
-        "const void *verified_root_policies[1] = {0};\n"
-        "const unsigned long verified_root_policy_count = 0;\n"
         "__attribute__((weak)) bool native_legacy_set_refresh_properties(void *display) { (void)display; return false; }\n"
         "__attribute__((weak)) void native_legacy_vsync_notify(void) {}\n"
         "__attribute__((weak)) void boot_progress_critical_capture(int pid, const char *name, int status, unsigned ns, uint64_t a5, int a6) { (void)pid; (void)name; (void)status; (void)ns; (void)a5; (void)a6; }\n"
@@ -707,9 +761,9 @@ def build(headers_archive, xnu_dir, output):
         "__attribute__((weak)) volatile uint32_t nuwa_dyld_flags_value = 0;\n"
         "__attribute__((weak)) volatile uint64_t nuwa_dyld_flags_read = 0;\n"
     )
-    halt_o = compile_obj(CLANGXX, DEVICE / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", work / "obj/NuwaHaltRestart.o", ["-I", str(DEVICE / "package/nuwa-halt-restart")])
+    halt_o = replay_xnu_cpp(DEVICE / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", work / "obj/NuwaHaltRestart.o", ["-I", str(DEVICE / "package/nuwa-halt-restart")])
     halt_late_o = late_transform(halt_o, work / "obj/NuwaHaltRestart.late.o", "__GLOBAL__sub_I_NuwaHaltRestart.cpp")
-    halt_install_o = compile_obj(CLANGXX, DEVICE / "package/nuwa-halt-restart/NuwaHaltInstall.cpp", work / "obj/NuwaHaltInstall.o", ["-I", str(DEVICE / "package/nuwa-halt-restart")])
+    halt_install_o = replay_xnu_cpp(DEVICE / "package/nuwa-halt-restart/NuwaHaltInstall.cpp", work / "obj/NuwaHaltInstall.o", ["-I", str(DEVICE / "package/nuwa-halt-restart")])
     support_objs = [
         halt_late_o,
         halt_install_o,

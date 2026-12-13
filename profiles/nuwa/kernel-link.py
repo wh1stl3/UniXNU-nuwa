@@ -123,7 +123,7 @@ def build(xnu_dir, archives_dir, output):
 
     argv = [
         str(CLANGXX),
-        "-target", "arm64-apple-ios17.0",
+        "-target", "arm64-apple-ios16.0",
         "-nostdlib", "-fapple-kext",
         "-Wl,-e,__start",
         "-Wl,-sectalign,__TEXT,__text,0x1000",
@@ -177,7 +177,7 @@ def build(xnu_dir, archives_dir, output):
         "-Wl,-segprot,__PPLDATA_CONST,r--,r--",
         "-Wl,-segprot,__LASTDATA_CONST,r--,r--",
         "-Wl,-segprot,__LAST,r-x,r-x",
-        "-miphoneos-version-min=17.0",
+        "-miphoneos-version-min=16.0",
         "-DXNU_TARGET_OS_IOS",
         f"-Wl,-oso_prefix,{root}/",
         f"-Wl,-alias_list,{meta / 'all-alias.exp'}",
@@ -185,13 +185,13 @@ def build(xnu_dir, archives_dir, output):
         "-Wl,-segprot,__LINKINFO,r--,r--",
         "-filelist", str(filelist_dst),
         str(meta / "version.o"),
-        str(meta / "lastkerneldataconst.o"),
-        str(meta / "lastkernelconstructor.o"),
         str(meta / "nonlto.o"),
         "-o", str(native),
         f"-Wl,-map,{linkmap}",
         *(str(path) for path in staged_ext["plain"]),
         *(f"-Wl,-force_load,{path}" for path in staged_ext["force_load"]),
+        str(meta / "lastkerneldataconst.o"),
+        str(meta / "lastkernelconstructor.o"),
         "-Wl,-ignore_optimization_hints",
         "-Wl,-S",
     ]
@@ -201,7 +201,7 @@ def build(xnu_dir, archives_dir, output):
         LC_ALL="C",
         TZ="UTC",
         CROSS_CLANG=str(TOOL / "llvm/bin/clang"),
-        DARWIN_TRIPLE="arm64-apple-ios17.0",
+        DARWIN_TRIPLE="arm64-apple-ios16.0",
     )
     subprocess.run(argv, env=env, check=True)
     verify_no_temp_paths(native, (str(root), str(work)), env=env)

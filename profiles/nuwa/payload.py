@@ -75,22 +75,45 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     payload_mib = int(payload_cfg.get("size_mib", PAYLOAD_MIB))
     volume_label = str(payload_cfg.get("volume", "NUWAESP"))
     title = str(payload_cfg.get("title", "UniXNU"))
+    timeout = int(payload_cfg.get("timeout", 3))
 
     args_str = BOOT_ARGS
     digest = chmh_digest(kernel_bytes, loader_bytes, trust_bytes, args_str.encode("ascii"), parent_adt_bytes)
     final_adt_bytes = embed_chmh(parent_adt_bytes, digest)
 
     toml_text = (
-        f'title = "{title}"\n'
-        'default = "xnu"\n\n'
-        '[[entry]]\n'
+        "version = 1\n"
+        "[boot]\n"
+        f"timeout = {timeout}\n"
+        'default = "xnu"\n'
+        "[kits]\n"
+        "autoload = false\n"
+        "[[entry]]\n"
         'id = "xnu"\n'
-        'kernel = "Payloads/kernel.macho"\n'
-        'adt = "Payloads/kernel.macho.adt"\n'
-        'trustcache = "Payloads/kernel.macho.trustcache"\n'
+        f'title = "{title}"\n'
+        'type = "xnu"\n'
+        'path = "Payloads/kernel.macho"\n'
         'initrd = "Payloads/scratch-data.img"\n'
         f'args = "{args_str}"\n'
+        "[[entry]]\n"
+        'id = "reset"\n'
+        'title = "Restart"\n'
+        'type = "action"\n'
+        'action = "reset"\n'
+        "[[entry]]\n"
+        'id = "shutdown"\n'
+        'title = "Power off"\n'
+        'type = "action"\n'
+        'action = "shutdown"\n'
     )
+    if payload_cfg.get("tools"):
+        toml_text += (
+            "[[entry]]\n"
+            'id = "tools"\n'
+            'title = "Tools"\n'
+            'type = "action"\n'
+            'action = "tools"\n'
+        )
 
     stage = work / "fat"
     payloads = stage / "EFI/UniXNU/Payloads"

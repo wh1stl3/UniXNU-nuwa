@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-14 buildkit@ee6beb2 适配与清洁版实机恢复 `launchd`（outer `6dd91cbc…`，`UFS published=2`/`IRQ=8426`/`SYSOS st=6 err=0`，`nprocs=1` 待查；Candidate Image Reviewer PASS，主控转录）：** [观察](docs/nuwa-buildkit-launchd-20261214-observation.md)。
+
 **2026-12-02 halt/restart、keychain seed 与首启停滞；写入分析更正（主控转述 / self-checked）：** [记录](docs/nuwa-halt-20261202.md)。
 
 **2026-12-01 crash-log package3 单次刷写后 reboot 请求被拒，设备状态未复查（device/self-checked）：** [记录](docs/nuwa-crashlog-probe-20261201.md)。

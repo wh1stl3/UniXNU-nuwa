@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -41,6 +42,53 @@ def make_environment(tree):
     objpath = objroot / "DEVELOPMENT_ARM64_BCM2837"
     clt = TOOL / "CommandLineTools/usr"
     xct = TOOL / "XcodeDefault.xctoolchain/usr"
+    cross_clang = f"{TOOL}/llvm/bin/clang"
+    wrapper = os.environ.get("BK_OBJECT_CACHE_WRAPPER")
+    if wrapper:
+        cc_wrapper = tree / ".cache/cross-clang-wrapper"
+        cc_wrapper.parent.mkdir(parents=True, exist_ok=True)
+        q_wrapper = shlex.quote(wrapper)
+        q_clang = shlex.quote(cross_clang)
+        cc_wrapper.write_text(
+            "#!/bin/bash\n"
+            "mj_file=\"\"\n"
+            "skip_next=0\n"
+            "args=()\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$skip_next\" -eq 1 ]; then\n"
+            "    mj_file=\"$arg\"\n"
+            "    skip_next=0\n"
+            "    continue\n"
+            "  fi\n"
+            "  case \"$arg\" in\n"
+            "    -MJ)\n"
+            "      skip_next=1\n"
+            "      ;;\n"
+            "    -MJ*)\n"
+            "      mj_file=\"${arg#-MJ}\"\n"
+            "      ;;\n"
+            "    *)\n"
+            "      args+=(\"$arg\")\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n"
+            "case \"$mj_file\" in\n"
+            "  */startup.o.json|*/bsd_init.o.json|*/IOPlatformExpert.cpo.json|startup.o.json|bsd_init.o.json|IOPlatformExpert.cpo.json)\n"
+            f"    exec {q_clang} \"$@\"\n"
+            "    ;;\n"
+            "esac\n"
+            f"{q_wrapper} {q_clang} \"${{args[@]}}\"\n"
+            "rc=$?\n"
+            "if [ \"$rc\" -eq 0 ] && [ -n \"$mj_file\" ]; then\n"
+            "  mkdir -p \"$(dirname \"$mj_file\")\" && printf '{}\\n' > \"$mj_file\"\n"
+            "fi\n"
+            "exit $rc\n"
+        )
+        cc_wrapper.chmod(0o755)
+        cross_clang = str(cc_wrapper)
+    base_path = [f"{clt}/bin", f"{TOOL}/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    env_path = os.environ.get("PATH", "")
+    extra_prefix = [p for p in env_path.split(os.pathsep) if p and p not in base_path]
     return dict(
         os.environ,
         LC_ALL="C",
@@ -61,15 +109,15 @@ def make_environment(tree):
         CURRENT_BUILD_CONFIG="DEVELOPMENT_ARM64_BCM2837",
         SDKROOT_RESOLVED=str(sdk),
         HOST_SDKROOT_RESOLVED="/",
-        SDKVERSION="17.0",
+        SDKVERSION="16.0",
         CLT_PREFIX=str(clt),
         XCTOOLCHAIN_PREFIX=str(xct),
         XNU_TOOLCHAIN_BIN=f"{clt}/bin {xct}/bin",
         UNIXNU_SDKROOT=str(sdk),
-        UNIXNU_SDK_VERSION="17.0",
+        UNIXNU_SDK_VERSION="16.0",
         UNIXNU_PLATFORM_PATH=f"{sdk}/Platforms/iPhoneOS.platform",
-        CROSS_CLANG=f"{TOOL}/llvm/bin/clang",
-        DARWIN_TRIPLE="arm64-apple-ios17.0",
+        CROSS_CLANG=cross_clang,
+        DARWIN_TRIPLE="arm64-apple-ios16.0",
         CROSS_EXTRA_FLAGS="-mllvm -disable-atexit-based-global-dtor-lowering",
         CCC_OVERRIDE_OPTIONS="# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global",
         HOST_CC=f"{clt}/bin/xnu-host-cc",
@@ -78,7 +126,8 @@ def make_environment(tree):
         MIGCC=f"{clt}/bin/clang",
         XNU_AVAILABILITY_PL=f"{sdk}/usr/local/libexec/availability.pl",
         KERNEL_SDKROOT=str(sdk),
-        PATH=f"{clt}/bin:{TOOL}/bin:/usr/local/bin:/usr/bin:/bin",
+        CCACHE_BASEDIR=os.environ.get("CCACHE_BASEDIR") or str(tree),
+        PATH=os.pathsep.join([*extra_prefix, *base_path]),
     )
 
 
@@ -103,8 +152,8 @@ def make_arguments(tree, real_tree):
         "KERNEL_CONFIGS=DEVELOPMENT", "ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64",
         "LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY", "ARM64_LINK_ADDR=0xfffffff007004000",
         "ARM64_PLKSEG_ADDR=0xfffffff004004000",
-        "DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=17.0 -DXNU_TARGET_OS_IOS",
-        "DEPLOYMENT_LINKER_FLAGS=-Wl,-ios_version_min,17.0",
+        "DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=16.0 -DXNU_TARGET_OS_IOS",
+        "DEPLOYMENT_LINKER_FLAGS=-Wl,-ios_version_min,16.0",
         "RC_DARWIN_KERNEL_VERSION=22.6.0", "RC_ProjectSourceVersion=8796.141.3",
         "BUILD_LTO=0", "BOUND_CHECKS=0", "BUILD_WERROR=0", "BUILD_DSYM=0",
         "TIGHTBEAMC=tightbeamc-not-supported", "XNU_KERNEL_CHAINED_FIXUPS=0",
@@ -114,12 +163,15 @@ def make_arguments(tree, real_tree):
         "LD_KERNEL_LIBS=",
         f"CFLAGS_EXTRA={flags}",
         "prng_random.o_CFLAGS_ADD=-UXNU_SOURCE_CORECRYPTO14",
+        "start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=1",
         "copyio.o_CFLAGS_ADD=-march=armv8.1-a",
         "pcb.o_CFLAGS_ADD=-march=armv8.1-a",
         "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a",
         "startup.o_CFLAGS_ADD=-DXNU_NUWA_TRUST_CACHE_INIT=1",
         "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1",
         "kern_exec.o_CFLAGS_ADD=-DXNU_NUWA_EXEC_POLICY_SKIP=1 -DXNU_NUWA_SYSTEMOS_MOUNT=1 -DXNU_NUWA_DATA_MOUNT=1",
+        "vm_unix.o_CFLAGS_ADD=-DVM_UNSAFE_TYPES",
+        "KernelConfigTables.cpo_CFLAGS_ADD=-DXNU_NATIVE_UFS=1",
     ]
 
 
@@ -137,17 +189,16 @@ def workspace(output):
         state = json.loads(state_path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         state = {}
-    name = state.get("work")
+    work = family / "work"
     if (
         state.get("status") == "complete"
-        and isinstance(name, str)
-        and re.fullmatch(r"work-[A-Za-z0-9_-]+", name)
-        and (family / name / "tree").is_dir()
+        and state.get("work") == "work"
+        and (work / "tree").is_dir()
     ):
-        work = family / name
         previous = state.get("source_digest")
     else:
-        work = Path(tempfile.mkdtemp(prefix="work-", dir=family))
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True, exist_ok=True)
         previous = None
     state_path.write_text(json.dumps({"status": "building", "work": work.name}) + "\n")
     return work, state_path, previous
