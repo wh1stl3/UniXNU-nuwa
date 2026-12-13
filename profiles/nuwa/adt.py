@@ -53,11 +53,12 @@ def build(output):
     override_adt = board.get("os_overrides", {}).get("ios-16.7.16-20H392", {}).get("adt", {})
     merged_adt = merge_tables(os_cfg.get("adt", {}), override_adt)
     chosen_u32 = dict(merged_adt.get("chosen", {}).get("u32", {}))
-    chosen_u32["chip-id"] = int(board["payload"]["adt"]["chip_id"], 16)
+    chosen_u32.pop("chip-id", None)
     chosen_u32["display-scale"] = 3
     merged_adt["chosen"] = merge_tables(merged_adt.get("chosen", {}), {"u32": chosen_u32})
     defaults_u32 = dict(merged_adt.get("defaults", {}).get("u32", {}))
     defaults_u32["no-effaceable-storage"] = 1
+    defaults_u32["sleep-disabled"] = 1
     merged_adt["defaults"] = merge_tables(merged_adt.get("defaults", {}), {"u32": defaults_u32})
 
     payload_cfg = dict(board.get("payload", {}))
@@ -66,7 +67,8 @@ def build(output):
     adt_opts["root_match_volume_uuid"] = "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7"
     payload_cfg["adt"] = adt_opts
     config = {"payload": payload_cfg, "adt": merged_adt}
-    root_adt = dt.generate(dtb, config, data=True, trust=True)
+    unique_chip_id = os.environ.get("UNIXNU_UNIQUE_CHIP_ID", "0x4acab8db00000001")
+    root_adt = dt.generate(dtb, config, unique_chip_id=unique_chip_id, data=True, trust=True)
     tree = launch_ctx.parse(root_adt)
     manifest = launch_ctx.find(tree, "/chosen/manifest-properties")
     manifest["properties"] = [p for p in manifest["properties"] if p[0] != "BNCH"]

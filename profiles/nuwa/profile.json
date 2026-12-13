@@ -132,6 +132,7 @@
     },
     "xnu-objects": {
       "relocatable": true,
+      "object_cache": true,
       "incremental_tree": "xnu",
       "command": [
         "python3",
@@ -210,6 +211,8 @@
       ]
     },
     "archives": {
+      "relocatable": true,
+      "object_cache": true,
       "command": [
         "python3",
         "-B",
@@ -268,6 +271,10 @@
         },
         {
           "path": "package/boot-progress",
+          "kind": "source"
+        },
+        {
+          "path": "package/boot-progress-r12",
           "kind": "source"
         },
         {
@@ -354,6 +361,17 @@
             "source": "iPhone10,3 iOS 16.7.16 20H392 IPSW donor KernelCache (d22ap Erase identity)",
             "generation": "Previously decompressed from IPSW kernelcache.release.iphone10b and staged in out/apple-inputs/kernelcache.decompressed",
             "irreproducible": "The original encrypted/compressed IPSW container is not declared by this profile."
+          }
+        },
+        {
+          "path": "out/root-external-policies-20261113/libNuwaRootInputs.a",
+          "sha256": "dc975e12945ef567763d530a5aac427f58ad321e5ff3b223db7998bf82388c57",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "nuwa owner VerifiedRoot anchor and OS/SystemOS header policies",
+            "generation": "Previously signed and archived in out/root-external-policies-20261113/libNuwaRootInputs.a",
+            "irreproducible": "The owner private signing key is not declared by this profile."
           }
         },
         {

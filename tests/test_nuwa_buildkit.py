@@ -67,9 +67,34 @@ class TestBuildWrapper(unittest.TestCase):
             self.assertIn("--work-root", seen["cmd"])
             self.assertIn(str(work_root.resolve()), seen["cmd"])
             self.assertIn("--json", seen["cmd"])
+            self.assertNotIn("--why-rebuild", seen["cmd"])
             self.assertTrue(preexisting.is_dir())
             self.assertTrue(unrelated.is_dir())
             self.assertFalse((work_root / "build-new-123").exists())
+
+    def test_build_forwards_why_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seen = {}
+
+            def fake_run(cmd, cwd=None, env=None, check=False):
+                seen["cmd"] = cmd
+                return mock.Mock(returncode=0)
+
+            argv = [
+                "build.py",
+                "--to", "headers",
+                "--cache-root", str(root / "cache"),
+                "--work-root", str(root / "work"),
+                "--out", str(root / "out"),
+                "--why-rebuild",
+            ]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.build_mod.subprocess, "run", side_effect=fake_run):
+                rc = self.build_mod.main()
+
+            self.assertEqual(rc, 0)
+            self.assertIn("--why-rebuild", seen["cmd"])
 
     def test_build_failure_preserves_new_work_dirs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -347,6 +372,40 @@ class TestPackagingAndAdt(unittest.TestCase):
         arch_paths = {item.get("path") for item in profile["nodes"]["archives"]["inputs"]}
         self.assertIn("../../UniXNU/kits/XnuPrelink", arch_paths)
         self.assertIn("package/boot-progress-r13", arch_paths)
+        for node_name in ("xnu-objects", "archives"):
+            self.assertTrue(profile["nodes"][node_name].get("relocatable"))
+            self.assertTrue(profile["nodes"][node_name].get("object_cache"))
+
+    def test_xnu_objects_make_environment_object_cache_and_path(self):
+        xnu_obj = load_module("nuwa_xnu_objects", PROFILES_DIR / "xnu-objects.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            shim = "/tmp/bk-ccache-shim"
+            with mock.patch.dict(os.environ, {"PATH": f"{shim}:/usr/bin:/bin"}, clear=False):
+                os.environ.pop("BK_OBJECT_CACHE_WRAPPER", None)
+                env_plain = xnu_obj.make_environment(tree)
+            self.assertTrue(env_plain["PATH"].startswith(f"{shim}:"))
+            self.assertEqual(env_plain["CROSS_CLANG"], "/opt/unixnu-linux/llvm/bin/clang")
+            self.assertEqual(env_plain["HOST_CC"], "/opt/unixnu-linux/CommandLineTools/usr/bin/xnu-host-cc")
+            self.assertEqual(
+                env_plain["CCC_OVERRIDE_OPTIONS"],
+                "# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global",
+            )
+
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": f"{shim}:/usr/bin:/bin", "BK_OBJECT_CACHE_WRAPPER": "/usr/bin/ccache"},
+                clear=False,
+            ):
+                env_cached = xnu_obj.make_environment(tree)
+            self.assertTrue(env_cached["PATH"].startswith(f"{shim}:"))
+            self.assertNotEqual(env_cached["CROSS_CLANG"], "/opt/unixnu-linux/llvm/bin/clang")
+            wrapper_path = Path(env_cached["CROSS_CLANG"])
+            self.assertTrue(wrapper_path.is_file())
+            self.assertIn("/usr/bin/ccache", wrapper_path.read_text(encoding="utf-8"))
+            self.assertIn("/opt/unixnu-linux/llvm/bin/clang", wrapper_path.read_text(encoding="utf-8"))
+            self.assertEqual(env_cached["HOST_CC"], "/opt/unixnu-linux/CommandLineTools/usr/bin/xnu-host-cc")
+            self.assertEqual(env_cached["CCC_OVERRIDE_OPTIONS"], env_plain["CCC_OVERRIDE_OPTIONS"])
 
     def test_payload_boot_args_complete(self):
         for token in (
@@ -358,6 +417,17 @@ class TestPackagingAndAdt(unittest.TestCase):
             "nuwa-hid-standin=1",
         ):
             self.assertIn(token, self.payload.BOOT_ARGS)
+        payload_src = (PROFILES_DIR / "payload.py").read_text(encoding="utf-8")
+        for line in ('"version = 1\\n"', '\'type = "xnu"\\n\'', '\'path = "Payloads/kernel.macho"\\n\'', '\'id = "tools"\\n\''):
+            self.assertIn(line, payload_src)
+        xnu_obj_src = (PROFILES_DIR / "xnu-objects.py").read_text(encoding="utf-8")
+        self.assertIn('"start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=1"', xnu_obj_src)
+        archives_src = (PROFILES_DIR / "archives.py").read_text(encoding="utf-8")
+        self.assertIn('package/boot-progress-r12', archives_src)
+        self.assertIn('"_nuwa_original_pmgr_nub_create": 0xfffffff0046832d4', archives_src)
+        import re
+        for drv in ("ArmDTPlatform.cpp", "ArmCpu.o", "NativeRamBlock.cpp", "NativeKeyStoreEvents.cpp", "nuwa_aks_wrap.cpp", "NuwaHaltRestart.o", "NuwaHaltInstall.o"):
+            self.assertRegex(archives_src, rf'replay_xnu_cpp\([^\)]*{re.escape(drv)}')
 
     def test_adt_merges_hardware_fdt_nodes(self):
         adt_mod = load_module("nuwa_adt", PROFILES_DIR / "adt.py")
@@ -368,14 +438,17 @@ class TestPackagingAndAdt(unittest.TestCase):
             child_names = {c["properties"][0][2].rstrip(b"\0").decode() for c in tree["children"]}
             for required in ("chosen", "cpus", "psci", "arm-io", "product", "defaults", "options"):
                 self.assertIn(required, child_names)
+            cpus = self.launch_ctx.find(tree, "/cpus")
+            self.assertGreaterEqual(len(cpus["children"]), 1)
             chosen = self.launch_ctx.find(tree, "/chosen")
             chosen_props = {k: v for k, _flags, v in chosen["properties"]}
-            for key in ("dram-base", "dram-size", "darwinboot-memory-size", "display-scale", "chip-id"):
+            for key in ("dram-base", "dram-size", "darwinboot-memory-size", "display-scale", "chip-id", "unique-chip-id"):
                 self.assertIn(key, chosen_props)
             self.assertEqual(chosen_props["display-scale"], struct.pack("<I", 3))
             defaults = self.launch_ctx.find(tree, "/defaults")
             defaults_props = {k: v for k, _flags, v in defaults["properties"]}
             self.assertEqual(defaults_props.get("no-effaceable-storage"), struct.pack("<I", 1))
+            self.assertEqual(defaults_props.get("sleep-disabled"), struct.pack("<I", 1))
             self.assertIn("DADD93F8-DBBF-4B17-A1DF-0F11E64172F7", chosen_props.get("root-matching", b"").decode(errors="ignore"))
             mmap = self.launch_ctx.find(tree, "/chosen/memory-map")
             self.assertIsNotNone(mmap)

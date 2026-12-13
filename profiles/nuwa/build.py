@@ -61,6 +61,7 @@ def main():
     parser.add_argument("--out", "--output", dest="output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--keep-work", action="store_true")
+    parser.add_argument("--why-rebuild", action="store_true")
     args = parser.parse_args()
 
     out_dir = args.output.resolve()
@@ -85,6 +86,8 @@ def main():
     ]
     if args.json:
         command.append("--json")
+    if args.why_rebuild:
+        command.append("--why-rebuild")
 
     existing_build_dirs = list_build_dirs(work_root)
     returncode = subprocess.run(command, cwd=out_dir, env=env, check=False).returncode
