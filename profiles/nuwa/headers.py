@@ -31,6 +31,12 @@ OPT_IN_PATCHES = (
     "patches/xnu/8796-nuwa-pmgr-root-publication.patch",
     "patches/xnu/8796-nuwa-ufs-handoff-observe.patch",
     "patches/xnu/8796-nuwa-r13-ram-block-init.patch",
+    "patches/xnu/8796-nuwa-cache-location-skip.patch",
+    "patches/xnu/8796-nuwa-root-cdir-ref.patch",
+    "patches/xnu/8796-nuwa-boot-time.patch",
+    "patches/xnu/8796-nuwa-cs-observe.patch",
+    "patches/xnu/8796-nuwa-r24-reboot-observe.patch",
+    "../../UniXNU/patches/xnu/native-4k-signature-hash-cache.patch",
 )
 
 

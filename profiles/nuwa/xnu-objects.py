@@ -168,9 +168,12 @@ def make_arguments(tree, real_tree):
         "pcb.o_CFLAGS_ADD=-march=armv8.1-a",
         "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a",
         "startup.o_CFLAGS_ADD=-DXNU_NUWA_TRUST_CACHE_INIT=1",
-        "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1",
+        "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1 -DXNU_NUWA_ROOT_CDIR_REF=1 -DXNU_NUWA_BOOT_TIME=1",
         "kern_exec.o_CFLAGS_ADD=-DXNU_NUWA_EXEC_POLICY_SKIP=1 -DXNU_NUWA_SYSTEMOS_MOUNT=1 -DXNU_NUWA_DATA_MOUNT=1",
-        "vm_unix.o_CFLAGS_ADD=-DVM_UNSAFE_TYPES",
+        "kern_codesigning.o_CFLAGS_ADD=-DXNU_NUWA_CS_OBSERVE=1",
+        "kern_shutdown.o_CFLAGS_ADD=-DXNU_NUWA_REBOOT_OBSERVE=1",
+        "vm_unix.o_CFLAGS_ADD=-DVM_UNSAFE_TYPES -DXNU_NUWA_CACHE_LOCATION_SKIP=1",
+        "ubc_subr.o_CFLAGS_ADD=-DXNU_NATIVE_CS_HASH_CACHE=1",
         "KernelConfigTables.cpo_CFLAGS_ADD=-DXNU_NATIVE_UFS=1",
     ]
 
@@ -236,9 +239,18 @@ def component_objects(objpath):
 
 
 def build(headers_archive, output):
+    import hashlib
     output.mkdir(parents=True, exist_ok=True)
     work, state_path, previous = workspace(output)
-    current = os.environ.get("BK_INCREMENTAL_DIGEST")
+    digest = hashlib.sha256()
+    digest.update((os.environ.get("BK_INCREMENTAL_DIGEST") or "").encode())
+    digest.update(b"\0")
+    with open(headers_archive, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    digest.update(b"\0")
+    digest.update(Path(__file__).read_bytes())
+    current = digest.hexdigest()
     tree = work / "tree"
     if previous is None or previous != current:
         shutil.rmtree(tree, ignore_errors=True)
