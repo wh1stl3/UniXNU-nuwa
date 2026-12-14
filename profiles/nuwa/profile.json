@@ -232,18 +232,6 @@
           "kind": "patched-source"
         },
         {
-          "path": "patches/xnu/8796-nuwa-boot-time.patch",
-          "kind": "patched-source"
-        },
-        {
-          "path": "patches/xnu/8796-nuwa-cs-observe.patch",
-          "kind": "patched-source"
-        },
-        {
-          "path": "patches/xnu/8796-nuwa-r24-reboot-observe.patch",
-          "kind": "patched-source"
-        },
-        {
           "path": "../../UniXNU/patches/xnu",
           "kind": "patched-source"
         }
@@ -280,6 +268,21 @@
         {
           "path": "profiles/nuwa/archives.py",
           "kind": "source"
+        },
+        {
+          "path": "profiles/nuwa/variant.json",
+          "kind": "source"
+        },
+        {
+          "path": "../.cache/device-evidence/20261107-recovery/gpt-sda.bin",
+          "sha256": "e96313e15bd43deeb7c871b863c27e8b253d2c6d9b2116f2f79347a4b030529c",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "Xiaomi 13 Pro (nuwa) LUN 0 (sda) primary GPT capture taken read-only in TWRP recovery on 2026-11-07",
+            "generation": "Read-only dd capture staged at ../.cache/device-evidence/20261107-recovery/gpt-sda.bin (see docs/device-evidence-2026-11-07.md)",
+            "irreproducible": "Raw device GPT sector capture contains device disk/partition GUIDs and cannot be synthesized from source."
+          }
         },
         {
           "path": "../../UniXNU/drivers/ArmDTPlatform",
@@ -641,6 +644,10 @@
         },
         {
           "path": "profiles/nuwa/payload.py",
+          "kind": "source"
+        },
+        {
+          "path": "profiles/nuwa/variant.json",
           "kind": "source"
         },
         {

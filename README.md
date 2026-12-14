@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-14 V1-NODUR 跨重启持久化实机闭环（`reset-hold` `st=3`/`wr=43177`/`er=0` -> `daily-hold` `st=2`/`pres=43846`/`er=0`，默认 `daily-nohold` `d834f5cf…` Reviewer PASS，主控转录）：** [观察](docs/nuwa-retained-persist-20261214-observation.md)。
+
 **2026-12-14 buildkit@ee6beb2 适配与清洁版实机恢复 `launchd`（outer `6dd91cbc…`，`UFS published=2`/`IRQ=8426`/`SYSOS st=6 err=0`，`nprocs=1` 待查；Candidate Image Reviewer PASS，主控转录）：** [观察](docs/nuwa-buildkit-launchd-20261214-observation.md)。
 
 **2026-12-02 halt/restart、keychain seed 与首启停滞；写入分析更正（主控转述 / self-checked）：** [记录](docs/nuwa-halt-20261202.md)。

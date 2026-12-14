@@ -15,19 +15,53 @@ import tomllib
 
 DEVICE = Path(__file__).resolve().parents[2]
 BOARD_TOML = DEVICE / "board.toml"
+VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
 TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
 SEED = DEVICE / "out/apple-inputs/scratch-data.img"
 PAYLOAD_MIB = 64
 EPOCH = 315532800
-BOOT_ARGS = (
-    "-v serial=3 native-ufs-root=1 native-ufs-lun=0 nuwa-pmgr=2 rd=uuid "
-    "boot-uuid=DADD93F8-DBBF-4B17-A1DF-0F11E64172F7 boot-progress=2 aks=1 "
-    "disable-watchdogd=1 build-tag=nuwa-r35 boot-progress-scale=3 sheng-data-persist=2 "
-    "sheng-log-reserve=1024 offline-mobile-graphics-load=1 offline-legacy-register=1 "
-    "offline-legacy-gop=1 offline-legacy-pm=1 offline-legacy-phase=4 offline-legacy-validate=1 "
-    "offline-legacy-transfer=1 offline-legacy-cpu-present=1 nuwa-lite=1 nuwa-mg-reset=1 "
-    "nuwa-hid-standin=1"
-)
+
+
+def load_variant(path=VARIANT_JSON):
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    expected_keys = {"data_layer", "data_persist", "data_reset", "halt_hold"}
+    if not isinstance(cfg, dict) or set(cfg) != expected_keys:
+        raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
+    if cfg["data_layer"] not in ("retained", "candidate"):
+        raise ValueError(f"invalid data_layer in variant.json: {cfg['data_layer']!r}")
+    for key in ("data_persist", "data_reset", "halt_hold"):
+        if type(cfg[key]) is not bool:
+            raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
+    return cfg
+
+
+def build_boot_args(variant):
+    tokens = [
+        "-v", "serial=3", "native-ufs-root=1", "native-ufs-lun=0", "nuwa-pmgr=2",
+        "rd=uuid", "boot-uuid=DADD93F8-DBBF-4B17-A1DF-0F11E64172F7",
+        "boot-progress=2", "aks=1", "disable-watchdogd=1",
+        "build-tag=nuwa-r35", "boot-progress-scale=3",
+    ]
+    if variant["data_persist"]:
+        tokens.append("sheng-data-persist=2")
+    tokens.extend([
+        "sheng-log-reserve=1024",
+        "offline-mobile-graphics-load=1", "offline-legacy-register=1",
+        "offline-legacy-gop=1", "offline-legacy-pm=1",
+        "offline-legacy-phase=4", "offline-legacy-validate=1",
+        "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
+        "nuwa-lite=1", "nuwa-mg-reset=1", "nuwa-hid-standin=1",
+        "disable-jobs=com.apple.iconservices.iconservicesagent",
+    ])
+    if variant["data_reset"]:
+        tokens.append("sheng-data-reset=1")
+    args = " ".join(tokens)
+    if len(args.encode("ascii")) >= 608:
+        raise ValueError(f"BOOT_ARGS exceeds 8796 command-line limit (608): {len(args)}")
+    return args
+
+
+BOOT_ARGS = build_boot_args(load_variant())
 
 
 def sha256_bytes(data):
@@ -77,7 +111,8 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     title = str(payload_cfg.get("title", "UniXNU"))
     timeout = int(payload_cfg.get("timeout", 3))
 
-    args_str = BOOT_ARGS
+    variant = load_variant()
+    args_str = build_boot_args(variant)
     digest = chmh_digest(kernel_bytes, loader_bytes, trust_bytes, args_str.encode("ascii"), parent_adt_bytes)
     final_adt_bytes = embed_chmh(parent_adt_bytes, digest)
 
@@ -142,6 +177,8 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
 
     record = {
         "scope": "nuwa-payload",
+        "variant": variant,
+        "boot_args": args_str,
         "payload_sha256": sha256_bytes(image.read_bytes()),
         "payload_bytes": image.stat().st_size,
         "chmh_sha384": digest.hex(),

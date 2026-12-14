@@ -1,0 +1,6 @@
+{
+  "data_layer": "retained",
+  "data_persist": true,
+  "data_reset": false,
+  "halt_hold": false
+}

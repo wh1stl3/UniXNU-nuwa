@@ -372,6 +372,10 @@ class TestPackagingAndAdt(unittest.TestCase):
         arch_paths = {item.get("path") for item in profile["nodes"]["archives"]["inputs"]}
         self.assertIn("../../UniXNU/kits/XnuPrelink", arch_paths)
         self.assertIn("package/boot-progress-r13", arch_paths)
+        self.assertIn("profiles/nuwa/variant.json", arch_paths)
+        self.assertIn("../.cache/device-evidence/20261107-recovery/gpt-sda.bin", arch_paths)
+        payload_paths = {item.get("path") for item in profile["nodes"]["payload"]["inputs"]}
+        self.assertIn("profiles/nuwa/variant.json", payload_paths)
         for node_name in ("xnu-objects", "archives"):
             self.assertTrue(profile["nodes"][node_name].get("relocatable"))
             self.assertTrue(profile["nodes"][node_name].get("object_cache"))
@@ -415,8 +419,11 @@ class TestPackagingAndAdt(unittest.TestCase):
             "boot-progress-scale=3",
             "sheng-data-persist=2",
             "nuwa-hid-standin=1",
+            "disable-jobs=com.apple.iconservices.iconservicesagent",
         ):
             self.assertIn(token, self.payload.BOOT_ARGS)
+        self.assertNotIn("sheng-data-reset=1", self.payload.BOOT_ARGS.split())
+        self.assertLess(len(self.payload.BOOT_ARGS.encode("ascii")), 608)
         payload_src = (PROFILES_DIR / "payload.py").read_text(encoding="utf-8")
         for line in ('"version = 1\\n"', '\'type = "xnu"\\n\'', '\'path = "Payloads/kernel.macho"\\n\'', '\'id = "tools"\\n\''):
             self.assertIn(line, payload_src)
@@ -428,6 +435,70 @@ class TestPackagingAndAdt(unittest.TestCase):
         import re
         for drv in ("ArmDTPlatform.cpp", "ArmCpu.o", "NativeRamBlock.cpp", "NativeKeyStoreEvents.cpp", "nuwa_aks_wrap.cpp", "NuwaHaltRestart.o", "NuwaHaltInstall.o"):
             self.assertRegex(archives_src, rf'replay_xnu_cpp\([^\)]*{re.escape(drv)}')
+
+    def test_variant_defaults_and_toggles(self):
+        archives_mod = load_module("nuwa_archives_variant", PROFILES_DIR / "archives.py")
+        default_variant = self.payload.load_variant()
+        self.assertEqual(default_variant, {
+            "data_layer": "retained",
+            "data_persist": True,
+            "data_reset": False,
+            "halt_hold": False,
+        })
+        self.assertEqual(archives_mod.load_variant(), default_variant)
+
+        # Boot args toggles
+        daily_args = self.payload.build_boot_args(default_variant).split()
+        self.assertIn("sheng-data-persist=2", daily_args)
+        self.assertIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
+        self.assertNotIn("sheng-data-reset=1", daily_args)
+
+        reset_args_str = self.payload.build_boot_args({**default_variant, "data_reset": True})
+        self.assertLess(len(reset_args_str.encode("ascii")), 608)
+        self.assertIn("sheng-data-reset=1", reset_args_str.split())
+        self.assertIn("sheng-data-persist=2", reset_args_str.split())
+
+        nopersist_args = self.payload.build_boot_args({**default_variant, "data_persist": False}).split()
+        self.assertFalse(any(t.startswith("sheng-data-persist=") for t in nopersist_args))
+
+        # NativeRamBlock and halt_hold compile flags
+        self.assertEqual(archives_mod.native_ram_block_flags(default_variant), ["-DNUWA_V1_NODUR=1"])
+        self.assertEqual(
+            archives_mod.native_ram_block_flags({**default_variant, "data_layer": "candidate"}),
+            ["-DNUWA_DATA_CANDIDATE=1"],
+        )
+        self.assertNotIn("-DNUWA_HALT_HOLD=1", archives_mod.halt_restart_flags(default_variant))
+        self.assertIn("-DNUWA_HALT_HOLD=1", archives_mod.halt_restart_flags({**default_variant, "halt_hold": True}))
+
+        halt_policy = (DEVICE / "package/nuwa-halt-restart/NuwaHaltPolicy.h").read_text(encoding="utf-8")
+        self.assertIn("NUWA_HALT_HOLD", halt_policy)
+        self.assertIn("NuwaPsciSystemReset", halt_policy)
+
+        # Retained ShengUfs splice invariants
+        if archives_mod.SHENGUFS_TAR.is_file() and archives_mod.GPT_SDA.is_file():
+            import tarfile
+            with tempfile.TemporaryDirectory() as tmp:
+                ufs_src = Path(tmp) / "ShengUfs"
+                ufs_src.mkdir()
+                with tarfile.open(archives_mod.SHENGUFS_TAR, "r:") as tf:
+                    tf.extractall(ufs_src, filter="data")
+                archives_mod.splice_smmu_takeover(ufs_src)
+                archives_mod.splice_retained_shengufs(ufs_src, DEVICE / "package/nuwa-data-write")
+                ufs_cpp = (ufs_src / "NativeUfs.cpp").read_text(encoding="utf-8")
+                cmd_h = (ufs_src / "RootCommands.h").read_text(encoding="utf-8")
+                poll_h = (ufs_src / "TransferPoll.h").read_text(encoding="utf-8")
+                resp_inc = (ufs_src / "RetainedResponse.inc").read_text(encoding="utf-8")
+                self.assertIn('#include "RetainedPersist.inc"', ufs_cpp)
+                self.assertIn('#include "RetainedRead.inc"', ufs_cpp)
+                self.assertIn("nuwaDataIdentity", ufs_cpp)
+                self.assertIn("WriteVolatile", ufs_cpp)
+                self.assertIn("cdb[1] = 0;", ufs_cpp)
+                self.assertIn("doorbellSeen & ~1U", poll_h)
+                self.assertIn("length(s.command, s.block, s.readBlocks);", resp_inc)
+                for forbidden in ("WriteFua", "SyncCache", "hostWrite4k", "hostSyncCache"):
+                    self.assertNotIn(forbidden, ufs_cpp)
+                    self.assertNotIn(forbidden, cmd_h)
+                self.assertNotIn("0x35", cmd_h)
 
     def test_adt_merges_hardware_fdt_nodes(self):
         adt_mod = load_module("nuwa_adt", PROFILES_DIR / "adt.py")
