@@ -157,6 +157,13 @@ def inject_boot_progress_hooks(text):
         "extern volatile uint32_t nuwa_pid1_present __attribute__((weak_import));\n"
         "extern volatile uint32_t nuwa_pid1_state __attribute__((weak_import));\n"
         "extern volatile uint64_t nuwa_sb_public __attribute__((weak_import));\n"
+        "extern volatile int32_t nuwa_reboot_pid __attribute__((weak_import));\n"
+        "extern char nuwa_reboot_comm[17] __attribute__((weak_import));\n"
+        "extern volatile uint32_t nuwa_aks_state __attribute__((weak_import));\n"
+        "extern volatile uint32_t nuwa_aks_opens __attribute__((weak_import));\n"
+        "extern volatile uint32_t nuwa_aks_ring_selector[4] __attribute__((weak_import));\n"
+        "extern volatile int32_t nuwa_aks_ring_result[4] __attribute__((weak_import));\n"
+        "extern volatile uint32_t nuwa_aks_ring_count __attribute__((weak_import));\n"
         "static volatile uint64_t bp_post_parent;\n"
         "static struct {\n"
         "  unsigned valid, pid, status, ns;\n"
@@ -164,6 +171,28 @@ def inject_boot_progress_hooks(text):
         "  char comm[17];\n"
         "} bp_critical;\n"
         "static volatile unsigned bp_critical_valid;\n"
+        "struct bp_r35_exit { unsigned pid, sig, count; uint64_t code; char comm[17]; };\n"
+        "static struct { unsigned count; struct bp_r35_exit entries[4]; } bp_r35_ring;\n"
+        "static void bp_r35_ring_note(int pid, const char *name, int status, unsigned ns, uint64_t code) {\n"
+        "  unsigned sig = (unsigned)status & 127u;\n"
+        "  if (!sig && !ns) return;\n"
+        "  const char *c = (name && name[0]) ? name : \"?\";\n"
+        "  for (unsigned i = 0; i < bp_r35_ring.count && i < 4; ++i) {\n"
+        "    if (bp_r35_ring.entries[i].pid == (unsigned)pid && bp_r35_ring.entries[i].sig == sig &&\n"
+        "        !strncmp(bp_r35_ring.entries[i].comm, c, 16)) {\n"
+        "      if (bp_r35_ring.entries[i].count < 65535u) ++bp_r35_ring.entries[i].count;\n"
+        "      bp_r35_ring.entries[i].code = code;\n"
+        "      return;\n"
+        "    }\n"
+        "  }\n"
+        "  for (unsigned i = 3; i > 0; --i) bp_r35_ring.entries[i] = bp_r35_ring.entries[i - 1];\n"
+        "  bp_r35_ring.entries[0].pid = (unsigned)pid;\n"
+        "  bp_r35_ring.entries[0].sig = sig;\n"
+        "  bp_r35_ring.entries[0].count = 1u;\n"
+        "  bp_r35_ring.entries[0].code = code;\n"
+        "  strlcpy(bp_r35_ring.entries[0].comm, c, sizeof bp_r35_ring.entries[0].comm);\n"
+        "  if (bp_r35_ring.count < 4u) ++bp_r35_ring.count;\n"
+        "}\n"
         "void boot_progress_exit_parent(int pid, int ppid) {\n"
         "  __atomic_store_n(&bp_post_parent, ((uint64_t)(uint32_t)pid << 32) | (uint32_t)ppid, __ATOMIC_RELEASE);\n"
         "}\n"
@@ -217,7 +246,106 @@ def inject_boot_progress_hooks(text):
         "  release();\n"
         "}\n"
     )
-    return text.replace(poll_anchor, paint_and_sync + poll_anchor, 1)
+    text = text.replace(poll_anchor, paint_and_sync + poll_anchor, 1)
+
+    line_anchor = "static void line(unsigned row, const char *text, uint32_t color) {\n  capture(row,text);\n"
+    bar_anchor = "static void bar(unsigned row, const char *text, uint32_t color, uint32_t background) {\n  capture(row,text);\n"
+    if text.count(line_anchor) != 1 or text.count(bar_anchor) != 1:
+        raise ValueError("BootProgress.c line/bar anchor changed")
+    text = text.replace(line_anchor, "static void line(unsigned row, const char *text, uint32_t color) {\n  if (!row) return;\n  capture(row,text);\n", 1)
+    text = text.replace(bar_anchor, "static void bar(unsigned row, const char *text, uint32_t color, uint32_t background) {\n  if (!row) return;\n  capture(row,text);\n", 1)
+
+    hdr_old = (
+        '  snprintf(b,sizeof(b)," %s",title);\n'
+        '  bar(0, b, 0xffffffff, visible->reason && !visible->continuous ? BP_BAR_STOP : BP_BAR_LIVE);\n'
+        '  snprintf(b,sizeof(b),"time=%us idle=%us IRQ=%llu monitor=%llu lost=%u root=%d procs=%d free=%u",\n'
+        '    now, now-visible->activity_at, irq_count, thread_count, visible->dropped,\n'
+        '    native_owner_root_accepted, nprocs, vm_page_free_count); line(1,b,0xffffffff);\n'
+    )
+    hdr_new = (
+        '  (void)title;\n'
+        '  snprintf(b,sizeof(b),"[nuwa-r35] t=%us m=%llu np=%d i=%us q=%llu l=%u r=%d f=%u",\n'
+        '    now, thread_count, nprocs, now-visible->activity_at, irq_count, visible->dropped,\n'
+        '    native_owner_root_accepted, vm_page_free_count);\n'
+        '  if (strlen(b) > 80) snprintf(b,sizeof(b),"[nuwa-r35] t=%us m=%llu np=%d",now,thread_count,nprocs);\n'
+        '  line(1,b,0xffffffff);\n'
+        '  for (unsigned i = 0; i < 4; ++i) {\n'
+        '    if (i < bp_r35_ring.count) {\n'
+        '      const struct bp_r35_exit *e = &bp_r35_ring.entries[i];\n'
+        '      snprintf(b,sizeof(b),"EX%u p%u %-6.6s sig=%u code=0x%08x n=%u",\n'
+        '        i+1, e->pid, e->comm[0]?e->comm:"?", e->sig, (unsigned)e->code, e->count);\n'
+        '      line(i+2,b,0xffffffff);\n'
+        '    } else line(i+2,"",0xffffffff);\n'
+        '  }\n'
+    )
+    if text.count(hdr_old) != 1:
+        raise ValueError("BootProgress.c header anchor changed")
+    text = text.replace(hdr_old, hdr_new, 1)
+
+    ufs_old = '  line(2,b,0xffffffff);\n'
+    ufs_new = '  line(6,b,0xffffffff);\n'
+    if text.count(ufs_old) != 1:
+        raise ValueError("BootProgress.c ufs line anchor changed")
+    text = text.replace(ufs_old, ufs_new, 1)
+
+    pid1_old = (
+        '  if(nuwa_pid1_row[0]) line_or_wrap(3,4,nuwa_pid1_row,0xff00ffcc);\n'
+        '  else line(3,"PID1 row not sampled yet",0xff00ffcc);\n'
+    )
+    pid1_new = (
+        '  if(nuwa_pid1_row[0]) line(7,nuwa_pid1_row,0xff00ffcc);\n'
+        '  else line(7,"PID1 row not sampled yet",0xff00ffcc);\n'
+        '  {\n'
+        '    uint32_t ak_st = (&nuwa_aks_state) ? nuwa_aks_state : 0;\n'
+        '    uint32_t ak_op = (&nuwa_aks_opens) ? nuwa_aks_opens : 0;\n'
+        '    uint32_t ak_cnt = (&nuwa_aks_ring_count) ? nuwa_aks_ring_count : 0;\n'
+        '    if (&nuwa_aks_ring_selector && ak_cnt) {\n'
+        '      snprintf(b,sizeof(b),"AKS %u:%d %u:%d %u:%d %u:%d n=%u ak=%u/%u",\n'
+        '        nuwa_aks_ring_selector[0], nuwa_aks_ring_result[0],\n'
+        '        nuwa_aks_ring_selector[1], nuwa_aks_ring_result[1],\n'
+        '        nuwa_aks_ring_selector[2], nuwa_aks_ring_result[2],\n'
+        '        nuwa_aks_ring_selector[3], nuwa_aks_ring_result[3], ak_cnt, ak_st, ak_op);\n'
+        '    } else {\n'
+        '      snprintf(b,sizeof(b),"AKS ak=%u/%u n=%u", ak_st, ak_op, ak_cnt);\n'
+        '    }\n'
+        '    line(8,b,0xff00ffcc);\n'
+        '  }\n'
+    )
+    if text.count(pid1_old) != 1:
+        raise ValueError("BootProgress.c pid1 anchor changed")
+    text = text.replace(pid1_old, pid1_new, 1)
+
+    irq_old = '  snprintf(b,sizeof(b),"last IRQ PC=%llx PSR=%llx SP=%llx (sample, not a fault diagnosis)",last_pc,last_psr,last_sp); line(34,b,0xffaaaaaa);\n'
+    irq_new = (
+        '  snprintf(b,sizeof(b),"last IRQ PC=%llx PSR=%llx SP=%llx boot=%d/%.6s",\n'
+        '    last_pc, last_psr, last_sp,\n'
+        '    (&nuwa_reboot_pid) ? nuwa_reboot_pid : -1,\n'
+        '    (&nuwa_reboot_comm && nuwa_reboot_comm[0]) ? nuwa_reboot_comm : "-");\n'
+        '  line(34,b,0xffaaaaaa);\n'
+    )
+    if text.count(irq_old) != 1:
+        raise ValueError("BootProgress.c irq anchor changed")
+    text = text.replace(irq_old, irq_new, 1)
+
+    stage_old = '  snprintf(b,sizeof(b),"stage: %.70s",visible->history[latest].text); line(5,b,0xff00ffff);\n'
+    stage_new = '  snprintf(b,sizeof(b),"stg %.74s",visible->history[latest].text); line(9,b,0xff00ffff);\n'
+    if text.count(stage_old) != 1:
+        raise ValueError("BootProgress.c stage anchor changed")
+    text = text.replace(stage_old, stage_new, 1)
+
+    data_old = '    line(6+i,b,0xff00ffff);\n'
+    data_new = '    if (10+i < 16) line(10+i,b,0xff00ffff);\n'
+    if text.count(data_old) != 1:
+        raise ValueError("BootProgress.c history anchor changed")
+    text = text.replace(data_old, data_new, 1)
+
+    exit_old = '  bp_exit_add(&exit_records,pid,name,status,ns,code);\n'
+    exit_new = '  bp_exit_add(&exit_records,pid,name,status,ns,code);\n  bp_r35_ring_note(pid,name,status,ns,code);\n'
+    if text.count(exit_old) != 1:
+        raise ValueError("BootProgress.c exit anchor changed")
+    text = text.replace(exit_old, exit_new, 1)
+
+    return text
 
 
 def build(headers_archive, xnu_dir, output):
@@ -254,12 +382,20 @@ def build(headers_archive, xnu_dir, output):
     env = dict(
         os.environ,
         PATH=os.pathsep.join([*extra_prefix, *base_path]),
-        CCACHE_BASEDIR=os.environ.get("CCACHE_BASEDIR") or str(work),
+        CCACHE_BASEDIR=str(work),
+        CCACHE_NOHASHDIR="1",
         LC_ALL="C",
         TZ="UTC",
         PYTHONDONTWRITEBYTECODE="1",
     )
     cc_wrapper = os.environ.get("BK_OBJECT_CACHE_WRAPPER")
+
+    def rel_work(path):
+        p = Path(path)
+        try:
+            return os.path.relpath(p, work)
+        except ValueError:
+            return str(p)
 
     built_archives = {}
     base_flags = cflags_common(sdk, xnu_src, storage_hdr)
@@ -272,24 +408,24 @@ def build(headers_archive, xnu_dir, output):
             f"-fmacro-prefix-map={work}=/__nuwa_archives__",
             f"-fdebug-prefix-map={work}=/__nuwa_archives__",
         ]
-        cmd = [str(compiler), *pre, *base_flags, *cxx_flags, *prefix_flags, *extra, "-c", str(src), "-o", str(obj)]
+        cmd = [str(compiler), *pre, *base_flags, *cxx_flags, *prefix_flags, *extra, "-c", rel_work(src), "-o", rel_work(obj)]
         if cc_wrapper:
             cmd = [cc_wrapper, *cmd]
-        subprocess.run(cmd, env=env, check=True)
+        subprocess.run(cmd, env=env, cwd=str(work), check=True)
         return obj
 
     def compile_asm(src, obj):
         obj.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [str(CLANG), "-target", "arm64-apple-ios16.0", "-arch", "arm64", "-c", str(src), "-o", str(obj)]
+        cmd = [str(CLANG), "-target", "arm64-apple-ios16.0", "-arch", "arm64", "-c", rel_work(src), "-o", rel_work(obj)]
         if cc_wrapper:
             cmd = [cc_wrapper, *cmd]
-        subprocess.run(cmd, env=env, check=True)
+        subprocess.run(cmd, env=env, cwd=str(work), check=True)
         return obj
 
     def make_archive(name, objs):
         ar_path = work / "out" / name
         ar_path.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([str(AR), "rcs", str(ar_path), *map(str, objs)], env=env, check=True)
+        subprocess.run([str(AR), "rcs", rel_work(ar_path), *(rel_work(o) for o in objs)], env=env, cwd=str(work), check=True)
         built_archives[name] = ar_path
         return ar_path
 
@@ -315,9 +451,9 @@ def build(headers_archive, xnu_dir, output):
         while i < len(raw_args):
             a = raw_args[i]
             if a == rec["file"]:
-                argv.append(str(src))
+                argv.append(rel_work(src))
             elif a == "-o" and i + 1 < len(raw_args):
-                argv.extend(["-o", str(obj)])
+                argv.extend(["-o", rel_work(obj)])
                 i += 1
             elif a == "-MJ" and i + 1 < len(raw_args):
                 i += 1
@@ -349,7 +485,7 @@ def build(headers_archive, xnu_dir, output):
         argv.extend(["-Wno-error", "-w", *extra])
         if cc_wrapper:
             argv = [cc_wrapper, *argv]
-        subprocess.run(argv, env=env, check=True)
+        subprocess.run(argv, env=env, cwd=str(work), check=True)
         return obj
 
     def replay_xnu_c(src, obj, extra=()):
@@ -640,8 +776,13 @@ def build(headers_archive, xnu_dir, output):
     watchdog_o = replay_xnu_bsd(
         DEVICE / "package/nuwa-watchdog/nuwa_watchdog_policy.c",
         work / "obj/nuwa_watchdog_policy.o",
+        ["-DXNU_NUWA_MG_RESET=1"],
     )
-    make_archive("libNativeRamBlock.a", [ram_late_o, data_mount_o, systemos_o, systemos_iokit_o, watchdog_o])
+    mg_reset_o = replay_xnu_bsd(
+        DEVICE / "package/nuwa-watchdog/nuwa_mg_reset.c",
+        work / "obj/nuwa_mg_reset.o",
+    )
+    make_archive("libNativeRamBlock.a", [ram_late_o, data_mount_o, systemos_o, systemos_iokit_o, watchdog_o, mg_reset_o])
 
     # 7. NuwaPlatformPower (+ 20H392 ApplePMGR donor bindings)
     pmgr_inc = work / "pmgr-inc"
@@ -756,8 +897,6 @@ def build(headers_archive, xnu_dir, output):
         "__attribute__((weak)) void boot_progress_critical_paint(void) {}\n"
         "__attribute__((weak)) void boot_progress_exit_parent(int pid, int ppid) { (void)pid; (void)ppid; }\n"
         "__attribute__((weak)) void boot_progress_sync_draw(void) {}\n"
-        "__attribute__((weak)) volatile uint64_t nuwa_bsd_init_time = 0;\n"
-        "__attribute__((weak)) uint32_t nuwa_cs_config(void) { return 0xffffffffu; }\n"
         "__attribute__((weak)) volatile uint32_t nuwa_dyld_flags_value = 0;\n"
         "__attribute__((weak)) volatile uint64_t nuwa_dyld_flags_read = 0;\n"
     )

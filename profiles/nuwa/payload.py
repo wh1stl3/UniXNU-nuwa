@@ -15,7 +15,7 @@ import tomllib
 
 DEVICE = Path(__file__).resolve().parents[2]
 BOARD_TOML = DEVICE / "board.toml"
-TRUSTCACHE = DEVICE / "out/apple-inputs/087-86698-044.dmg.trustcache.bundle"
+TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
 SEED = DEVICE / "out/apple-inputs/scratch-data.img"
 PAYLOAD_MIB = 64
 EPOCH = 315532800
@@ -128,13 +128,17 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     (stage / "EFI/UniXNU/unixnu.toml").write_text(toml_text, encoding="utf-8")
     (boot_efi / "BOOTAA64.EFI").write_bytes(loader_bytes)
 
+    for item in stage.rglob("*"):
+        os.utime(item, (EPOCH, EPOCH))
+    os.utime(stage, (EPOCH, EPOCH))
+
     image = output / "payload.img"
     image.unlink(missing_ok=True)
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
     with image.open("wb") as f:
         f.truncate(payload_mib * 1024 * 1024)
-    subprocess.run(["mformat", "-i", str(image), "-F", "-v", volume_label, "::"], env=env, check=True)
-    subprocess.run(["mcopy", "-i", str(image), "-s", str(stage / "EFI"), "::/"], env=env, check=True)
+    subprocess.run(["mformat", "-i", str(image), "-F", "-N", "53484e47", "-v", volume_label, "::"], env=env, check=True)
+    subprocess.run(["mcopy", "-i", str(image), "-m", "-s", str(stage / "EFI"), "::/"], env=env, check=True)
 
     record = {
         "scope": "nuwa-payload",

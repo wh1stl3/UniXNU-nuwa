@@ -59,6 +59,10 @@
           "kind": "source"
         },
         {
+          "path": "../../UniXNU/scripts/linux/prepare-xnu.py",
+          "kind": "source"
+        },
+        {
           "path": "patches/xnu",
           "kind": "patched-source"
         },
@@ -100,6 +104,26 @@
         },
         {
           "path": "patches/xnu/8796-nuwa-r13-ram-block-init.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-cache-location-skip.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-root-cdir-ref.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-boot-time.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-cs-observe.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-r24-reboot-observe.patch",
           "kind": "patched-source"
         },
         {
@@ -197,6 +221,26 @@
         },
         {
           "path": "patches/xnu/8796-nuwa-r13-ram-block-init.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-cache-location-skip.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-root-cdir-ref.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-boot-time.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-cs-observe.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-r24-reboot-observe.patch",
           "kind": "patched-source"
         },
         {
@@ -342,6 +386,10 @@
         },
         {
           "path": "scripts/verify-nuwa-display-host-abi.py",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-display-abi.json",
           "kind": "source"
         },
         {
@@ -604,14 +652,14 @@
           "kind": "source"
         },
         {
-          "path": "out/apple-inputs/087-86698-044.dmg.trustcache.bundle",
-          "sha256": "367e051548f9f0407fa9fe9d40007fa4e7c5ff27c45f5a7a30cedf344e24d98e",
+          "path": "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache",
+          "sha256": "eb1475f643f45a974ebd40596f6e2b1cdf40205d2ca3c6094d774886099399c3",
           "kind": "external",
           "origin": "external-input",
           "provenance": {
-            "source": "iPhone10,3 iOS 16.7.16 20H392 IPSW StaticTrustCache (087-86698-044.dmg.trustcache)",
-            "generation": "Bundled into DarwinBoot trustcache bundle format and staged in out/apple-inputs/087-86698-044.dmg.trustcache.bundle",
-            "irreproducible": "The original IPSW trustcache member and bundle generation step are not declared by this profile."
+            "source": "iPhone10,3 iOS 16.7.16 20H392 IPSW StaticTrustCache (087-86698-044.dmg.trustcache + 087-86593-047.dmg.trustcache)",
+            "generation": "Two-module DarwinBoot trustcache bundle staged in out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache",
+            "irreproducible": "The original IPSW trustcache members and bundle generation step are not declared by this profile."
           }
         },
         {

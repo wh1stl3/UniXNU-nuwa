@@ -159,8 +159,8 @@ extern const void *amfi __attribute__((weak_import));
 extern uint32_t nuwa_cs_config(void) __attribute__((weak_import));
 /* r22: what kern_exec wrote into the commpage dyld flags and what the commpage holds after
  * that write (patches/xnu/8796-nuwa-r22-dyld-flags-readback.patch). */
-extern volatile uint32_t nuwa_dyld_flags_value __attribute__((weak_import));
-extern volatile uint64_t nuwa_dyld_flags_read __attribute__((weak_import));
+volatile uint32_t nuwa_dyld_flags_value;
+volatile uint64_t nuwa_dyld_flags_read;
 
 extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
 extern int native_verified_block_root_authorized(dev_t);
@@ -992,6 +992,14 @@ prepare_fallback:
 	 *    (/System/Library/Caches/com.apple.dyld), which the union mount serves; an override
 	 *    directory that does not exist makes CacheFinder give up instead of falling back. */
 	*envp = USER_ADDR_NULL;
+	{
+		extern uint64_t dyld_flags;
+		extern void commpage_update_dyld_flags(uint64_t);
+		dyld_flags |= UINT64_C(8);
+		commpage_update_dyld_flags(dyld_flags);
+		nuwa_dyld_flags_value = (uint32_t)dyld_flags;
+		nuwa_dyld_flags_read = dyld_flags;
+	}
 	nuwa_systemos_stage = 6;
 	nuwa_systemos_status = 0;
 	/* One console line on success as well: the page's console block is the only place a
