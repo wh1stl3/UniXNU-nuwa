@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import zlib
 
 
 DEVICE = Path(__file__).resolve().parents[2]
@@ -28,6 +29,691 @@ CORECRYPTO_TAR = WORKSPACE / "offline-sources/apple/nuwa-core/corecrypto-2023-11
 LIBDISPATCH_TAR = WORKSPACE / "offline-sources/apple/nuwa-core/libdispatch-30fe6a7d.tar"
 FONT_DIR = WORKSPACE / "uefi-nuwa/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib"
 KERNELCACHE = DEVICE / "out/apple-inputs/kernelcache.decompressed"
+VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
+GPT_SDA = WORKSPACE / ".cache/device-evidence/20261107-recovery/gpt-sda.bin"
+GPT_HEADER_SHA = "5da0934e38031178980c684e86c495f7f838f675e03963461ea169284726a16c"
+GPT_ENTRIES_SHA = "6e97160f0943bbaaba43b8980e93caa779d1b2f5552d2184d7a422697406de69"
+
+
+def load_variant(path=VARIANT_JSON):
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    expected_keys = {"data_layer", "data_persist", "data_reset", "halt_hold"}
+    if not isinstance(cfg, dict) or set(cfg) != expected_keys:
+        raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
+    if cfg["data_layer"] not in ("retained", "candidate"):
+        raise ValueError(f"invalid data_layer in variant.json: {cfg['data_layer']!r}")
+    for key in ("data_persist", "data_reset", "halt_hold"):
+        if type(cfg[key]) is not bool:
+            raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
+    return cfg
+
+
+def native_ram_block_flags(variant):
+    if variant["data_layer"] == "retained":
+        return ["-DNUWA_V1_NODUR=1"]
+    return ["-DNUWA_DATA_CANDIDATE=1"]
+
+
+def halt_restart_flags(variant):
+    flags = ["-I", str(DEVICE / "package/nuwa-halt-restart")]
+    if variant["halt_hold"]:
+        flags.append("-DNUWA_HALT_HOLD=1")
+    return flags
+
+
+def replace_exact(text, old, new, label, count=1):
+    actual = text.count(old)
+    if actual != count:
+        raise ValueError(f"unexpected {label} anchor count {actual} != {count}: {old[:100]!r}")
+    return text.replace(old, new, count)
+
+
+def load_gpt_identity(gpt_path=GPT_SDA):
+    raw = Path(gpt_path).read_bytes()
+    h, table = raw[4096:8192], raw[8192:12288]
+    if hashlib.sha256(h).hexdigest() != GPT_HEADER_SHA:
+        raise ValueError("nuwa primary GPT header SHA-256 mismatch")
+    if hashlib.sha256(table).hexdigest() != GPT_ENTRIES_SHA:
+        raise ValueError("nuwa primary GPT entry array SHA-256 mismatch")
+    u = table[31 * 128:]
+
+    def num(buf, pos, width=8):
+        return int.from_bytes(buf[pos:pos + width], "little")
+
+    if (len(table) != 4096 or h[:8] != b"EFI PART" or
+            (num(h, 8, 4), num(h, 12, 4), num(h, 24), num(h, 32), num(h, 40),
+             num(h, 48), num(h, 72), num(h, 80, 4), num(h, 84, 4),
+             num(u, 32), num(u, 40)) !=
+            (0x10000, 92, 1, 61850623, 6, 61850618, 2, 32, 128, 3110976, 61850618) or
+            zlib.crc32(h[:16] + b"\0" * 4 + h[20:92]) != num(h, 16, 4) or
+            zlib.crc32(table) != num(h, 88, 4) or
+            u[56:128] != "userdata".encode("utf-16-le").ljust(72, b"\0") or
+            not all(any(x) for x in (h[56:72], u[:16], u[16:32]))):
+        raise ValueError("local nuwa GPT identity capture failed validation")
+    return ", ".join("{" + ",".join(map(str, value)) + "}" for value in (h[56:72], u[:16], u[16:32]))
+
+
+def splice_smmu_takeover(ufs_src):
+    smmu_h = ufs_src / "SmmuTakeover.h"
+    smmu_txt = smmu_h.read_text()
+    smmu_txt = replace_exact(
+        smmu_txt,
+        "    if (match) {\n"
+        "      ++matches;\n"
+        "      if (matches > 1 || mask || !ourBank) {\n"
+        "        p.slot = i; p.smr = smr; p.s2cr = s2cr;\n"
+        '        p.error = "conflicting UFS stream mapping"; return p;\n'
+        "      }\n"
+        "      p.reuse = true; p.slot = i;\n"
+        "    }",
+        "    if (match) {\n"
+        "      ++matches;\n"
+        "      if (matches == 1 && !mask && ((s2cr >> 16) & 3) == 0 && (s2cr & 255) < banks &&\n"
+        "          !(read((p.pages + (s2cr & 255)) * 4096) & 1)) {\n"
+        "        p.bank = s2cr & 255;\n"
+        "        p.reuse = true; p.slot = i;\n"
+        "      } else if (matches > 1 || mask || !ourBank) {\n"
+        "        p.slot = i; p.smr = smr; p.s2cr = s2cr;\n"
+        '        p.error = "conflicting UFS stream mapping"; return p;\n'
+        "      } else {\n"
+        "        p.reuse = true; p.slot = i;\n"
+        "      }\n"
+        "    }",
+        "SmmuTakeover.h match",
+    )
+    smmu_txt = replace_exact(
+        smmu_txt,
+        "  if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||\n"
+        "                                (read(0x1800 + 4 * p.bank) & ~1U)))) {\n",
+        "  if (sctlr & 1) {\n",
+        "SmmuTakeover.h sctlr",
+    )
+    smmu_txt = replace_exact(
+        smmu_txt,
+        "  if (p.error) return p.error;\n",
+        "  if (p.error) return p.error;\n"
+        "  if (p.reuse) return nullptr;\n",
+        "SmmuTakeover.h configure reuse",
+    )
+    smmu_h.write_text(smmu_txt)
+
+
+def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA):
+    """Adapt 99d8bcd3 ShengUfs source to V1-NODUR retained single-slot store with all RetainedPersist gates."""
+    guids = load_gpt_identity(gpt_path)
+
+    poll_h = ufs_src / "TransferPoll.h"
+    poll_txt = replace_exact(
+        poll_h.read_text(),
+        "    if (state.interruptSeen & kUfsFatalStatus) return UfsTransferEnd::Fatal;\n",
+        "    if ((state.doorbellSeen & ~1U) || (state.interruptSeen & kUfsFatalStatus)) return UfsTransferEnd::Fatal;\n",
+        "TransferPoll.h foreign doorbell",
+    )
+    poll_h.write_text(poll_txt)
+
+    resp_inc = data_write_dir / "RetainedResponse.inc"
+    resp_txt = replace_exact(
+        resp_inc.read_text(),
+        "length(s.command, s.block);",
+        "length(s.command, s.block, s.readBlocks);",
+        "RetainedResponse.inc multi-block length",
+    )
+    (ufs_src / "RetainedResponse.inc").write_text(resp_txt)
+
+    cmd_h = ufs_src / "RootCommands.h"
+    cmd_txt = cmd_h.read_text()
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "struct HardwareTransferPort {\n"
+        "  uint64_t deadline;\n"
+        "  uint32_t doorbell () { return read32 (gHost.hc, 0x58); }\n"
+        "  uint32_t interrupt () { return read32 (gHost.hc, 0x20); }\n"
+        "  uint32_t completedOcs () {\n"
+        "    cacheInvalidate (gHost.virt, 64);\n"
+        "    return *reinterpret_cast<volatile uint32_t *> (gHost.virt + 8) & 0xff;\n"
+        "  }\n"
+        "  bool expired () { return mach_absolute_time () >= deadline; }\n"
+        "  void delay () { IODelay (2); }\n"
+        "};\n",
+        "",
+        "RootCommands.h HardwareTransferPort",
+    )
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "// the UTRD data direction (0 none, 1 from host, 2 to host). Direction 1 is reachable only through hostWrite4k, which\n"
+        "// confines it to the persistent store window. Returns the overall command status\n",
+        "// the UTRD data direction (0 none, 2 to host). Bring-up path is read-only.\n"
+        "// Returns the overall command status\n",
+        "RootCommands.h hostSubmit comment",
+    )
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "  if (!timeoutUs || dataBytes > kDataMax || (dataBytes & 3) ||\n"
+        "      (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;\n",
+        "  if (!timeoutUs || dataBytes > kDataMax || (dataBytes & 3) ||\n"
+        "      (dataBytes ? direction != 2 : direction != 0)) return kIOReturnBadArgument;\n",
+        "RootCommands.h hostSubmit direction",
+    )
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "// -> host into the DMA data area. Callers other than hostWrite4k never pass direction 1.\n",
+        "// -> host into the DMA data area. Retained mode forbids direction 1 here.\n",
+        "RootCommands.h hostScsiDir comment",
+    )
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "    gHost.poisoned = true;\n    gHost.ready = false;\n",
+        "    combined_state.quarantined = true;\n    gHost.poisoned = true;\n    gHost.ready = false;\n",
+        "RootCommands.h quarantine",
+        count=5,
+    )
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "  gHost.ready = false;\n  gHost.poisoned = true;\n",
+        "  combined_state.quarantined = true;\n  gHost.ready = false;\n  gHost.poisoned = true;\n",
+        "RootCommands.h protocol quarantine",
+    )
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "static IOReturn hostNop (void)\n{\n  if (!hostClearUcd ()) return kIOReturnNotReady;\n",
+        "static IOReturn hostNop (void)\n{\n  if (gHost.ready) return kIOReturnNotReady;\n  if (!hostClearUcd ()) return kIOReturnNotReady;\n",
+        "RootCommands.h hostNop",
+    )
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "  if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > kDataMax || direction > 2 ||\n"
+        "      (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;\n",
+        "  if (gHost.ready) return kIOReturnNotReady;\n"
+        "  if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > kDataMax || direction == 1 || direction > 2 ||\n"
+        "      (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;\n",
+        "RootCommands.h hostScsiDir",
+    )
+    cmd_txt = replace_exact(
+        cmd_txt,
+        "  if (!value || (opcode != 3 && opcode != 5)) return kIOReturnBadArgument;\n",
+        "  if (gHost.ready) return kIOReturnNotReady;\n"
+        "  if (!value || (opcode != 3 && opcode != 5)) return kIOReturnBadArgument;\n",
+        "RootCommands.h hostQueryRead",
+    )
+    read_anchor = "// Read `blocks` (<= kDataMax / 4096) 4096-byte blocks of LUN `lun` starting at `lba` into dst.\n"
+    store_anchor = "\n// ---- Persistent store and log windows"
+    if cmd_txt.count(read_anchor) != 1 or cmd_txt.count(store_anchor) != 1:
+        raise ValueError("RootCommands.h read/store anchor changed")
+    read_start = cmd_txt.index(read_anchor)
+    store_start = cmd_txt.index(store_anchor, read_start)
+    if "hostWrite4k" not in cmd_txt[store_start:] or "hostSyncCache" not in cmd_txt[store_start:]:
+        raise ValueError("RootCommands.h store tail anchor mismatch")
+    retained_read_fn = (
+        "// Read `blocks` (<= kDataMax / 4096) 4096-byte blocks of LUN `lun` starting at `lba` into dst.\n"
+        "static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)\n"
+        "{\n"
+        "  if (lun != 0 || !dst || !blocks || blocks > kDataMax / 4096 ||\n"
+        "      lba > 0xffffffffULL - (blocks - 1) || !gHost.lock) {\n"
+        "    return kIOReturnBadArgument;\n"
+        "  }\n"
+        "  IOLockLock (gHost.lock);\n"
+        "  IOReturn result = kIOReturnNotReady;\n"
+        "  if (retainedReadyLocked ()) {\n"
+        "    gRootDiagnostic.lba = lba;\n"
+        "    const auto end = retainedReadLocked (lba, blocks);\n"
+        "    if (end == CombinedRead::End::Success && combined_state.returned == blocks * 4096U) {\n"
+        "      memcpy (dst, combined_hardware.virt + CombinedRead::Data, blocks * 4096U);\n"
+        "      result = kIOReturnSuccess;\n"
+        "    } else if (end == CombinedRead::End::Capacity) {\n"
+        "      result = kIOReturnBadArgument;\n"
+        "    } else if (end == CombinedRead::End::Guard || end == CombinedRead::End::Scsi) {\n"
+        "      result = kIOReturnNotReady;\n"
+        "    } else {\n"
+        "      result = retainedSlot.state () == NuwaData::State::TIMEOUT_ORPHAN ?\n"
+        "               kIOReturnTimeout : kIOReturnIOError;\n"
+        "    }\n"
+        "  }\n"
+        "  IOLockUnlock (gHost.lock);\n"
+        "  return result;\n"
+        "}\n"
+    )
+    cmd_txt = cmd_txt[:read_start] + retained_read_fn
+    if any(forbidden in cmd_txt for forbidden in ("0x35", "hostSyncCache", "hostWrite4k", "WriteFua")):
+        raise ValueError("RootCommands.h retained splice left forbidden write/sync symbol")
+    cmd_h.write_text(cmd_txt)
+
+    ufs_cpp = ufs_src / "NativeUfs.cpp"
+    text = ufs_cpp.read_text()
+    text = replace_exact(
+        text,
+        '#include "RootDiagnostics.h"\n#include "TransferPoll.h"\n#include "SmmuTakeover.h"\n',
+        '#include "Provider.h"\n#include "Descriptor.h"\n#include "RootDiagnostics.h"\n#include "TransferPoll.h"\n#include "SmmuTakeover.h"\n',
+        "NativeUfs.cpp top includes",
+    )
+    text = replace_exact(
+        text,
+        "static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,\n"
+        "                              uint64_t dma, uint64_t bytes)\n",
+        "struct UfsSmmuCaptured {\n"
+        "  uint32_t scr0 = 0, slot = 0, bank = 0, pages = 0, smr = 0, s2cr = 0, cbar = 0, cba2r = 0, sctlr = 0;\n"
+        "};\n\n"
+        "static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,\n"
+        "                              uint64_t dma, uint64_t bytes, UfsSmmuCaptured *captured = nullptr)\n",
+        "NativeUfs.cpp smmuBypassStream signature",
+    )
+    text = replace_exact(
+        text,
+        "  report[0] = index | (bank << 16);\n"
+        "  report[1] = cbar;\n"
+        "  report[2] = sctlr;\n"
+        "}\n",
+        "  if (captured) {\n"
+        "    captured->scr0 = read32 (smmu, 0x0);\n"
+        "    captured->slot = index;\n"
+        "    captured->bank = bank;\n"
+        "    captured->pages = plan.pages;\n"
+        "    captured->smr = smr;\n"
+        "    captured->s2cr = s2cr;\n"
+        "    captured->cbar = cbar;\n"
+        "    captured->cba2r = read32 (smmu, 0x1800 + 4 * bank);\n"
+        "    captured->sctlr = sctlr;\n"
+        "  }\n"
+        "  report[0] = index | (bank << 16);\n"
+        "  report[1] = cbar;\n"
+        "  report[2] = sctlr;\n"
+        "}\n",
+        "NativeUfs.cpp smmuBypassStream capture",
+    )
+
+    combined_glue = (
+        '#include "RootQueue.h"\n\n'
+        "static UfsHost &combined_hardware = gHost;\n\n"
+        "struct HardwareTransferPort {\n"
+        "  uint64_t deadline;\n"
+        "  uint32_t doorbell () { return read32 (gHost.hc, 0x58); }\n"
+        "  uint32_t interrupt () { return read32 (gHost.hc, 0x20); }\n"
+        "  uint32_t completedOcs () {\n"
+        "    cacheInvalidate (gHost.virt, 64);\n"
+        "    return *reinterpret_cast<volatile uint32_t *> (gHost.virt + 8) & 0xff;\n"
+        "  }\n"
+        "  bool expired () { return mach_absolute_time () >= deadline; }\n"
+        "  void delay () { IODelay (2); }\n"
+        "};\n\n"
+        "namespace CombinedRead {\n"
+        "  static constexpr uint32_t Bytes = kDmaBytes;\n"
+        "  static constexpr uint32_t Data = kDataOffset;\n"
+        "  static constexpr uint32_t Max = kDataMax;\n"
+        "  enum class Command { Capacity, Read, Sense, WriteVolatile, QueryDesc, ModeSense, Query };\n"
+        "  enum class End { Success, Guard, Capacity, Transport, Response, Scsi, Claimed, QueryError };\n"
+        "  struct Setup {\n"
+        "    uint64_t dma = 0;\n"
+        "    uint32_t utmrRsr = 0;\n"
+        "    UfsSmmuCaptured smmu{};\n"
+        "  };\n"
+        "  struct State {\n"
+        "    Setup setup{};\n"
+        "    NuwaUfsDesc::Request desc{};\n"
+        "    Command command = Command::Read;\n"
+        "    uint8_t tag = 0;\n"
+        "    uint32_t block = NuwaData::Block;\n"
+        "    uint64_t blocks = 0;\n"
+        "    uint64_t capacity = 0;\n"
+        "    uint64_t readLba = 0;\n"
+        "    unsigned readBlocks = 1;\n"
+        "    UfsTransferPoll poll{};\n"
+        "    uint32_t finaldb = 0;\n"
+        "    uint32_t status = 0;\n"
+        "    uint32_t residual = 0;\n"
+        "    uint32_t returned = 0;\n"
+        "    uint32_t sense = 0;\n"
+        "    uint32_t queryResult = 0;\n"
+        "    uint32_t power = 0;\n"
+        "    bool quarantined = false;\n"
+        "  };\n"
+        "  static uint32_t be32 (const volatile uint8_t *p) {\n"
+        "    return (uint32_t (p[0]) << 24) | (uint32_t (p[1]) << 16) | (uint32_t (p[2]) << 8) | p[3];\n"
+        "  }\n"
+        "  static void put32 (uint8_t *p, uint32_t v) {\n"
+        "    p[0] = uint8_t (v >> 24); p[1] = uint8_t (v >> 16); p[2] = uint8_t (v >> 8); p[3] = uint8_t (v);\n"
+        "  }\n"
+        "  static unsigned lun (Command) { return 0; }\n"
+        "  static unsigned length (Command c, unsigned block, unsigned blocks = 1) {\n"
+        "    if (c == Command::Capacity) return 8;\n"
+        "    if (c == Command::ModeSense) return NuwaUfsDesc::ModeBytes;\n"
+        "    if (c == Command::Read || c == Command::WriteVolatile) return block * blocks;\n"
+        "    if (c == Command::Sense) return 18;\n"
+        "    return 0;\n"
+        "  }\n"
+        "  static bool senseValid (const volatile uint8_t *s, unsigned n) {\n"
+        "    const unsigned code = s[0] & 0x7fU;\n"
+        "    if (code == 0x70 || code == 0x71) return n >= 14;\n"
+        "    if (code == 0x72 || code == 0x73) return n >= 4;\n"
+        "    return false;\n"
+        "  }\n"
+        "  static unsigned senseCode (const volatile uint8_t *s, unsigned) {\n"
+        "    const unsigned code = s[0] & 0x7fU;\n"
+        "    if (code == 0x70 || code == 0x71)\n"
+        "      return (unsigned (s[2] & 0x0fU) << 16) | (unsigned (s[12]) << 8) | s[13];\n"
+        "    return (unsigned (s[1] & 0x0fU) << 16) | (unsigned (s[2]) << 8) | s[3];\n"
+        "  }\n"
+        '#include "RetainedResponse.inc"\n'
+        "  static bool guard (const UfsHost &hw, const State &s) {\n"
+        "    if (!hw.hc || !hw.virt || !hw.smmu || !hw.cb || hw.poisoned || s.quarantined ||\n"
+        "        !s.setup.dma || hw.phys != s.setup.dma) return false;\n"
+        "    if ((read32 (hw.hc, 0x34) & 1U) != 1U) return false;\n"
+        "    if ((read32 (hw.hc, 0x30) & 0x0bU) != 0x0bU) return false;\n"
+        "    if ((read32 (hw.hc, 0x60) & 1U) != 1U) return false;\n"
+        "    if (read32 (hw.hc, 0x50) != uint32_t (s.setup.dma) ||\n"
+        "        read32 (hw.hc, 0x54) != uint32_t (s.setup.dma >> 32)) return false;\n"
+        "    if (read32 (hw.hc, 0x58) || read32 (hw.hc, 0x78)) return false;\n"
+        "    if (read32 (hw.hc, 0x80) != s.setup.utmrRsr) return false;\n"
+        "    if ((read32 (hw.hc, 0x20) & kUfsFatalStatus) || read32 (hw.hc, 0x24)) return false;\n"
+        "    if (s.setup.smmu.sctlr & 1U) return false;\n"
+        "    if (read32 (hw.smmu, 0x0) != s.setup.smmu.scr0) return false;\n"
+        "    if (read32 (hw.smmu, 0x800 + 4 * s.setup.smmu.slot) != s.setup.smmu.smr) return false;\n"
+        "    if (read32 (hw.smmu, 0xc00 + 4 * s.setup.smmu.slot) != s.setup.smmu.s2cr) return false;\n"
+        "    if (read32 (hw.smmu, 0x1000 + 4 * s.setup.smmu.bank) != s.setup.smmu.cbar) return false;\n"
+        "    if (read32 (hw.smmu, 0x1800 + 4 * s.setup.smmu.bank) != s.setup.smmu.cba2r) return false;\n"
+        "    if (read32 (hw.cb, 0) != s.setup.smmu.sctlr) return false;\n"
+        "    return true;\n"
+        "  }\n"
+        "  static bool encode (uint8_t *virt, uint64_t pa, Command c, unsigned tag, unsigned block,\n"
+        "                      uint64_t lba, unsigned blocks = 1, const uint8_t *writeSource = nullptr,\n"
+        "                      NuwaUfsDesc::Request desc = {}) {\n"
+        "    if (!virt || !pa || (pa & 4095) || block != NuwaData::Block || tag == 0 || tag > 255)\n"
+        "      return false;\n"
+        "    if (c == Command::QueryDesc && !desc.valid ()) return false;\n"
+        "    if ((c == Command::WriteVolatile) != bool (writeSource)) return false;\n"
+        "    if (c == Command::Read || c == Command::WriteVolatile) {\n"
+        "      if (!blocks || blocks > Max / NuwaData::Block || lba > UINT32_MAX ||\n"
+        "          blocks - 1 > UINT32_MAX - lba) return false;\n"
+        "    } else if (blocks != 1 || lba > UINT32_MAX) {\n"
+        "      return false;\n"
+        "    }\n"
+        "    const unsigned n = length (c, block, blocks);\n"
+        "    uint32_t *utrd = reinterpret_cast<uint32_t *> (virt);\n"
+        "    uint8_t *ucd = virt + kUcdOffset;\n"
+        "    uint32_t *ucdWords = reinterpret_cast<uint32_t *> (ucd);\n"
+        "    for (unsigned i = 0; i < 8; ++i) utrd[i] = 0;\n"
+        "    for (unsigned i = 0; i < (kPrdtOffset + 16) / 4; ++i) ucdWords[i] = 0;\n"
+        "    const uint64_t ucdPhys = pa + kUcdOffset;\n"
+        "    utrd[0] = 0x10000000U | (n ? (writeSource ? 1U : 2U) << 25 : 0);\n"
+        "    utrd[2] = 0x0fU;\n"
+        "    utrd[4] = uint32_t (ucdPhys);\n"
+        "    utrd[5] = uint32_t (ucdPhys >> 32);\n"
+        "    utrd[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);\n"
+        "    utrd[7] = (n ? 1U : 0U) | ((kPrdtOffset >> 2) << 16);\n"
+        "    if (n) {\n"
+        "      const uint64_t dataPhys = pa + Data;\n"
+        "      uint32_t *prd = reinterpret_cast<uint32_t *> (ucd + kPrdtOffset);\n"
+        "      prd[0] = uint32_t (dataPhys);\n"
+        "      prd[1] = uint32_t (dataPhys >> 32);\n"
+        "      prd[2] = 0;\n"
+        "      prd[3] = n - 1;\n"
+        "    }\n"
+        "    ucd[0] = (c == Command::Query || c == Command::QueryDesc) ? 0x16 : 0x01;\n"
+        "    ucd[1] = n ? (writeSource ? 0x20 : 0x40) : 0;\n"
+        "    ucd[2] = uint8_t (lun (c));\n"
+        "    ucd[3] = uint8_t (tag);\n"
+        "    put32 (ucd + 12, n);\n"
+        "    switch (c) {\n"
+        "      case Command::Capacity:\n"
+        "        ucd[16] = 0x25;\n"
+        "        break;\n"
+        "      case Command::Read:\n"
+        "        ucd[16] = 0x28;\n"
+        "        put32 (ucd + 18, uint32_t (lba));\n"
+        "        ucd[23] = uint8_t (blocks >> 8);\n"
+        "        ucd[24] = uint8_t (blocks);\n"
+        "        break;\n"
+        "      case Command::WriteVolatile: {\n"
+        "        uint8_t cdb[10];\n"
+        "        NuwaData::write10 (cdb, uint32_t (lba), uint8_t (blocks));\n"
+        "        cdb[1] = 0; // V1-NODUR: no FUA\n"
+        "        memcpy (ucd + 16, cdb, sizeof cdb);\n"
+        "        memcpy (virt + Data, writeSource, n);\n"
+        "        break;\n"
+        "      }\n"
+        "      case Command::Sense:\n"
+        "        ucd[16] = 0x03;\n"
+        "        ucd[20] = 18;\n"
+        "        break;\n"
+        "      case Command::ModeSense:\n"
+        "        memcpy (ucd + 16, NuwaUfsDesc::ModeCdb, sizeof NuwaUfsDesc::ModeCdb);\n"
+        "        break;\n"
+        "      case Command::QueryDesc:\n"
+        "        return NuwaUfsDesc::encode (desc, ucd);\n"
+        "      case Command::Query:\n"
+        "        ucd[5] = 0x01;\n"
+        "        ucd[12] = 0x03;\n"
+        "        ucd[13] = 0x02;\n"
+        "        break;\n"
+        "    }\n"
+        "    return true;\n"
+        "  }\n"
+        "  static End issue (UfsHost &hw, State &s, Command c, const uint8_t *writeSource = nullptr) {\n"
+        "    if (s.quarantined || !guard (hw, s)) {\n"
+        "      s.quarantined = true;\n"
+        "      hw.poisoned = true;\n"
+        "      hw.ready = false;\n"
+        "      return End::Guard;\n"
+        "    }\n"
+        "    s.tag = s.tag == 255 ? 1 : uint8_t (s.tag + 1);\n"
+        "    s.command = c;\n"
+        "    s.status = 0;\n"
+        "    s.residual = 0;\n"
+        "    s.returned = 0;\n"
+        "    s.sense = 0;\n"
+        "    s.queryResult = 0;\n"
+        "    s.poll = {};\n"
+        "    s.finaldb = 0;\n"
+        "    const uint64_t lba = (c == Command::Read || c == Command::WriteVolatile) ? s.readLba : 0;\n"
+        "    const unsigned blocks = (c == Command::Read || c == Command::WriteVolatile) ? s.readBlocks : 1;\n"
+        "    if (!encode (hw.virt, hw.phys, c, s.tag, s.block, lba, blocks, writeSource, s.desc)) {\n"
+        "      s.quarantined = true;\n"
+        "      hw.poisoned = true;\n"
+        "      hw.ready = false;\n"
+        "      return End::Capacity;\n"
+        "    }\n"
+        "    const uint32_t dataBytes = length (c, s.block, blocks);\n"
+        "    const bool toHost = !writeSource && dataBytes != 0;\n"
+        "    gRootDiagnostic.command++;\n"
+        "    gRootDiagnostic.type = hw.virt[kUcdOffset];\n"
+        "    gRootDiagnostic.lun = hw.virt[kUcdOffset + 2];\n"
+        "    gRootDiagnostic.opcode = hw.virt[kUcdOffset + (gRootDiagnostic.type == 1 ? 16 : 12)];\n"
+        "    gRootDiagnostic.scsi = 0xffff;\n"
+        "    gRootDiagnostic.response = 0;\n"
+        "    gRootDiagnostic.protocol = 0;\n"
+        "    gRootDiagnostic.residual = 0;\n"
+        "    gRootDiagnostic.sense = 0;\n"
+        "    cacheCivac (hw.virt, kDataOffset + dataBytes);\n"
+        "    if (!guard (hw, s)) {\n"
+        "      s.quarantined = true;\n"
+        "      hw.poisoned = true;\n"
+        "      hw.ready = false;\n"
+        "      return End::Guard;\n"
+        "    }\n"
+        "    hostWrite (0x20, 1);\n"
+        "    HardwareTransferPort port;\n"
+        "    const uint32_t timeoutUs = (c == Command::WriteVolatile) ? 2000000U : 1000000U;\n"
+        "    clock_interval_to_deadline (timeoutUs, kMicrosecondScale, &port.deadline);\n"
+        "    hostWrite (0x58, 1);\n"
+        "    const UfsTransferEnd pollEnd = pollUfsTransfer (port, s.poll);\n"
+        "    gRootDiagnostic.polls = s.poll.polls;\n"
+        "    gRootDiagnostic.dbSeen = s.poll.doorbellSeen;\n"
+        "    gRootDiagnostic.isSeen = s.poll.interruptSeen;\n"
+        "    gRootDiagnostic.ocs = s.poll.ocs;\n"
+        "    s.finaldb = read32 (hw.hc, 0x58);\n"
+        "    const uint32_t finalIs = read32 (hw.hc, 0x20);\n"
+        "    s.poll.interruptSeen |= finalIs;\n"
+        "    if (pollEnd != UfsTransferEnd::Completed || (s.poll.doorbellSeen & ~1U) ||\n"
+        "        s.finaldb || s.poll.ocs || (finalIs & kUfsFatalStatus)) {\n"
+        "      s.quarantined = true;\n"
+        "      hw.poisoned = true;\n"
+        "      hw.ready = false;\n"
+        "      recordTransport (pollEnd == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, s.poll.ocs);\n"
+        "      return End::Transport;\n"
+        "    }\n"
+        "    cacheInvalidate (hw.virt, toHost ? kDataOffset + dataBytes : kDataOffset);\n"
+        "    const volatile uint8_t *rsp = hw.virt + kUcdOffset + kRspOffset;\n"
+        "    gRootDiagnostic.response = be32 (rsp);\n"
+        "    const End end = response (s, rsp);\n"
+        "    if (end == End::Success) {\n"
+        "      s.returned = (s.command == Command::Read ? s.block * s.readBlocks :\n"
+        "                    length (s.command, s.block, s.readBlocks)) - s.residual;\n"
+        "      gRootDiagnostic.scsi = s.status;\n"
+        "      gRootDiagnostic.residual = s.residual;\n"
+        "      gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnSuccess);\n"
+        "      return End::Success;\n"
+        "    }\n"
+        "    if (end == End::Scsi || end == End::QueryError) {\n"
+        "      gRootDiagnostic.scsi = (uint32_t (rsp[6]) << 8) | rsp[7];\n"
+        "      gRootDiagnostic.residual = s.residual;\n"
+        "      gRootDiagnostic.sense = s.sense;\n"
+        "      gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);\n"
+        "      return end;\n"
+        "    }\n"
+        "    s.quarantined = true;\n"
+        "    hw.poisoned = true;\n"
+        "    hw.ready = false;\n"
+        "    gRootDiagnostic.scsi = (uint32_t (rsp[6]) << 8) | rsp[7];\n"
+        "    gRootDiagnostic.residual = s.residual;\n"
+        "    gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnIOError);\n"
+        "    return end;\n"
+        "  }\n"
+        "}\n\n"
+        "namespace RootReadSession {\n"
+        "  static bool media (const CombinedRead::State &s, unsigned lun) {\n"
+        "    return lun == 0 && s.block == NuwaData::Block && s.blocks >= 4 &&\n"
+        "           s.blocks - 1 <= UINT32_MAX && s.blocks <= UINT64_MAX / s.block &&\n"
+        "           s.capacity == s.blocks * s.block;\n"
+        "  }\n"
+        "  static bool span (const CombinedRead::State &s, unsigned lun, uint64_t lba, unsigned blocks) {\n"
+        "    return media (s, lun) && blocks && blocks <= CombinedRead::Max / s.block &&\n"
+        "           lba < s.blocks && blocks <= s.blocks - lba &&\n"
+        "           lba <= UINT32_MAX && blocks - 1 <= UINT32_MAX - lba;\n"
+        "  }\n"
+        "}\n\n"
+        "static CombinedRead::State combined_state;\n"
+        '#include "RetainedRead.inc"\n'
+        '#include "RootCommands.h"\n'
+    )
+    text = replace_exact(
+        text,
+        '#include "RootQueue.h"\n\n#include "RootCommands.h"\n',
+        combined_glue,
+        "NativeUfs.cpp CombinedRead/RetainedRead glue",
+    )
+    text = replace_exact(
+        text,
+        "  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, kDmaBytes);\n",
+        "  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, kDmaBytes, &combined_state.setup.smmu);\n",
+        "NativeUfs.cpp smmuBypassStream call",
+    )
+    text = replace_exact(
+        text,
+        "    if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {\n"
+        "      gHost.ready = true;\n"
+        "      return true;\n"
+        "    }\n",
+        "    if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {\n"
+        "      combined_state.setup.dma = gHost.phys;\n"
+        "      combined_state.setup.utmrRsr = read32 (gHost.hc, 0x80);\n"
+        "      if (CombinedRead::issue (combined_hardware, combined_state, CombinedRead::Command::Capacity) != CombinedRead::End::Success ||\n"
+        "          combined_state.returned != 8) {\n"
+        "        gHost.ready = false;\n"
+        '        *why = "LUN 0 capacity";\n'
+        "        return false;\n"
+        "      }\n"
+        "      const uint32_t capLast = getBe32 (gHost.virt + kDataOffset);\n"
+        "      const uint32_t capBlock = getBe32 (gHost.virt + kDataOffset + 4);\n"
+        "      if (capBlock != NuwaData::Block || capLast < 3) {\n"
+        "        gHost.ready = false;\n"
+        '        *why = "LUN 0 geometry";\n'
+        "        return false;\n"
+        "      }\n"
+        "      combined_state.block = capBlock;\n"
+        "      combined_state.blocks = uint64_t (capLast) + 1;\n"
+        "      combined_state.capacity = combined_state.blocks * capBlock;\n"
+        "      if (!RootReadSession::media (combined_state, 0)) {\n"
+        "        gHost.ready = false;\n"
+        '        *why = "LUN 0 capacity range";\n'
+        "        return false;\n"
+        "      }\n"
+        "      gHost.ready = true;\n"
+        "      return true;\n"
+        "    }\n",
+        "NativeUfs.cpp hostBringUp capacity",
+    )
+    text = replace_exact(
+        text,
+        "StoreGeometry gStoreGeometry;\n"
+        "uint64_t gStoreRegionFirst, gStoreRegionBlocks;\n",
+        "StoreGeometry gStoreGeometry;\n"
+        "static constexpr NuwaData::GptIdentity nuwaDataIdentity = "
+        "{61850624, 6, 61850618, 3110976, 61850618, " + guids + "};\n",
+        "NativeUfs.cpp nuwaDataIdentity",
+    )
+    text = replace_exact(
+        text,
+        "uint64_t gLogRegionFirst, gLogRegionBlocks;\n",
+        "",
+        "NativeUfs.cpp gLogRegion",
+    )
+    store_start_marker = "static uint64_t reserveBlocks (void)"
+    store_end_marker = "// ---- Read-only access to other partitions, by GPT name"
+    if text.count(store_start_marker) != 1 or text.count(store_end_marker) != 1:
+        raise ValueError("NativeUfs.cpp RetainedPersist splice anchor changed")
+    s_idx = text.index(store_start_marker)
+    e_idx = text.index(store_end_marker, s_idx)
+    text = text[:s_idx] + '}\n\n#include "RetainedPersist.inc"\n\n' + text[e_idx:]
+
+    text = replace_exact(
+        text,
+        "  if (!gHost.ready || !name || !lun || !first || !blocks) return 0;\n",
+        "  if (!name || !lun || !first || !blocks || !retainedReadySnapshot ()) return 0;\n",
+        "NativeUfs.cpp native_ufs_part_find",
+    )
+    text = replace_exact(
+        text,
+        "  if (!gHost.ready || !dst || !blocks || lun > 5) return 0;\n",
+        "  if (!dst || !blocks || lun > 5 || !retainedReadySnapshot ()) return 0;\n",
+        "NativeUfs.cpp native_ufs_part_read",
+    )
+
+    log_start_marker = "// ---- Diagnostic log window (sheng-log=1)"
+    log_end_marker = "// One read-only window of the root image"
+    if text.count(log_start_marker) != 1 or text.count(log_end_marker) != 1:
+        raise ValueError("NativeUfs.cpp log/gpt_check anchor changed")
+    l_idx = text.index(log_start_marker)
+    g_idx = text.index(log_end_marker, l_idx)
+    disabled_log_and_gpt = (
+        'extern "C" int native_ufs_log_open (uint64_t *, uint64_t *, const char **why)\n'
+        "{\n"
+        '  if (why) *why = "UFS diagnostics disabled";\n'
+        "  return 0;\n"
+        "}\n"
+        'extern "C" int native_ufs_log_write (uint64_t, uint32_t, const void *) { return 0; }\n'
+        'extern "C" uint64_t native_ufs_export_blocks (void) { return 0; }\n'
+        'extern "C" int native_ufs_export_write (uint64_t, uint32_t, const void *) { return 0; }\n'
+        'extern "C" int native_ufs_log_sync (void) { return 0; }\n'
+        'extern "C" int native_ufs_log_panic (void) { return 0; }\n\n'
+        "// Snapshot only: successful root layout qualification already checked GPT.\n"
+        "// Publish before the block services. This is not a fresh media observation.\n"
+        'extern "C" unsigned native_ufs_store_gpt_check (void)\n'
+        "{\n"
+        "  return gStoreGeometry.valid ? 0 : 1;\n"
+        "}\n\n"
+    )
+    text = text[:l_idx] + disabled_log_and_gpt + text[g_idx:]
+    text = replace_exact(
+        text,
+        "        sig[index][0] = le32 (gScratch + 512);\n"
+        "        sig[index][1] = le32 (gScratch + 516);\n",
+        "        sig[index][0] = NuwaData::le32 (gScratch + 512);\n"
+        "        sig[index][1] = NuwaData::le32 (gScratch + 516);\n",
+        "NativeUfs.cpp probe 11 le32",
+    )
+    if any(forbidden in text for forbidden in ("WriteFua", "SyncCache", "hostWrite4k", "hostSyncCache")):
+        raise ValueError("NativeUfs.cpp retained splice left forbidden write/sync symbol")
+    ufs_cpp.write_text(text)
+    return guids
+
 
 
 def sha256(path):
@@ -497,6 +1183,8 @@ def build(headers_archive, xnu_dir, output):
     def replay_xnu_cpp(src, obj, extra=()):
         return replay_record(iokit_rec, conf_iokit, src, obj, extra)
 
+    variant = load_variant()
+
     # 1. ArmDTPlatform & ArmCpu (must replay IOPlatformExpert.cpo.json for XNU IOKit ABI/meta_features.h)
     armdt_o = replay_xnu_cpp(BASE / "drivers/ArmDTPlatform/ArmDTPlatform.cpp", work / "obj/ArmDTPlatform.o")
     make_archive("libArmDTPlatform.a", [armdt_o])
@@ -561,50 +1249,16 @@ def build(headers_archive, xnu_dir, output):
     ufs_src.mkdir(parents=True)
     with tarfile.open(SHENGUFS_TAR, "r:") as tf:
         tf.extractall(ufs_src, filter="data")
-    smmu_h = ufs_src / "SmmuTakeover.h"
-    smmu_txt = smmu_h.read_text()
-    smmu_txt = smmu_txt.replace(
-        "    if (match) {\n"
-        "      ++matches;\n"
-        "      if (matches > 1 || mask || !ourBank) {\n"
-        "        p.slot = i; p.smr = smr; p.s2cr = s2cr;\n"
-        '        p.error = "conflicting UFS stream mapping"; return p;\n'
-        "      }\n"
-        "      p.reuse = true; p.slot = i;\n"
-        "    }",
-        "    if (match) {\n"
-        "      ++matches;\n"
-        "      if (matches == 1 && !mask && ((s2cr >> 16) & 3) == 0 && (s2cr & 255) < banks &&\n"
-        "          !(read((p.pages + (s2cr & 255)) * 4096) & 1)) {\n"
-        "        p.bank = s2cr & 255;\n"
-        "        p.reuse = true; p.slot = i;\n"
-        "      } else if (matches > 1 || mask || !ourBank) {\n"
-        "        p.slot = i; p.smr = smr; p.s2cr = s2cr;\n"
-        '        p.error = "conflicting UFS stream mapping"; return p;\n'
-        "      } else {\n"
-        "        p.reuse = true; p.slot = i;\n"
-        "      }\n"
-        "    }",
-        1,
-    ).replace(
-        "  if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||\n"
-        "                                (read(0x1800 + 4 * p.bank) & ~1U)))) {\n",
-        "  if (sctlr & 1) {\n",
-        1,
-    ).replace(
-        "  if (p.error) return p.error;\n",
-        "  if (p.error) return p.error;\n"
-        "  if (p.reuse) return nullptr;\n",
-        1,
-    )
-    smmu_h.write_text(smmu_txt)
+    splice_smmu_takeover(ufs_src)
+    if variant["data_layer"] == "retained":
+        splice_retained_shengufs(ufs_src, DEVICE / "package/nuwa-data-write")
     vr_inc = BASE / "kits/VerifiedRoot/include"
     ufs_o = replay_xnu_cpp(
         ufs_src / "NativeUfs.cpp",
         work / "obj/NativeUfs.o",
         ["-DNATIVE_VERIFIED_BLOCK=1", "-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1", "-mgeneral-regs-only",
          "-I", str(headers / "storage-headers"),
-         "-I", str(ufs_src), "-I", str(DEVICE / "package/nuwa-data-write"),
+         "-I", rel_work(ufs_src), "-I", str(DEVICE / "package/nuwa-data-write"),
          "-I", str(vr_inc), "-I", str(BASE / "drivers/VirtioMmioBlock")],
     )
     ufs_late_o = late_transform(ufs_o, work / "obj/NativeUfs.late.o", "__GLOBAL__sub_I_NativeUfs.cpp")
@@ -748,10 +1402,11 @@ def build(headers_archive, xnu_dir, output):
     ])
 
     # 6. NativeRamBlock (late_transform + nuwa_ram_block_init + watchdog policy)
+    ram_flags = native_ram_block_flags(variant)
     ram_o = replay_xnu_cpp(
         DEVICE / "package/nuwa-ramblock/NativeRamBlock.cpp",
         work / "obj/NativeRamBlock.o",
-        ["-DNUWA_DATA_CANDIDATE=1",
+        [*ram_flags,
          "-I", str(storage_hdr),
          "-I", str(DEVICE / "package/nuwa-ramblock"),
          "-I", str(DEVICE / "package/nuwa-data-write"),
@@ -900,7 +1555,8 @@ def build(headers_archive, xnu_dir, output):
         "__attribute__((weak)) volatile uint32_t nuwa_dyld_flags_value = 0;\n"
         "__attribute__((weak)) volatile uint64_t nuwa_dyld_flags_read = 0;\n"
     )
-    halt_o = replay_xnu_cpp(DEVICE / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", work / "obj/NuwaHaltRestart.o", ["-I", str(DEVICE / "package/nuwa-halt-restart")])
+    halt_flags = halt_restart_flags(variant)
+    halt_o = replay_xnu_cpp(DEVICE / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", work / "obj/NuwaHaltRestart.o", halt_flags)
     halt_late_o = late_transform(halt_o, work / "obj/NuwaHaltRestart.late.o", "__GLOBAL__sub_I_NuwaHaltRestart.cpp")
     halt_install_o = replay_xnu_cpp(DEVICE / "package/nuwa-halt-restart/NuwaHaltInstall.cpp", work / "obj/NuwaHaltInstall.o", ["-I", str(DEVICE / "package/nuwa-halt-restart")])
     support_objs = [
@@ -937,6 +1593,7 @@ def build(headers_archive, xnu_dir, output):
 
     manifest = {
         "scope": "nuwa-archives",
+        "variant": variant,
         "archives": [{"name": name, "sha256": sha256(path)} for name, path in sorted(built_archives.items())],
         "display_abi": display_abi,
         "display_original_relocations": disp_audit["original_relocations"],
