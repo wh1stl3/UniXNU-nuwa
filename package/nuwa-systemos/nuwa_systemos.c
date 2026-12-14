@@ -86,6 +86,7 @@
 extern kern_return_t vm_map_read_user(vm_map_t, vm_map_address_t, void *, vm_size_t);
 #include "NuwaWaitchainWorker.h"
 #include "NuwaSbuWorker.h"
+#include "NuwaDiagSb.h"
 #endif
 
 #ifndef NUWA_SYSTEMOS_VOLUME_UUID
@@ -538,7 +539,7 @@ struct nuwa_sb_local {
 	int found;
 	int mcm_found;
 	uint32_t mcm_pid, mcm_state;
-	uint32_t bbd_pid, mad_pid;
+	uint32_t bbd_pid, bbd_state, lsd_pid, lsd_state, mad_pid;
 #if NUWA_SB_THREADS
 	task_t task;
 #endif
@@ -546,6 +547,8 @@ struct nuwa_sb_local {
 
 /* One packed publication: bit 63 sampled, bit 62 found, pid and p_stat. */
 volatile uint64_t nuwa_mcm_public;
+volatile uint64_t nuwa_bbd_public;
+volatile uint64_t nuwa_lsd_public;
 unsigned nuwa_mcm_row(char *, size_t);
 
 /* Only the process monitor publishes DSV; readers never wait. */
@@ -579,7 +582,7 @@ nuwa_dsv_row(char *row, size_t size)
 			snprintf(value[i], sizeof(value[i]), "-");
 		}
 	}
-	snprintf(row, size, "DSV bbd=%s sb=%s mcm=%s mad=%s",
+	snprintf(row, size, "DSV bbd=%s sb=%s mcm=%s lsd=%s",
 	    value[0], value[1], value[2], value[3]);
 	return 1;
 }
@@ -677,13 +680,18 @@ nuwa_sb_cb(proc_t candidate, void *arg)
 	}
 	if (!sb->bbd_pid && !strncmp(candidate->p_comm, "backboardd", sizeof("backboardd"))) {
 		sb->bbd_pid = (uint32_t)candidate->p_pid;
+		sb->bbd_state = (uint32_t)(uint8_t)candidate->p_stat;
+	}
+	if (!sb->lsd_pid && !strncmp(candidate->p_comm, "lsd", sizeof("lsd"))) {
+		sb->lsd_pid = (uint32_t)candidate->p_pid;
+		sb->lsd_state = (uint32_t)(uint8_t)candidate->p_stat;
 	}
 	/* Both long daemon names are truncated to 16 bytes in p_comm. */
 	if (!sb->mad_pid &&
 	    !strncmp(candidate->p_comm, "mobileactivation", sizeof("mobileactivation"))) {
 		sb->mad_pid = (uint32_t)candidate->p_pid;
 	}
-	if (sb->found && sb->mcm_found && sb->bbd_pid && sb->mad_pid) {
+	if (sb->found && sb->mcm_found && sb->bbd_pid && sb->mad_pid && sb->lsd_pid) {
 		return PROC_RETURNED_DONE;
 	}
 	return PROC_RETURNED;
@@ -700,8 +708,10 @@ static void
 nuwa_sb_sample(unsigned publish_dsv)
 {
 	struct nuwa_sb_local sb = { 0 };
-	uint64_t old, word;
+	uint64_t old, old_bbd, old_lsd, word;
 	old = __atomic_load_n(&nuwa_sb_public, __ATOMIC_ACQUIRE);
+	old_bbd = __atomic_load_n(&nuwa_bbd_public, __ATOMIC_ACQUIRE);
+	old_lsd = __atomic_load_n(&nuwa_lsd_public, __ATOMIC_ACQUIRE);
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, nuwa_sb_cb, &sb, NULL, NULL);
 	if (publish_dsv) {
 		/* Two writers can publish different PIDs under one epoch and make
@@ -712,7 +722,7 @@ nuwa_sb_sample(unsigned publish_dsv)
 		__atomic_store_n(&nuwa_dsv_pid[0], sb.bbd_pid, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&nuwa_dsv_pid[1], sb.pid, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&nuwa_dsv_pid[2], sb.mcm_pid, __ATOMIC_SEQ_CST);
-		__atomic_store_n(&nuwa_dsv_pid[3], sb.mad_pid, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nuwa_dsv_pid[3], sb.lsd_pid, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&nuwa_dsv_epoch, seq + 2, __ATOMIC_SEQ_CST);
 	}
 	word = 1ull << 63;
@@ -728,6 +738,20 @@ nuwa_sb_sample(unsigned publish_dsv)
 		    (uint64_t)(sb.state & 0xffffffffu);
 	}
 	__atomic_store_n(&nuwa_sb_public, word, __ATOMIC_RELEASE);
+	word = old_bbd & (1ull << 63);
+	if (sb.bbd_pid) {
+		word |= (1ull << 63) | (1ull << 62) |
+		    (((uint64_t)sb.bbd_pid & 0x3fffffffu) << 32) |
+		    (uint64_t)(sb.bbd_state & 0xffffffffu);
+	}
+	__atomic_store_n(&nuwa_bbd_public, word, __ATOMIC_RELEASE);
+	word = old_lsd & (1ull << 63);
+	if (sb.lsd_pid) {
+		word |= (1ull << 63) | (1ull << 62) |
+		    (((uint64_t)sb.lsd_pid & 0x3fffffffu) << 32) |
+		    (uint64_t)(sb.lsd_state & 0xffffffffu);
+	}
+	__atomic_store_n(&nuwa_lsd_public, word, __ATOMIC_RELEASE);
 #if NUWA_SB_THREADS
 	nuwa_sbth_sample(sb.task, sb.found);
 #endif

@@ -3,7 +3,7 @@ patches/xnu/offline-legacy-start.patch; after the early device patch.
 
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1119,7 +1119,20 @@ bsd_autoconf(void)
+@@ -1119,7 +1119,28 @@ bsd_autoconf(void)
  		}
  	}
  
@@ -19,6 +19,14 @@ patches/xnu/offline-legacy-start.patch; after the early device patch.
 +	if (result == KERN_SUCCESS && nuwa_legacy_display_enabled()) {
 +		extern void native_legacy_display_late_probe(void);
 +		native_legacy_display_late_probe();
++	}
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NUWA_BATTERY) && XNU_NUWA_BATTERY
++	if (result == KERN_SUCCESS) {
++		extern bool nuwa_battery_install(void) __attribute__((weak_import));
++		if (&nuwa_battery_install) {
++			(void)nuwa_battery_install();
++		}
 +	}
 +#endif
 +	return result;

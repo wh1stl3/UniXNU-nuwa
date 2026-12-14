@@ -5,9 +5,10 @@
 #include "NuwaWaitchainCore.h"
 
 struct nuwa_wc_thread_sample {
-	uint64_t pc, lr, fp, wait_event;
+	uint64_t pc, lr, fp, sp, wait_event, continuation;
 	uint32_t state, c_switch;
 	unsigned state_valid, pc_valid, waiting, running, receiving, sending;
+	uint64_t x0;
 };
 
 /* IPC hooks: scalar observations only; the port is borrowed under its lock. */

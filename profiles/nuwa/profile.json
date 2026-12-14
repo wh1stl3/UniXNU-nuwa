@@ -127,6 +127,10 @@
           "kind": "patched-source"
         },
         {
+          "path": "patches/xnu/8796-nuwa-waitchain.patch",
+          "kind": "patched-source"
+        },
+        {
           "path": "../../UniXNU/patches/xnu",
           "kind": "patched-source"
         },
@@ -229,6 +233,10 @@
         },
         {
           "path": "patches/xnu/8796-nuwa-root-cdir-ref.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-waitchain.patch",
           "kind": "patched-source"
         },
         {
@@ -345,8 +353,20 @@
           "kind": "source"
         },
         {
+          "path": "package/nuwa-waitchain",
+          "kind": "source"
+        },
+        {
           "path": "package/nuwa-halt-restart",
           "kind": "source"
+        },
+        {
+          "path": "package/power",
+          "kind": "source"
+        },
+        {
+          "path": "patches/xnu/8796-nuwa-waitchain.patch",
+          "kind": "patched-source"
         },
         {
           "path": "../offline-sources/nuwa-core/ShengUfs-99d8bcd3-git-archive.tar",
@@ -545,6 +565,10 @@
           "kind": "source"
         },
         {
+          "path": "profiles/nuwa/variant.json",
+          "kind": "source"
+        },
+        {
           "path": "dts/nuwa.dts",
           "kind": "source"
         },
@@ -677,6 +701,17 @@
           "provenance": {
             "source": "iOS 16.7.16 20H392 OS Data volume seed (Keychains uid=64); see docs/nuwa-halt-20261202.md",
             "generation": "DBRDISK1-encoded seed staged from out/session-halt-keychain-20261202/scratch-data-uid.img",
+            "irreproducible": "The macOS APFS seed image and VM transaction state are not declared by this profile."
+          }
+        },
+        {
+          "path": "out/apple-inputs/scratch-data-skip-setup-20h392.img",
+          "sha256": "364f8cdc3f23fd3c4069d7d27cd7dff21b90b6580e359d82c726e3c206388877",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "iOS 16.7.16 20H392 OS Data volume skip-setup seed (Keychains uid=64 + Setup Done state)",
+            "generation": "DBRDISK1-encoded seed staged from out/seed-skip-setup-20261214/scratch-data-skip-setup-20h392.img; 2026-12-14 owner fix made mobile/Library/{MobileInstallation,FrontBoard} 501:501/0755 (from 99:99) via out/seed-ownerfix-20261214; accepted macOS .fseventsd side effects",
             "irreproducible": "The macOS APFS seed image and VM transaction state are not declared by this profile."
           }
         }

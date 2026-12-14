@@ -36,7 +36,9 @@ OPT_IN_PATCHES = (
     "patches/xnu/8796-nuwa-boot-time.patch",
     "patches/xnu/8796-nuwa-cs-observe.patch",
     "patches/xnu/8796-nuwa-r24-reboot-observe.patch",
+    "patches/xnu/8796-nuwa-waitchain.patch",
     "../../UniXNU/patches/xnu/native-4k-signature-hash-cache.patch",
+    "../../UniXNU/patches/xnu/native-text-fixup.patch",
 )
 
 

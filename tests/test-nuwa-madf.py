@@ -39,10 +39,10 @@ typedef struct mock_map *vm_map_t;
 typedef struct mock_task *task_t;
 typedef struct mock_thread *thread_t;
 typedef struct mock_proc *proc_t;
-typedef struct { uint32_t cpsr; uint64_t pc,lr,fp; } arm_saved_state64_t;
+typedef struct { uint32_t cpsr; uint64_t pc,lr,fp,sp; uint64_t x[64]; } arm_saved_state64_t;
 typedef struct { int is64; arm_saved_state64_t s; } arm_saved_state_t;
 struct mock_map { uint64_t min,max; unsigned refs; unsigned char data[0x10000]; };
-struct mock_thread { uint64_t tid; unsigned tag,refs,missing; int state; arm_saved_state_t saved; };
+struct mock_thread { uint64_t tid; unsigned tag,refs,missing; int state; uint64_t continuation; arm_saved_state_t saved; };
 struct mock_task { uint64_t proc_uid,task_uid; unsigned refs,n; vm_map_t map; struct mock_thread threads[65]; };
 struct mock_proc { char p_comm[17],p_name[33]; int pid; uint64_t uid; task_t task; unsigned refs,live; };
 #define TASK_NULL NULL
@@ -136,8 +136,9 @@ static void reset(void) {
   task.threads[0].tid=10; task.threads[0].tag=THREAD_TAG_MAINTHREAD;
   task.threads[0].state=TH_RUN;
   task.threads[0].saved=(arm_saved_state_t){.is64=1,.s={.pc=0xabcdef,.lr=0x1234,.fp=0x1100}};
+  task.threads[0].saved.s.sp=0x1000; task.threads[0].saved.s.x[0]=0x42;
   proc.pid=112; proc.uid=1001; proc.task=&task; proc.live=1;
-  strcpy(proc.p_comm,"mobileactivation"); strcpy(proc.p_name,"mobileactivationd");
+  strcpy(proc.p_comm,"lsd"); strcpy(proc.p_name,"lsd");
   now=1000000000ull; reads=0; fail_at=exit_at=reuse_at=swap_at=change_census_at=0;
 }
 static void advance(unsigned ms) { now+=(uint64_t)ms*1000000ull; }
@@ -153,59 +154,59 @@ static void chain(unsigned n,unsigned more) {
 static void no_refs(void) { assert(!proc_refs && !task_refs && !thread_refs && !map_refs); }
 static void test_lifecycle_and_rate(void) {
   char row[120];
-  reset(); assert(nuwa_madf_row(row,79,0) && !strcmp(row,"MADF ?"));
-  census(0); assert(nuwa_madf_row(row,79,0) && !strcmp(row,"MADF -"));
+  reset(); assert(nuwa_madf_row(row,79,0) && !strcmp(row,"LSD ?"));
+  census(0); assert(nuwa_madf_row(row,79,0) && !strcmp(row,"LSD -"));
   nuwa_madf_worker();
   census(112); chain(3,0); nuwa_madf_worker();
   assert(reads==3 && nuwa_madf_public.status==NUWA_MADF_SAMPLE &&
          nuwa_madf_public.pc==0xabcdef && nuwa_madf_public.count==3);
-  assert(nuwa_madf_row(row,79,0) && strstr(row,"MADF p112 R pc=abcdef") &&
+  assert(nuwa_madf_row(row,79,0) && strstr(row,"LSD p112 t0/1 R pc=abcdef") &&
          strstr(row,"0:5000"));
-  printf("MADF host example: %s\n",row);
+  printf("LSD host example: %s\n",row);
   advance(1999); nuwa_madf_worker(); assert(reads==3);
   advance(1); task.threads[0].state=TH_WAIT;
   nuwa_madf_worker(); assert(reads==6);
-  assert(nuwa_madf_row(row,79,0) && strstr(row,"MADF p112 W pc=abcdef"));
-  census(0); assert(nuwa_madf_row(row,79,0) && !strcmp(row,"MADF -"));
+  assert(nuwa_madf_row(row,79,0) && strstr(row,"LSD p112 t0/1 W pc=abcdef"));
+  census(0); assert(nuwa_madf_row(row,79,0) && !strcmp(row,"LSD -"));
   nuwa_madf_worker(); no_refs();
   reset(); census(112); chain(1,0); nuwa_madf_worker(); advance(1000);
   proc.pid=113; census(113);
-  assert(nuwa_madf_row(row,79,0) && !strcmp(row,"MADF p113 ?"));
+  assert(nuwa_madf_row(row,79,0) && !strcmp(row,"LSD p113 ?"));
   nuwa_madf_worker(); assert(reads==1);
   advance(1000); nuwa_madf_worker(); assert(reads==2);
-  assert(nuwa_madf_row(row,79,0) && strstr(row,"MADF p113 R pc=abcdef"));
+  assert(nuwa_madf_row(row,79,0) && strstr(row,"LSD p113 t0/1 R pc=abcdef"));
   no_refs();
   reset(); census(112); chain(1,0); nuwa_madf_worker();
   ++proc.uid; ++task.proc_uid; ++task.task_uid; census(112);
-  assert(nuwa_madf_row(row,79,0) && !strcmp(row,"MADF p112 ?"));
+  assert(nuwa_madf_row(row,79,0) && !strcmp(row,"LSD p112 ?"));
   nuwa_madf_worker(); assert(reads==1);
   advance(2000); nuwa_madf_worker();
-  assert(reads==2 && nuwa_madf_row(row,79,0) && strstr(row,"MADF p112 R pc=abcdef"));
+  assert(reads==2 && nuwa_madf_row(row,79,0) && strstr(row,"LSD p112 t0/1 R pc=abcdef"));
   no_refs();
   reset(); census(112); chain(1,0); change_census_at=0x1100; nuwa_madf_worker();
   assert(reads==1 && !nuwa_madf_public.seq &&
-         nuwa_madf_row(row,79,0) && !strcmp(row,"MADF p112 ?"));
+         nuwa_madf_row(row,79,0) && !strcmp(row,"LSD p112 ?"));
   no_refs();
   reset(); census(112); chain(2,0); exit_at=0x1100; nuwa_madf_worker();
-  assert(reads==2 && nuwa_madf_row(row,79,0) && !strcmp(row,"MADF -"));
+  assert(reads==2 && nuwa_madf_row(row,79,0) && !strcmp(row,"LSD -"));
   no_refs();
   reset(); census(112); chain(2,0); reuse_at=0x1100; nuwa_madf_worker();
-  assert(reads==2 && nuwa_madf_row(row,79,0) && !strcmp(row,"MADF p112 ?"));
+  assert(reads==2 && nuwa_madf_row(row,79,0) && !strcmp(row,"LSD p112 ?"));
   no_refs();
 }
 static void test_frames_and_identity(void) {
   char row[120];
-  reset(); census(112); chain(8,1); nuwa_madf_worker();
-  assert(reads==8 && nuwa_madf_public.count==8 && nuwa_madf_public.more);
+  reset(); census(112); chain(16,1); nuwa_madf_worker();
+  assert(reads==16 && nuwa_madf_public.count==16 && nuwa_madf_public.more);
   unsigned seen=0;
-  for(unsigned t=0;t<8;++t) {
+  for(unsigned t=0;t<16;++t) {
     assert(nuwa_madf_row(row,79,t*2) && strlen(row)<=79 && strstr(row,"pc=abcdef"));
-    for(unsigned i=0;i<8;++i) {
+    for(unsigned i=0;i<16;++i) {
       char text[12]; snprintf(text,sizeof text," %u:",i);
       if(strstr(row,text))seen|=1u<<i;
     }
   }
-  assert(seen==255);
+  assert(seen==0xffff);
   for(unsigned cols=6;cols<=119;++cols) {
     assert(nuwa_madf_row(row,cols,0) && strlen(row)<=cols);
   }
@@ -215,16 +216,16 @@ static void test_frames_and_identity(void) {
   reset(); census(112); task.threads[0].saved.s.fp=0; nuwa_madf_worker();
   assert(!reads && nuwa_madf_public.error==EINVAL && nuwa_madf_row(row,79,0) &&
          strstr(row,"pc=abcdef err="));
-  reset(); census(112); chain(1,0); strcpy(proc.p_name,"mobileactivation-other");
+  reset(); census(112); chain(1,0); strcpy(proc.p_name,"lsd-other");
   nuwa_madf_worker(); assert(!reads && nuwa_madf_row(row,79,0) &&
-                              !strcmp(row,"MADF p112 ?"));
+                              !strcmp(row,"LSD p112 ?"));
   reset(); census(112); chain(1,0); swap_at=0x1100; nuwa_madf_worker();
-  assert(reads==1 && nuwa_madf_row(row,79,0) && !strcmp(row,"MADF p112 ?"));
+  assert(reads==1 && nuwa_madf_row(row,79,0) && !strcmp(row,"LSD p112 ?"));
   reset(); census(112); task.n=2; task.threads[1]=task.threads[0];
   task.threads[1].tid=11; nuwa_madf_worker();
-  assert(!reads && nuwa_madf_row(row,79,0) && !strcmp(row,"MADF p112 ?"));
+  assert(!reads && nuwa_madf_row(row,79,0) && !strcmp(row,"LSD p112 ?"));
   reset(); census(112); chain(1,0); nuwa_madf_worker(); advance(7000);
-  assert(nuwa_madf_row(row,79,0) && !strcmp(row,"MADF p112 ?"));
+  assert(nuwa_madf_row(row,79,0) && !strcmp(row,"LSD p112 ?"));
   no_refs();
 }
 static void test_state_precedence(void) {
@@ -237,17 +238,17 @@ static void test_state_precedence(void) {
   for (unsigned i=0;i<sizeof cases/sizeof cases[0];++i) {
     reset(); census(112); chain(1,0); task.threads[0].state=cases[i].bits;
     nuwa_madf_worker();
-    snprintf(expected,sizeof expected,"MADF p112 %c pc=abcdef",cases[i].mode);
+    snprintf(expected,sizeof expected,"LSD p112 t0/1 %c pc=abcdef",cases[i].mode);
     assert(nuwa_madf_row(row,79,0) && strstr(row,expected));
     no_refs();
   }
   reset(); census(112);
-  assert(nuwa_madf_row(row,79,0) && !strcmp(row,"MADF p112 ?"));
+  assert(nuwa_madf_row(row,79,0) && !strcmp(row,"LSD p112 ?"));
   no_refs();
 }
 int main(void) {
   test_lifecycle_and_rate(); test_frames_and_identity(); test_state_precedence();
-  puts("MADF: dynamic identity, state, absence, 2s rate, 8 reads, partial/error and widths self-checked");
+  puts("LSD: dynamic identity, state, absence, 2s rate, 16 reads, partial/error and widths self-checked");
   return 0;
 }
 """

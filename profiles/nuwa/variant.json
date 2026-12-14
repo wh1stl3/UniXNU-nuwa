@@ -1,6 +1,12 @@
 {
+  "battery": true,
   "data_layer": "retained",
   "data_persist": true,
   "data_reset": false,
-  "halt_hold": false
+  "diag_sb": true,
+  "halt_hold": false,
+  "ls_fixup": true,
+  "madgate_fixup": true,
+  "sb_fixup": true,
+  "seed_profile": "skip_setup"
 }

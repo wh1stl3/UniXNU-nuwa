@@ -4,12 +4,13 @@
 
 /* Reuses NuwaSbuCore.h and its referenced-map reader. No new lock primitive:
  * the existing proc/task/thread/map helpers may themselves wait or lock. */
-enum { NUWA_MADF_FRAMES = 8 };
+enum { NUWA_MADF_FRAMES = 16 };
 enum { NUWA_MADF_ABSENT, NUWA_MADF_UNKNOWN, NUWA_MADF_SAMPLE };
 static const char nuwa_madf_tag[] __attribute__((used)) = "NUWA-MADF-20261130";
 
 static struct {
 	uint64_t seq, stamp, census_seq, census_pid, status, state, pc, count, error, more;
+	uint64_t tidx, tcount;
 	uint64_t frame[NUWA_MADF_FRAMES];
 } nuwa_madf_public;
 static uint64_t nuwa_madf_last_start;
@@ -33,8 +34,8 @@ static int
 nuwa_madf_name(proc_t proc)
 {
 	/* p_comm is truncated to 16 bytes; confirm the available long name too. */
-	const char short_name[] = "mobileactivation";
-	const char full_name[] = "mobileactivationd";
+	const char short_name[] = "lsd";
+	const char full_name[] = "lsd";
 	for (unsigned i = 0; i < sizeof(short_name); ++i) {
 		if (__atomic_load_n(&proc->p_comm[i], __ATOMIC_RELAXED) != short_name[i]) {
 			return 0;
@@ -51,7 +52,8 @@ nuwa_madf_name(proc_t proc)
 
 static void
 nuwa_madf_publish(uint32_t pid, uint64_t census_seq, unsigned status, uint64_t stamp,
-    uint32_t state, uint64_t pc, const struct nuwa_sbu_sample *sample)
+    uint32_t state, uint64_t pc, uint32_t tidx, uint32_t tcount,
+    const struct nuwa_sbu_sample *sample)
 {
 	uint64_t seq = __atomic_load_n(&nuwa_madf_public.seq, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&nuwa_madf_public.seq, seq + 1, __ATOMIC_SEQ_CST);
@@ -61,6 +63,8 @@ nuwa_madf_publish(uint32_t pid, uint64_t census_seq, unsigned status, uint64_t s
 	__atomic_store_n(&nuwa_madf_public.status, status, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&nuwa_madf_public.state, state, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&nuwa_madf_public.pc, pc, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&nuwa_madf_public.tidx, tidx, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&nuwa_madf_public.tcount, tcount, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&nuwa_madf_public.count, sample->count, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&nuwa_madf_public.error, sample->error, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&nuwa_madf_public.more, sample->more, __ATOMIC_SEQ_CST);
@@ -84,7 +88,7 @@ nuwa_madf_worker(void)
 	uint64_t now = mach_absolute_time();
 	struct nuwa_sbu_sample sample = {0};
 	if (!pid) {
-		nuwa_madf_publish(0, census_seq, NUWA_MADF_ABSENT, now, 0, 0, &sample);
+		nuwa_madf_publish(0, census_seq, NUWA_MADF_ABSENT, now, 0, 0, 0, 0, &sample);
 		return;
 	}
 	if (nuwa_madf_attempted &&
@@ -94,7 +98,7 @@ nuwa_madf_worker(void)
 	nuwa_madf_attempted = 1;
 	nuwa_madf_last_start = now;
 	unsigned status = NUWA_MADF_UNKNOWN;
-	uint32_t state = '?';
+	uint32_t state = '?', tidx = 0, tcount = 0;
 	uint64_t pc = 0, proc_uid = 0, task_uid = 0;
 	task_t task = TASK_NULL;
 	vm_map_t map = VM_MAP_NULL;
@@ -128,28 +132,13 @@ nuwa_madf_worker(void)
 	    bytes / (int)sizeof(ids[0]) > WC_THREADS) {
 		goto done;
 	}
+	tcount = (uint32_t)((unsigned)bytes / sizeof(ids[0]));
 	unsigned found = 0;
-	struct nuwa_wc_thread_sample regs = {0};
-	for (unsigned i = 0; i < (unsigned)bytes / sizeof(ids[0]); ++i) {
-		thread_t thread = task_findtid(task, ids[i]);
-		if (thread == THREAD_NULL) {
-			found = 0;
-			break;
-		}
-		if (thread_get_tag(thread) & THREAD_TAG_MAINTHREAD) {
-			++found;
-			if (found == 1) {
-				/* One approximate state load; no scheduler lock or wait detail.
-				 * The reference pins the thread, not its scheduler state. */
-				state = (uint32_t)nuwa_wc_approx_mode(thread);
-				nuwa_wc_user_registers(thread, &regs);
-			}
-		}
-		thread_deallocate(thread);
-	}
-	if (found != 1 || !regs.pc_valid || nuwa_wc_task_id(task) != task_uid) {
-		goto done;
-	}
+	struct {
+		uint32_t tidx, state;
+		uint64_t pc;
+		struct nuwa_sbu_sample sample;
+	} best = {0};
 	map = get_task_map_reference(task);
 	if (map == VM_MAP_NULL || nuwa_wc_task_id(task) != task_uid) {
 		goto done;
@@ -158,8 +147,41 @@ nuwa_madf_worker(void)
 		.read = nuwa_sbu_map_read, .context = map,
 		.min = get_map_min(map), .max = get_map_max(map)
 	};
-	nuwa_sbu_walk_limited(&reader, regs.fp, &sample, NUWA_MADF_FRAMES);
-	pc = regs.pc;
+	for (unsigned i = 0; i < tcount; ++i) {
+		thread_t thread = task_findtid(task, ids[i]);
+		if (thread == THREAD_NULL) {
+			found = 0;
+			break;
+		}
+		if (tcount > 1 && (thread_get_tag(thread) & THREAD_TAG_MAINTHREAD)) {
+			thread_deallocate(thread);
+			continue;
+		}
+		struct nuwa_wc_thread_sample regs = {0};
+		uint32_t st = (uint32_t)nuwa_wc_approx_mode(thread);
+		nuwa_wc_user_registers(thread, &regs);
+		thread_deallocate(thread);
+		if (!regs.pc_valid) {
+			continue;
+		}
+		struct nuwa_sbu_sample cur = {0};
+		reader.attempts = 0;
+		nuwa_sbu_walk_limited(&reader, regs.fp, &cur, NUWA_MADF_FRAMES);
+		if (!found || cur.count > best.sample.count) {
+			found = 1;
+			best.tidx = i;
+			best.state = st;
+			best.pc = regs.pc;
+			best.sample = cur;
+		}
+	}
+	if (!found || nuwa_wc_task_id(task) != task_uid) {
+		goto done;
+	}
+	tidx = best.tidx;
+	state = best.state;
+	pc = best.pc;
+	sample = best.sample;
 	status = NUWA_MADF_SAMPLE;
 	vm_map_t current = get_task_map_reference(task);
 	if (current != map || nuwa_wc_task_id(task) != task_uid) {
@@ -195,16 +217,16 @@ done:
 	}
 	/* Discard if the process monitor's census epoch advanced while sampling. */
 	if (census_seq == __atomic_load_n(&nuwa_dsv_epoch, __ATOMIC_SEQ_CST)) {
-		nuwa_madf_publish(pid, census_seq, status, now, state, pc, &sample);
+		nuwa_madf_publish(pid, census_seq, status, now, state, pc, tidx, tcount, &sample);
 	}
 }
 
 static void
 nuwa_madf_unknown(char *row, unsigned cols, uint32_t pid)
 {
-	int len = snprintf(row, 120, "MADF p%u ?", pid);
+	int len = snprintf(row, 120, "LSD p%u ?", pid);
 	if (len < 0 || (unsigned)len > cols) {
-		snprintf(row, 120, "MADF ?");
+		snprintf(row, 120, "LSD ?");
 	}
 }
 
@@ -221,11 +243,11 @@ nuwa_madf_row(char *row, unsigned cols, unsigned now)
 	uint32_t pid;
 	uint64_t census_seq;
 	if (!nuwa_madf_census(&pid, &census_seq)) {
-		snprintf(row, 120, "MADF ?");
+		snprintf(row, 120, "LSD ?");
 		return 1;
 	}
 	if (!pid) {
-		snprintf(row, 120, "MADF -");
+		snprintf(row, 120, "LSD -");
 		return 1;
 	}
 	uint64_t seq = __atomic_load_n(&nuwa_madf_public.seq, __ATOMIC_SEQ_CST);
@@ -235,6 +257,8 @@ nuwa_madf_row(char *row, unsigned cols, unsigned now)
 	uint64_t status = __atomic_load_n(&nuwa_madf_public.status, __ATOMIC_SEQ_CST);
 	uint64_t state = __atomic_load_n(&nuwa_madf_public.state, __ATOMIC_SEQ_CST);
 	uint64_t pc = __atomic_load_n(&nuwa_madf_public.pc, __ATOMIC_SEQ_CST);
+	uint64_t tidx = __atomic_load_n(&nuwa_madf_public.tidx, __ATOMIC_SEQ_CST);
+	uint64_t tcount = __atomic_load_n(&nuwa_madf_public.tcount, __ATOMIC_SEQ_CST);
 	uint64_t count = __atomic_load_n(&nuwa_madf_public.count, __ATOMIC_SEQ_CST);
 	uint64_t error = __atomic_load_n(&nuwa_madf_public.error, __ATOMIC_SEQ_CST);
 	uint64_t more = __atomic_load_n(&nuwa_madf_public.more, __ATOMIC_SEQ_CST);
@@ -247,7 +271,7 @@ nuwa_madf_row(char *row, unsigned cols, unsigned now)
 		frames[i] = __atomic_load_n(&nuwa_madf_public.frame[i], __ATOMIC_SEQ_CST);
 	}
 	if (census_seq != __atomic_load_n(&nuwa_dsv_epoch, __ATOMIC_SEQ_CST)) {
-		snprintf(row, 120, "MADF ?");
+		snprintf(row, 120, "LSD ?");
 		return 1;
 	}
 	if (seq != __atomic_load_n(&nuwa_madf_public.seq, __ATOMIC_SEQ_CST) ||
@@ -260,10 +284,12 @@ nuwa_madf_row(char *row, unsigned cols, unsigned now)
 		return 1;
 	}
 	if (status == NUWA_MADF_ABSENT) {
-		snprintf(row, 120, "MADF -");
+		snprintf(row, 120, "LSD -");
 		return 1;
 	}
-	int len = snprintf(row, 120, "MADF p%u %c pc=%llx", pid, (char)state, (unsigned long long)pc);
+	int len = snprintf(row, 120, "LSD p%u t%llu/%llu %c pc=%llx", pid,
+	    (unsigned long long)tidx, (unsigned long long)tcount, (char)state,
+	    (unsigned long long)pc);
 	if (error && len >= 0 && len < 120) {
 		int added = snprintf(row + len, 120 - (unsigned)len, " err=%llu",
 		    (unsigned long long)error);
@@ -275,7 +301,7 @@ nuwa_madf_row(char *row, unsigned cols, unsigned now)
 	}
 	/* Reserve enough space for an omitted-count marker and full 64-bit PCs. */
 	unsigned room = cols - (unsigned)len;
-	unsigned per = room > 6 ? (room - 6) / 19 : 0;
+	unsigned per = room > 6 ? (room - 6) / 13 : 0;
 	if (per > count) {
 		per = (unsigned)count;
 	}
@@ -292,7 +318,7 @@ nuwa_madf_row(char *row, unsigned cols, unsigned now)
 			    i, (unsigned long long)frames[i]);
 			len = added < 0 ? -1 : len + added;
 			if (len < 0 || (unsigned)len > cols || len >= 120) {
-				snprintf(row, 120, "MADF ?");
+				snprintf(row, 120, "LSD ?");
 				return 1;
 			}
 		}

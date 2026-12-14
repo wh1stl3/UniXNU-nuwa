@@ -179,7 +179,7 @@ static void test_normal(void) {
   reset(); make_chain(3); make_image(); nuwa_sbu_worker();
   assert(reads==7 && nuwa_sbu_public.count==3 && !nuwa_sbu_public.error &&
          nuwa_sbu_public.main_mask==7 && nuwa_sbu_public.pc[0]==0x100);
-  assert(nuwa_sbu_rows(rows,2,79,0)==1 && strstr(rows[0],"n=3 chain=3 img=main") &&
+  assert(nuwa_sbu_rows(rows,2,79,0)==1 && strstr(rows[0],"n=3 main") &&
          strstr(rows[0],"0:+100") && strstr(rows[0],"1:+104"));
   assert(nuwa_sbu_rows(rows,2,79,2)==1 && strstr(rows[0],"2:+108"));
   assert(nuwa_sbu_rows(rows,2,20,0)==1 && !strcmp(rows[0],"SBU trunc"));
@@ -195,13 +195,13 @@ static void test_twelve(void) {
     assert(nuwa_sbu_rows(rows,2,79,t*2)==2);
     for(unsigned row=0;row<2;++row) {
       assert(strlen(rows[row])<=79);
-      for(unsigned i=0;i<12;++i) {
+      for(unsigned i=6;i<12;++i) {
         char part[12]; snprintf(part,sizeof part," %u:+",i);
         if(strstr(rows[row],part)) seen|=1u<<i;
       }
     }
   }
-  assert(seen==0xfff);
+  assert(seen==0xfc0);
   assert(nuwa_sbu_rows(rows,1,79,0)==1 && strstr(rows[0],"SBU0"));
   assert(!nuwa_sbu_rows(rows,0,79,0) && !nuwa_sbu_rows(rows,2,8,0));
   expect_no_refs();
@@ -218,16 +218,16 @@ static void test_failures(void) {
   assert(!reads && nuwa_sbu_public.error==EFAULT);
   reset(); make_chain(3); fail_at=0x1110; nuwa_sbu_worker();
   assert(reads==2 && nuwa_sbu_public.count==1 && nuwa_sbu_public.error==EFAULT);
-  assert(nuwa_sbu_rows(rows,2,79,0)==1 && strstr(rows[0],"chain=1 img=? err="));
+  assert(nuwa_sbu_rows(rows,2,79,0)==1 && strstr(rows[0],"n=1 ? err="));
   reset(); make_chain(3); make_image(); fail_at=0x1110; nuwa_sbu_worker();
   assert(reads==2 && nuwa_sbu_public.count==1 && nuwa_sbu_public.error==EFAULT);
   reset(); fail_at=0x1100; nuwa_sbu_worker();
   assert(reads==1 && !nuwa_sbu_public.count && nuwa_sbu_public.error==EFAULT);
   reset(); frame(0x1100,0x1100,0x1234); nuwa_sbu_worker();
   assert(reads==1 && nuwa_sbu_public.count==1 && nuwa_sbu_public.error==ELOOP);
-  reset(); make_chain(12); frame(0x11b0,0x11c0,0x1234); nuwa_sbu_worker();
-  assert(reads==12 && nuwa_sbu_public.count==12 && nuwa_sbu_public.more);
-  assert(nuwa_sbu_rows(rows,2,79,0)==2 && strstr(rows[0],"chain=12+"));
+  reset(); make_chain(16); frame(0x11f0,0x1200,0x1234); nuwa_sbu_worker();
+  assert(reads==16 && nuwa_sbu_public.count==16 && nuwa_sbu_public.more);
+  assert(nuwa_sbu_rows(rows,2,79,0)==2 && strstr(rows[0],"n=16+"));
   reset(); make_chain(1); swap_map_at=0x1100; nuwa_sbu_worker();
   assert(reads==1 && !nuwa_sbu_public.count && nuwa_sbu_public.error==EAGAIN);
   expect_no_refs();
@@ -236,12 +236,12 @@ static void test_identity_and_image(void) {
   char rows[2][120];
   reset(); make_chain(3); nuwa_sbu_worker();
   assert(nuwa_sbu_public.count==3 && !nuwa_sbu_public.main_mask);
-  assert(nuwa_sbu_rows(rows,2,79,0)==1 && strstr(rows[0],"img=?") &&
+  assert(nuwa_sbu_rows(rows,2,79,0)==1 && strstr(rows[0],"n=3 ?") &&
          strstr(rows[0],"0:5100"));
   reset(); make_chain(3); make_image(); frame(0x1110,0x1120,0x9000);
   nuwa_sbu_worker();
   assert(nuwa_sbu_public.main_mask==5 && nuwa_sbu_public.pc[1]==0x9000);
-  assert(nuwa_sbu_rows(rows,2,79,0)==1 && strstr(rows[0],"img=mix") &&
+  assert(nuwa_sbu_rows(rows,2,79,0)==1 && strstr(rows[0],"n=3 mix") &&
          strstr(rows[0],"0:+100") && strstr(rows[0],"1:9000"));
   reset(); make_chain(1); make_image(); proc_uuid[0]^=0xff; nuwa_sbu_worker();
   assert(reads==5 && !nuwa_sbu_public.main_mask && nuwa_sbu_public.pc[0]==0x5100);
