@@ -1,0 +1,132 @@
+{
+  "linux": {
+    "repository": "https://github.com/ianchb/sm8550-mainline",
+    "commit": "42f3b40c702abbc37c3a04c95af008cd283aeaf3",
+    "files": {
+      "drivers/gpu/drm/msm/adreno/a6xx_catalog.c": {
+        "bytes": 94030,
+        "sha256": "ff1abc1b7735d6bd6aa07d5df776e2549be2ee70ffcc02ff24aac646dfd6a3c7"
+      },
+      "drivers/gpu/drm/msm/adreno/a6xx_gpu.c": {
+        "bytes": 87372,
+        "sha256": "833ec17decd679d0ae7738fa71843e009cb33012e138071cb7bb2c1a42ffe6d1"
+      },
+      "drivers/gpu/drm/msm/adreno/a6xx_gmu.c": {
+        "bytes": 68256,
+        "sha256": "0e9080435b24841812d1b153960d0a04c3ae4f5eea9a76e1b4ff64d7bd4a53ac"
+      },
+      "drivers/gpu/drm/msm/adreno/a6xx_gmu.h": {
+        "bytes": 6500,
+        "sha256": "cfc3372ee52b9aac1cee1818a1f4d6fdd5e5bc7e091bf500422a70f834648b02"
+      },
+      "drivers/gpu/drm/msm/adreno/adreno_gpu.h": {
+        "bytes": 19977,
+        "sha256": "1de7a71a8fddef587ee06c960853a636ddde5550c65174b50ae0556c49de4f96"
+      },
+      "drivers/gpu/drm/msm/msm_iommu.c": {
+        "bytes": 21200,
+        "sha256": "bf3440df65d49e2f81102f5825ee37b79c0cd99973d6e8e5509c62b1f6403dbe"
+      },
+      "drivers/gpu/drm/msm/registers/adreno/adreno_pm4.xml": {
+        "bytes": 94755,
+        "sha256": "f8137e5d31a3cfce27cba0a8bc269e460067dca9ccb95e620404b7fc752913fb"
+      },
+      "drivers/gpu/drm/msm/registers/adreno/a6xx.xml": {
+        "bytes": 279250,
+        "sha256": "1776505dbdb01d0355c9a828b857eaec61b286802d3509a33d6ced9e6ce54000"
+      },
+      "drivers/iommu/io-pgtable-arm.c": {
+        "bytes": 35755,
+        "sha256": "41885615ee42cadf527eda2be1066f9dbf8ee60e3d6f1d96f11a639886d4255e"
+      },
+      "drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c": {
+        "bytes": 27098,
+        "sha256": "ab248190c83bc5af9a1526a88a6bc4ecb9adf88cf1fb9faa601aa3bd96e03254"
+      },
+      "drivers/iommu/arm/arm-smmu/arm-smmu.c": {
+        "bytes": 67881,
+        "sha256": "580bcc9326837da0607e45843f4906694c28a0a5b68ca9297bc516747704d55f"
+      },
+      "drivers/iommu/arm/arm-smmu/arm-smmu.h": {
+        "bytes": 16885,
+        "sha256": "b7221ee9b767594ba79cfc139fca838236f81ba949fb5e0be81e31ef42b1911c"
+      },
+      "include/linux/io-pgtable.h": {
+        "bytes": 11093,
+        "sha256": "360318641218b27728313dfa1beadf5e9ce8671f6e3223104113e16db6aef0ec"
+      },
+      "drivers/gpu/drm/msm/adreno/a6xx_hfi.c": {
+        "bytes": 29471,
+        "sha256": "3a545bcb6baf2505384b5cfd2e32464e5b8de04686af51d77a00917bb7d5343d"
+      },
+      "drivers/gpu/drm/msm/adreno/a6xx_hfi.h": {
+        "bytes": 7262,
+        "sha256": "4b119ad717b0bf1e9d7914ea153f2a97f5078719cfa5d998eb6d5a018f0b9d21"
+      },
+      "drivers/gpu/drm/msm/registers/adreno/a6xx_gmu.xml": {
+        "bytes": 14766,
+        "sha256": "9c97dfd68dcc47d8bc959baff0d4ae313ba2802ad2a37a9d4d54fc910dd5cf6a"
+      },
+      "drivers/gpu/drm/msm/adreno/a6xx_gpu.h": {
+        "bytes": 10914,
+        "sha256": "d37cbe3919f9d31b217d21a5a1985c3fded2534bb762c407a541fce465c85be5"
+      },
+      "include/soc/qcom/tcs.h": {
+        "bytes": 2561,
+        "sha256": "b9a98df8b595dbfb5b19317ec43e99f21b60bf92b118264a297310f9af35f169"
+      },
+      "drivers/soc/qcom/cmd-db.c": {
+        "bytes": 9682,
+        "sha256": "e6082231f11d6e85f663840ea40d4fdba36d41b76683fcdabadd002681f92f2f"
+      },
+      "include/soc/qcom/cmd-db.h": {
+        "bytes": 1321,
+        "sha256": "5fbe09d09bd9e892079340672a61148b46b1d5319ac1665bce4c3b85beefee56"
+      },
+      "drivers/gpu/drm/msm/msm_gem.c": {
+        "bytes": 33188,
+        "sha256": "49b304a0602361647d9cd86acc5b798b93bfcb2c275fa88e4b0eb05eb0290b53"
+      },
+      "drivers/gpu/drm/msm/msm_gem_vma.c": {
+        "bytes": 39253,
+        "sha256": "6cdfc355164c073783c78680177a2c2edb0ad8f7b2bdf36cf1e4c849ac509513"
+      },
+      "include/linux/iommu.h": {
+        "bytes": 58206,
+        "sha256": "ce6d31c2ff1a32ce5678d934519659a7c8d1233186c444c2804eefb73a342ad9"
+      },
+      "drivers/gpu/drm/msm/registers/adreno/adreno_common.xml": {
+        "bytes": 17188,
+        "sha256": "f898e4eee3de5f92d25597f003e5550a24fe50552d25555d6916dcd1b922d6f6"
+      }
+    }
+  },
+  "firmware": {
+    "repository": "https://github.com/ianchb/sheng-firmware",
+    "tree_sha": "2c1e2729a085c7f0470c855d236e49455c4601f0",
+    "note": "Pinned shared A740 SQE and GMU gen70200 firmware only; board zap firmware (a740_zap.mbn) MUST come from nuwa's own factory image.",
+    "files": {
+      "qcom/a740_sqe.fw": {
+        "bytes": 75380,
+        "git_blob_sha1": "ac5758bb97c70c0d8d401cd46530456ff9eb3607",
+        "sha256": "6d38046654333a6a5a4ee77ab67abc24e3c0c5c68237513afe98e94da8fc9fcc"
+      },
+      "qcom/gmu_gen70200.bin": {
+        "bytes": 66844,
+        "git_blob_sha1": "b78e121bd9cdcf023b41aa34f32b2f9d44a16fba",
+        "sha256": "1a2a419c39046d3141fc5fed5aa7f971de2db40cc7a1d89693c3e26fad64dd98"
+      }
+    }
+  },
+  "mesa": {
+    "repository": "https://gitlab.freedesktop.org/mesa/mesa",
+    "mirror": "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa",
+    "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+    "files": {
+      "src/freedreno/common/freedreno_pm4.h": {
+        "bytes": 3739,
+        "sha256": "70b5e5f6f1ee45c3bed27d08ad1a798cb2f8662a76b32e47c0907e08aea26258"
+      }
+    }
+  }
+}
