@@ -367,15 +367,21 @@ class TestPackagingAndAdt(unittest.TestCase):
             "patches/xnu/8796-nuwa-pmgr-root-publication.patch",
             "patches/xnu/8796-nuwa-ufs-handoff-observe.patch",
             "patches/xnu/8796-nuwa-r13-ram-block-init.patch",
+            "patches/xnu/8796-nuwa-waitchain.patch",
         ):
             self.assertIn(patch, hdr_paths)
         arch_paths = {item.get("path") for item in profile["nodes"]["archives"]["inputs"]}
         self.assertIn("../../UniXNU/kits/XnuPrelink", arch_paths)
         self.assertIn("package/boot-progress-r13", arch_paths)
+        self.assertIn("package/power", arch_paths)
+        self.assertIn("package/nuwa-waitchain", arch_paths)
+        self.assertIn("patches/xnu/8796-nuwa-waitchain.patch", arch_paths)
         self.assertIn("profiles/nuwa/variant.json", arch_paths)
         self.assertIn("../.cache/device-evidence/20261107-recovery/gpt-sda.bin", arch_paths)
         payload_paths = {item.get("path") for item in profile["nodes"]["payload"]["inputs"]}
         self.assertIn("profiles/nuwa/variant.json", payload_paths)
+        self.assertIn("out/apple-inputs/scratch-data.img", payload_paths)
+        self.assertIn("out/apple-inputs/scratch-data-skip-setup-20h392.img", payload_paths)
         for node_name in ("xnu-objects", "archives"):
             self.assertTrue(profile["nodes"][node_name].get("relocatable"))
             self.assertTrue(profile["nodes"][node_name].get("object_cache"))
@@ -419,6 +425,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             "boot-progress-scale=3",
             "sheng-data-persist=2",
             "nuwa-hid-standin=1",
+            "nuwa-battery=1",
             "disable-jobs=com.apple.iconservices.iconservicesagent",
         ):
             self.assertIn(token, self.payload.BOOT_ARGS)
@@ -433,33 +440,76 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertIn('package/boot-progress-r12', archives_src)
         self.assertIn('"_nuwa_original_pmgr_nub_create": 0xfffffff0046832d4', archives_src)
         import re
-        for drv in ("ArmDTPlatform.cpp", "ArmCpu.o", "NativeRamBlock.cpp", "NativeKeyStoreEvents.cpp", "nuwa_aks_wrap.cpp", "NuwaHaltRestart.o", "NuwaHaltInstall.o"):
+        for drv in ("ArmDTPlatform.cpp", "ArmCpu.o", "NativeRamBlock.cpp", "NativeKeyStoreEvents.cpp", "nuwa_aks_wrap.cpp", "NuwaHaltRestart.o", "NuwaHaltInstall.o", "NuwaBattery.cpp"):
             self.assertRegex(archives_src, rf'replay_xnu_cpp\([^\)]*{re.escape(drv)}')
 
     def test_variant_defaults_and_toggles(self):
         archives_mod = load_module("nuwa_archives_variant", PROFILES_DIR / "archives.py")
         default_variant = self.payload.load_variant()
         self.assertEqual(default_variant, {
+            "battery": True,
             "data_layer": "retained",
             "data_persist": True,
             "data_reset": False,
+            "diag_sb": True,
             "halt_hold": False,
+            "ls_fixup": True,
+            "madgate_fixup": True,
+            "sb_fixup": True,
+            "seed_profile": "skip_setup",
         })
         self.assertEqual(archives_mod.load_variant(), default_variant)
 
         # Boot args toggles
         daily_args = self.payload.build_boot_args(default_variant).split()
         self.assertIn("sheng-data-persist=2", daily_args)
+        self.assertIn("nuwa-battery=1", daily_args)
         self.assertIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
         self.assertNotIn("sheng-data-reset=1", daily_args)
+        self.assertIn("nuwa-waitchain=1", daily_args)
 
-        reset_args_str = self.payload.build_boot_args({**default_variant, "data_reset": True})
+        diag_args_str = self.payload.build_boot_args({**default_variant, "diag_sb": True})
+        self.assertIn("nuwa-waitchain=1", diag_args_str.split())
+        self.assertLess(len(diag_args_str.encode("ascii")), 608)
+        quiet_args = self.payload.build_boot_args({**default_variant, "diag_sb": False}).split()
+        self.assertNotIn("nuwa-waitchain=1", quiet_args)
+
+        nobat_args = self.payload.build_boot_args({**default_variant, "battery": False}).split()
+        self.assertNotIn("nuwa-battery=1", nobat_args)
+
+        reset_args_str = self.payload.build_boot_args({**default_variant, "data_reset": True, "diag_sb": True, "seed_profile": "skip_setup"})
         self.assertLess(len(reset_args_str.encode("ascii")), 608)
         self.assertIn("sheng-data-reset=1", reset_args_str.split())
         self.assertIn("sheng-data-persist=2", reset_args_str.split())
+        self.assertIn("nuwa-battery=1", reset_args_str.split())
+        self.assertIn("nuwa-waitchain=1", reset_args_str.split())
 
         nopersist_args = self.payload.build_boot_args({**default_variant, "data_persist": False}).split()
         self.assertFalse(any(t.startswith("sheng-data-persist=") for t in nopersist_args))
+
+        # Seed profile selection and validation
+        self.assertEqual(self.payload.SEED_PROFILES["default"]["path"].name, "scratch-data.img")
+        self.assertEqual(self.payload.SEED_PROFILES["skip_setup"]["path"].name, "scratch-data-skip-setup-20h392.img")
+        self.assertEqual(self.payload.SEED_PROFILES["default"]["sha256"],
+                         "2744980ab4627f18539e10996500788132e2345134fcb99c64bd4c6286415cb3")
+        self.assertEqual(self.payload.SEED_PROFILES["skip_setup"]["sha256"],
+                         "364f8cdc3f23fd3c4069d7d27cd7dff21b90b6580e359d82c726e3c206388877")
+        self.assertEqual(archives_mod.SEED_SHNGSEED2,
+                         {"default": "f42781b4fc9871dd35854090761b4f0f67a4f862f97b4f266836f7e74ceb8cd4",
+                          "skip_setup": "a826f6c7744e1e1bc0a77a56956a07bb4f4ce516fbe04e8e74a140f6be2f7434"})
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_var = Path(tmp) / "variant.json"
+            for bad_cfg in (
+                {**default_variant, "seed_profile": "unknown"},
+                {**default_variant, "battery": 1},
+                {**default_variant, "diag_sb": 1},
+                {**default_variant, "sb_fixup": 1},
+            ):
+                bad_var.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.payload.load_variant(bad_var)
+                with self.assertRaises(ValueError):
+                    archives_mod.load_variant(bad_var)
 
         # NativeRamBlock and halt_hold compile flags
         self.assertEqual(archives_mod.native_ram_block_flags(default_variant), ["-DNUWA_V1_NODUR=1"])
@@ -474,31 +524,36 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertIn("NUWA_HALT_HOLD", halt_policy)
         self.assertIn("NuwaPsciSystemReset", halt_policy)
 
-        # Retained ShengUfs splice invariants
+        # Retained ShengUfs splice invariants (default + skip_setup DisposableData.h SHNGSEED2)
         if archives_mod.SHENGUFS_TAR.is_file() and archives_mod.GPT_SDA.is_file():
             import tarfile
-            with tempfile.TemporaryDirectory() as tmp:
-                ufs_src = Path(tmp) / "ShengUfs"
-                ufs_src.mkdir()
-                with tarfile.open(archives_mod.SHENGUFS_TAR, "r:") as tf:
-                    tf.extractall(ufs_src, filter="data")
-                archives_mod.splice_smmu_takeover(ufs_src)
-                archives_mod.splice_retained_shengufs(ufs_src, DEVICE / "package/nuwa-data-write")
-                ufs_cpp = (ufs_src / "NativeUfs.cpp").read_text(encoding="utf-8")
-                cmd_h = (ufs_src / "RootCommands.h").read_text(encoding="utf-8")
-                poll_h = (ufs_src / "TransferPoll.h").read_text(encoding="utf-8")
-                resp_inc = (ufs_src / "RetainedResponse.inc").read_text(encoding="utf-8")
-                self.assertIn('#include "RetainedPersist.inc"', ufs_cpp)
-                self.assertIn('#include "RetainedRead.inc"', ufs_cpp)
-                self.assertIn("nuwaDataIdentity", ufs_cpp)
-                self.assertIn("WriteVolatile", ufs_cpp)
-                self.assertIn("cdb[1] = 0;", ufs_cpp)
-                self.assertIn("doorbellSeen & ~1U", poll_h)
-                self.assertIn("length(s.command, s.block, s.readBlocks);", resp_inc)
-                for forbidden in ("WriteFua", "SyncCache", "hostWrite4k", "hostSyncCache"):
-                    self.assertNotIn(forbidden, ufs_cpp)
-                    self.assertNotIn(forbidden, cmd_h)
-                self.assertNotIn("0x35", cmd_h)
+            for sp, expected_prefix in (("default", "0xf4, 0x27, 0x81, 0xb4"), ("skip_setup", "0xa8, 0x26, 0xf6, 0xc7")):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ufs_src = Path(tmp) / "ShengUfs"
+                    ufs_src.mkdir()
+                    with tarfile.open(archives_mod.SHENGUFS_TAR, "r:") as tf:
+                        tf.extractall(ufs_src, filter="data")
+                    archives_mod.splice_smmu_takeover(ufs_src)
+                    archives_mod.splice_retained_shengufs(ufs_src, DEVICE / "package/nuwa-data-write", seed_profile=sp)
+                    ufs_cpp = (ufs_src / "NativeUfs.cpp").read_text(encoding="utf-8")
+                    cmd_h = (ufs_src / "RootCommands.h").read_text(encoding="utf-8")
+                    poll_h = (ufs_src / "TransferPoll.h").read_text(encoding="utf-8")
+                    resp_inc = (ufs_src / "RetainedResponse.inc").read_text(encoding="utf-8")
+                    disp_h = (ufs_src / "DisposableData.h").read_text(encoding="utf-8")
+                    self.assertTrue((ufs_src / "RetainedPersist.inc").is_file())
+                    self.assertIn(expected_prefix, disp_h)
+                    self.assertIn("inline bool seedMatches(const uint8_t *seed) { return !memcmp(Seed, seed, sizeof Seed); }", disp_h)
+                    self.assertIn('#include "RetainedPersist.inc"', ufs_cpp)
+                    self.assertIn('#include "RetainedRead.inc"', ufs_cpp)
+                    self.assertIn("nuwaDataIdentity", ufs_cpp)
+                    self.assertIn("WriteVolatile", ufs_cpp)
+                    self.assertIn("cdb[1] = 0;", ufs_cpp)
+                    self.assertIn("doorbellSeen & ~1U", poll_h)
+                    self.assertIn("length(s.command, s.block, s.readBlocks);", resp_inc)
+                    for forbidden in ("WriteFua", "SyncCache", "hostWrite4k", "hostSyncCache"):
+                        self.assertNotIn(forbidden, ufs_cpp)
+                        self.assertNotIn(forbidden, cmd_h)
+                    self.assertNotIn("0x35", cmd_h)
 
     def test_adt_merges_hardware_fdt_nodes(self):
         adt_mod = load_module("nuwa_adt", PROFILES_DIR / "adt.py")
@@ -526,6 +581,358 @@ class TestPackagingAndAdt(unittest.TestCase):
             mmap_props = {k: v for k, _flags, v in mmap["properties"]}
             self.assertEqual(mmap_props.get("PackedRAMDisk"), bytes(16))
             self.assertNotIn("RAMDisk", mmap_props)
+
+    def test_diag_sb_hooks_and_waitchain_sampler(self):
+        import shutil
+        import subprocess
+        archives_mod = load_module("nuwa_archives_diag_sb", PROFILES_DIR / "archives.py")
+        bp_raw = (DEVICE / "package/boot-progress-r12/BootProgress.c").read_text(encoding="utf-8")
+        bp_default = archives_mod.inject_boot_progress_hooks(bp_raw, diag_sb=False)
+        self.assertNotIn("nuwa_diag_sb_worker", bp_default)
+        self.assertNotIn("bp_dsb_select", bp_default)
+
+        bp_diag = archives_mod.inject_boot_progress_hooks(bp_raw, diag_sb=True)
+        for marker in (
+            "nuwa_madf_worker",
+            "nuwa_sbu_worker",
+            "nuwa_diag_sb_worker",
+            "nuwa_diag_sb_rows",
+            "nuwa_waitchain_rows",
+            "nuwa_crash_rows",
+            "nuwa_ark_row",
+            "nuwa_wc_banner_visible",
+            "bp_dsb_append_proc",
+            "bp_dsb_select",
+            "SHOT",
+            "PROC  n=%d SB=%s",
+            "SB    %s bbd=%s",
+            "GPU1",
+            "GPU2",
+        ):
+            self.assertIn(marker, bp_diag)
+
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("host C compiler not found")
+
+        host_c = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+
+#define KERN_SUCCESS 0
+#define TASK_NULL ((task_t)0)
+#define THREAD_NULL ((thread_t)0)
+#define PROC_NULL ((proc_t)0)
+#define VM_MAP_NULL ((vm_map_t)0)
+#define THREAD_TAG_MAINTHREAD 1
+#define TASK_DYLD_INFO 17
+#define TASK_DYLD_ALL_IMAGE_INFO_64 1
+typedef int kern_return_t;
+typedef int boolean_t;
+typedef uint32_t mach_msg_type_number_t;
+typedef uint64_t vm_size_t;
+typedef uint64_t vm_offset_t;
+typedef uint64_t user64_addr_t;
+typedef uint64_t user64_size_t;
+
+struct nuwa_wc_thread_sample {
+    uint64_t pc, lr, fp, sp, wait_event, continuation;
+    uint32_t state, c_switch;
+    unsigned state_valid, pc_valid, waiting, running, receiving, sending;
+    uint64_t x0;
+};
+enum { WC_THREADS = 64 };
+
+struct mock_thread {
+    uint64_t tid;
+    unsigned is_main;
+    struct nuwa_wc_thread_sample samp;
+};
+struct mock_task {
+    uint64_t uid, dyld_addr, dyld_size;
+    unsigned refs, map_refs, thread_count;
+    struct mock_thread threads[8];
+};
+struct mock_proc {
+    int pid;
+    uint64_t uid;
+    char p_comm[17];
+    struct mock_task *task;
+    unsigned refs;
+};
+typedef struct mock_proc *proc_t;
+typedef struct mock_task *task_t;
+typedef struct mock_task *vm_map_t;
+typedef struct mock_thread *thread_t;
+
+static vm_offset_t vm_kernel_slide = 0x1a00000ULL;
+volatile uint64_t nuwa_sb_public, nuwa_bbd_public, nuwa_lsd_public;
+static struct mock_proc sb_proc, bbd_proc;
+static struct mock_task sb_task, bbd_task;
+
+struct user64_dyld_image_info {
+    user64_addr_t imageLoadAddress;
+    user64_addr_t imageFilePath;
+    uint64_t imageFileModDate;
+};
+struct user64_dyld_all_image_infos {
+    uint32_t version;
+    uint32_t infoArrayCount;
+    user64_addr_t infoArray;
+    user64_addr_t notification;
+    uint64_t sharedCacheSlide;
+    uint8_t sharedCacheUUID[16];
+};
+typedef struct {
+    uint64_t all_image_info_addr;
+    uint64_t all_image_info_size;
+    uint32_t all_image_info_format;
+} task_dyld_info_data_t;
+#define TASK_DYLD_INFO_COUNT (sizeof(task_dyld_info_data_t) / sizeof(uint32_t))
+typedef void *task_info_t;
+
+struct { uint64_t prev, lr; } fake_frames[6];
+static struct user64_dyld_all_image_infos fake_infos;
+static struct user64_dyld_image_info fake_image;
+
+static kern_return_t vm_map_read_user(vm_map_t m, uint64_t addr, void *out, vm_size_t sz) {
+    (void)m;
+    if (addr == 0x200000ULL && sz <= sizeof(fake_infos)) { memcpy(out, &fake_infos, sz); return KERN_SUCCESS; }
+    if (addr == 0x200000ULL + offsetof(struct user64_dyld_all_image_infos, sharedCacheSlide) && sz == 8) {
+        memcpy(out, &fake_infos.sharedCacheSlide, 8); return KERN_SUCCESS;
+    }
+    if (addr == 0x210000ULL && sz == sizeof(fake_image)) { memcpy(out, &fake_image, sz); return KERN_SUCCESS; }
+    if (addr == 0x300000ULL && sz == 16) { memcpy(out, &fake_frames[0], 16); return KERN_SUCCESS; }
+    if (addr == 0x300040ULL && sz == 16) { memcpy(out, &fake_frames[1], 16); return KERN_SUCCESS; }
+    if (addr == 0x300080ULL && sz == 16) { memcpy(out, &fake_frames[2], 16); return KERN_SUCCESS; }
+    if (addr == 0x3000c0ULL && sz == 16) { memcpy(out, &fake_frames[3], 16); return KERN_SUCCESS; }
+    if (addr == 0x300100ULL && sz == 16) { memcpy(out, &fake_frames[4], 16); return KERN_SUCCESS; }
+    if (addr == 0x300140ULL && sz == 16) { memcpy(out, &fake_frames[5], 16); return KERN_SUCCESS; }
+    return 1;
+}
+static kern_return_t task_info(task_t t, int flavor, task_info_t info, mach_msg_type_number_t *count) {
+    (void)flavor;
+    task_dyld_info_data_t *d = (task_dyld_info_data_t *)info;
+    d->all_image_info_addr = t->dyld_addr;
+    d->all_image_info_size = t->dyld_size;
+    d->all_image_info_format = TASK_DYLD_ALL_IMAGE_INFO_64;
+    *count = TASK_DYLD_INFO_COUNT;
+    return KERN_SUCCESS;
+}
+static proc_t proc_find(int pid) {
+    if (pid == sb_proc.pid) { ++sb_proc.refs; return &sb_proc; }
+    if (pid == bbd_proc.pid) { ++bbd_proc.refs; return &bbd_proc; }
+    return NULL;
+}
+static void proc_rele(proc_t p) { assert(p->refs > 0); --p->refs; }
+static uint64_t proc_uniqueid(proc_t p) { return p->uid; }
+static task_t proc_task(proc_t p) { return p->task; }
+static void task_reference(task_t t) { ++t->refs; }
+static void task_deallocate(task_t t) { assert(t->refs > 0); --t->refs; }
+static uint64_t get_task_uniqueid(task_t t) { return t->uid; }
+static uint64_t nuwa_wc_task_id(task_t t) { return t->uid; }
+static vm_map_t get_task_map_reference(task_t t) { ++t->map_refs; return t; }
+static void vm_map_deallocate(vm_map_t m) { assert(m->map_refs > 0); --m->map_refs; }
+static uint64_t get_map_min(vm_map_t m) { (void)m; return 0x100000ULL; }
+static uint64_t get_map_max(vm_map_t m) { (void)m; return 0x800000ULL; }
+static int fill_taskthreadlist(task_t t, uint64_t *ids, int cap, boolean_t uniq) {
+    (void)uniq;
+    int n = (int)t->thread_count < cap ? (int)t->thread_count : cap;
+    for (int i = 0; i < n; ++i) ids[i] = t->threads[i].tid;
+    return n * (int)sizeof(ids[0]);
+}
+static thread_t task_findtid(task_t t, uint64_t tid) {
+    for (unsigned i = 0; i < t->thread_count; ++i) {
+        if (t->threads[i].tid == tid) return &t->threads[i];
+    }
+    return NULL;
+}
+static void nuwa_wc_thread_sample(void *opaque, struct nuwa_wc_thread_sample *out) {
+    *out = ((thread_t)opaque)->samp;
+}
+static unsigned thread_get_tag(thread_t th) { return th->is_main ? THREAD_TAG_MAINTHREAD : 0; }
+static void thread_deallocate(thread_t th) { (void)th; }
+#define strlcpy(d, s, n) snprintf((d), (n), "%s", (s))
+
+#include "NuwaDiagSb.h"
+
+int main(void) {
+    fake_infos.version = 15;
+    fake_infos.infoArrayCount = 1;
+    fake_infos.infoArray = 0x210000ULL;
+    fake_infos.sharedCacheSlide = 0x1c240000ULL;
+    fake_image.imageLoadAddress = 0x104210000ULL;
+    fake_frames[0].prev = 0x300040ULL; fake_frames[0].lr = 0x1111ULL;
+    fake_frames[1].prev = 0x300080ULL; fake_frames[1].lr = 0x2222ULL;
+    fake_frames[2].prev = 0x3000c0ULL; fake_frames[2].lr = 0x3333ULL;
+    fake_frames[3].prev = 0x300100ULL; fake_frames[3].lr = 0x4444ULL;
+    fake_frames[4].prev = 0x300140ULL; fake_frames[4].lr = 0x5555ULL;
+    fake_frames[5].prev = 0; fake_frames[5].lr = 0x6666ULL;
+
+    bbd_proc = (struct mock_proc){ .pid = 51, .uid = 5001, .p_comm = "backboardd", .task = &bbd_task };
+    bbd_task = (struct mock_task){ .uid = 5001, .dyld_addr = 0x200000ULL, .dyld_size = sizeof(fake_infos), .thread_count = 1 };
+    bbd_task.threads[0] = (struct mock_thread){ .tid = 91, .is_main = 1, .samp = {
+        .pc = 0x110001ULL, .lr = 0x110002ULL, .fp = 0x300000ULL, .sp = 0x2fff00ULL,
+        .continuation = 0xfffffff007123456ULL, .state_valid = 1, .waiting = 1, .x0 = 0x11112222ULL
+    }};
+
+    nuwa_bbd_public = (1ULL << 63) | (1ULL << 62) | (51ULL << 32) | 3ULL;
+    nuwa_diag_sb_worker();
+    assert(bbd_proc.refs == 0 && bbd_task.refs == 0 && bbd_task.map_refs == 0);
+    char rows[6][120];
+    unsigned n = nuwa_diag_sb_rows(rows, 6, 80);
+    assert(n == 5);
+    assert(strstr(rows[0], "SHOT backboardd n=1 w=1 r=0 ks=1a00000 sc=1c240000 sb=104210000"));
+    assert(strstr(rows[1], "T0 C=fffffff007123456 U=110001,110002,300000,2fff00 f=6"));
+    assert(strstr(rows[2], "F0 1111 2222 3333"));
+    assert(strstr(rows[3], "F1 4444 5555 6666"));
+    assert(strstr(rows[4], "X0 11112222 0 0 0"));
+    assert(strlen(rows[0]) <= 80 && strlen(rows[1]) <= 80);
+
+    sb_proc = (struct mock_proc){ .pid = 112, .uid = 6001, .p_comm = "SpringBoard", .task = &sb_task };
+    sb_task = (struct mock_task){ .uid = 6001, .dyld_addr = 0x200000ULL, .dyld_size = sizeof(fake_infos), .thread_count = 2 };
+    sb_task.threads[0] = (struct mock_thread){ .tid = 10, .is_main = 0, .samp = { .state_valid = 1, .running = 1 } };
+    sb_task.threads[1] = (struct mock_thread){ .tid = 11, .is_main = 1, .samp = {
+        .pc = 0x120001ULL, .lr = 0x120002ULL, .fp = 0x300040ULL, .sp = 0x2ff000ULL,
+        .state_valid = 1, .waiting = 1, .x0 = 0x22223333ULL
+    }};
+    nuwa_sb_public = (1ULL << 63) | (1ULL << 62) | (112ULL << 32) | 3ULL;
+    nuwa_diag_sb_worker();
+    assert(sb_proc.refs == 0 && sb_task.refs == 0 && sb_task.map_refs == 0);
+    n = nuwa_diag_sb_rows(rows, 6, 80);
+    assert(n == 6);
+    assert(strstr(rows[0], "SHOT SpringBoard n=2 w=1 r=1"));
+    assert(strstr(rows[1], "T0 C=0 U=120001,120002,300040,2ff000 f=5"));
+    assert(strstr(rows[3], "F0 2222 3333 4444"));
+    assert(strstr(rows[4], "F1 5555 6666 0"));
+    assert(strstr(rows[5], "X0 22223333 0 0 0"));
+
+    /* The first SpringBoard instance that disappears is retained verbatim. */
+    nuwa_sb_public = 0;
+    nuwa_diag_sb_worker();
+    n = nuwa_diag_sb_rows(rows, 6, 80);
+    assert(n == 6);
+    assert(strstr(rows[0], "SHOT backboardd"));
+    assert(strstr(rows[1], "DEAD p112 SpringBoard"));
+    assert(strstr(rows[2], "DT0 C=0 U=120001,120002 x0=22223333 f=5"));
+    assert(strstr(rows[3], "DF0 2222 3333 4444"));
+    assert(strstr(rows[4], "DF1 5555 6666 0"));
+    assert(strstr(rows[5], "DX0 22223333 0 0 0"));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="nuwa-diag-sb-") as tmp:
+            inc_dir = Path(tmp) / "inc"
+            (inc_dir / "mach").mkdir(parents=True)
+            (inc_dir / "mach/vm_param.h").write_text("/* mock */\n", encoding="utf-8")
+            src = Path(tmp) / "test_diag_sb.c"
+            exe = Path(tmp) / "test_diag_sb"
+            src.write_text(host_c, encoding="utf-8")
+            subprocess.run(
+                [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(inc_dir), "-I", str(DEVICE / "package/nuwa-systemos"),
+                 str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_dsb_compact_tier_and_budget(self):
+        import shutil
+        import subprocess
+        archives_mod = load_module("nuwa_archives_compact", PROFILES_DIR / "archives.py")
+        bp_raw = (DEVICE / "package/boot-progress-r12/BootProgress.c").read_text(encoding="utf-8")
+        bp_diag = archives_mod.inject_boot_progress_hooks(bp_raw, diag_sb=True)
+
+        def function(signature):
+            start = bp_diag.index(signature)
+            stop = bp_diag.index("\n}\n", start) + 3
+            return bp_diag[start:stop]
+
+        tier = function("static unsigned bp_dsb_tier(")
+        compact = function("static void bp_dsb_compact(")
+        select = function("static void bp_dsb_select(")
+        self.assertIn("if (r[0] == ' ') return 0u;", tier)
+
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("host C compiler not found")
+        host_c = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+extern volatile uint32_t nuwa_wc_banner_visible __attribute__((weak));
+""" + tier + compact + select + r"""
+#define ROW(text) do { strncpy(rows[n], (text), 119); rows[n][119] = 0; ++n; } while (0)
+static unsigned count_prefix(char rows[48][120], unsigned n, const char *prefix) {
+	unsigned total = 0, len = (unsigned)strlen(prefix);
+	for (unsigned i = 0; i < n; ++i)
+		if (!strncmp(rows[i], prefix, len)) ++total;
+	return total;
+}
+int main(void) {
+	char rows[48][120] = {{0}};
+	unsigned n = 0;
+	ROW("CRASH  p1 sig6 PC=..."); ROW("      0 +...");
+	ROW("CRASH  p2 sig6 PC=..."); ROW("      0 +...");
+	ROW("REASON uncaught exception ..."); ROW("       reason: ...");
+	ROW("EXIT  p1 ..."); ROW("EXIT  p2 ...");
+	ROW("SB    25:RUN ..."); ROW("PROC  n=1 ..."); ROW("SHOT  SpringBoard ...");
+	ROW("T0  C=..."); ROW("T1  C=..."); ROW("T2  C=..."); ROW("T3  C=...");
+	ROW("F0  1 2 3"); ROW("F1  1 2 3"); ROW("F2  1 2 3"); ROW("F3  1 2 3");
+	ROW("U1  1 2 3"); ROW("U2  1 2 3"); ROW("U3  1 2 3"); ROW("X0  1 2 3");
+	ROW("SBU0 n=1"); ROW("SBU1 n=1");
+	ROW("SBW  25 RECV ..."); ROW("SBW1 >48"); ROW("SBW2 >51");
+	ROW("CR n=1 ..."); ROW("CR p1/6 ..."); ROW("ARK  act=exists ...");
+	for (unsigned i = 0; i < 6; ++i) ROW("LSD  row");
+	ROW("LOAD  user=1%"); ROW("UFS   since last ..."); ROW("SCHED 30ms ...");
+	ROW("GPU1  DATA st=2"); ROW("GPU2  pres=1"); ROW("TOUCH t=1"); ROW("TOUCH2 t=2");
+	assert(n == 44);
+	bp_dsb_compact(rows, &n);
+	assert(n == 27);
+	assert(!strcmp(rows[0], "CRASH  p1 sig6 PC=..."));
+	assert(rows[1][0] == ' ');
+	assert(!strcmp(rows[2], "CRASH  p2 sig6 PC=..."));
+	assert(rows[3][0] == ' ');
+	assert(!strcmp(rows[4], "REASON uncaught exception ..."));
+	assert(rows[5][0] == ' ');
+	assert(count_prefix(rows, n, "EXIT") == 1);
+	assert(count_prefix(rows, n, "T1  ") == 0 && count_prefix(rows, n, "T2  ") == 0 &&
+	       count_prefix(rows, n, "T3  ") == 0);
+	assert(count_prefix(rows, n, "F2  ") == 0 && count_prefix(rows, n, "F3  ") == 0);
+	assert(count_prefix(rows, n, "U1  ") == 0 && count_prefix(rows, n, "U2  ") == 0 &&
+	       count_prefix(rows, n, "U3  ") == 0);
+	assert(count_prefix(rows, n, "SBU") == 2);
+	assert(count_prefix(rows, n, "SBW") == 1);
+	assert(count_prefix(rows, n, "CR ") == 1 && count_prefix(rows, n, "CR p") == 0);
+	assert(count_prefix(rows, n, "LSD") == 2);
+	assert(count_prefix(rows, n, "SCHED") == 0);
+	assert(count_prefix(rows, n, "GPU1") == 1 && count_prefix(rows, n, "GPU2") == 1);
+	assert(count_prefix(rows, n, "TOUCH") == 2);
+	/* A tight budget must keep CRASH/REASON continuation rows ahead of filler. */
+	n = 0;
+	ROW("CRASH  p1 ..."); ROW("      0 +...");
+	ROW("REASON uncaught ..."); ROW("       reason: ...");
+	ROW("LOAD  user=1%"); ROW("UFS   ...");
+	bp_dsb_select(rows, &n, 6);
+	assert(n == 4);
+	assert(!strncmp(rows[0], "CRASH", 5) && rows[1][0] == ' ');
+	assert(!strncmp(rows[2], "REASON", 6) && rows[3][0] == ' ');
+	return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="nuwa-dsb-compact-") as tmp:
+            src = Path(tmp) / "test_dsb_compact.c"
+            exe = Path(tmp) / "test_dsb_compact"
+            src.write_text(host_c, encoding="utf-8")
+            subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

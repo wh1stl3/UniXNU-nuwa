@@ -2,6 +2,7 @@
 """Compile dts/nuwa.dts and generate the parent Apple DeviceTree (ADT)."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import struct
@@ -70,6 +71,32 @@ def build(output):
     unique_chip_id = os.environ.get("UNIXNU_UNIQUE_CHIP_ID", "0x4acab8db00000001")
     root_adt = dt.generate(dtb, config, unique_chip_id=unique_chip_id, data=True, trust=True)
     tree = launch_ctx.parse(root_adt)
+    variant_path = DEVICE / "profiles/nuwa/variant.json"
+    if variant_path.is_file():
+        variant = json.loads(variant_path.read_text(encoding="utf-8"))
+        fixup_entries = []
+        if variant.get("madgate_fixup"):
+            fixup_entries.extend([
+                b"dyld_shared_cache_arm64.21,637dd04,ff4304d1e9230c6dfc6f0da9f6570ea9,420000b45f0000f9009508d000400891",
+                b"dyld_shared_cache_arm64.21,637dd14,f44f0fa9,c0035fd6",
+            ])
+        if variant.get("ls_fixup"):
+            fixup_entries.extend([
+                b"dyld_shared_cache_arm64.01,1c779c4,0b0b0094,1f2003d5",
+                b"dyld_shared_cache_arm64.01,1bfb074,643f0394,1f2003d5",
+            ])
+        if variant.get("sb_fixup"):
+            # Temporary nil-bypass for _systemAppInfo == nil in
+            # -[SBApplicationController _loadApplications:remove:] (+0x6c):
+            # NOP the removeObject: call. 20H392 dyld_shared_cache_arm64.21.
+            fixup_entries.append(
+                b"dyld_shared_cache_arm64.21,2cda72c,a51f2194,1f2003d5",
+            )
+        if fixup_entries:
+            chosen = launch_ctx.find(tree, "/chosen")
+            fixups = b"\0".join(fixup_entries) + b"\0"
+            chosen["properties"] = [p for p in chosen["properties"] if p[0] != "text-fixups"]
+            chosen["properties"].append(("text-fixups", 0, fixups))
     manifest = launch_ctx.find(tree, "/chosen/manifest-properties")
     manifest["properties"] = [p for p in manifest["properties"] if p[0] != "BNCH"]
     manifest["properties"].append(("BNCH", 0, bytes(48)))

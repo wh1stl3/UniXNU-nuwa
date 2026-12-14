@@ -270,6 +270,7 @@ boot_process_snapshot(void)
 {
 }
 
+#ifndef NUWA_FAULT_PROBE
 void
 boot_progress_exit_fault(int pid, unsigned signal, char *row, unsigned long cap)
 {
@@ -287,6 +288,7 @@ boot_progress_exit_reason(int pid, unsigned signal, char *row, unsigned long cap
 	(void) row;
 	(void) cap;
 }
+#endif
 
 unsigned
 boot_ui_trace_role_rows(unsigned role, char rows[][120], unsigned limit, unsigned extra)

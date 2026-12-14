@@ -10,6 +10,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+BASE = ROOT / "out/nuwa-cfx-r35l-copy-20261128/BootProgress.c"
+if not BASE.is_file():
+    print("SKIP: historical renderer base out/nuwa-cfx-r35l-copy-20261128/BootProgress.c is no longer present; "
+          "this renderer test is obsolete (recorded in docs/nuwa-seed-ownerfix-20261214.md)", file=sys.stderr)
+    raise SystemExit(0)
 from generate_r35_display_diag import generate, data_persist_row, margin_display_header, replace_once  # noqa: E402
 from generate_nuwa_postevent import generate as postevent, SBTH_PAINT, V1_ROWS  # noqa: E402
 from generate_nuwa_crashcap import generate_banner  # noqa: E402
@@ -17,7 +22,7 @@ from generate_nuwa_waitchain import generate as waitchain, COMPACT, PREFIX, PRIO
 
 
 def renderer():
-    base = ROOT / "out/nuwa-cfx-r35l-copy-20261128/BootProgress.c"
+    base = BASE
     src = generate(base.read_bytes(), mg_reset=True, pixsig=True)
     src, _ = postevent(src, sb_threads=True, v1_nodur=True)
     src = generate_banner(src)

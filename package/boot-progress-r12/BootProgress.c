@@ -996,14 +996,16 @@ static void crash_banner(unsigned now) {
   char rows[48][120];unsigned n=0;
   if(__atomic_exchange_n(&exit_lock,1,__ATOMIC_ACQUIRE))return;
   unsigned crashes=exit_records.crashes,failed=exit_records.failed;
+  unsigned chunk_cols=display.width/(6*display.scale);if(chunk_cols>119)chunk_cols=119;if(chunk_cols<20)chunk_cols=20;
+  unsigned cchunk=chunk_cols>6?chunk_cols-6:1,rchunk=chunk_cols>7?chunk_cols-7:1;
   // The two latest crash records, each wrapped over up to four rows (header, then the frame-pointer backtrace); then the last exits.
   for(unsigned i=0;i<2 && i<crashes;++i) {
     const char *text=exit_records.crash[(crashes-1-i)%3];
-    for(unsigned part=0;part<4 && text[part*108] && n<10;++part)
-      snprintf(rows[n++],120,"%s%.108s",part?"      ":"CRASH ",text+part*108);
+    for(unsigned part=0;part<4 && text[part*cchunk] && n<10;++part)
+      snprintf(rows[n++],120,"%s%.*s",part?"      ":"CRASH ",(int)cchunk,text+part*cchunk);
   }
-  for(unsigned part=0;part<3 && exit_records.reason[part*108] && n<12;++part)
-    snprintf(rows[n++],120,"%s%.108s",part?"       ":"REASON ",exit_records.reason+part*108);
+  for(unsigned part=0;part<3 && exit_records.reason[part*rchunk] && n<12;++part)
+    snprintf(rows[n++],120,"%s%.*s",part?"       ":"REASON ",(int)rchunk,exit_records.reason+part*rchunk);
   for(unsigned i=0;i<3 && i<failed;++i)snprintf(rows[n++],120,"EXIT  %.100s",exit_records.failures[(failed-1-i)%3]);
   __atomic_store_n(&exit_lock,0,__ATOMIC_RELEASE);
   // Presentation cost: swaps in the last second and the time of the pixel copy (last / mean / maximum, microseconds).
@@ -1105,9 +1107,9 @@ static void crash_banner(unsigned now) {
   for(unsigned i=2;i<8 && n<48;++i)if(boot_progress_ext[i][0] && boot_progress_ext[i][0]!=' ')snprintf(rows[n++],120,"GPU%u  %.47s",i-1,boot_progress_ext[i]);
   for(unsigned i=0;i<2 && n<48;++i)if(boot_progress_ext_wide[i][0])snprintf(rows[n++],120,"GPU%u  %.111s",i+7,boot_progress_ext_wide[i]);
   // A panic that drew the panic screen and was then painted over: its message, wrapped over up to three rows.
-  for(unsigned part=0;part<3 && boot_progress_panic_text[part*108] && n<48;++part) {
-    char piece[109];unsigned k=0;
-    for(;k<108 && part*108+k<255 && boot_progress_panic_text[part*108+k];++k){char ch=boot_progress_panic_text[part*108+k];piece[k]=(ch>=32&&ch<127)?ch:' ';}
+  for(unsigned part=0;part<3 && boot_progress_panic_text[part*cchunk] && n<48;++part) {
+    char piece[120];unsigned k=0;
+    for(;k<cchunk && part*cchunk+k<255 && boot_progress_panic_text[part*cchunk+k];++k){char ch=boot_progress_panic_text[part*cchunk+k];piece[k]=(ch>=32&&ch<127)?ch:' ';}
     piece[k]=0;
     snprintf(rows[n++],120,"%s%s",part?"      ":"PANIC ",piece);
   }

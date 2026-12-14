@@ -181,6 +181,14 @@ nuwa_wc_thread_sample(void *opaque, struct nuwa_wc_thread_sample *out)
 		out->state = (uint32_t)thread->state;
 		out->wait_event = thread->wait_event;
 		out->c_switch = thread->c_switch;
+#ifdef VM_KERNEL_UNSLIDE
+		if (thread->continuation) {
+			uint64_t unslid = (uint64_t)VM_KERNEL_UNSLIDE((vm_offset_t)(uintptr_t)thread->continuation);
+			out->continuation = unslid ? unslid : (uint64_t)(uintptr_t)thread->continuation;
+		}
+#else
+		out->continuation = (uint64_t)(uintptr_t)thread->continuation;
+#endif
 		out->waiting = (thread->state & TH_WAIT) != 0;
 		out->running = (thread->state & TH_RUN) != 0;
 		out->receiving = out->waiting && !out->running &&
@@ -209,6 +217,8 @@ nuwa_wc_user_registers(void *opaque, struct nuwa_wc_thread_sample *out)
 		out->pc = __atomic_load_n(&regs->pc, __ATOMIC_RELAXED);
 		out->lr = __atomic_load_n(&regs->lr, __ATOMIC_RELAXED);
 		out->fp = __atomic_load_n(&regs->fp, __ATOMIC_RELAXED);
+		out->sp = __atomic_load_n(&regs->sp, __ATOMIC_RELAXED);
+		out->x0 = __atomic_load_n(&regs->x[0], __ATOMIC_RELAXED);
 		out->pc_valid = out->pc && PSR64_IS_USER64(cpsr);
 	}
 }

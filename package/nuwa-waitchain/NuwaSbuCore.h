@@ -9,7 +9,7 @@
  * Cross-task sampling follows the worker-only approach in
  * UniXNU/UniXNU-sheng@c8f92b208068eeaa4cd2b0f592671f04ee70076e,
  * package/BootUiTraceProbe.c (MIT); this bounded walker is independent. */
-enum { NUWA_SBU_FRAMES = 12, NUWA_SBU_READS = 16, NUWA_SBU_COMMANDS = 2048 };
+enum { NUWA_SBU_FRAMES = 16, NUWA_SBU_READS = 24, NUWA_SBU_COMMANDS = 2048 };
 
 struct nuwa_sbu_sample {
 	uint64_t pc[NUWA_SBU_FRAMES];

@@ -89,9 +89,29 @@ def build(xnu_dir, archives_dir, output):
     with tarfile.open(archives_dir / "archives.tar", "r:") as tf:
         tf.extractall(work / "archives", filter="data")
 
+    archives_manifest = json.loads((archives_dir / "archives.json").read_text())
+    waitchain_rel = archives_manifest.get("waitchain_objects", [])
+    waitchain_map = {}
+    waitchain_extra = []
+    if waitchain_rel:
+        for rel in waitchain_rel:
+            dst_obj = root / rel
+            dst_obj.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(work / "archives" / rel, dst_obj)
+            if dst_obj.name == "NuwaWaitchain.o":
+                waitchain_extra.append(dst_obj)
+            else:
+                waitchain_map[f"objects/osfmk/DEVELOPMENT/{dst_obj.name}"] = dst_obj
+
     filelist_src = (xnu_dir / "link.filelist").read_text().splitlines()
+    if waitchain_map:
+        missing = sorted(set(waitchain_map) - set(filelist_src))
+        if missing:
+            raise ValueError(f"link.filelist missing expected waitchain targets: {missing}")
+    filelist_lines = [str(waitchain_map.get(line, root / "xnu" / line)) for line in filelist_src]
+    filelist_lines.extend(str(p) for p in waitchain_extra)
     filelist_dst = work / "link.filelist"
-    filelist_dst.write_text("".join(str(root / "xnu" / line) + "\n" for line in filelist_src))
+    filelist_dst.write_text("".join(line + "\n" for line in filelist_lines))
 
     meta = root / "xnu/metadata"
     native = output / "native.macho"
@@ -108,6 +128,7 @@ def build(xnu_dir, archives_dir, output):
         "libAppleKeyStoreState.a",
         "libNuwaHidStandin.a",
         "libNuwaSupport.a",
+        "libNuwaBattery.a",
     )
     plain_archives = (
         "libfirehose_kernel.a",
@@ -206,7 +227,6 @@ def build(xnu_dir, archives_dir, output):
     subprocess.run(argv, env=env, check=True)
     verify_no_temp_paths(native, (str(root), str(work)), env=env)
 
-    archives_manifest = json.loads((archives_dir / "archives.json").read_text())
     display_abi = archives_manifest["display_abi"]
     display_refs = archives_manifest["display_original_relocations"]
     hid_abi = archives_manifest["hid_abi"]

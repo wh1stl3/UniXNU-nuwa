@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-15 到达锁屏并验证重启回锁屏（seed skip-setup 属主修复 + `sb_fixup` + waitchain/诊断 + battery 集成；`fastboot reboot` 后仍回同一锁屏；`mobileactivationd` 仍 sig5；真实触控/显示官方验收/认证未达；compact-r2 候选已构建未上机；Reviewer 复评 PASS WITH CONDITIONS，方案 B 审查，未经 deep_reviewer，提交前条件已关闭）：** [观察](docs/nuwa-seed-ownerfix-20261214.md)。
+
 **2026-12-14 V1-NODUR 跨重启持久化实机闭环（`reset-hold` `st=3`/`wr=43177`/`er=0` -> `daily-hold` `st=2`/`pres=43846`/`er=0`，默认 `daily-nohold` `d834f5cf…` Reviewer PASS，主控转录）：** [观察](docs/nuwa-retained-persist-20261214-observation.md)。
 
 **2026-12-14 buildkit@ee6beb2 适配与清洁版实机恢复 `launchd`（outer `6dd91cbc…`，`UFS published=2`/`IRQ=8426`/`SYSOS st=6 err=0`，`nprocs=1` 待查；Candidate Image Reviewer PASS，主控转录）：** [观察](docs/nuwa-buildkit-launchd-20261214-observation.md)。

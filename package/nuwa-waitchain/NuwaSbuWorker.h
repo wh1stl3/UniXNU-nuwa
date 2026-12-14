@@ -207,19 +207,22 @@ nuwa_sbu_rows(char (*rows)[120], unsigned limit, unsigned cols, unsigned now)
 	uint64_t full = (1ull << count) - 1;
 	const char *image = !mask ? "?" : (mask == full ? "main" : "mix");
 	unsigned used = 0;
+	/* DSB F0-F3 already shows the top 12 frames; SBU shows the captured
+	 * tail 6 (two 3-frame groups) to extend into continuation frames. */
+	unsigned tail_base = count > 6 ? (unsigned)count - 6 : 0;
 	for (unsigned group = 0; group < 2 && used < limit; ++group) {
-		unsigned base = group * 6;
+		unsigned base = tail_base + group * 3;
 		if (base >= count) {
 			break;
 		}
 		unsigned available = (unsigned)count - base;
-		if (available > 6) {
-			available = 6;
+		if (available > 3) {
+			available = 3;
 		}
 		int len = group ?
 		    snprintf(rows[used], 120, "SBU1 n=%llu", (unsigned long long)count) :
-		    snprintf(rows[used], 120, "SBU0 n=%llu chain=%llu%s img=%s",
-		    (unsigned long long)count, (unsigned long long)count, more ? "+" : "", image);
+		    snprintf(rows[used], 120, "SBU0 n=%llu%s %s",
+		    (unsigned long long)count, more ? "+" : "", image);
 		if (!group && error && len >= 0 && len < 120) {
 			int added = snprintf(rows[used] + len, 120 - (unsigned)len,
 			    " err=%llu", (unsigned long long)error);
@@ -229,7 +232,8 @@ nuwa_sbu_rows(char (*rows)[120], unsigned limit, unsigned cols, unsigned now)
 			snprintf(rows[used++], 120, "SBU trunc");
 			continue;
 		}
-		unsigned per = (unsigned)len + 42 <= cols ? 2 : 1;
+		unsigned per = (unsigned)len + 42 <= cols ? 3 :
+		    ((unsigned)len + 28 <= cols ? 2 : 1);
 		unsigned pages = (available + per - 1) / per;
 		unsigned start = base + ((now / 2) % pages) * per;
 		unsigned end = start + per;

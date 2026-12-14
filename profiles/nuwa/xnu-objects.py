@@ -168,7 +168,7 @@ def make_arguments(tree, real_tree):
         "pcb.o_CFLAGS_ADD=-march=armv8.1-a",
         "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a",
         "startup.o_CFLAGS_ADD=-DXNU_NUWA_TRUST_CACHE_INIT=1",
-        "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1 -DXNU_NUWA_ROOT_CDIR_REF=1 -DXNU_NUWA_BOOT_TIME=1",
+        "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1 -DXNU_NUWA_ROOT_CDIR_REF=1 -DXNU_NUWA_BOOT_TIME=1 -DXNU_NUWA_BATTERY=1",
         "kern_exec.o_CFLAGS_ADD=-DXNU_NUWA_EXEC_POLICY_SKIP=1 -DXNU_NUWA_SYSTEMOS_MOUNT=1 -DXNU_NUWA_DATA_MOUNT=1",
         "kern_codesigning.o_CFLAGS_ADD=-DXNU_NUWA_CS_OBSERVE=1",
         "kern_shutdown.o_CFLAGS_ADD=-DXNU_NUWA_REBOOT_OBSERVE=1",
@@ -317,9 +317,10 @@ def build(headers_archive, output):
                     tf.addfile(info, f)
         for comp in ("osfmk", "bsd", "iokit"):
             comp_dir = objpath / comp / "DEVELOPMENT"
-            for hdr in sorted(comp_dir.glob("*.h")):
+            for hdr in sorted(comp_dir.rglob("*.h")):
                 if hdr.is_file() and not hdr.is_symlink():
-                    info = tf.gettarinfo(str(hdr), arcname=f"conf-hdrs/{comp}/{hdr.name}")
+                    rel_hdr = hdr.relative_to(comp_dir)
+                    info = tf.gettarinfo(str(hdr), arcname=f"conf-hdrs/{comp}/{rel_hdr.as_posix()}")
                     info.uid = info.gid = info.mtime = 0
                     info.uname = info.gname = ""
                     with hdr.open("rb") as f:

@@ -35,17 +35,32 @@ GPT_HEADER_SHA = "5da0934e38031178980c684e86c495f7f838f675e03963461ea169284726a1
 GPT_ENTRIES_SHA = "6e97160f0943bbaaba43b8980e93caa779d1b2f5552d2184d7a422697406de69"
 
 
+SEED_SHNGSEED2 = {
+    "default": "f42781b4fc9871dd35854090761b4f0f67a4f862f97b4f266836f7e74ceb8cd4",
+    "skip_setup": "a826f6c7744e1e1bc0a77a56956a07bb4f4ce516fbe04e8e74a140f6be2f7434",
+}
+
+
 def load_variant(path=VARIANT_JSON):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    expected_keys = {"data_layer", "data_persist", "data_reset", "halt_hold"}
+    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile"}
     if not isinstance(cfg, dict) or set(cfg) != expected_keys:
         raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
     if cfg["data_layer"] not in ("retained", "candidate"):
         raise ValueError(f"invalid data_layer in variant.json: {cfg['data_layer']!r}")
-    for key in ("data_persist", "data_reset", "halt_hold"):
+    for key in ("battery", "data_persist", "data_reset", "diag_sb", "halt_hold", "ls_fixup", "madgate_fixup", "sb_fixup"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
+    if cfg["seed_profile"] not in SEED_SHNGSEED2:
+        raise ValueError(f"invalid seed_profile in variant.json: {cfg['seed_profile']!r}")
     return cfg
+
+
+def format_c_seed_bytes(hex_digest):
+    raw = bytes.fromhex(hex_digest)
+    if len(raw) != 32:
+        raise ValueError(f"expected 32-byte SHNGSEED2 digest, got {len(raw)}")
+    return "\n".join("  " + ", ".join(f"0x{b:02x}" for b in row) + "," for row in (raw[:16], raw[16:]))
 
 
 def native_ram_block_flags(variant):
@@ -138,9 +153,23 @@ def splice_smmu_takeover(ufs_src):
     smmu_h.write_text(smmu_txt)
 
 
-def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA):
+def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_profile="default"):
     """Adapt 99d8bcd3 ShengUfs source to V1-NODUR retained single-slot store with all RetainedPersist gates."""
+    if seed_profile not in SEED_SHNGSEED2:
+        raise ValueError(f"invalid seed_profile: {seed_profile!r}")
     guids = load_gpt_identity(gpt_path)
+
+    disp_h = data_write_dir / "DisposableData.h"
+    disp_txt = replace_exact(
+        disp_h.read_text(encoding="utf-8"),
+        format_c_seed_bytes(SEED_SHNGSEED2["default"]),
+        format_c_seed_bytes(SEED_SHNGSEED2[seed_profile]),
+        "DisposableData.h Seed",
+    )
+    if "inline bool seedMatches(const uint8_t *seed) { return !memcmp(Seed, seed, sizeof Seed); }" not in disp_txt:
+        raise ValueError("DisposableData.h seedMatches invariant missing")
+    (ufs_src / "DisposableData.h").write_text(disp_txt, encoding="utf-8")
+    shutil.copyfile(data_write_dir / "RetainedPersist.inc", ufs_src / "RetainedPersist.inc")
 
     poll_h = ufs_src / "TransferPoll.h"
     poll_txt = replace_exact(
@@ -832,7 +861,7 @@ def late_transform(src, dst, init_name):
     return dst
 
 
-def inject_boot_progress_hooks(text):
+def inject_boot_progress_hooks(text, diag_sb=False):
     """Add real post-event exit/critical-paint and sync-draw hooks to BootProgress.c."""
     state_anchor = "static char build_tag[32];\nconst char *boot_progress_tag(void) { return build_tag; }\n"
     if text.count(state_anchor) != 1:
@@ -893,6 +922,143 @@ def inject_boot_progress_hooks(text):
         "  __atomic_store_n(&bp_critical_valid, 1, __ATOMIC_RELEASE);\n"
         "}\n"
     )
+    if diag_sb:
+        hooks += (
+            "\nextern volatile uint64_t nuwa_bbd_public __attribute__((weak_import));\n"
+            "extern volatile uint64_t nuwa_lsd_public __attribute__((weak_import));\n"
+            "extern volatile uint64_t nuwa_mcm_public __attribute__((weak_import));\n"
+            "extern int nprocs;\n"
+            "extern volatile uint64_t nuwa_diag_sb_epoch __attribute__((weak_import));\n"
+            "extern volatile uint64_t nuwa_wc_epoch __attribute__((weak_import));\n"
+            "extern volatile uint32_t nuwa_wc_banner_visible __attribute__((weak_import));\n"
+            "extern volatile uint32_t nuwa_container_ready __attribute__((weak_import));\n"
+            "extern void nuwa_madf_worker(void) __attribute__((weak_import));\n"
+            "extern void nuwa_sbu_worker(void) __attribute__((weak_import));\n"
+            "extern void nuwa_diag_sb_worker(void) __attribute__((weak_import));\n"
+            "extern unsigned nuwa_diag_sb_rows(char (*)[120], unsigned, unsigned) __attribute__((weak_import));\n"
+            "extern unsigned nuwa_waitchain_rows(char (*)[120], unsigned, unsigned) __attribute__((weak_import));\n"
+            "extern unsigned nuwa_sbu_rows(char (*)[120], unsigned, unsigned, unsigned) __attribute__((weak_import));\n"
+            "extern unsigned nuwa_madf_row(char *, unsigned, unsigned) __attribute__((weak_import));\n"
+            "extern unsigned nuwa_dsv_row(char *, size_t) __attribute__((weak_import));\n"
+            "extern unsigned nuwa_crash_rows(char (*)[120], unsigned, unsigned) __attribute__((weak_import));\n"
+            "extern unsigned nuwa_ark_row(char *, size_t) __attribute__((weak_import));\n"
+            "extern unsigned nuwa_ucrt_row(char *, size_t) __attribute__((weak_import));\n"
+            "static const char *bp_dsb_stat_name(unsigned st) {\n"
+            "  static const char *const names[] = { \"IDL\", \"RUN\", \"SLP\", \"STP\", \"ZMB\" };\n"
+            "  return (st >= 1u && st <= 5u) ? names[st - 1u] : \"?\";\n"
+            "}\n"
+            "static void bp_dsb_fmt_word(uint64_t word, int is_sb, char *out, size_t sz) {\n"
+            "  if (!(word & (1ull << 63))) { snprintf(out, sz, \"-\"); return; }\n"
+            "  if (!(word & (1ull << 62))) { snprintf(out, sz, \"%s\", is_sb ? \"EXITED\" : \"-\"); return; }\n"
+            "  snprintf(out, sz, \"%u:%s\", (unsigned)((word >> 32) & 0x3fffffffu), bp_dsb_stat_name((unsigned)word));\n"
+            "}\n"
+            "static void bp_dsb_fmt_pid(uint64_t word, char *out, size_t sz) {\n"
+            "  if ((word & (1ull << 63)) && (word & (1ull << 62))) {\n"
+            "    snprintf(out, sz, \"%u\", (unsigned)((word >> 32) & 0x3fffffffu));\n"
+            "  } else {\n"
+            "    snprintf(out, sz, \"-\");\n"
+            "  }\n"
+            "}\n"
+            "static void bp_dsb_append_proc(char rows[48][120], unsigned *np, unsigned limit) {\n"
+            "  uint64_t sb = (&nuwa_sb_public) ? __atomic_load_n(&nuwa_sb_public, __ATOMIC_ACQUIRE) : 0;\n"
+            "  uint64_t bbd = (&nuwa_bbd_public) ? __atomic_load_n(&nuwa_bbd_public, __ATOMIC_ACQUIRE) : 0;\n"
+            "  uint64_t lsd = (&nuwa_lsd_public) ? __atomic_load_n(&nuwa_lsd_public, __ATOMIC_ACQUIRE) : 0;\n"
+            "  uint64_t mcm = (&nuwa_mcm_public) ? __atomic_load_n(&nuwa_mcm_public, __ATOMIC_ACQUIRE) : 0;\n"
+            "  char sb_s[16], bbd_s[16], lsd_s[16], mcm_s[16];\n"
+            "  char sb_p[12], bbd_p[12], lsd_p[12], mcm_p[12];\n"
+            "  bp_dsb_fmt_word(sb, 1, sb_s, sizeof sb_s);\n"
+            "  bp_dsb_fmt_word(bbd, 0, bbd_s, sizeof bbd_s);\n"
+            "  bp_dsb_fmt_word(lsd, 0, lsd_s, sizeof lsd_s);\n"
+            "  bp_dsb_fmt_word(mcm, 0, mcm_s, sizeof mcm_s);\n"
+            "  bp_dsb_fmt_pid(sb, sb_p, sizeof sb_p);\n"
+            "  bp_dsb_fmt_pid(bbd, bbd_p, sizeof bbd_p);\n"
+            "  bp_dsb_fmt_pid(lsd, lsd_p, sizeof lsd_p);\n"
+            "  bp_dsb_fmt_pid(mcm, mcm_p, sizeof mcm_p);\n"
+            "  if (*np < limit) {\n"
+            "    snprintf(rows[(*np)++], 120, \"SB    %s bbd=%s lsd=%s mcm=%s\", sb_s, bbd_s, lsd_s, mcm_s);\n"
+            "  }\n"
+            "  if (*np < limit) {\n"
+            "    snprintf(rows[(*np)++], 120, \"PROC  n=%d SB=%s bbd=%s lsd=%s mcm=%s\",\n"
+            "      nprocs, sb_p, bbd_p, lsd_p, mcm_p);\n"
+            "  }\n"
+            "}\n"
+            "static unsigned bp_dsb_tier(const char *r) {\n"
+            "  if (r[0] == ' ') return 0u; /* CRASH/REASON/PANIC continuation rows */\n"
+            "  if (!strncmp(r, \"CRASH\", 5) || !strncmp(r, \"PANIC\", 5) || !strncmp(r, \"REASON\", 6) ||\n"
+            "      !strncmp(r, \"EXIT\", 4) || !strncmp(r, \"SB    \", 6) || !strncmp(r, \"SB \", 3) ||\n"
+            "      !strncmp(r, \"PROC\", 4) || !strncmp(r, \"SHOT\", 4) ||\n"
+            "      !strncmp(r, \"T0 \", 3) || !strncmp(r, \"T1 \", 3) || !strncmp(r, \"T2 \", 3) || !strncmp(r, \"T3 \", 3) ||\n"
+            "      !strncmp(r, \"DEAD\", 4) || !strncmp(r, \"DT0 \", 4) || !strncmp(r, \"DF0 \", 4) || !strncmp(r, \"DF1 \", 4) ||\n"
+            "      !strncmp(r, \"DF2 \", 4) || !strncmp(r, \"DF3 \", 4) ||\n"
+            "      !strncmp(r, \"F0 \", 3) || !strncmp(r, \"F1 \", 3) || !strncmp(r, \"F2 \", 3) || !strncmp(r, \"F3 \", 3) ||\n"
+            "      !strncmp(r, \"X0 \", 3) || !strncmp(r, \"DX0 \", 4) ||\n"
+            "      !strncmp(r, \"GPU1\", 4) || !strncmp(r, \"GPU2\", 4)) return 0u;\n"
+            "  if (!strncmp(r, \"CR \", 3) || !strncmp(r, \"CR\\t\", 3)) {\n"
+            "    return !strncmp(r, \"CR n=0\", 6) ? 1u : 0u;\n"
+            "  }\n"
+            "  if (!strncmp(r, \"SBU\", 3) || !strncmp(r, \"SBW\", 3) || !strncmp(r, \"ARK\", 3) ||\n"
+            "      !strncmp(r, \"U1 \", 3) || !strncmp(r, \"U2 \", 3) || !strncmp(r, \"U3 \", 3) ||\n"
+            "      !strncmp(r, \"LSD\", 3)) return 1u;\n"
+            "  if (!strncmp(r, \"MADF\", 4) || !strncmp(r, \"DSV\", 3) || !strncmp(r, \"UCRT\", 4) ||\n"
+            "      !strncmp(r, \"UFS\", 3) || !strncmp(r, \"LOAD\", 4) || !strncmp(r, \"SCHED\", 5)) return 2u;\n"
+            "  return 3u;\n"
+            "}\n"
+            "static void bp_dsb_compact(char rows[48][120], unsigned *countp) {\n"
+            "  unsigned n = *countp, out = 0u, exits = 0u, crs = 0u, sbws = 0u, lsds = 0u;\n"
+            "  int in_crash = 0, in_reason = 0;\n"
+            "  for (unsigned i = 0u; i < n; ++i) {\n"
+            "    const char *r = rows[i];\n"
+            "    int keep = 1;\n"
+            "    if (!strncmp(r, \"CRASH\", 5)) { in_crash = 1; in_reason = 0; }\n"
+            "    else if (!strncmp(r, \"REASON\", 6)) { in_crash = 0; in_reason = 1; }\n"
+            "    else if (r[0] == ' ' && r[1] == ' ' && (in_crash || in_reason)) { }\n"
+            "    else {\n"
+            "      in_crash = 0; in_reason = 0;\n"
+            "      if (!strncmp(r, \"EXIT\", 4)) keep = (exits++ == 0u);\n"
+            "      else if (!strncmp(r, \"T1 \", 3) || !strncmp(r, \"T2 \", 3) || !strncmp(r, \"T3 \", 3)) keep = 0;\n"
+            "      else if (!strncmp(r, \"F2 \", 3) || !strncmp(r, \"F3 \", 3)) keep = 0;\n"
+            "      else if (!strncmp(r, \"U1 \", 3) || !strncmp(r, \"U2 \", 3) || !strncmp(r, \"U3 \", 3)) keep = 0;\n"
+            "      else if (!strncmp(r, \"SBW\", 3)) keep = (sbws++ == 0u);\n"
+            "      else if (!strncmp(r, \"CR \", 3)) keep = (crs++ == 0u);\n"
+            "      else if (!strncmp(r, \"LSD\", 3)) keep = (lsds++ < 2u);\n"
+            "      else if (!strncmp(r, \"SCHED\", 5)) keep = 0;\n"
+            "    }\n"
+            "    if (keep) { if (out != i) memcpy(rows[out], rows[i], 120u); ++out; }\n"
+            "  }\n"
+            "  *countp = out;\n"
+            "}\n"
+            "static void bp_dsb_select(char rows[48][120], unsigned *countp, unsigned fit) {\n"
+            "  unsigned n = *countp;\n"
+            "  unsigned budget = fit > 2u ? fit - 2u : 0u;\n"
+            "  if (budget > 44u) budget = 44u;\n"
+            "  if (!budget || !n) { *countp = 0u; return; }\n"
+            "  if (n > budget) {\n"
+            "    unsigned char keep[48] = {0};\n"
+            "    unsigned kept = 0u;\n"
+            "    for (unsigned tier = 0u; tier <= 3u && kept < budget; ++tier) {\n"
+            "      for (unsigned i = 0u; i < n && kept < budget; ++i) {\n"
+            "        if (!keep[i] && bp_dsb_tier(rows[i]) == tier) { keep[i] = 1u; ++kept; }\n"
+            "      }\n"
+            "    }\n"
+            "    unsigned out = 0u;\n"
+            "    for (unsigned i = 0u; i < n; ++i) {\n"
+            "      if (keep[i]) {\n"
+            "        if (out != i) memcpy(rows[out], rows[i], 120u);\n"
+            "        ++out;\n"
+            "      }\n"
+            "    }\n"
+            "    *countp = out;\n"
+            "  }\n"
+            "  if (&nuwa_wc_banner_visible) {\n"
+            "    for (unsigned i = 0u; i < *countp; ++i) {\n"
+            "      if (!strncmp(rows[i], \"SBW\", 3)) {\n"
+            "        __atomic_store_n(&nuwa_wc_banner_visible, 1u, __ATOMIC_RELEASE);\n"
+            "        break;\n"
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
     text = text.replace(state_anchor, hooks, 1)
 
     poll_anchor = "void boot_progress_poll(void) {\n"
@@ -950,10 +1116,10 @@ def inject_boot_progress_hooks(text):
     )
     hdr_new = (
         '  (void)title;\n'
-        '  snprintf(b,sizeof(b),"[nuwa-r35] t=%us m=%llu np=%d i=%us q=%llu l=%u r=%d f=%u",\n'
+        '  snprintf(b,sizeof(b),"[nuwa] t=%us m=%llu np=%d i=%us q=%llu l=%u r=%d f=%u",\n'
         '    now, thread_count, nprocs, now-visible->activity_at, irq_count, visible->dropped,\n'
         '    native_owner_root_accepted, vm_page_free_count);\n'
-        '  if (strlen(b) > 80) snprintf(b,sizeof(b),"[nuwa-r35] t=%us m=%llu np=%d",now,thread_count,nprocs);\n'
+        '  if (strlen(b) > 80) snprintf(b,sizeof(b),"[nuwa] t=%us m=%llu np=%d",now,thread_count,nprocs);\n'
         '  line(1,b,0xffffffff);\n'
         '  for (unsigned i = 0; i < 4; ++i) {\n'
         '    if (i < bp_r35_ring.count) {\n'
@@ -1030,6 +1196,92 @@ def inject_boot_progress_hooks(text):
     if text.count(exit_old) != 1:
         raise ValueError("BootProgress.c exit anchor changed")
     text = text.replace(exit_old, exit_new, 1)
+
+    if diag_sb:
+        proc_old = '      boot_process_capture();\n'
+        if text.count(proc_old) != 1:
+            raise ValueError("BootProgress.c process_monitor anchor changed")
+        proc_new = (
+            '      boot_process_capture();\n'
+            '      if(&nuwa_madf_worker)nuwa_madf_worker();\n'
+            '      if(&nuwa_sbu_worker)nuwa_sbu_worker();\n'
+            '      if(&nuwa_diag_sb_worker)nuwa_diag_sb_worker();\n'
+        )
+        text = text.replace(proc_old, proc_new, 1)
+
+        sig_old = (
+            '  uint64_t swaps=(&native_legacy_swap_validation_calls?native_legacy_swap_validation_calls:0)*31ULL+(&native_gop_gpu_offers?native_gop_gpu_offers+native_gop_gpu_completions*3:0);\n'
+            '  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+(now/10)*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;\n'
+        )
+        if text.count(sig_old) != 1:
+            raise ValueError("BootProgress.c crash_banner signature anchor changed")
+        sig_new = (
+            '  if(&nuwa_sb_public)gpu_sig=gpu_sig*131ULL+nuwa_sb_public;\n'
+            '  if(&nuwa_bbd_public)gpu_sig=gpu_sig*131ULL+nuwa_bbd_public;\n'
+            '  if(&nuwa_lsd_public)gpu_sig=gpu_sig*131ULL+nuwa_lsd_public;\n'
+            '  if(&nuwa_mcm_public)gpu_sig=gpu_sig*131ULL+nuwa_mcm_public;\n'
+            '  if(&nuwa_diag_sb_epoch)gpu_sig=gpu_sig*131ULL+nuwa_diag_sb_epoch;\n'
+            '  if(&nuwa_wc_epoch)gpu_sig=gpu_sig*131ULL+nuwa_wc_epoch;\n'
+            '  if(&nuwa_container_ready)gpu_sig=gpu_sig*131ULL+nuwa_container_ready;\n'
+            '  if(&native_data_persist_state)gpu_sig=gpu_sig*131ULL+native_data_persist_state+(&native_data_persist_writes?native_data_persist_writes:0)*17ULL;\n'
+            '  uint64_t swaps=(&native_legacy_swap_validation_calls?native_legacy_swap_validation_calls:0)*31ULL+(&native_gop_gpu_offers?native_gop_gpu_offers+native_gop_gpu_completions*3:0);\n'
+            '  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+(now/2)*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;\n'
+        )
+        text = text.replace(sig_old, sig_new, 1)
+
+        exit_unlock_old = (
+            '  for(unsigned i=0;i<3 && i<failed;++i)snprintf(rows[n++],120,"EXIT  %.100s",exit_records.failures[(failed-1-i)%3]);\n'
+            '  __atomic_store_n(&exit_lock,0,__ATOMIC_RELEASE);\n'
+        )
+        if text.count(exit_unlock_old) != 1:
+            raise ValueError("BootProgress.c crash_banner exit_lock anchor changed")
+        sb_block = (
+            exit_unlock_old +
+            '  {\n'
+            '    unsigned bcols=display.width/(6u*display.scale);if(bcols>119u)bcols=119u;if(bcols<40u)bcols=80u;\n'
+            '    bp_dsb_append_proc(rows,&n,40u);\n'
+            '    if(&nuwa_diag_sb_rows && n<40u)n+=nuwa_diag_sb_rows(rows+n,40u-n<22u?40u-n:22u,bcols);\n'
+            '    if(&nuwa_sbu_rows && n<40u)n+=nuwa_sbu_rows(rows+n,40u-n<2u?40u-n:2u,bcols,now);\n'
+            '    if(&nuwa_waitchain_rows && n<40u)n+=nuwa_waitchain_rows(rows+n,40u-n<3u?40u-n:3u,bcols);\n'
+            '    if(&nuwa_crash_rows && n<40u)n+=nuwa_crash_rows(rows+n,40u-n<2u?40u-n:2u,now);\n'
+            '    if(&nuwa_ark_row && n<40u && nuwa_ark_row(rows[n],120u))++n;\n'
+            '    if(&nuwa_madf_row) {\n'
+            '      for(unsigned k=0;k<6u && n<40u;++k) {\n'
+            '        if(!nuwa_madf_row(rows[n],bcols,now+2u*k))break;\n'
+            '        ++n;\n'
+            '      }\n'
+            '    }\n'
+            '  }\n'
+        )
+        text = text.replace(exit_unlock_old, sb_block, 1)
+
+        render_old = (
+            '  if(!n)return;\n'
+            '  unsigned cols=display.width/(6*display.scale);if(cols>119)cols=119;\n'
+        )
+        if text.count(render_old) != 1:
+            raise ValueError("BootProgress.c crash_banner render anchor changed")
+        render_new = (
+            '  { static int bp_compact=-1; if(bp_compact<0){unsigned v=1;PE_parse_boot_argn("banner-compact",&v,sizeof(v));bp_compact=v!=0;} if(bp_compact)bp_dsb_compact(rows,&n); }\n'
+            '  bp_dsb_select(rows,&n,bp_safe_rows(&display));\n'
+            '  if(!n)return;\n'
+            '  unsigned cols=display.width/(6*display.scale);if(cols>119)cols=119;\n'
+        )
+        text = text.replace(render_old, render_new, 1)
+
+        color_old = (
+            '    uint32_t color=!strncmp(r,"CRASH",5)||!strncmp(r,"PANIC",5)?0xffff5a5a:!strncmp(r,"REASON",6)?0xffff9a70:\n'
+            '      !strncmp(r,"EXIT",4)?0xffffe066:!strncmp(r,"GPU",3)?0xff66e0ff:r[0]==\' \'?0xffff8a8a:0xffb4bcc6;\n'
+        )
+        if text.count(color_old) != 1:
+            raise ValueError("BootProgress.c crash_banner color anchor changed")
+        color_new = (
+            '    uint32_t color=!strncmp(r,"CRASH",5)||!strncmp(r,"PANIC",5)||!strncmp(r,"DEAD",4)?0xffff5a5a:!strncmp(r,"REASON",6)||!strncmp(r,"CR ",3)?0xffff9a70:\n'
+            '      !strncmp(r,"EXIT",4)||!strncmp(r,"SB    ",6)||!strncmp(r,"PROC",4)?0xffffe066:\n'
+            '      !strncmp(r,"SHOT",4)||!strncmp(r,"T0 ",3)||!strncmp(r,"T1 ",3)||!strncmp(r,"T2 ",3)||!strncmp(r,"T3 ",3)||!strncmp(r,"DT0 ",4)||!strncmp(r,"DF0 ",4)||!strncmp(r,"DF1 ",4)||!strncmp(r,"DF2 ",4)||!strncmp(r,"DF3 ",4)||!strncmp(r,"F0 ",3)||!strncmp(r,"F1 ",3)||!strncmp(r,"F2 ",3)||!strncmp(r,"F3 ",3)||!strncmp(r,"X0 ",3)||!strncmp(r,"DX0 ",4)||!strncmp(r,"U1 ",3)||!strncmp(r,"U2 ",3)||!strncmp(r,"U3 ",3)||!strncmp(r,"LSD",3)||!strncmp(r,"SBU",3)||!strncmp(r,"SBW",3)||!strncmp(r,"ARK",3)?0xff7ee787:\n'
+            '      !strncmp(r,"GPU",3)?0xff66e0ff:r[0]==\' \'?0xffff8a8a:0xffb4bcc6;\n'
+        )
+        text = text.replace(color_old, color_new, 1)
 
     return text
 
@@ -1197,14 +1449,26 @@ def build(headers_archive, xnu_dir, output):
     bp_r12_dir = DEVICE / "package/boot-progress-r12"
     bp_src = work / "src/BootProgress.c"
     bp_src.parent.mkdir(parents=True, exist_ok=True)
-    bp_src.write_text(inject_boot_progress_hooks((bp_r12_dir / "BootProgress.c").read_text()))
+    bp_src.write_text(inject_boot_progress_hooks((bp_r12_dir / "BootProgress.c").read_text(), diag_sb=variant["diag_sb"]))
     bp_o = replay_xnu_c(bp_src, work / "obj/BootProgress.o", ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-mgeneral-regs-only", "-I", str(FONT_DIR), "-I", str(bp_r12_dir), "-I", str(bp_dir)])
+    bp_stub_flags = ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-DNUWA_VIRTIO_STUBS=1", "-DNUWA_HID_STANDIN=1", "-mgeneral-regs-only", "-I", str(bp_r12_dir), "-I", str(bp_dir)]
+    bp_objs = [bp_o]
+    if variant["diag_sb"]:
+        bp_stub_flags.append("-DNUWA_FAULT_PROBE=1")
     bp_stubs_o = replay_xnu_c(
         DEVICE / "package/boot-progress-r13/nuwa_boot_progress_stubs.c",
         work / "obj/nuwa_boot_progress_stubs.o",
-        ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-DNUWA_VIRTIO_STUBS=1", "-DNUWA_HID_STANDIN=1", "-mgeneral-regs-only", "-I", str(bp_r12_dir), "-I", str(bp_dir)],
+        bp_stub_flags,
     )
-    make_archive("libBootProgress.a", [bp_o, bp_stubs_o])
+    bp_objs.append(bp_stubs_o)
+    if variant["diag_sb"]:
+        bp_fault_o = replay_xnu_c(
+            DEVICE / "package/boot-progress-r13/nuwa_fault_probe.c",
+            work / "obj/nuwa_fault_probe.o",
+            ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-mgeneral-regs-only", "-I", str(bp_r12_dir), "-I", str(bp_dir)],
+        )
+        bp_objs.append(bp_fault_o)
+    make_archive("libBootProgress.a", bp_objs)
 
     # 3. NativeLegacyDisplay (+ GopFramebuffer/NativeLegacyDisplay.cpp adapted with --cpu-only --no-software-vsync + NuwaDisplayRefresh)
     verify_abi = load_mod("verify_nuwa_display_host_abi", DEVICE / "scripts/verify-nuwa-display-host-abi.py")
@@ -1250,15 +1514,23 @@ def build(headers_archive, xnu_dir, output):
     with tarfile.open(SHENGUFS_TAR, "r:") as tf:
         tf.extractall(ufs_src, filter="data")
     splice_smmu_takeover(ufs_src)
+    data_write_staged = work / "src/nuwa-data-write"
+    shutil.copytree(DEVICE / "package/nuwa-data-write", data_write_staged)
     if variant["data_layer"] == "retained":
-        splice_retained_shengufs(ufs_src, DEVICE / "package/nuwa-data-write")
+        splice_retained_shengufs(
+            ufs_src,
+            data_write_staged,
+            seed_profile=variant["seed_profile"],
+        )
+        shutil.copyfile(ufs_src / "DisposableData.h", data_write_staged / "DisposableData.h")
     vr_inc = BASE / "kits/VerifiedRoot/include"
     ufs_o = replay_xnu_cpp(
         ufs_src / "NativeUfs.cpp",
         work / "obj/NativeUfs.o",
-        ["-DNATIVE_VERIFIED_BLOCK=1", "-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1", "-mgeneral-regs-only",
+        ["-DNATIVE_VERIFIED_BLOCK=1", "-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1",
+         f"-DNUWA_SEED_PROFILE_{variant['seed_profile'].upper()}=1", "-mgeneral-regs-only",
          "-I", str(headers / "storage-headers"),
-         "-I", rel_work(ufs_src), "-I", str(DEVICE / "package/nuwa-data-write"),
+         "-I", rel_work(ufs_src), "-I", rel_work(data_write_staged),
          "-I", str(vr_inc), "-I", str(BASE / "drivers/VirtioMmioBlock")],
     )
     ufs_late_o = late_transform(ufs_o, work / "obj/NativeUfs.late.o", "__GLOBAL__sub_I_NativeUfs.cpp")
@@ -1418,10 +1690,17 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/nuwa_data_mount.o",
         ['-DXNU_NUWA_DATA_VOLUME_UUID="B0E0F71F-A265-4038-8F5C-6D3632859DEF"', "-I", str(DEVICE / "package/nuwa-data")],
     )
+    systemos_flags = ["-I", str(DEVICE / "package/nuwa-systemos")]
+    if variant["diag_sb"]:
+        systemos_flags.extend([
+            "-DNUWA_SB_THREADS=1",
+            "-DNUWA_WAITCHAIN=1",
+            "-I", str(DEVICE / "package/nuwa-waitchain"),
+        ])
     systemos_o = replay_xnu_bsd(
         DEVICE / "package/nuwa-systemos/nuwa_systemos.c",
         work / "obj/nuwa_systemos.o",
-        ["-I", str(DEVICE / "package/nuwa-systemos")],
+        systemos_flags,
     )
     systemos_iokit_o = replay_xnu_cpp(
         DEVICE / "package/nuwa-systemos/nuwa_systemos_iokit.cpp",
@@ -1554,6 +1833,7 @@ def build(headers_archive, xnu_dir, output):
         "__attribute__((weak)) void boot_progress_sync_draw(void) {}\n"
         "__attribute__((weak)) volatile uint32_t nuwa_dyld_flags_value = 0;\n"
         "__attribute__((weak)) volatile uint64_t nuwa_dyld_flags_read = 0;\n"
+        "__attribute__((weak)) bool nuwa_battery_install(void) { return false; }\n"
     )
     halt_flags = halt_restart_flags(variant)
     halt_o = replay_xnu_cpp(DEVICE / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", work / "obj/NuwaHaltRestart.o", halt_flags)
@@ -1565,6 +1845,20 @@ def build(headers_archive, xnu_dir, output):
         compile_obj(CLANG, stubs_c, work / "obj/nuwa_link_stubs.o"),
     ]
     make_archive("libNuwaSupport.a", support_objs)
+
+    # 10b. NuwaBattery (IOPMPowerSource + SM8550 SPMI Observer, gated by nuwa-battery=1)
+    bat_dir = DEVICE / "package/power"
+    bat_o = replay_xnu_cpp(
+        bat_dir / "NuwaBattery.cpp",
+        work / "obj/NuwaBattery.o",
+        ["-I", str(bat_dir)],
+    )
+    bat_late_o = late_transform(
+        bat_o,
+        work / "obj/NuwaBattery.late.o",
+        "__GLOBAL__sub_I_NuwaBattery.cpp",
+    )
+    make_archive("libNuwaBattery.a", [bat_late_o])
 
     # 11. firehose_kernel
     ldisp = work / "src/libdispatch"
@@ -1583,8 +1877,29 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libfirehose_kernel.a", [fh_o])
 
+    extra_archive_files = {}
+    if variant["diag_sb"]:
+        wc_src = work / "src/NuwaWaitchain.c"
+        wc_src.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(DEVICE / "package/nuwa-waitchain/NuwaWaitchain.c", wc_src)
+        wc_flags = [
+            "-DNUWA_WAITCHAIN=1",
+            "-Wno-shorten-64-to-32",
+            "-Wno-sign-conversion",
+            "-I", str(DEVICE / "package/nuwa-waitchain"),
+        ]
+        for obj_name, src_path in (
+            ("mach_msg.o", xnu_src / "osfmk/ipc/mach_msg.c"),
+            ("ipc_kmsg.o", xnu_src / "osfmk/ipc/ipc_kmsg.c"),
+            ("ipc_mqueue.o", xnu_src / "osfmk/ipc/ipc_mqueue.c"),
+            ("NuwaWaitchain.o", wc_src),
+        ):
+            extra_archive_files[f"waitchain/{obj_name}"] = replay_xnu_c(
+                src_path, work / "obj/waitchain" / obj_name, wc_flags
+            )
+
     with tarfile.open(output / "archives.tar", "w") as tf:
-        for name, path in sorted(built_archives.items()):
+        for name, path in sorted({**built_archives, **extra_archive_files}.items()):
             info = tf.gettarinfo(str(path), arcname=name)
             info.uid = info.gid = info.mtime = 0
             info.uname = info.gname = ""
@@ -1594,7 +1909,9 @@ def build(headers_archive, xnu_dir, output):
     manifest = {
         "scope": "nuwa-archives",
         "variant": variant,
+        "seed_shngseed2": SEED_SHNGSEED2[variant["seed_profile"]],
         "archives": [{"name": name, "sha256": sha256(path)} for name, path in sorted(built_archives.items())],
+        "waitchain_objects": sorted(extra_archive_files),
         "display_abi": display_abi,
         "display_original_relocations": disp_audit["original_relocations"],
         "hid_abi": hid_abi,
