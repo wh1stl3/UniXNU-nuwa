@@ -84,11 +84,14 @@ def build(output):
             fixup_entries.extend([
                 b"dyld_shared_cache_arm64.01,1c779c4,0b0b0094,1f2003d5",
                 b"dyld_shared_cache_arm64.01,1bfb074,643f0394,1f2003d5",
+            ])
+            if not variant.get("gpu"):
                 # CoreUI: skip +[CUIShapeEffectStack sharedCIContext] in
                 # -[_CUIGraphicVariantVectorGlyph _createGraphicVariantImageAtScale:...]
                 # so iconservicesagent does not crash in CI::GLContext::init without GPU.
-                b"dyld_shared_cache_arm64.09,375dc00,e8d70294,e0031faa",
-            ])
+                fixup_entries.append(
+                    b"dyld_shared_cache_arm64.09,375dc00,e8d70294,e0031faa",
+                )
         if variant.get("sb_fixup"):
             # Temporary nil-bypass for _systemAppInfo == nil in
             # -[SBApplicationController _loadApplications:remove:] (+0x6c):

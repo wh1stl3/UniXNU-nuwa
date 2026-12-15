@@ -2106,9 +2106,14 @@ def build(headers_archive, xnu_dir, output):
             + _c_byte_array("nuwa_adreno_zap_firmware_image", zap_fw_bytes),
             encoding="utf-8",
         )
+        cpufreq_o = replay_xnu_cpp(
+            gpu_dir / "NuwaCpuFreq.cpp",
+            work / "obj/gpu-probe/NuwaCpuFreq.o",
+            [],
+        )
         fw_blob_o = compile_obj(CLANG, fw_blob_c, work / "obj/gpu-probe/nuwa_adreno_fw.o", gpu_c_base)
         gpu_stubs_o = compile_asm(gpu_dir / "nuwa_gpu_stubs.S", work / "obj/gpu-probe/nuwa_gpu_stubs.o")
-        make_archive("libNuwaGpuProbe.a", [probe_o, fw_blob_o, gpu_stubs_o])
+        make_archive("libNuwaGpuProbe.a", [probe_o, cpufreq_o, fw_blob_o, gpu_stubs_o])
 
     # 11. firehose_kernel
     ldisp = work / "src/libdispatch"

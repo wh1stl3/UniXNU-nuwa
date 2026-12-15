@@ -4,6 +4,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSIterator.h>
@@ -18,6 +19,7 @@ extern kmod_info_t g_kernel_kmod_info;
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void nuwa_hid_static_init() __asm__("__GLOBAL__sub_I_NuwaHidStandin.cpp");
 volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
+volatile uint64_t nuwa_last_touch_ns = 0;
 volatile uint32_t nuwa_hid_rpt_ok, nuwa_hid_rpt_err, nuwa_hid_rpt_offline;
 volatile int32_t nuwa_hid_rpt_last_err;
 uint32_t nuwa_hid_stage, nuwa_hid_kbd_first, nuwa_hid_rpt_optin;
@@ -217,6 +219,9 @@ extern "C" IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y,
     if (rc == kIOReturnSuccess) {
         __atomic_fetch_add(&nuwa_hid_rpt_ok, 1u, __ATOMIC_RELAXED);
         __atomic_fetch_add(&native_touch_hid_reports, 1u, __ATOMIC_RELAXED);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        __atomic_store_n(&nuwa_last_touch_ns, ns, __ATOMIC_RELAXED);
     } else {
         if (rc == kIOReturnOffline) {
             __atomic_fetch_add(&nuwa_hid_rpt_offline, 1u, __ATOMIC_RELAXED);
@@ -240,6 +245,9 @@ extern "C" IOReturn nuwa_hid_send_buttons(uint8_t mask) {
     desc->release();
     if (rc == kIOReturnSuccess) {
         __atomic_fetch_add(&nuwa_hid_rpt_ok, 1u, __ATOMIC_RELAXED);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        __atomic_store_n(&nuwa_last_touch_ns, ns, __ATOMIC_RELAXED);
     } else {
         __atomic_fetch_add(&nuwa_hid_rpt_err, 1u, __ATOMIC_RELAXED);
     }

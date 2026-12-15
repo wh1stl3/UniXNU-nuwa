@@ -105,11 +105,11 @@ __asm__(
 	"\t.globl _native_adreno_wc_distrusted\n"
 	"\t.set _native_adreno_wc_distrusted, 0\n"
 #endif
+#if !defined(NUWA_GPU_ENABLED) || !NUWA_GPU_ENABLED
 	"\t.globl _native_cpufreq_row\n"
 	"\t.set _native_cpufreq_row, 0\n"
 	"\t.globl _native_cpufreq_stage\n"
 	"\t.set _native_cpufreq_stage, 0\n"
-#if !defined(NUWA_GPU_ENABLED) || !NUWA_GPU_ENABLED
 	"\t.globl _native_gop_gpu_abandoned\n"
 	"\t.set _native_gop_gpu_abandoned, 0\n"
 	"\t.globl _native_gop_gpu_completions\n"
@@ -312,7 +312,9 @@ boot_ui_trace_snapshot(unsigned now)
 	(void) now;
 }
 
+#if !defined(NUWA_GPU_ENABLED) || !NUWA_GPU_ENABLED
 void
 sheng_cpufreq_poll(void)
 {
 }
+#endif
