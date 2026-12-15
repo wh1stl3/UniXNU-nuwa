@@ -1529,7 +1529,27 @@ def build(headers_archive, xnu_dir, output):
     gfb_src_text = verify_abi.adapt_source(gfb_src_text, gfb_src_path)
     if not variant["gpu"]:
         gfb_src_text = verify_abi.cpu_only_source(gfb_src_text, gfb_src_path)
-    gfb_src_text = verify_abi.no_software_vsync_source(gfb_src_text, gfb_src_path)
+        gfb_src_text = verify_abi.no_software_vsync_source(gfb_src_text, gfb_src_path)
+    else:
+        # nuwa UEFI GOP (1440x3200x32bpp at 0xb8000000) stride is 5760 (0x1680), not sheng's 0x2fa0.
+        assert "kBootStride=0x2fa0;" in gfb_src_text, "expected kBootStride=0x2fa0 in NativeLegacyDisplay.cpp"
+        gfb_src_text = gfb_src_text.replace("kBootStride=0x2fa0;", "kBootStride=0x1680;", 1)
+        # Lazy startDirect(): NativeLegacyDisplay::start() may run before ShengUfs sets native_ufs_dpu_state.
+        direct_anchor = "if(directOn && !half && !gpuBypass && !latchRequest) {"
+        assert direct_anchor in gfb_src_text, "expected directOn branch in NativeLegacyDisplay.cpp"
+        gfb_src_text = gfb_src_text.replace(
+            direct_anchor,
+            "if(!directOn && &native_ufs_dpu_state && (native_ufs_dpu_state>>31))startDirect();\n        " + direct_anchor,
+            1,
+        )
+        # nuwa panel is fixed-rate 120Hz (no VRR); default sheng-vsync-fixed=1 so QuartzCore locks 120Hz without extra boot-arg bytes.
+        locked_anchor = 'unsigned locked=0;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));'
+        assert locked_anchor in gfb_src_text, "expected sheng-vsync-fixed anchor in NativeLegacyDisplay.cpp"
+        gfb_src_text = gfb_src_text.replace(
+            locked_anchor,
+            'unsigned locked=1;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));',
+            1,
+        )
     gfb_staged = work / "src/NativeLegacyDisplay.cpp"
     gfb_staged.parent.mkdir(parents=True, exist_ok=True)
     gfb_staged.write_text(gfb_src_text)
@@ -1546,8 +1566,9 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/NuwaDisplayRefresh.o",
         ["-iquote", str(DEVICE / "scripts/host")],
     )
-    disp_flags = ["-DNUWA_DISPLAY_HOST_NO_SOFTWARE_VSYNC=1", "-I", str(derived), "-I", str(DEVICE / "package")]
+    disp_flags = ["-I", str(derived), "-I", str(DEVICE / "package")]
     if not variant["gpu"]:
+        disp_flags.insert(0, "-DNUWA_DISPLAY_HOST_NO_SOFTWARE_VSYNC=1")
         disp_flags.insert(0, "-DNUWA_DISPLAY_HOST_CPU_ONLY=1")
     disp_o = replay_xnu_cpp(
         DEVICE / "package/NuwaLegacyDisplay.cpp",
@@ -1559,11 +1580,15 @@ def build(headers_archive, xnu_dir, output):
     for item in (gfb_o, gfb_late_o, disp_o, refresh_o, disp_bind_o, disp_addr_o):
         if not variant["gpu"]:
             verify_abi.inspect_cpu_only(BASE, item)
-        verify_abi.inspect_no_software_vsync(
-            BASE, item, driver=item in (gfb_o, gfb_late_o), allow_direct_timers=bool(variant["gpu"])
-        )
+            verify_abi.inspect_no_software_vsync(
+                BASE, item, driver=item in (gfb_o, gfb_late_o), allow_direct_timers=False
+            )
     disp_ar = make_archive("libNativeLegacyDisplay.a", [gfb_late_o, disp_o, disp_bind_o, disp_addr_o, refresh_o])
-    disp_audit = verify_abi.inspect_archive(BASE, disp_ar, [gfb_late_o, disp_o, disp_bind_o, disp_addr_o, refresh_o], no_software_vsync=True)
+    disp_audit = verify_abi.inspect_archive(
+        BASE, disp_ar, [gfb_late_o, disp_o, disp_bind_o, disp_addr_o, refresh_o],
+        no_software_vsync=not variant["gpu"],
+        software_vsync_bound=bool(variant["gpu"]),
+    )
     display_abi = json.loads((derived / "nuwa-display-abi.json").read_text())
 
     # 4. ShengUfs + VerifiedRoot + 20H392 IOBlockStorageDevice bindings

@@ -732,6 +732,8 @@ enum : unsigned {
         target = f'{symbol}.original'
         lines += [f'.globl {symbol}', f'{symbol}:', f'    b {target}']
         addresses += [f'.globl {target}', f'.set {target}, {entry["linked_address"]}']
+    vsync_linked = hex(va('5c1b838') + COLLECTION_SLIDE)
+    addresses += ['.globl _nuwa_donor_vsync_notify', f'.set _nuwa_donor_vsync_notify, {vsync_linked}']
     (out / 'original-addresses.S').write_text('\n'.join(addresses) + '\n')
     lines += ['', '// Qualified IOSurface getters. Descriptor is borrowed; W loads zero-extend.',
               '.text', '.p2align 2']

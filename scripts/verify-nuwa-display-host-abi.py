@@ -79,7 +79,9 @@ def adapt_source(text, original):
             (BASE_METHOD, NUWA_METHOD),
             ('extern "C" bool native_legacy_set_refresh_properties(void *display);',
              '#include "NuwaDisplayRefresh.h"'),
-            (BASE_REGISTER_REFRESH, ''),
+            (BASE_REGISTER_REFRESH,
+             '        unsigned hz=native_legacy_refresh_hz();\n'
+             '        if(primary && hz>60 && hz<=240)nuwa_legacy_publish_start_refresh(*this,hz);\n'),
             (BASE_HARDWARE_RETURN, NUWA_HARDWARE_RETURN)):
         if text.count(before) != 1:
             raise SystemExit(f'{original}: expected exactly one match for {before.splitlines()[0]}')
@@ -488,7 +490,7 @@ def inspect_metaclass_import(blob, sections, symbols, name):
     return {'got_pages': pairs, 'plain_pointers': pointers}
 
 
-def inspect_archive(base, archive, members, *, no_software_vsync):
+def inspect_archive(base, archive, members, *, no_software_vsync, software_vsync_bound=False):
     names = subprocess.check_output(['llvm-ar', 't', archive], text=True).splitlines()
     if names != [obj.name for obj in members]:
         raise SystemExit('unexpected archive member list')
@@ -498,9 +500,12 @@ def inspect_archive(base, archive, members, *, no_software_vsync):
     meta = abi['metaclass']
     original_abi = abi['original_imports']
     functions = original_abi['functions']
+    donor_vsync_notify = '_nuwa_donor_vsync_notify'
+    donor_vsync_notify_va = int(abi.get('donor_vsync_notify', '0xfffffff004c1b838'), 16)
     addresses = {n + '.original': int(e['linked_address'], 16) for n, e in functions.items()}
     addresses[meta['symbol']] = int(meta['linked_address'], 16)
     addresses[original_abi['vtable_symbol']] = int(original_abi['vtable_linked_address'], 16)
+    addresses[donor_vsync_notify] = donor_vsync_notify_va
     for obj in members:
         blob = subprocess.check_output(['llvm-ar', 'p', archive, obj.name])
         original = obj.read_bytes()
@@ -546,6 +551,11 @@ def inspect_archive(base, archive, members, *, no_software_vsync):
             (members[1].name, False)]:
         raise SystemExit('manual initializer must be defined by the driver and imported by the board TU')
     for name in addresses.keys() | functions.keys():
+        if name == donor_vsync_notify:
+            expected_imp = [(members[1].name, False)] if software_vsync_bound else None
+            if definitions.get(name) != [(members[3].name, False)] or undefined.get(name) != expected_imp:
+                raise SystemExit(f'{name}: donor vsync binding mismatch')
+            continue
         owner = members[2] if name in functions else members[3]
         importer = members[2] if name.endswith('.original') else members[0]
         if definitions.get(name) != [(owner.name, False)] or undefined.get(name) != [(importer.name, False)]:
@@ -555,7 +565,8 @@ def inspect_archive(base, archive, members, *, no_software_vsync):
         raise SystemExit('original-class import closure failed')
     missing_glue = {name for name in unresolved if name.startswith(
         ('_native_legacy_surface_', '_native_legacy_set_refresh_', '_native_legacy_vsync_'))}
-    if missing_glue != (set() if no_software_vsync else DEFERRED):
+    expected_missing = set() if (no_software_vsync or software_vsync_bound) else DEFERRED
+    if missing_glue != expected_missing:
         raise SystemExit(f'unexpected unresolved glue: {sorted(missing_glue)}')
     if (OLD_REFRESH in definitions or OLD_REFRESH in undefined or
             definitions.get(START_REFRESH) != [(members[4].name, False)] or

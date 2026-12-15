@@ -10,17 +10,16 @@ enum class Result {
 };
 
 template<class Backend>
-Result publishFallback(Backend &backend, Mode mode)
+Result publishForHz(Backend &backend, Mode mode, unsigned hz)
 {
-    constexpr uint32_t min = 0x04444444;
+    const uint32_t min = (hz == 120u) ? 0x02222222u : 0x04444444u;
     const uint32_t max = mode == Mode::Fixed ? min : 0x0aaaaaaa;
     const auto ticks = [&backend](uint32_t word) {
         return backend.ticks((uint64_t(word) * 1000000000ULL) >> 32);
     };
     const uint64_t minTicks = ticks(min);
     const uint64_t maxTicks = mode == Mode::Fixed ? minTicks : ticks(max);
-    // Software 60 Hz fallback, not a measured panel period.
-    constexpr uint64_t stepNs = 16666667;
+    const uint64_t stepNs = (hz == 120u) ? 8333333ULL : 16666667ULL;
     const uint64_t stepTicks = backend.ticks(stepNs);
     // Donor writes zero-extended w2 into a 64-bit OSNumber. Reject a
     // nonrepresentable conversion instead of silently wrapping the period.
@@ -70,11 +69,22 @@ Result publishFallback(Backend &backend, Mode mode)
 }
 
 template<class Backend>
+Result publishFallback(Backend &backend, Mode mode)
+{
+    return publishForHz(backend, mode, 60u);
+}
+
+template<class Backend>
 bool publishFixedForStart(Backend &backend, unsigned requestedHz)
 {
-    // Absent/zero selects the software fallback; 60 is compatible with it.
-    return (requestedHz == 0 || requestedHz == 60) &&
-        publishFallback(backend, Mode::Fixed) == Result::Published;
+    // Absent/zero selects 60 Hz fallback; 60 and 120 are supported.
+    if (requestedHz == 0 || requestedHz == 60) {
+        return publishForHz(backend, Mode::Fixed, 60u) == Result::Published;
+    }
+    if (requestedHz == 120) {
+        return publishForHz(backend, Mode::Fixed, 120u) == Result::Published;
+    }
+    return false;
 }
 }
 

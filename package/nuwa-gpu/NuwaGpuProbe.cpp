@@ -304,7 +304,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
 	voteLevel(floor);
 
 	for (;;) {
-		IOSleep(16);
+		IOSleep(8);
 		const uint64_t t = mach_absolute_time();
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(t - lastT, &ns);
@@ -322,7 +322,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
 		const bool active = (busyNs > 0ULL) || (rptr != wptr);
 		native_gpu_dcvs[4] = static_cast<uint32_t>((busyNs * 100ULL) / ns);
 
-		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[9], __ATOMIC_RELAXED);
+		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
 		const uint32_t curTouch = __atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED);
 		if (curTouch != prevTouch) {
 			prevTouch = curTouch;

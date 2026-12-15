@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-16 Phase C：DPU 9.2 硬件零拷贝直出（`sheng-dpu-scanout=2` + `kBootStride=0x1680` + 懒初始化 `startDirect()`）+ 面板 120Hz DCS 切换（`timing@wqhd_120hz_index_01` 32 包 `hz120=0`）+ 三星 E6 OLED 背光感知曲线 LUT（`kMinLevel=48` + 50% 开机保底）+ 边缘手势优化（`kEdgeY=180px`）实机验收通过（`fe5ed56e` 实机 `71F3553C…3D3B`：`flips=1246 lat=1246 dir=1246 cpy=0 d2=0 d7=0 dpu=80000003 hz120=0`、`DPU v0/v1=0c8002d0` 确认硬件严格 `720×3200×2`、`pk=47.7/47.7` 峰值帧率遥测、`bl=727/987`、解锁与控制中心下拉顺畅；120fps 实测冲刺待下一阶段排查 `QuartzCore` 心跳与直出流水线；方案 B 审查 PASS，未经 `deep_reviewer`）。**
+
 **2026-12-16 全自动 USB 调试闭环（SM8550 DWC3 HS CDC-ACM `VID 1209:PID 316D` + Windows 免驱 `COM3` + 一键 `reboot-fastboot` 经 `BootResetCore.h` `SDAM 0x7148` + `PSCI_SYSTEM_RESET2` `0xc4000012` 热复位直达 `fastboot`）实机验收通过，并已完成撤掉屏幕 Banner 与编译期性能开关收敛（`variant.json` 切换 `diag_banner: false` + `diag_sb: false` + `usb_debug: true`，`993B530E…` 实机 `COM3` 实时回传完整开机日志与 `status`，`SCHED mean_late_us=557 >50ms=0`；同步将 UI 就绪/开机 Boost 守卫改为后端无关的 `native_legacy_swapstat[9] > 3`；方案 B 审查 PASS，未经 `deep_reviewer`）。**
 
 **2026-12-16 智能调频（SM8550 3+4+1+L3 EPSS 逐核动态 DVFS + 45s 开机 Boost + Adreno 740 GMU HFI DCVS）实机验收通过（`fe5ed56e` 实机 `4D339BE9…`：Adreno 740 Metal 桌面稳定运行、`CPU m4 d0:441 d1:1056 d2:1478 L3:729 gpu:348(L3,c36,t60)`、`flt=0`、开机 Boost 进锁屏后自动释放；同步补上 `native_gop_gpu_completions >= 3` 触摸 Boost 守卫，并已完成 WWDC 2022 壁纸 bindfs 挂载基础设施与 `CoreUI` `09,375dc00` GPU 模式下移除；方案 B 审查 PASS，未经 `deep_reviewer`）。**

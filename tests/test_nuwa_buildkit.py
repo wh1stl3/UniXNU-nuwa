@@ -422,10 +422,8 @@ class TestPackagingAndAdt(unittest.TestCase):
             "boot-progress=2",
             "aks=1",
             "disable-watchdogd=1",
-            "boot-progress-scale=3",
             "sheng-data-persist=2",
             "nuwa-lite=2",
-            "nuwa-hid-standin=1",
             "sheng-smp=1",
             "armcpu-spi-ipi=1",
             "cpus=8",
@@ -434,8 +432,12 @@ class TestPackagingAndAdt(unittest.TestCase):
             "nuwa-gpu-addon=1",
             "nuwa-no-lc=1",
             "sheng-fb-gpu=1",
+            "sheng-dpu-scanout=2",
+            "sheng-vsync=120",
         ):
             self.assertIn(token, self.payload.BOOT_ARGS)
+        self.assertNotIn("boot-progress-scale=3", self.payload.BOOT_ARGS.split())
+        self.assertNotIn("nuwa-backlight=1", self.payload.BOOT_ARGS.split())
         self.assertNotIn("banner-compact=0", self.payload.BOOT_ARGS.split())
         self.assertNotIn("armcpu-self-ipi=1", self.payload.BOOT_ARGS.split())
         self.assertNotIn("disable-jobs=com.apple.iconservices.iconservicesagent", self.payload.BOOT_ARGS.split())
@@ -499,7 +501,21 @@ class TestPackagingAndAdt(unittest.TestCase):
 
         nogpu_args = self.payload.build_boot_args({**default_variant, "diag_sb": True, "gpu": False}).split()
         self.assertNotIn("nuwa-gpu-probe=5", nogpu_args)
+        self.assertNotIn("sheng-dpu-scanout=2", nogpu_args)
+        self.assertNotIn("sheng-vsync=120", nogpu_args)
         self.assertIn("nuwa-waitchain=1", nogpu_args)
+
+        banner_args = self.payload.build_boot_args({**default_variant, "diag_banner": True}).split()
+        self.assertIn("boot-progress-scale=3", banner_args)
+        self.assertNotIn("sheng-dpu-scanout=2", banner_args)
+
+        for diag_banner in (False, True):
+            for gpu in (False, True):
+                for data_reset in (False, True):
+                    for hid_rpt in (False, True):
+                        combo = {**default_variant, "diag_banner": diag_banner, "gpu": gpu, "data_reset": data_reset, "hid_rpt": hid_rpt}
+                        combo_args = self.payload.build_boot_args(combo)
+                        self.assertLess(len(combo_args.encode("ascii")), 608, f"overflow for {combo}")
 
         nohid_args = self.payload.build_boot_args({**default_variant, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "smp_cpus": 0}).split()
         self.assertNotIn("nuwa-hid-kf=1", nohid_args)

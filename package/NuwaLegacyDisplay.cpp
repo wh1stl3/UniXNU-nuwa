@@ -390,6 +390,12 @@ void native_legacy_retirement_observed(IOService *) {
   __atomic_fetch_add(&nuwa_dsp_ret, 1u, __ATOMIC_RELAXED);
 }
 #if !defined(NUWA_DISPLAY_HOST_NO_SOFTWARE_VSYNC)
+extern void nuwa_donor_vsync_notify(void *self, uint64_t count, uint64_t ct, uint64_t interval);
+static volatile uint64_t nuwa_vsync_seq = 0;
+void native_legacy_vsync_notify(void *self, uint64_t, uint64_t ct, uint64_t interval) {
+  const uint64_t seq = __atomic_add_fetch(&nuwa_vsync_seq, 1ULL, __ATOMIC_RELAXED);
+  nuwa_donor_vsync_notify(self, seq, ct, interval);
+}
 void native_legacy_vsync_observed(unsigned event, unsigned) {
   if (event == 1) __atomic_fetch_add(&nuwa_dsp_vy, 1u, __ATOMIC_RELAXED);
 }

@@ -60,8 +60,9 @@ def build_boot_args(variant):
         "-v", "serial=3", "native-ufs-root=1", "native-ufs-lun=0", "nuwa-pmgr=2",
         "rd=uuid", "boot-uuid=DADD93F8-DBBF-4B17-A1DF-0F11E64172F7",
         "boot-progress=2", "aks=1", "disable-watchdogd=1",
-        "boot-progress-scale=3",
     ]
+    if variant.get("diag_banner", True):
+        tokens.append("boot-progress-scale=3")
     if not variant.get("smp_cpus"):
         tokens.append("build-tag=nuwa")
     if variant["data_persist"]:
@@ -73,7 +74,7 @@ def build_boot_args(variant):
         "offline-legacy-gop=1", "offline-legacy-pm=1",
         "offline-legacy-phase=4", "offline-legacy-validate=1",
         "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
-        "nuwa-lite=2", "nuwa-mg-reset=1", "nuwa-hid-standin=1",
+        "nuwa-lite=2",
     ])
     if variant["battery"]:
         tokens.append("nuwa-battery=1")
@@ -85,11 +86,12 @@ def build_boot_args(variant):
         tokens.append("nuwa-hid-rpt=1")
     if variant["touch_stage"]:
         tokens.append(f"nuwa-touch={variant['touch_stage']}")
-    tokens.append("nuwa-backlight=1")
     if variant.get("smp_cpus"):
         tokens.extend(["sheng-smp=1", "armcpu-spi-ipi=1", f"cpus={variant['smp_cpus']}"])
     if variant.get("gpu"):
-        tokens.extend(["nuwa-gpu-probe=5", "nuwa-gpu-addon=1", "nuwa-no-lc=1", "sheng-fb-gpu=1"])
+        tokens.extend(["nuwa-gpu-probe=5", "nuwa-gpu-addon=1", "nuwa-no-lc=1", "sheng-fb-gpu=1", "sheng-vsync=120"])
+        if not variant.get("diag_banner", True):
+            tokens.append("sheng-dpu-scanout=2")
     if variant["data_reset"]:
         tokens.append("sheng-data-reset=1")
     args = " ".join(tokens)

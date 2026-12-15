@@ -74,7 +74,7 @@ static EpssDom gL3;
 static uint32_t gCpuMode = 4u;
 static uint32_t gCapKhz = 0u;
 static uint32_t gBoostMs = 500u;
-static uint32_t gBootBoostMs = 45000u;
+static uint32_t gBootBoostMs = 70000u;
 static bool gTurbo = false;
 static bool gStarted = false;
 static volatile uint32_t gBootBoostActive = 0u;
@@ -222,7 +222,7 @@ static void cpuFreqThread(void *, wait_result_t) {
 
 		/* Boot boost & UI-ready guard: backend-agnostic display flip count (native_legacy_swapstat[9],
 		 * works identically for CPU, GOP, and DPU direct scanout). */
-		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[9], __ATOMIC_RELAXED);
+		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
 		const bool uiReady = (dispFlips > 3u);
 		const bool bootBoost = (gBootBoostMs > 0u) && !uiReady &&
 		                       (nowNs >= bootStartNs) &&
@@ -424,7 +424,7 @@ extern "C" void nuwa_cpufreq_install(void) {
 		native_cpufreq_stage = 0u;
 		return;
 	}
-	unsigned capMhz = 0u, boostMs = 500u, bootBoostMs = 45000u, turbo = 0u;
+	unsigned capMhz = 0u, boostMs = 500u, bootBoostMs = 70000u, turbo = 0u;
 	if (PE_parse_boot_argn("nuwa-cpufreq-cap", &capMhz, sizeof(capMhz)) && capMhz >= 300u) {
 		gCapKhz = capMhz * 1000u;
 	}
