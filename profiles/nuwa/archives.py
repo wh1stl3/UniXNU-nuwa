@@ -43,12 +43,12 @@ SEED_SHNGSEED2 = {
 
 def load_variant(path=VARIANT_JSON):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "smp_cpus", "touch_stage"}
+    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_banner", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "smp_cpus", "touch_stage", "usb_debug"}
     if not isinstance(cfg, dict) or set(cfg) != expected_keys:
         raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
     if cfg["data_layer"] not in ("retained", "candidate"):
         raise ValueError(f"invalid data_layer in variant.json: {cfg['data_layer']!r}")
-    for key in ("battery", "data_persist", "data_reset", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup"):
+    for key in ("battery", "data_persist", "data_reset", "diag_banner", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "usb_debug"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
     if type(cfg["touch_stage"]) is not int or not (0 <= cfg["touch_stage"] <= 4):
@@ -1395,9 +1395,9 @@ def build(headers_archive, xnu_dir, output):
         subprocess.run(cmd, env=env, cwd=str(work), check=True)
         return obj
 
-    def compile_asm(src, obj):
+    def compile_asm(src, obj, extra_flags=()):
         obj.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [str(CLANG), "-target", "arm64-apple-ios16.0", "-arch", "arm64", "-c", rel_work(src), "-o", rel_work(obj)]
+        cmd = [str(CLANG), "-target", "arm64-apple-ios16.0", "-arch", "arm64", *extra_flags, "-c", rel_work(src), "-o", rel_work(obj)]
         if cc_wrapper:
             cmd = [cc_wrapper, *cmd]
         subprocess.run(cmd, env=env, cwd=str(work), check=True)
@@ -1493,13 +1493,20 @@ def build(headers_archive, xnu_dir, output):
     bp_src = work / "src/BootProgress.c"
     bp_src.parent.mkdir(parents=True, exist_ok=True)
     bp_src.write_text(inject_boot_progress_hooks((bp_r12_dir / "BootProgress.c").read_text(), diag_sb=variant["diag_sb"]))
-    bp_o = replay_xnu_c(bp_src, work / "obj/BootProgress.o", ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-mgeneral-regs-only", "-I", str(FONT_DIR), "-I", str(bp_r12_dir), "-I", str(bp_dir)])
+    bp_flags = [
+        "-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1",
+        f"-DNUWA_DIAG_BANNER={1 if variant['diag_banner'] else 0}",
+        "-mgeneral-regs-only", "-I", str(FONT_DIR), "-I", str(bp_r12_dir), "-I", str(bp_dir),
+    ]
+    bp_o = replay_xnu_c(bp_src, work / "obj/BootProgress.o", bp_flags)
     bp_stub_flags = ["-UXNU_BOOT_PROGRESS", "-DXNU_BOOT_PROGRESS=1", "-DNUWA_VIRTIO_STUBS=1", "-DNUWA_HID_STANDIN=1", "-mgeneral-regs-only", "-I", str(bp_r12_dir), "-I", str(bp_dir)]
     bp_objs = [bp_o]
     if variant["diag_sb"]:
         bp_stub_flags.append("-DNUWA_FAULT_PROBE=1")
     if variant["gpu"]:
         bp_stub_flags.append("-DNUWA_GPU_ENABLED=1")
+    if variant["gpu"] and variant["usb_debug"]:
+        bp_stub_flags.append("-DNUWA_USB_DEBUG=1")
     bp_stubs_o = replay_xnu_c(
         DEVICE / "package/boot-progress-r13/nuwa_boot_progress_stubs.c",
         work / "obj/nuwa_boot_progress_stubs.o",
@@ -2112,8 +2119,17 @@ def build(headers_archive, xnu_dir, output):
             [],
         )
         fw_blob_o = compile_obj(CLANG, fw_blob_c, work / "obj/gpu-probe/nuwa_adreno_fw.o", gpu_c_base)
-        gpu_stubs_o = compile_asm(gpu_dir / "nuwa_gpu_stubs.S", work / "obj/gpu-probe/nuwa_gpu_stubs.o")
-        make_archive("libNuwaGpuProbe.a", [probe_o, cpufreq_o, fw_blob_o, gpu_stubs_o])
+        gpu_stub_flags = ("-DNUWA_USB_DEBUG=1",) if variant["usb_debug"] else ()
+        gpu_stubs_o = compile_asm(gpu_dir / "nuwa_gpu_stubs.S", work / "obj/gpu-probe/nuwa_gpu_stubs.o", gpu_stub_flags)
+        gpu_probe_objs = [probe_o, cpufreq_o, fw_blob_o, gpu_stubs_o]
+        if variant["usb_debug"]:
+            usb_o = replay_xnu_cpp(
+                DEVICE / "package/nuwa-usb-debug/NuwaUsbDebug.cpp",
+                work / "obj/gpu-probe/NuwaUsbDebug.o",
+                [],
+            )
+            gpu_probe_objs.append(usb_o)
+        make_archive("libNuwaGpuProbe.a", gpu_probe_objs)
 
     # 11. firehose_kernel
     ldisp = work / "src/libdispatch"

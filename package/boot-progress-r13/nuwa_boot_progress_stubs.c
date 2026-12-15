@@ -73,6 +73,10 @@ __asm__(
 	"\t.set _boot_process_busy, 0\n"
 	"\t.globl _boot_process_passes\n"
 	"\t.set _boot_process_passes, 0\n"
+#if !defined(NUWA_USB_DEBUG) || !NUWA_USB_DEBUG
+	"\t.globl _nuwa_usb_debug_row\n"
+	"\t.set _nuwa_usb_debug_row, 0\n"
+#endif
 	"\t.globl _boot_process_rows\n"
 	"\t.set _boot_process_rows, 0\n"
 	"\t.globl _boot_process_seen\n"
@@ -257,11 +261,19 @@ boot_diag_stream(int (*sink)(const void *, uint32_t, void *), void *context)
 	return -1;
 }
 
+#if !defined(NUWA_USB_DEBUG) || !NUWA_USB_DEBUG
 void
 boot_log_tick(unsigned now)
 {
 	(void) now;
 }
+
+void
+nuwa_usb_log_putc(char c)
+{
+	(void) c;
+}
+#endif
 
 void
 boot_process_capture(void)

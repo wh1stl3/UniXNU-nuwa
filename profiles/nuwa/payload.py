@@ -38,12 +38,12 @@ EPOCH = 315532800
 
 def load_variant(path=VARIANT_JSON):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "smp_cpus", "touch_stage"}
+    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_banner", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "smp_cpus", "touch_stage", "usb_debug"}
     if not isinstance(cfg, dict) or set(cfg) != expected_keys:
         raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
     if cfg["data_layer"] not in ("retained", "candidate"):
         raise ValueError(f"invalid data_layer in variant.json: {cfg['data_layer']!r}")
-    for key in ("battery", "data_persist", "data_reset", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup"):
+    for key in ("battery", "data_persist", "data_reset", "diag_banner", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "usb_debug"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
     if type(cfg["touch_stage"]) is not int or not (0 <= cfg["touch_stage"] <= 4):

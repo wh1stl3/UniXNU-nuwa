@@ -3,7 +3,8 @@
   "data_layer": "retained",
   "data_persist": true,
   "data_reset": false,
-  "diag_sb": true,
+  "diag_banner": false,
+  "diag_sb": false,
   "gpu": true,
   "halt_hold": false,
   "hid_kf": true,
@@ -13,5 +14,6 @@
   "sb_fixup": true,
   "seed_profile": "skip_setup",
   "smp_cpus": 8,
-  "touch_stage": 4
+  "touch_stage": 4,
+  "usb_debug": true
 }

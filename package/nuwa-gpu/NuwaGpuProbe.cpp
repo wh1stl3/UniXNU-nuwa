@@ -65,7 +65,7 @@ extern volatile uint32_t native_adreno_wc_enabled;
 extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_mem[59];
 extern volatile uint32_t native_touch_hid_reports;
-extern volatile uint64_t native_gop_gpu_completions __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swapstat[16];
 volatile uint32_t native_gpu_dcvs[15] = {};
 void nuwa_cpufreq_install(void);
 void nuwa_stage1_usb_dpu_probe(void);
@@ -322,13 +322,11 @@ static void gpuDcvsThread(void *, wait_result_t) {
 		const bool active = (busyNs > 0ULL) || (rptr != wptr);
 		native_gpu_dcvs[4] = static_cast<uint32_t>((busyNs * 100ULL) / ns);
 
-		const uint64_t gopDone = (&native_gop_gpu_completions != nullptr)
-		                             ? __atomic_load_n(&native_gop_gpu_completions, __ATOMIC_RELAXED)
-		                             : 0ULL;
+		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[9], __ATOMIC_RELAXED);
 		const uint32_t curTouch = __atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED);
 		if (curTouch != prevTouch) {
 			prevTouch = curTouch;
-			if (gopDone >= 3ULL && boostAbs) {
+			if (dispFlips > 3u && boostAbs) {
 				touchEnd = t + boostAbs;
 				native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1u;
 			}
@@ -1476,6 +1474,8 @@ extern "C" void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t
 	}
 }
 
+extern "C" void nuwa_usb_debug_install(void) __attribute__((weak_import));
+
 extern "C" void nuwa_gpu_probe_install(void) {
 	uint32_t mode = 0;
 	if (!PE_parse_boot_argn("nuwa-gpu-probe", &mode, sizeof(mode)) || mode == 0) {
@@ -1486,4 +1486,7 @@ extern "C" void nuwa_gpu_probe_install(void) {
 		probeSmmuAndGmu(mode);
 	}
 	nuwa_cpufreq_install();
+	if (nuwa_usb_debug_install) {
+		nuwa_usb_debug_install();
+	}
 }

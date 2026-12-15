@@ -461,7 +461,8 @@ class TestPackagingAndAdt(unittest.TestCase):
             "data_layer": "retained",
             "data_persist": True,
             "data_reset": False,
-            "diag_sb": True,
+            "diag_banner": False,
+            "diag_sb": False,
             "gpu": True,
             "halt_hold": False,
             "hid_kf": True,
@@ -472,6 +473,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             "seed_profile": "skip_setup",
             "smp_cpus": 8,
             "touch_stage": 4,
+            "usb_debug": True,
         })
         self.assertEqual(archives_mod.load_variant(), default_variant)
 
@@ -495,7 +497,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertIn("cpus=8", daily_args)
         self.assertNotIn("armcpu-self-ipi=1", daily_args)
 
-        nogpu_args = self.payload.build_boot_args({**default_variant, "gpu": False}).split()
+        nogpu_args = self.payload.build_boot_args({**default_variant, "diag_sb": True, "gpu": False}).split()
         self.assertNotIn("nuwa-gpu-probe=5", nogpu_args)
         self.assertIn("nuwa-waitchain=1", nogpu_args)
 
