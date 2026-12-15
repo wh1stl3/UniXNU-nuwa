@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-15 真 8 核全核在线（`ticks 800`，`t=119s` 进锁屏）+ AMOLED MIPI DSI0 亮度调节实机可用（`NuwaBacklight` + 控制中心实时调光）+ GPU Phase 3 Step 1–2 全量内核链接与实机预检全绿（`fe5ed56e` 实机 `dcc48c03…`：`cmdb v=1 db=0 vs=0`、`smmu cr0=2e0406 smr=24/24 cb=22/22`、`gmu rst=1 ret=0 rsc=0 hfi=0`；方案 B 审查 PASS，未经 `deep_reviewer`）：** [观察](docs/nuwa-gpu-step2-backlight-8core-20261215.md)。
+
 **2026-12-15 多核 SMP（`cpus=2` `ticks 197` 进锁屏，`cpus=8` `ticks 402` 四核在线）+ `RetainedPersist` SMP 持久化修复（`DATA st=2 wr=37745 er=0`）+ `display` 329 修复 + 桌面首次出现 App 图标格/Dock 并打开「设置 → 通用」（`fe5ed56e` 实机 `eb6d7207…` / `3df06e12…`，点「关于本机」后 `SpringBoard` 重启回锁屏，另 4 核未起待查；方案 B 审查 PASS，未经 `deep_reviewer`）：** [观察](docs/nuwa-smp-homescreen-20261215.md)。
 
 **2026-12-15 真实手指上滑解锁进桌面 + 三颗硬按键（电源/音量加减）SPMI/HID 打通 + `work_interval` 修复（`fe5ed56e` 实机 `c7659c05…`：`edge::install` `0x800` 上滑解锁成功且 `SpringBoard p25` 全程存活无崩溃、`btn1/0/6` 三键 6 事件送达 `IOHIDEventDriver`、`ok=225 err=0`；方案 B 审查 PASS，未经 `deep_reviewer`）：** [观察](docs/nuwa-touch-bringup-20261215.md)。

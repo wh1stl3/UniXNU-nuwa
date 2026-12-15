@@ -1,0 +1,7 @@
+# XNU 8796 GPU Phase 2 patches (apply after patches/xnu/series)
+8796-task-get-gpu-role.patch
+8796-offline-native-gpu-broker.patch
+8796-zzw-native-adreno-sandbox-grant.patch
+8796-zzwb-native-sandbox-grant-set-properties.patch
+8796-zzy-native-gpu-addon-mount.patch
+8796-zzyc-owner-skip-launch-constraints.patch

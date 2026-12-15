@@ -43,12 +43,12 @@ SEED_SHNGSEED2 = {
 
 def load_variant(path=VARIANT_JSON):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "smp_cpus", "touch_stage"}
+    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "smp_cpus", "touch_stage"}
     if not isinstance(cfg, dict) or set(cfg) != expected_keys:
         raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
     if cfg["data_layer"] not in ("retained", "candidate"):
         raise ValueError(f"invalid data_layer in variant.json: {cfg['data_layer']!r}")
-    for key in ("battery", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup"):
+    for key in ("battery", "data_persist", "data_reset", "diag_sb", "gpu", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
     if type(cfg["touch_stage"]) is not int or not (0 <= cfg["touch_stage"] <= 4):
@@ -1046,7 +1046,7 @@ def inject_boot_progress_hooks(text, diag_sb=False):
             "          !strncmp(r, \"SBU\", 3) || !strncmp(r, \"SBW\", 3) ||\n"
             "          !strncmp(r, \"CR \", 3) || !strncmp(r, \"CR\\t\", 3) ||\n"
             "          !strncmp(r, \"ARK\", 3) || !strncmp(r, \"LSD\", 3) ||\n"
-            "          !strncmp(r, \"LOAD\", 4) || !strncmp(r, \"UFS\", 3) || !strncmp(r, \"SCHED\", 5) ||\n"
+            "          !strncmp(r, \"UFS\", 3) || !strncmp(r, \"SCHED\", 5) ||\n"
             "          !strncmp(r, \"GPU1\", 4) || !strncmp(r, \"GPU2\", 4)) keep = 0;\n"
             "    }\n"
             "    if (keep) { if (out != i) memcpy(rows[out], rows[i], 120u); ++out; }\n"
@@ -1498,6 +1498,8 @@ def build(headers_archive, xnu_dir, output):
     bp_objs = [bp_o]
     if variant["diag_sb"]:
         bp_stub_flags.append("-DNUWA_FAULT_PROBE=1")
+    if variant["gpu"]:
+        bp_stub_flags.append("-DNUWA_GPU_ENABLED=1")
     bp_stubs_o = replay_xnu_c(
         DEVICE / "package/boot-progress-r13/nuwa_boot_progress_stubs.c",
         work / "obj/nuwa_boot_progress_stubs.o",
@@ -1903,6 +1905,19 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libNuwaBattery.a", [bat_late_o])
 
+    # 10b2. NuwaBacklight (SM8550 MIPI DSI0 AMOLED DCS 0x51, independent of GPU/Battery, gated by nuwa-backlight=1)
+    bl_o = replay_xnu_cpp(
+        bat_dir / "NuwaBacklight.cpp",
+        work / "obj/NuwaBacklight.o",
+        ["-I", str(bat_dir)],
+    )
+    bl_late_o = late_transform(
+        bl_o,
+        work / "obj/NuwaBacklight.late.o",
+        "__GLOBAL__sub_I_NuwaBacklight.cpp",
+    )
+    make_archive("libNuwaBacklight.a", [bl_late_o])
+
     # 10c. NuwaTouch (QcomGeniSpi + FtsProtocol/FtsTouchCore + NuwaTouchProbe, gated by nuwa-touch=1..4)
     touch_dir = DEVICE / "package/nuwa-touch"
     geni_dir = BASE / "drivers/QcomGeniSpi"
@@ -1923,6 +1938,131 @@ def build(headers_archive, xnu_dir, output):
         ),
     ]
     make_archive("libNuwaTouch.a", touch_objs)
+
+    # 10d. GPU Phase 3 (Adreno 740 + ArmSmmu4K + AdrenoPM4 + AdrenoFirmware + Sm8550Platform + NativeGOPPresenter + NuwaGpuProbe)
+    if variant["gpu"]:
+        gpu_dir = DEVICE / "package/nuwa-gpu"
+        gpu_inputs_dir = gpu_dir / "include"
+        smmu_kit = BASE / "kits/ArmSmmu4K"
+        pm4_kit = BASE / "kits/AdrenoPM4"
+        fw_kit = BASE / "kits/AdrenoFirmware"
+        sm8550_plat = WORKSPACE / "UniXNU-sm8550-common/kits/Sm8550Platform"
+        adreno_drv = BASE / "drivers/Adreno740"
+        adreno_metal = BASE / "drivers/AdrenoMetal"
+        gfb_dir = BASE / "drivers/GopFramebuffer"
+
+        compat_inc = work / "src/nuwa-gpu-compat"
+        compat_inc.mkdir(parents=True, exist_ok=True)
+        for sheng_name, nuwa_name in (
+            ("ShengGmuSource.h", "NuwaGmuSource.h"),
+            ("ShengGmuCommandDbSource.h", "NuwaGmuCommandDbSource.h"),
+            ("ShengGmuVotesSource.h", "NuwaGmuVotesSource.h"),
+            ("ShengGpuSmmuSource.h", "NuwaGpuSmmuSource.h"),
+        ):
+            guard = sheng_name.upper().replace(".", "_")
+            extra_def = (
+                "#define SHENG_GMU_VOTES_CHIP_ID NUWA_GMU_VOTES_CHIP_ID\n"
+                if sheng_name == "ShengGmuVotesSource.h"
+                else ""
+            )
+            (compat_inc / sheng_name).write_text(
+                f"#ifndef {guard}\n#define {guard}\n"
+                "#ifndef NUWA_PROVIDE_SHENG_PLATFORM_ALIASES\n"
+                "#define NUWA_PROVIDE_SHENG_PLATFORM_ALIASES 1\n"
+                "#endif\n"
+                f'#include "{nuwa_name}"\n{extra_def}#endif\n',
+                encoding="utf-8",
+            )
+
+        gpu_c_base = ["-std=gnu11", "-O2", "-mgeneral-regs-only", "-nostdinc"]
+        smmu_objs = [
+            compile_obj(CLANG, p, work / f"obj/gpu-smmu/{p.stem}.o", [*gpu_c_base, "-I", str(smmu_kit)])
+            for p in sorted(smmu_kit.glob("ArmSmmu4K*.c"))
+        ]
+        make_archive("libArmSmmu4K.a", smmu_objs)
+
+        pm4_objs = [
+            compile_obj(CLANG, p, work / f"obj/gpu-pm4/{p.stem}.o", [*gpu_c_base, "-I", str(pm4_kit)])
+            for p in sorted(pm4_kit.glob("Adreno*.c"))
+        ]
+        make_archive("libAdrenoPM4.a", pm4_objs)
+
+        fw_objs = [
+            compile_obj(CLANG, p, work / f"obj/gpu-fw/{p.stem}.o", [*gpu_c_base, "-I", str(fw_kit)])
+            for p in sorted(fw_kit.glob("Adreno*.c"))
+        ]
+        make_archive("libAdrenoFirmware.a", fw_objs)
+
+        plat_flags = [
+            *gpu_c_base,
+            "-I", str(compat_inc),
+            "-I", str(gpu_inputs_dir),
+            "-I", str(sm8550_plat),
+            "-I", str(fw_kit),
+            "-I", str(smmu_kit),
+        ]
+        plat_objs = [
+            compile_obj(CLANG, sm8550_plat / name, work / f"obj/gpu-plat/{Path(name).stem}.o", plat_flags)
+            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c")
+        ]
+        plat_objs.append(
+            compile_obj(CLANG, gpu_dir / "NuwaGmuVotes.c", work / "obj/gpu-plat/NuwaGmuVotes.o", plat_flags)
+        )
+        make_archive("libSm8550Platform.a", plat_objs)
+
+        adreno_inc_flags = [
+            "-I", str(adreno_drv),
+            "-I", str(smmu_kit),
+            "-I", str(pm4_kit),
+            "-I", str(fw_kit),
+            "-I", str(sm8550_plat),
+            "-I", str(compat_inc),
+            "-I", str(gpu_inputs_dir),
+        ]
+        adreno_objs = []
+        for cpp in sorted(adreno_drv.glob("*.cpp")):
+            if cpp.name.endswith("Test.cpp"):
+                continue
+            if cpp.name == "NativeAdrenoAccelerator.cpp":
+                acc_o = replay_xnu_cpp(
+                    cpp,
+                    work / "obj/gpu-adreno/NativeAdrenoAccelerator.o",
+                    [*adreno_inc_flags, "-I", str(adreno_metal)],
+                )
+                acc_late_o = late_transform(
+                    acc_o,
+                    work / "obj/gpu-adreno/NativeAdrenoAccelerator.late.o",
+                    "__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp",
+                )
+                adreno_objs.append(acc_late_o)
+            else:
+                adreno_objs.append(
+                    replay_xnu_cpp(cpp, work / f"obj/gpu-adreno/{cpp.stem}.o", adreno_inc_flags)
+                )
+        adreno_objs.append(compile_asm(gpu_dir / "adreno-original-bindings.S", work / "obj/gpu-adreno/adreno-bindings.o"))
+        adreno_objs.append(compile_asm(gpu_dir / "adreno-original-addresses.S", work / "obj/gpu-adreno/adreno-addresses.o"))
+        make_archive("libAdreno740.a", adreno_objs)
+
+        gop_pres_o = replay_xnu_cpp(
+            gfb_dir / "NativeGOPPresenter.cpp",
+            work / "obj/gpu-gop/NativeGOPPresenter.o",
+            ["-I", str(gfb_dir)],
+        )
+        make_archive("libNativeGOPPresenter.a", [gop_pres_o])
+
+        probe_o = replay_xnu_cpp(
+            gpu_dir / "NuwaGpuProbe.cpp",
+            work / "obj/gpu-probe/NuwaGpuProbe.o",
+            [
+                "-I", str(sm8550_plat),
+                "-I", str(compat_inc),
+                "-I", str(gpu_inputs_dir),
+                "-I", str(fw_kit),
+                "-I", str(smmu_kit),
+            ],
+        )
+        gpu_stubs_o = compile_asm(gpu_dir / "nuwa_gpu_stubs.S", work / "obj/gpu-probe/nuwa_gpu_stubs.o")
+        make_archive("libNuwaGpuProbe.a", [probe_o, gpu_stubs_o])
 
     # 11. firehose_kernel
     ldisp = work / "src/libdispatch"

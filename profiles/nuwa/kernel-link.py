@@ -117,7 +117,7 @@ def build(xnu_dir, archives_dir, output):
     native = output / "native.macho"
     linkmap = output / "native-link.map"
 
-    force_load_archives = (
+    force_load_archives = [
         "libArmDTPlatform.a",
         "libArmCpu.a",
         "libBootProgress.a",
@@ -129,8 +129,19 @@ def build(xnu_dir, archives_dir, output):
         "libNuwaHidStandin.a",
         "libNuwaSupport.a",
         "libNuwaBattery.a",
+        "libNuwaBacklight.a",
         "libNuwaTouch.a",
-    )
+    ]
+    if archives_manifest.get("variant", {}).get("gpu"):
+        force_load_archives.extend([
+            "libArmSmmu4K.a",
+            "libAdrenoPM4.a",
+            "libAdrenoFirmware.a",
+            "libSm8550Platform.a",
+            "libAdreno740.a",
+            "libNativeGOPPresenter.a",
+            "libNuwaGpuProbe.a",
+        ])
     plain_archives = (
         "libfirehose_kernel.a",
         "libcorecrypto_kernel_noasm-namespaced.a",

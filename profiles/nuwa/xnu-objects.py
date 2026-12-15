@@ -35,6 +35,17 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def load_gpu_enabled():
+    variant_path = DEVICE / "profiles/nuwa/variant.json"
+    if not variant_path.is_file():
+        return False
+    cfg = json.loads(variant_path.read_text(encoding="utf-8"))
+    gpu = cfg.get("gpu", False)
+    if type(gpu) is not bool:
+        raise ValueError(f"gpu in variant.json must be boolean: {gpu!r}")
+    return gpu
+
+
 def make_environment(tree):
     xnu = tree / ".cache/xnu-work"
     sdk = tree / ".cache/fakeroot"
@@ -53,6 +64,7 @@ def make_environment(tree):
             "#!/bin/bash\n"
             "mj_file=\"\"\n"
             "skip_next=0\n"
+            "is_asm=0\n"
             "args=()\n"
             "for arg in \"$@\"; do\n"
             "  if [ \"$skip_next\" -eq 1 ]; then\n"
@@ -67,11 +79,18 @@ def make_environment(tree):
             "    -MJ*)\n"
             "      mj_file=\"${arg#-MJ}\"\n"
             "      ;;\n"
+            "    *.s)\n"
+            "      is_asm=1\n"
+            "      args+=(\"$arg\")\n"
+            "      ;;\n"
             "    *)\n"
             "      args+=(\"$arg\")\n"
             "      ;;\n"
             "  esac\n"
             "done\n"
+            "if [ \"$is_asm\" -eq 1 ]; then\n"
+            f"  exec {q_clang} \"$@\"\n"
+            "fi\n"
             "case \"$mj_file\" in\n"
             "  */startup.o.json|*/bsd_init.o.json|*/IOPlatformExpert.cpo.json|startup.o.json|bsd_init.o.json|IOPlatformExpert.cpo.json)\n"
             f"    exec {q_clang} \"$@\"\n"
@@ -168,7 +187,8 @@ def make_arguments(tree, real_tree):
         "pcb.o_CFLAGS_ADD=-march=armv8.1-a",
         "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a",
         "startup.o_CFLAGS_ADD=-DXNU_NUWA_TRUST_CACHE_INIT=1",
-        "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1 -DXNU_NUWA_ROOT_CDIR_REF=1 -DXNU_NUWA_BOOT_TIME=1 -DXNU_NUWA_BATTERY=1 -DXNU_NUWA_TOUCH=1",
+        "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1 -DXNU_NUWA_ROOT_CDIR_REF=1 -DXNU_NUWA_BOOT_TIME=1 -DXNU_NUWA_BATTERY=1 -DXNU_NUWA_TOUCH=1 -DXNU_NUWA_BACKLIGHT=1"
+        + (" -DXNU_NUWA_GPU_PROBE=1" if load_gpu_enabled() else ""),
         "kern_exec.o_CFLAGS_ADD=-DXNU_NUWA_EXEC_POLICY_SKIP=1 -DXNU_NUWA_SYSTEMOS_MOUNT=1 -DXNU_NUWA_DATA_MOUNT=1",
         "kern_codesigning.o_CFLAGS_ADD=-DXNU_NUWA_CS_OBSERVE=1",
         "kern_shutdown.o_CFLAGS_ADD=-DXNU_NUWA_REBOOT_OBSERVE=1",

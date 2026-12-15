@@ -41,9 +41,9 @@ inline constexpr uint32_t kSpmiCoreApidMapBase = 0x2000U;
 inline constexpr uint64_t kSpmiObserverBase = 0x0C440000ULL;
 inline constexpr uint64_t kSpmiObserverSize = 0x80000ULL;
 inline constexpr uint32_t kSpmiEeApss = 0U;
-inline constexpr uint32_t kSpmiEeStride = 0x10000U;
-inline constexpr uint32_t kSpmiApidStride = 0x80U;
-inline constexpr uint32_t kSpmiMaxApids = 512U;
+inline constexpr uint32_t kSpmiEeStride = 0x8000U;
+inline constexpr uint32_t kSpmiApidStride = 0x20U;
+inline constexpr uint32_t kSpmiMaxApids = 1024U;
 
 inline constexpr uint32_t kSpmiRegCmd = 0x00U;
 inline constexpr uint32_t kSpmiRegConfig = 0x04U;

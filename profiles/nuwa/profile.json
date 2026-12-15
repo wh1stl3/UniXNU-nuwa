@@ -131,6 +131,18 @@
           "kind": "patched-source"
         },
         {
+          "path": "patches/xnu/8796-nuwa-gpu-probe.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/gpu/xnu",
+          "kind": "patched-source"
+        },
+        {
+          "path": "profiles/nuwa/variant.json",
+          "kind": "source"
+        },
+        {
           "path": "../../UniXNU/patches/xnu",
           "kind": "patched-source"
         },
@@ -240,6 +252,18 @@
           "kind": "patched-source"
         },
         {
+          "path": "patches/xnu/8796-nuwa-gpu-probe.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/gpu/xnu",
+          "kind": "patched-source"
+        },
+        {
+          "path": "profiles/nuwa/variant.json",
+          "kind": "source"
+        },
+        {
           "path": "../../UniXNU/patches/xnu",
           "kind": "patched-source"
         }
@@ -275,6 +299,34 @@
         },
         {
           "path": "profiles/nuwa/archives.py",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-gpu",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/drivers/Adreno740",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/drivers/AdrenoMetal",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/kits/AdrenoFirmware",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/kits/AdrenoPM4",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/kits/ArmSmmu4K",
+          "kind": "source"
+        },
+        {
+          "path": "../UniXNU-sm8550-common/kits/Sm8550Platform",
           "kind": "source"
         },
         {
