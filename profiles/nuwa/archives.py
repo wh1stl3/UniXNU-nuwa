@@ -2054,15 +2054,48 @@ def build(headers_archive, xnu_dir, output):
             gpu_dir / "NuwaGpuProbe.cpp",
             work / "obj/gpu-probe/NuwaGpuProbe.o",
             [
+                "-I", str(adreno_drv),
                 "-I", str(sm8550_plat),
                 "-I", str(compat_inc),
                 "-I", str(gpu_inputs_dir),
                 "-I", str(fw_kit),
+                "-I", str(pm4_kit),
                 "-I", str(smmu_kit),
             ],
         )
+        fw_cache_dir = DEVICE / ".cache/firmware/nuwa-gpu/qcom"
+        gmu_fw_path = fw_cache_dir / "gmu_gen70200.bin"
+        sqe_fw_path = fw_cache_dir / "a740_sqe.fw"
+        gmu_fw_bytes = gmu_fw_path.read_bytes()
+        sqe_fw_bytes = sqe_fw_path.read_bytes()
+        gmu_fw_sha = hashlib.sha256(gmu_fw_bytes).hexdigest()
+        sqe_fw_sha = hashlib.sha256(sqe_fw_bytes).hexdigest()
+        if len(gmu_fw_bytes) != 66844 or gmu_fw_sha != "1a2a419c39046d3141fc5fed5aa7f971de2db40cc7a1d89693c3e26fad64dd98":
+            raise ValueError(f"gmu_gen70200.bin mismatch: len={len(gmu_fw_bytes)} sha256={gmu_fw_sha}")
+        if len(sqe_fw_bytes) != 75380 or sqe_fw_sha != "6d38046654333a6a5a4ee77ab67abc24e3c0c5c68237513afe98e94da8fc9fcc":
+            raise ValueError(f"a740_sqe.fw mismatch: len={len(sqe_fw_bytes)} sha256={sqe_fw_sha}")
+
+        def _c_byte_array(sym_name, data):
+            lines = [f"const uint8_t {sym_name}[{len(data)}] = {{"]
+            for off in range(0, len(data), 16):
+                chunk = ",".join(f"0x{b:02x}" for b in data[off : off + 16])
+                lines.append(f"  {chunk},")
+            lines.append("};")
+            lines.append(f"const uint64_t {sym_name}_size = {len(data)}ULL;")
+            return "\n".join(lines) + "\n"
+
+        fw_blob_c = work / "src/nuwa_adreno_fw.c"
+        fw_blob_c.parent.mkdir(parents=True, exist_ok=True)
+        fw_blob_c.write_text(
+            "/* Generated from .cache/firmware/nuwa-gpu/qcom (not stored in Git). */\n"
+            "#include <stdint.h>\n"
+            + _c_byte_array("native_adreno_firmware_image", gmu_fw_bytes)
+            + _c_byte_array("native_adreno_sqe_firmware_image", sqe_fw_bytes),
+            encoding="utf-8",
+        )
+        fw_blob_o = compile_obj(CLANG, fw_blob_c, work / "obj/gpu-probe/nuwa_adreno_fw.o", gpu_c_base)
         gpu_stubs_o = compile_asm(gpu_dir / "nuwa_gpu_stubs.S", work / "obj/gpu-probe/nuwa_gpu_stubs.o")
-        make_archive("libNuwaGpuProbe.a", [probe_o, gpu_stubs_o])
+        make_archive("libNuwaGpuProbe.a", [probe_o, fw_blob_o, gpu_stubs_o])
 
     # 11. firehose_kernel
     ldisp = work / "src/libdispatch"

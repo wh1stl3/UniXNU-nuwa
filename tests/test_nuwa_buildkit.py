@@ -431,7 +431,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             "armcpu-spi-ipi=1",
             "cpus=8",
             "nuwa-battery=1",
-            "nuwa-gpu-probe=2",
+            "nuwa-gpu-probe=3",
         ):
             self.assertIn(token, self.payload.BOOT_ARGS)
         self.assertNotIn("banner-compact=0", self.payload.BOOT_ARGS.split())
@@ -477,7 +477,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         daily_args = self.payload.build_boot_args(default_variant).split()
         self.assertIn("sheng-data-persist=2", daily_args)
         self.assertIn("nuwa-battery=1", daily_args)
-        self.assertIn("nuwa-gpu-probe=2", daily_args)
+        self.assertIn("nuwa-gpu-probe=3", daily_args)
         self.assertIn("nuwa-lite=2", daily_args)
         self.assertNotIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
         self.assertNotIn("sheng-data-reset=1", daily_args)
@@ -492,7 +492,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertNotIn("armcpu-self-ipi=1", daily_args)
 
         nogpu_args = self.payload.build_boot_args({**default_variant, "gpu": False}).split()
-        self.assertNotIn("nuwa-gpu-probe=2", nogpu_args)
+        self.assertNotIn("nuwa-gpu-probe=3", nogpu_args)
 
         nohid_args = self.payload.build_boot_args({**default_variant, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "smp_cpus": 0}).split()
         self.assertNotIn("nuwa-hid-kf=1", nohid_args)
