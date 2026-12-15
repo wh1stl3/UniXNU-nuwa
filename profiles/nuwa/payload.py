@@ -18,9 +18,9 @@ BOARD_TOML = DEVICE / "board.toml"
 VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
 TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
 GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
-GPU_TRUSTCACHE_SHA256 = "594f9dbb8d62991d318d595d47d56b20bc1e5cd012692c7daaed2c01e74a076f"
+GPU_TRUSTCACHE_SHA256 = "209b4ed3d7221c31915077b6c57c985dd4cae12546253f79bebb4f63eb672f6b"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
-GPU_ADDON_SHA256 = "ca49b8c2925e9d55f1aa1df7a92381119ad961e39e3472de32ec622d5fc6e270"
+GPU_ADDON_SHA256 = "8d2299f971d7f502edbae9f19af2510e9c947611a0295d45ba62eb64ad43bb30"
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",
@@ -172,6 +172,19 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     digest = chmh_digest(kernel_bytes, loader_bytes, trust_bytes, args_str.encode("ascii"), parent_adt_bytes)
     final_adt_bytes = embed_chmh(parent_adt_bytes, digest)
 
+    install_entry = ""
+    if variant.get("data_persist") and not variant.get("data_reset"):
+        reset_args_str = build_boot_args({**variant, "data_reset": True})
+        install_entry = (
+            "[[entry]]\n"
+            'id = "install"\n'
+            f'title = "{title} (Reset Data)"\n'
+            'type = "xnu"\n'
+            'path = "Payloads/kernel.macho"\n'
+            'initrd = "Payloads/scratch-data.img"\n'
+            f'args = "{reset_args_str}"\n'
+        )
+
     toml_text = (
         "version = 1\n"
         "[boot]\n"
@@ -186,6 +199,7 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
         'path = "Payloads/kernel.macho"\n'
         'initrd = "Payloads/scratch-data.img"\n'
         f'args = "{args_str}"\n'
+        f"{install_entry}"
         "[[entry]]\n"
         'id = "reset"\n'
         'title = "Restart"\n'
