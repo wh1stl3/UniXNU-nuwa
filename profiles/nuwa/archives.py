@@ -1914,6 +1914,11 @@ def build(headers_archive, xnu_dir, output):
             work / "obj/NuwaTouchProbe.o",
             ["-I", str(geni_dir), "-I", str(touch_dir)],
         ),
+        replay_xnu_cpp(
+            touch_dir / "NuwaButtons.cpp",
+            work / "obj/NuwaButtons.o",
+            ["-I", str(touch_dir)],
+        ),
     ]
     make_archive("libNuwaTouch.a", touch_objs)
 
