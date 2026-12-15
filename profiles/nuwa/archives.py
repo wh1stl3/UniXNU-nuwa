@@ -43,7 +43,7 @@ SEED_SHNGSEED2 = {
 
 def load_variant(path=VARIANT_JSON):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "touch_stage"}
+    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "smp_cpus", "touch_stage"}
     if not isinstance(cfg, dict) or set(cfg) != expected_keys:
         raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
     if cfg["data_layer"] not in ("retained", "candidate"):
@@ -53,6 +53,8 @@ def load_variant(path=VARIANT_JSON):
             raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
     if type(cfg["touch_stage"]) is not int or not (0 <= cfg["touch_stage"] <= 4):
         raise ValueError(f"touch_stage in variant.json must be 0..4: {cfg['touch_stage']!r}")
+    if type(cfg["smp_cpus"]) is not int or not (0 <= cfg["smp_cpus"] <= 8):
+        raise ValueError(f"smp_cpus in variant.json must be 0..8: {cfg['smp_cpus']!r}")
     if cfg["seed_profile"] not in SEED_SHNGSEED2:
         raise ValueError(f"invalid seed_profile in variant.json: {cfg['seed_profile']!r}")
     return cfg
@@ -1235,7 +1237,7 @@ def inject_boot_progress_hooks(text, diag_sb=False):
 
         sig_old = (
             '  uint64_t swaps=(&native_legacy_swap_validation_calls?native_legacy_swap_validation_calls:0)*31ULL+(&native_gop_gpu_offers?native_gop_gpu_offers+native_gop_gpu_completions*3:0);\n'
-            '  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+(now/10)*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;\n'
+            '  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+now*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;\n'
         )
         if text.count(sig_old) != 1:
             raise ValueError("BootProgress.c crash_banner signature anchor changed")
@@ -1249,7 +1251,7 @@ def inject_boot_progress_hooks(text, diag_sb=False):
             '  if(&nuwa_container_ready)gpu_sig=gpu_sig*131ULL+nuwa_container_ready;\n'
             '  if(&native_data_persist_state)gpu_sig=gpu_sig*131ULL+native_data_persist_state+(&native_data_persist_writes?native_data_persist_writes:0)*17ULL;\n'
             '  uint64_t swaps=(&native_legacy_swap_validation_calls?native_legacy_swap_validation_calls:0)*31ULL+(&native_gop_gpu_offers?native_gop_gpu_offers+native_gop_gpu_completions*3:0);\n'
-            '  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+(now/2)*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;\n'
+            '  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+now*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;\n'
         )
         text = text.replace(sig_old, sig_new, 1)
 

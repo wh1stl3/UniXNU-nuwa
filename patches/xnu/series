@@ -79,3 +79,4 @@ arch:../../../patches/xnu/source-pthread-bootstrap.patch
 8796-offline-legacy-display-late.patch
 8796-nuwa-work-interval-soft-fail.patch
 8796-nuwa-priv-work-interval.patch
+8796-nuwa-smp-max-cpus.patch

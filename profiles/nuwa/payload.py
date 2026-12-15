@@ -34,7 +34,7 @@ EPOCH = 315532800
 
 def load_variant(path=VARIANT_JSON):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "touch_stage"}
+    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "smp_cpus", "touch_stage"}
     if not isinstance(cfg, dict) or set(cfg) != expected_keys:
         raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
     if cfg["data_layer"] not in ("retained", "candidate"):
@@ -44,6 +44,8 @@ def load_variant(path=VARIANT_JSON):
             raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
     if type(cfg["touch_stage"]) is not int or not (0 <= cfg["touch_stage"] <= 4):
         raise ValueError(f"touch_stage in variant.json must be 0..4: {cfg['touch_stage']!r}")
+    if type(cfg["smp_cpus"]) is not int or not (0 <= cfg["smp_cpus"] <= 8):
+        raise ValueError(f"smp_cpus in variant.json must be 0..8: {cfg['smp_cpus']!r}")
     if cfg["seed_profile"] not in SEED_PROFILES:
         raise ValueError(f"invalid seed_profile in variant.json: {cfg['seed_profile']!r}")
     return cfg
@@ -54,8 +56,10 @@ def build_boot_args(variant):
         "-v", "serial=3", "native-ufs-root=1", "native-ufs-lun=0", "nuwa-pmgr=2",
         "rd=uuid", "boot-uuid=DADD93F8-DBBF-4B17-A1DF-0F11E64172F7",
         "boot-progress=2", "aks=1", "disable-watchdogd=1",
-        "build-tag=nuwa", "boot-progress-scale=3",
+        "boot-progress-scale=3",
     ]
+    if not variant.get("smp_cpus"):
+        tokens.append("build-tag=nuwa")
     if variant["data_persist"]:
         tokens.append("sheng-data-persist=2")
     tokens.extend([
@@ -64,11 +68,10 @@ def build_boot_args(variant):
         "offline-legacy-gop=1", "offline-legacy-pm=1",
         "offline-legacy-phase=4", "offline-legacy-validate=1",
         "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
-        "nuwa-lite=1", "nuwa-mg-reset=1", "nuwa-hid-standin=1",
+        "nuwa-lite=2", "nuwa-mg-reset=1", "nuwa-hid-standin=1",
     ])
     if variant["battery"]:
         tokens.append("nuwa-battery=1")
-    tokens.append("disable-jobs=com.apple.iconservices.iconservicesagent")
     if variant["diag_sb"]:
         tokens.append("nuwa-waitchain=1")
     if variant["hid_kf"]:
@@ -77,6 +80,8 @@ def build_boot_args(variant):
         tokens.append("nuwa-hid-rpt=1")
     if variant["touch_stage"]:
         tokens.append(f"nuwa-touch={variant['touch_stage']}")
+    if variant.get("smp_cpus"):
+        tokens.extend(["sheng-smp=1", "armcpu-spi-ipi=1", f"cpus={variant['smp_cpus']}"])
     if variant["data_reset"]:
         tokens.append("sheng-data-reset=1")
     args = " ".join(tokens)
