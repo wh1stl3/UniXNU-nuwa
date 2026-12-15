@@ -251,3 +251,46 @@ extern "C" int native_ufs_store_sync (void)
   return persistWindow.blocks && retainedSlot.dataAllowed(retainedReadyLocked()) &&
          retainedOwnershipLocked();
 }
+
+// Read-only helper for non-root LUNs (e.g. LUN 4 sde / modem_a firmware).
+// Serialized under gHost.lock; never touches WriteVolatile or retainedSlot.writeError_.
+extern "C" int native_ufs_read_lun_blocks (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+{
+  if (!gHost.lock || lun == 0 || lun > 7 || !blocks || !dst) return 0;
+  static uint64_t sLunBlocks[8] = {};
+  PersistHostLock lock;
+  if (!retainedReadyLocked() || !retainedOwnershipLocked()) return 0;
+  struct RestoreLun {
+    ~RestoreLun() { combined_state.readLun = 0; }
+  } restoreLun;
+  combined_state.readLun = lun;
+  if (!sLunBlocks[lun]) {
+    CombinedRead::End end = CombinedRead::End::Scsi;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+      end = CombinedRead::issue(combined_hardware, combined_state, CombinedRead::Command::Capacity);
+      if (end == CombinedRead::End::Success) break;
+      if (end != CombinedRead::End::Scsi) { retainQuarantineLocked(); return 0; }
+    }
+    if (end != CombinedRead::End::Success) return 0;
+    const uint32_t lastLba = CombinedRead::be32(combined_hardware.virt + CombinedRead::Data);
+    const uint32_t blkLen  = CombinedRead::be32(combined_hardware.virt + CombinedRead::Data + 4);
+    if (blkLen != Block || lastLba == 0 || lastLba == UINT32_MAX) return 0;
+    sLunBlocks[lun] = uint64_t(lastLba) + 1ULL;
+  }
+  if (lba >= sLunBlocks[lun] || blocks > sLunBlocks[lun] - lba ||
+      lba > UINT32_MAX || blocks - 1 > UINT32_MAX - lba) return 0;
+  auto *out = static_cast<uint8_t *>(dst);
+  for (uint32_t done = 0; done < blocks;) {
+    const uint32_t n = blocks - done > persistMax ? persistMax : blocks - done;
+    combined_state.readLba = lba + done;
+    combined_state.readBlocks = n;
+    const auto end = CombinedRead::issue(combined_hardware, combined_state, CombinedRead::Command::Read);
+    if (end != CombinedRead::End::Success) {
+      if (end != CombinedRead::End::Scsi) retainQuarantineLocked();
+      return 0;
+    }
+    memcpy(out + uint64_t(done) * Block, combined_hardware.virt + CombinedRead::Data, uint64_t(n) * Block);
+    done += n;
+  }
+  return 1;
+}
