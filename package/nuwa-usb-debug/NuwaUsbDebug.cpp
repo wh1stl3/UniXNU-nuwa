@@ -43,6 +43,7 @@ extern char native_cpufreq_row[120] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_legacy_direct[14];
 extern volatile uint32_t native_ufs_dpu_state;
+extern volatile uint32_t nuwa_dsp_vy;
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern void nuwa_backlight_force(uint32_t level);
 
@@ -481,12 +482,13 @@ static void dumpStatusToUsb() {
 		const uint32_t dpk10 = __atomic_load_n(&gPeakDirFpsX10, __ATOMIC_RELAXED);
 		char disp[192];
 		snprintf(disp, sizeof(disp),
-		         "DISP fps=%u.%u dir_fps=%u.%u pk=%u.%u/%u.%u flips=%u lat=%u ret=%u dir=%u cpy=%u d2=%u d7=%u w8=%u dpu=%08x bl=%u/%u hz120=%d\r\n",
+		         "DISP fps=%u.%u dir_fps=%u.%u pk=%u.%u/%u.%u flips=%u lat=%u ret=%u dir=%u cpy=%u d2=%u d7=%u w8=%u vy=%u dpu=%08x bl=%u/%u hz120=%d\r\n",
 		         fps10 / 10u, fps10 % 10u, dfps10 / 10u, dfps10 % 10u,
 		         pk10 / 10u, pk10 % 10u, dpk10 / 10u, dpk10 % 10u,
 		         native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
 		         native_legacy_direct[0], native_legacy_swapstat[7],
 		         native_legacy_direct[2], native_legacy_direct[7], native_legacy_direct[13],
+		         __atomic_load_n(&nuwa_dsp_vy, __ATOMIC_RELAXED),
 		         native_ufs_dpu_state, blReq, blWr, hzRc);
 		logRingPush(disp, strlen(disp));
 		if ((native_ufs_dpu_state >> 31) && !gMdpVa) {
