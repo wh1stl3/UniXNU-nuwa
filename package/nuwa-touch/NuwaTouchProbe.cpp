@@ -506,7 +506,7 @@ void stage4PollLoop(Session &s) {
                 s.lastId = static_cast<uint8_t>(pts[0].id);
                 s.hidDown = true;
                 if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&
-                    __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED) == 5u) {
+                    __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {
                     (void)nuwa_hid_send_1finger(true, static_cast<uint16_t>(hx),
                                                 static_cast<uint16_t>(hy),
                                                 s.lastId, 1);
@@ -514,7 +514,7 @@ void stage4PollLoop(Session &s) {
             } else if (s.hidDown) {
                 s.hidDown = false;
                 if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&
-                    __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED) == 5u) {
+                    __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {
                     (void)nuwa_hid_send_1finger(false,
                                                 static_cast<uint16_t>(s.lastHx),
                                                 static_cast<uint16_t>(s.lastHy),

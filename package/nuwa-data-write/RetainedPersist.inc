@@ -167,8 +167,7 @@ extern "C" unsigned native_ufs_store_mode (void)
 {
   uint32_t mode = 0, conflict = 0;
   return PE_parse_boot_argn("sheng-data-persist", &mode, sizeof mode) && mode == 2 &&
-         !PE_parse_boot_argn("sheng-log", &conflict, sizeof conflict) &&
-         !PE_parse_boot_argn("sheng-smp", &conflict, sizeof conflict) ? 2 : 0;
+         !PE_parse_boot_argn("sheng-log", &conflict, sizeof conflict) ? 2 : 0;
 }
 
 extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const char **why)

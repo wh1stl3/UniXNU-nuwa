@@ -308,7 +308,7 @@ static void install(IOService *driver) {
     for (unsigned i = 0; i < kSlots; ++i) wrappedVtable[i] = orig[i];
     originalDispatch = orig[kDispatch];
     wrappedVtable[kDispatch] = reinterpret_cast<uintptr_t>(&dispatch);
-    *vptr = wrappedVtable;
+    __atomic_store_n(vptr, wrappedVtable, __ATOMIC_RELEASE);
 }
 }  // namespace edge
 
@@ -339,7 +339,7 @@ extern "C" void native_hid_live_checkpoint(IOService *device) {
                 if (published && g_nuwa_hid_kbd_first && driver->metaCast("IOHIDEventDriver")) {
                     edge::install(driver);
                 }
-                __atomic_store_n(&nuwa_hid_stage, published ? 5u : 7u, __ATOMIC_RELAXED);
+                __atomic_store_n(&nuwa_hid_stage, published ? 5u : 7u, __ATOMIC_RELEASE);
                 driver->release();
                 interface->release();
                 native_hid_input_observed(5, published ? kIOReturnSuccess : kIOReturnError);

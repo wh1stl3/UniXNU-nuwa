@@ -167,6 +167,76 @@ nuwa_policy_parse_uint(const char *name, unsigned *value)
 	return 0;
 }
 
+static void
+nuwa_ensure_ls_dirs(proc_t p, user_addr_t scratch)
+{
+	static const struct {
+		const char *path;
+		uid_t uid;
+		gid_t gid;
+	} dirs[] = {
+		{ "/private/var/containers", 0, 0 },
+		{ "/private/var/containers/Bundle", 0, 0 },
+		{ "/private/var/containers/Bundle/Application", 0, 0 },
+		{ "/private/var/containers/Data", 0, 0 },
+		{ "/private/var/containers/Data/Application", 0, 0 },
+		{ "/private/var/containers/Data/PluginKitPlugin", 0, 0 },
+		{ "/private/var/containers/Data/InternalDaemon", 0, 0 },
+		{ "/private/var/containers/Data/Temp", 0, 0 },
+		{ "/private/var/containers/Shared", 0, 0 },
+		{ "/private/var/containers/Shared/SystemGroup", 0, 0 },
+		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache", 0, 0 },
+		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library", 0, 0 },
+		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches", 0, 0 },
+		{ "/private/var/mobile/Containers", 501, 501 },
+		{ "/private/var/mobile/Containers/Data", 501, 501 },
+		{ "/private/var/mobile/Containers/Data/Application", 501, 501 },
+		{ "/private/var/mobile/Containers/Data/PluginKitPlugin", 501, 501 },
+		{ "/private/var/mobile/Containers/Data/InternalDaemon", 501, 501 },
+		{ "/private/var/mobile/Containers/Shared", 501, 501 },
+		{ "/private/var/mobile/Containers/Shared/AppGroup", 501, 501 },
+		{ "/private/var/mobile/Library/Caches", 501, 501 },
+		{ "/private/var/mobile/Library/Caches/com.apple.LaunchServices", 501, 501 },
+		{ "/private/var/mobile/Library/Caches/com.apple.IconsCache", 501, 501 },
+	};
+	unsigned created = 0, errs = 0;
+
+	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		int32_t result = 0;
+		size_t len = strlen(dirs[i].path) + 1;
+		int error = copyout(dirs[i].path, scratch, len);
+		if (error) {
+			errs++;
+			continue;
+		}
+		struct mkdir_args md = { .path = scratch, .mode = 0755 };
+		error = mkdir(p, &md, &result);
+		if (error == EEXIST) {
+			continue;
+		}
+		if (error) {
+			errs++;
+			continue;
+		}
+		created++;
+		struct open_args op = {
+			.path = scratch,
+			.flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW,
+			.mode = 0,
+		};
+		if (open(p, &op, &result) == 0) {
+			int dfd = result;
+			struct fchown_args owner = { .fd = dfd, .uid = dirs[i].uid, .gid = dirs[i].gid };
+			struct fchmod_args mode = { .fd = dfd, .mode = 0755 };
+			struct close_args cl = { .fd = dfd };
+			(void)fchown(p, &owner, &result);
+			(void)fchmod(p, &mode, &result);
+			(void)sys_close(p, &cl, &result);
+		}
+	}
+	printf("nuwa: ls-dirs created=%u err=%u\n", created, errs);
+}
+
 /* Returns 0 when the policy was written or nothing was asked for, an errno otherwise.
  * `process` is the initproc and `scratch` its one-page scratch area; both come from
  * load_init_program() exactly as the SystemOS and Data mounts receive them. */
@@ -189,6 +259,7 @@ nuwa_boot_watchdog_policy(void *process, uint64_t scratch)
 	/* Independent of all watchdog policy boot arguments and return paths. */
 	nuwa_mg_reset(p, scratch, nuwa_data_readonly);
 #endif
+	nuwa_ensure_ls_dirs(p, scratch);
 	/* Unprefixed names first; the sheng- spellings stay accepted so an image built with the
 	 * upstream argument list behaves the same. */
 	if (!nuwa_policy_parse_uint("disable-watchdogd", &disable_watchdogd)) {

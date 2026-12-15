@@ -424,11 +424,17 @@ class TestPackagingAndAdt(unittest.TestCase):
             "disable-watchdogd=1",
             "boot-progress-scale=3",
             "sheng-data-persist=2",
+            "nuwa-lite=2",
             "nuwa-hid-standin=1",
-            "nuwa-battery=1",
-            "disable-jobs=com.apple.iconservices.iconservicesagent",
+            "nuwa-waitchain=1",
+            "sheng-smp=1",
+            "armcpu-spi-ipi=1",
+            "cpus=8",
         ):
             self.assertIn(token, self.payload.BOOT_ARGS)
+        self.assertNotIn("banner-compact=0", self.payload.BOOT_ARGS.split())
+        self.assertNotIn("armcpu-self-ipi=1", self.payload.BOOT_ARGS.split())
+        self.assertNotIn("disable-jobs=com.apple.iconservices.iconservicesagent", self.payload.BOOT_ARGS.split())
         self.assertNotIn("sheng-data-reset=1", self.payload.BOOT_ARGS.split())
         self.assertLess(len(self.payload.BOOT_ARGS.encode("ascii")), 608)
         payload_src = (PROFILES_DIR / "payload.py").read_text(encoding="utf-8")
@@ -447,7 +453,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         archives_mod = load_module("nuwa_archives_variant", PROFILES_DIR / "archives.py")
         default_variant = self.payload.load_variant()
         self.assertEqual(default_variant, {
-            "battery": True,
+            "battery": False,
             "data_layer": "retained",
             "data_persist": True,
             "data_reset": False,
@@ -459,6 +465,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             "madgate_fixup": True,
             "sb_fixup": True,
             "seed_profile": "skip_setup",
+            "smp_cpus": 8,
             "touch_stage": 4,
         })
         self.assertEqual(archives_mod.load_variant(), default_variant)
@@ -466,20 +473,27 @@ class TestPackagingAndAdt(unittest.TestCase):
         # Boot args toggles
         daily_args = self.payload.build_boot_args(default_variant).split()
         self.assertIn("sheng-data-persist=2", daily_args)
-        self.assertIn("nuwa-battery=1", daily_args)
-        self.assertIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
+        self.assertNotIn("nuwa-battery=1", daily_args)
+        self.assertIn("nuwa-lite=2", daily_args)
+        self.assertNotIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
         self.assertNotIn("sheng-data-reset=1", daily_args)
         self.assertIn("nuwa-waitchain=1", daily_args)
+        self.assertNotIn("banner-compact=0", daily_args)
         self.assertIn("nuwa-hid-kf=1", daily_args)
         self.assertNotIn("nuwa-hid-rpt=1", daily_args)
         self.assertIn("nuwa-touch=4", daily_args)
+        self.assertIn("sheng-smp=1", daily_args)
+        self.assertIn("armcpu-spi-ipi=1", daily_args)
+        self.assertIn("cpus=8", daily_args)
+        self.assertNotIn("armcpu-self-ipi=1", daily_args)
 
-        nohid_args = self.payload.build_boot_args({**default_variant, "hid_kf": False, "hid_rpt": False, "touch_stage": 0}).split()
+        nohid_args = self.payload.build_boot_args({**default_variant, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "smp_cpus": 0}).split()
         self.assertNotIn("nuwa-hid-kf=1", nohid_args)
         self.assertNotIn("nuwa-hid-rpt=1", nohid_args)
         self.assertNotIn("nuwa-touch=4", nohid_args)
+        self.assertNotIn("sheng-smp=1", nohid_args)
 
-        diag_args_str = self.payload.build_boot_args({**default_variant, "diag_sb": True})
+        diag_args_str = self.payload.build_boot_args({**default_variant, "diag_sb": True, "smp_cpus": 0})
         self.assertIn("nuwa-waitchain=1", diag_args_str.split())
         self.assertLess(len(diag_args_str.encode("ascii")), 608)
         quiet_args = self.payload.build_boot_args({**default_variant, "diag_sb": False}).split()
@@ -488,7 +502,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         nobat_args = self.payload.build_boot_args({**default_variant, "battery": False}).split()
         self.assertNotIn("nuwa-battery=1", nobat_args)
 
-        reset_args_str = self.payload.build_boot_args({**default_variant, "data_reset": True, "diag_sb": True, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "seed_profile": "skip_setup"})
+        reset_args_str = self.payload.build_boot_args({**default_variant, "battery": True, "data_reset": True, "diag_sb": True, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "smp_cpus": 0, "seed_profile": "skip_setup"})
         self.assertLess(len(reset_args_str.encode("ascii")), 608)
         self.assertIn("sheng-data-reset=1", reset_args_str.split())
         self.assertIn("sheng-data-persist=2", reset_args_str.split())

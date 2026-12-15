@@ -54,7 +54,7 @@ int findApid(const volatile uint32_t *core, const volatile uint32_t *cnfg,
 void buttonsWorker(void *, wait_result_t) {
     // Wait until HID stand-in has attached IOHIDEventDriver (stage 5).
     for (unsigned wait = 0; wait < 600; ++wait) {
-        if (&nuwa_hid_stage && __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED) == 5u) break;
+        if (&nuwa_hid_stage && __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) break;
         IOSleep(100);
     }
 
@@ -96,7 +96,7 @@ void buttonsWorker(void *, wait_result_t) {
             __atomic_store_n(&nuwa_btn_mask, stable, __ATOMIC_RELAXED);
             __atomic_fetch_add(&nuwa_btn_events, 1u, __ATOMIC_RELAXED);
             if (&nuwa_hid_send_buttons && &nuwa_hid_stage &&
-                __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED) == 5u) {
+                __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {
                 (void)nuwa_hid_send_buttons(static_cast<uint8_t>(stable & 0x0eu));
             }
         }
