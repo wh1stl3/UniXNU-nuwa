@@ -365,6 +365,14 @@
           "kind": "source"
         },
         {
+          "path": "package/nuwa-touch",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU/drivers/QcomGeniSpi",
+          "kind": "source"
+        },
+        {
           "path": "patches/xnu/8796-nuwa-waitchain.patch",
           "kind": "patched-source"
         },

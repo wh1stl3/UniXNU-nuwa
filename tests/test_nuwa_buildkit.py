@@ -453,10 +453,13 @@ class TestPackagingAndAdt(unittest.TestCase):
             "data_reset": False,
             "diag_sb": True,
             "halt_hold": False,
+            "hid_kf": True,
+            "hid_rpt": False,
             "ls_fixup": True,
             "madgate_fixup": True,
             "sb_fixup": True,
             "seed_profile": "skip_setup",
+            "touch_stage": 4,
         })
         self.assertEqual(archives_mod.load_variant(), default_variant)
 
@@ -467,6 +470,14 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
         self.assertNotIn("sheng-data-reset=1", daily_args)
         self.assertIn("nuwa-waitchain=1", daily_args)
+        self.assertIn("nuwa-hid-kf=1", daily_args)
+        self.assertNotIn("nuwa-hid-rpt=1", daily_args)
+        self.assertIn("nuwa-touch=4", daily_args)
+
+        nohid_args = self.payload.build_boot_args({**default_variant, "hid_kf": False, "hid_rpt": False, "touch_stage": 0}).split()
+        self.assertNotIn("nuwa-hid-kf=1", nohid_args)
+        self.assertNotIn("nuwa-hid-rpt=1", nohid_args)
+        self.assertNotIn("nuwa-touch=4", nohid_args)
 
         diag_args_str = self.payload.build_boot_args({**default_variant, "diag_sb": True})
         self.assertIn("nuwa-waitchain=1", diag_args_str.split())
@@ -477,7 +488,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         nobat_args = self.payload.build_boot_args({**default_variant, "battery": False}).split()
         self.assertNotIn("nuwa-battery=1", nobat_args)
 
-        reset_args_str = self.payload.build_boot_args({**default_variant, "data_reset": True, "diag_sb": True, "seed_profile": "skip_setup"})
+        reset_args_str = self.payload.build_boot_args({**default_variant, "data_reset": True, "diag_sb": True, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "seed_profile": "skip_setup"})
         self.assertLess(len(reset_args_str.encode("ascii")), 608)
         self.assertIn("sheng-data-reset=1", reset_args_str.split())
         self.assertIn("sheng-data-persist=2", reset_args_str.split())
@@ -857,6 +868,12 @@ int main(void) {
         compact = function("static void bp_dsb_compact(")
         select = function("static void bp_dsb_select(")
         self.assertIn("if (r[0] == ' ') return 0u;", tier)
+        # Verify bp_dsb_compact runs after LOAD/UFS/SCHED/GPU rows and before TOUCH/bp_dsb_select.
+        crash_body = bp_diag[bp_diag.index("static void crash_banner("):]
+        self.assertLess(crash_body.index('"SCHED '), crash_body.index("bp_dsb_compact(rows,&n);"))
+        self.assertLess(crash_body.index('"GPU%u'), crash_body.index("bp_dsb_compact(rows,&n);"))
+        self.assertLess(crash_body.index("bp_dsb_compact(rows,&n);"), crash_body.index('"TOUCH st='))
+        self.assertLess(crash_body.index('"TOUCH st='), crash_body.index("bp_dsb_select(rows,&n,"))
 
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
         if not cc:
@@ -894,25 +911,28 @@ int main(void) {
 	ROW("GPU1  DATA st=2"); ROW("GPU2  pres=1"); ROW("TOUCH t=1"); ROW("TOUCH2 t=2");
 	assert(n == 44);
 	bp_dsb_compact(rows, &n);
-	assert(n == 27);
+	assert(n == 12);
 	assert(!strcmp(rows[0], "CRASH  p1 sig6 PC=..."));
 	assert(rows[1][0] == ' ');
 	assert(!strcmp(rows[2], "CRASH  p2 sig6 PC=..."));
 	assert(rows[3][0] == ' ');
 	assert(!strcmp(rows[4], "REASON uncaught exception ..."));
 	assert(rows[5][0] == ' ');
-	assert(count_prefix(rows, n, "EXIT") == 1);
+	assert(count_prefix(rows, n, "EXIT") == 0);
+	assert(count_prefix(rows, n, "SB    ") == 1 && count_prefix(rows, n, "PROC  ") == 1 &&
+	       count_prefix(rows, n, "SHOT  ") == 1 && count_prefix(rows, n, "T0  ") == 1);
 	assert(count_prefix(rows, n, "T1  ") == 0 && count_prefix(rows, n, "T2  ") == 0 &&
 	       count_prefix(rows, n, "T3  ") == 0);
-	assert(count_prefix(rows, n, "F2  ") == 0 && count_prefix(rows, n, "F3  ") == 0);
+	assert(count_prefix(rows, n, "F0  ") == 0 && count_prefix(rows, n, "F1  ") == 0 &&
+	       count_prefix(rows, n, "F2  ") == 0 && count_prefix(rows, n, "F3  ") == 0);
 	assert(count_prefix(rows, n, "U1  ") == 0 && count_prefix(rows, n, "U2  ") == 0 &&
-	       count_prefix(rows, n, "U3  ") == 0);
-	assert(count_prefix(rows, n, "SBU") == 2);
-	assert(count_prefix(rows, n, "SBW") == 1);
-	assert(count_prefix(rows, n, "CR ") == 1 && count_prefix(rows, n, "CR p") == 0);
-	assert(count_prefix(rows, n, "LSD") == 2);
-	assert(count_prefix(rows, n, "SCHED") == 0);
-	assert(count_prefix(rows, n, "GPU1") == 1 && count_prefix(rows, n, "GPU2") == 1);
+	       count_prefix(rows, n, "U3  ") == 0 && count_prefix(rows, n, "X0  ") == 0);
+	assert(count_prefix(rows, n, "SBU") == 0 && count_prefix(rows, n, "SBW") == 0);
+	assert(count_prefix(rows, n, "CR ") == 0 && count_prefix(rows, n, "ARK") == 0 &&
+	       count_prefix(rows, n, "LSD") == 0);
+	assert(count_prefix(rows, n, "LOAD") == 0 && count_prefix(rows, n, "UFS") == 0 &&
+	       count_prefix(rows, n, "SCHED") == 0);
+	assert(count_prefix(rows, n, "GPU1") == 0 && count_prefix(rows, n, "GPU2") == 0);
 	assert(count_prefix(rows, n, "TOUCH") == 2);
 	/* A tight budget must keep CRASH/REASON continuation rows ahead of filler. */
 	n = 0;

@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-15 真实手指触控打通并可下拉控制中心（ST FTM5 `36 40` / `fw0017` + `C0 21 01` 关 THP + `NuwaHidStandin` `IOHIDEventDriver` 抬手修复；`fe5ed56e` 实机 `6ad83540…` 下拉控制中心生效、随后触发 `SpringBoard` `Failed to create work interval` 崩溃；边缘手势 `0x800` 与硬按键待下一轮；方案 B 审查 PASS，未经 `deep_reviewer`）：** [观察](docs/nuwa-touch-bringup-20261215.md)。
+
 **2026-12-15 到达锁屏并验证重启回锁屏（seed skip-setup 属主修复 + `sb_fixup` + waitchain/诊断 + battery 集成；`fastboot reboot` 后仍回同一锁屏；`mobileactivationd` 仍 sig5；真实触控/显示官方验收/认证未达；compact-r2 候选已构建未上机；Reviewer 复评 PASS WITH CONDITIONS，方案 B 审查，未经 deep_reviewer，提交前条件已关闭）：** [观察](docs/nuwa-seed-ownerfix-20261214.md)。
 
 **2026-12-14 V1-NODUR 跨重启持久化实机闭环（`reset-hold` `st=3`/`wr=43177`/`er=0` -> `daily-hold` `st=2`/`pres=43846`/`er=0`，默认 `daily-nohold` `d834f5cf…` Reviewer PASS，主控转录）：** [观察](docs/nuwa-retained-persist-20261214-observation.md)。

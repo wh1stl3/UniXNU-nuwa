@@ -43,14 +43,16 @@ SEED_SHNGSEED2 = {
 
 def load_variant(path=VARIANT_JSON):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile"}
+    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "touch_stage"}
     if not isinstance(cfg, dict) or set(cfg) != expected_keys:
         raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
     if cfg["data_layer"] not in ("retained", "candidate"):
         raise ValueError(f"invalid data_layer in variant.json: {cfg['data_layer']!r}")
-    for key in ("battery", "data_persist", "data_reset", "diag_sb", "halt_hold", "ls_fixup", "madgate_fixup", "sb_fixup"):
+    for key in ("battery", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
+    if type(cfg["touch_stage"]) is not int or not (0 <= cfg["touch_stage"] <= 4):
+        raise ValueError(f"touch_stage in variant.json must be 0..4: {cfg['touch_stage']!r}")
     if cfg["seed_profile"] not in SEED_SHNGSEED2:
         raise ValueError(f"invalid seed_profile in variant.json: {cfg['seed_profile']!r}")
     return cfg
@@ -934,6 +936,17 @@ def inject_boot_progress_hooks(text, diag_sb=False):
             "extern volatile uint32_t nuwa_container_ready __attribute__((weak_import));\n"
             "extern void nuwa_madf_worker(void) __attribute__((weak_import));\n"
             "extern void nuwa_sbu_worker(void) __attribute__((weak_import));\n"
+            "extern uint32_t nuwa_hid_stage __attribute__((weak_import));\n"
+            "extern uint32_t nuwa_hid_kbd_first __attribute__((weak_import));\n"
+            "extern uint32_t nuwa_hid_rpt_optin __attribute__((weak_import));\n"
+            "extern volatile uint32_t nuwa_hid_rpt_ok __attribute__((weak_import));\n"
+            "extern volatile uint32_t nuwa_hid_rpt_offline __attribute__((weak_import));\n"
+            "extern volatile uint32_t nuwa_hid_rpt_err __attribute__((weak_import));\n"
+            "extern volatile int32_t nuwa_hid_rpt_last_err __attribute__((weak_import));\n"
+            "extern int32_t nuwa_hid_hss __attribute__((weak_import));\n"
+            "extern char nuwa_hid_child_cls[24] __attribute__((weak_import));\n"
+            "extern char nuwa_hid_uc_cls[24] __attribute__((weak_import));\n"
+            "extern char nuwa_fts_row[120] __attribute__((weak_import));\n"
             "extern void nuwa_diag_sb_worker(void) __attribute__((weak_import));\n"
             "extern unsigned nuwa_diag_sb_rows(char (*)[120], unsigned, unsigned) __attribute__((weak_import));\n"
             "extern unsigned nuwa_waitchain_rows(char (*)[120], unsigned, unsigned) __attribute__((weak_import));\n"
@@ -998,13 +1011,22 @@ def inject_boot_progress_hooks(text, diag_sb=False):
             "  }\n"
             "  if (!strncmp(r, \"SBU\", 3) || !strncmp(r, \"SBW\", 3) || !strncmp(r, \"ARK\", 3) ||\n"
             "      !strncmp(r, \"U1 \", 3) || !strncmp(r, \"U2 \", 3) || !strncmp(r, \"U3 \", 3) ||\n"
-            "      !strncmp(r, \"LSD\", 3)) return 1u;\n"
+            "      !strncmp(r, \"LSD\", 3) || !strncmp(r, \"TOUCH\", 5) || !strncmp(r, \"FTS\", 3)) return 1u;\n"
             "  if (!strncmp(r, \"MADF\", 4) || !strncmp(r, \"DSV\", 3) || !strncmp(r, \"UCRT\", 4) ||\n"
             "      !strncmp(r, \"UFS\", 3) || !strncmp(r, \"LOAD\", 4) || !strncmp(r, \"SCHED\", 5)) return 2u;\n"
             "  return 3u;\n"
             "}\n"
+            "static int bp_dsb_compact_enabled(void) {\n"
+            "  static int bp_compact = -1;\n"
+            "  if (bp_compact < 0) {\n"
+            "    unsigned v = 1;\n"
+            "    PE_parse_boot_argn(\"banner-compact\", &v, sizeof(v));\n"
+            "    bp_compact = (v != 0);\n"
+            "  }\n"
+            "  return bp_compact;\n"
+            "}\n"
             "static void bp_dsb_compact(char rows[48][120], unsigned *countp) {\n"
-            "  unsigned n = *countp, out = 0u, exits = 0u, crs = 0u, sbws = 0u, lsds = 0u;\n"
+            "  unsigned n = *countp, out = 0u;\n"
             "  int in_crash = 0, in_reason = 0;\n"
             "  for (unsigned i = 0u; i < n; ++i) {\n"
             "    const char *r = rows[i];\n"
@@ -1014,14 +1036,16 @@ def inject_boot_progress_hooks(text, diag_sb=False):
             "    else if (r[0] == ' ' && r[1] == ' ' && (in_crash || in_reason)) { }\n"
             "    else {\n"
             "      in_crash = 0; in_reason = 0;\n"
-            "      if (!strncmp(r, \"EXIT\", 4)) keep = (exits++ == 0u);\n"
-            "      else if (!strncmp(r, \"T1 \", 3) || !strncmp(r, \"T2 \", 3) || !strncmp(r, \"T3 \", 3)) keep = 0;\n"
-            "      else if (!strncmp(r, \"F2 \", 3) || !strncmp(r, \"F3 \", 3)) keep = 0;\n"
-            "      else if (!strncmp(r, \"U1 \", 3) || !strncmp(r, \"U2 \", 3) || !strncmp(r, \"U3 \", 3)) keep = 0;\n"
-            "      else if (!strncmp(r, \"SBW\", 3)) keep = (sbws++ == 0u);\n"
-            "      else if (!strncmp(r, \"CR \", 3)) keep = (crs++ == 0u);\n"
-            "      else if (!strncmp(r, \"LSD\", 3)) keep = (lsds++ < 2u);\n"
-            "      else if (!strncmp(r, \"SCHED\", 5)) keep = 0;\n"
+            "      if (!strncmp(r, \"EXIT\", 4) ||\n"
+            "          !strncmp(r, \"T1 \", 3) || !strncmp(r, \"T2 \", 3) || !strncmp(r, \"T3 \", 3) ||\n"
+            "          !strncmp(r, \"F0 \", 3) || !strncmp(r, \"F1 \", 3) || !strncmp(r, \"F2 \", 3) || !strncmp(r, \"F3 \", 3) ||\n"
+            "          !strncmp(r, \"U1 \", 3) || !strncmp(r, \"U2 \", 3) || !strncmp(r, \"U3 \", 3) ||\n"
+            "          !strncmp(r, \"X0 \", 3) || !strncmp(r, \"DX0 \", 4) ||\n"
+            "          !strncmp(r, \"SBU\", 3) || !strncmp(r, \"SBW\", 3) ||\n"
+            "          !strncmp(r, \"CR \", 3) || !strncmp(r, \"CR\\t\", 3) ||\n"
+            "          !strncmp(r, \"ARK\", 3) || !strncmp(r, \"LSD\", 3) ||\n"
+            "          !strncmp(r, \"LOAD\", 4) || !strncmp(r, \"UFS\", 3) || !strncmp(r, \"SCHED\", 5) ||\n"
+            "          !strncmp(r, \"GPU1\", 4) || !strncmp(r, \"GPU2\", 4)) keep = 0;\n"
             "    }\n"
             "    if (keep) { if (out != i) memcpy(rows[out], rows[i], 120u); ++out; }\n"
             "  }\n"
@@ -1238,14 +1262,15 @@ def inject_boot_progress_hooks(text, diag_sb=False):
         sb_block = (
             exit_unlock_old +
             '  {\n'
+            '    int bp_compact=bp_dsb_compact_enabled();\n'
             '    unsigned bcols=display.width/(6u*display.scale);if(bcols>119u)bcols=119u;if(bcols<40u)bcols=80u;\n'
             '    bp_dsb_append_proc(rows,&n,40u);\n'
             '    if(&nuwa_diag_sb_rows && n<40u)n+=nuwa_diag_sb_rows(rows+n,40u-n<22u?40u-n:22u,bcols);\n'
-            '    if(&nuwa_sbu_rows && n<40u)n+=nuwa_sbu_rows(rows+n,40u-n<2u?40u-n:2u,bcols,now);\n'
-            '    if(&nuwa_waitchain_rows && n<40u)n+=nuwa_waitchain_rows(rows+n,40u-n<3u?40u-n:3u,bcols);\n'
-            '    if(&nuwa_crash_rows && n<40u)n+=nuwa_crash_rows(rows+n,40u-n<2u?40u-n:2u,now);\n'
-            '    if(&nuwa_ark_row && n<40u && nuwa_ark_row(rows[n],120u))++n;\n'
-            '    if(&nuwa_madf_row) {\n'
+            '    if(!bp_compact && &nuwa_sbu_rows && n<40u)n+=nuwa_sbu_rows(rows+n,40u-n<2u?40u-n:2u,bcols,now);\n'
+            '    if(!bp_compact && &nuwa_waitchain_rows && n<40u)n+=nuwa_waitchain_rows(rows+n,40u-n<3u?40u-n:3u,bcols);\n'
+            '    if(!bp_compact && &nuwa_crash_rows && n<40u)n+=nuwa_crash_rows(rows+n,40u-n<2u?40u-n:2u,now);\n'
+            '    if(!bp_compact && &nuwa_ark_row && n<40u && nuwa_ark_row(rows[n],120u))++n;\n'
+            '    if(!bp_compact && &nuwa_madf_row) {\n'
             '      for(unsigned k=0;k<6u && n<40u;++k) {\n'
             '        if(!nuwa_madf_row(rows[n],bcols,now+2u*k))break;\n'
             '        ++n;\n'
@@ -1262,7 +1287,23 @@ def inject_boot_progress_hooks(text, diag_sb=False):
         if text.count(render_old) != 1:
             raise ValueError("BootProgress.c crash_banner render anchor changed")
         render_new = (
-            '  { static int bp_compact=-1; if(bp_compact<0){unsigned v=1;PE_parse_boot_argn("banner-compact",&v,sizeof(v));bp_compact=v!=0;} if(bp_compact)bp_dsb_compact(rows,&n); }\n'
+            '  if(bp_dsb_compact_enabled())bp_dsb_compact(rows,&n);\n'
+            '  if(&nuwa_hid_stage && n<48u) {\n'
+            '    unsigned st=__atomic_load_n(&nuwa_hid_stage,__ATOMIC_RELAXED);\n'
+            '    unsigned kf=&nuwa_hid_kbd_first?__atomic_load_n(&nuwa_hid_kbd_first,__ATOMIC_RELAXED):0u;\n'
+            '    unsigned ro=&nuwa_hid_rpt_optin?__atomic_load_n(&nuwa_hid_rpt_optin,__ATOMIC_RELAXED):0u;\n'
+            '    unsigned ok=&nuwa_hid_rpt_ok?__atomic_load_n(&nuwa_hid_rpt_ok,__ATOMIC_RELAXED):0u;\n'
+            '    unsigned off=&nuwa_hid_rpt_offline?__atomic_load_n(&nuwa_hid_rpt_offline,__ATOMIC_RELAXED):0u;\n'
+            '    unsigned err=&nuwa_hid_rpt_err?__atomic_load_n(&nuwa_hid_rpt_err,__ATOMIC_RELAXED):0u;\n'
+            '    int last=&nuwa_hid_rpt_last_err?__atomic_load_n(&nuwa_hid_rpt_last_err,__ATOMIC_RELAXED):0;\n'
+            '    const char *cls=(&nuwa_hid_child_cls&&nuwa_hid_child_cls[0])?nuwa_hid_child_cls:"-";\n'
+            '    const char *uc=(&nuwa_hid_uc_cls&&nuwa_hid_uc_cls[0])?nuwa_hid_uc_cls:"-";\n'
+            '    int hss=&nuwa_hid_hss?__atomic_load_n(&nuwa_hid_hss,__ATOMIC_RELAXED):-1;\n'
+            '    snprintf(rows[n++],120,"TOUCH st=%u kf=%u ro=%u ok=%u off=%u err=%u last=%x cls=%s uc=%s hss=%d",st,kf,ro,ok,off,err,(unsigned)last,cls,uc,hss);\n'
+            '  }\n'
+            '  if(&nuwa_fts_row && nuwa_fts_row[0] && n<48u) {\n'
+            '    snprintf(rows[n++],120,"%s",nuwa_fts_row);\n'
+            '  }\n'
             '  bp_dsb_select(rows,&n,bp_safe_rows(&display));\n'
             '  if(!n)return;\n'
             '  unsigned cols=display.width/(6*display.scale);if(cols>119)cols=119;\n'
@@ -1279,7 +1320,7 @@ def inject_boot_progress_hooks(text, diag_sb=False):
             '    uint32_t color=!strncmp(r,"CRASH",5)||!strncmp(r,"PANIC",5)||!strncmp(r,"DEAD",4)?0xffff5a5a:!strncmp(r,"REASON",6)||!strncmp(r,"CR ",3)?0xffff9a70:\n'
             '      !strncmp(r,"EXIT",4)||!strncmp(r,"SB    ",6)||!strncmp(r,"PROC",4)?0xffffe066:\n'
             '      !strncmp(r,"SHOT",4)||!strncmp(r,"T0 ",3)||!strncmp(r,"T1 ",3)||!strncmp(r,"T2 ",3)||!strncmp(r,"T3 ",3)||!strncmp(r,"DT0 ",4)||!strncmp(r,"DF0 ",4)||!strncmp(r,"DF1 ",4)||!strncmp(r,"DF2 ",4)||!strncmp(r,"DF3 ",4)||!strncmp(r,"F0 ",3)||!strncmp(r,"F1 ",3)||!strncmp(r,"F2 ",3)||!strncmp(r,"F3 ",3)||!strncmp(r,"X0 ",3)||!strncmp(r,"DX0 ",4)||!strncmp(r,"U1 ",3)||!strncmp(r,"U2 ",3)||!strncmp(r,"U3 ",3)||!strncmp(r,"LSD",3)||!strncmp(r,"SBU",3)||!strncmp(r,"SBW",3)||!strncmp(r,"ARK",3)?0xff7ee787:\n'
-            '      !strncmp(r,"GPU",3)?0xff66e0ff:r[0]==\' \'?0xffff8a8a:0xffb4bcc6;\n'
+            '      !strncmp(r,"GPU",3)||!strncmp(r,"TOUCH",5)||!strncmp(r,"FTS",3)?0xff66e0ff:r[0]==\' \'?0xffff8a8a:0xffb4bcc6;\n'
         )
         text = text.replace(color_old, color_new, 1)
 
@@ -1859,6 +1900,22 @@ def build(headers_archive, xnu_dir, output):
         "__GLOBAL__sub_I_NuwaBattery.cpp",
     )
     make_archive("libNuwaBattery.a", [bat_late_o])
+
+    # 10c. NuwaTouch (QcomGeniSpi + FtsProtocol/FtsTouchCore + NuwaTouchProbe, gated by nuwa-touch=1..4)
+    touch_dir = DEVICE / "package/nuwa-touch"
+    geni_dir = BASE / "drivers/QcomGeniSpi"
+    touch_c_flags = ["-std=gnu11", "-Os", "-nostdinc", "-I", str(geni_dir), "-I", str(touch_dir)]
+    touch_objs = [
+        compile_obj(CLANG, geni_dir / "GeniSpi.c", work / "obj/GeniSpi.o", touch_c_flags),
+        compile_obj(CLANG, touch_dir / "FtsProtocol.c", work / "obj/FtsProtocol.o", touch_c_flags),
+        compile_obj(CLANG, touch_dir / "FtsTouchCore.c", work / "obj/FtsTouchCore.o", touch_c_flags),
+        replay_xnu_cpp(
+            touch_dir / "NuwaTouchProbe.cpp",
+            work / "obj/NuwaTouchProbe.o",
+            ["-I", str(geni_dir), "-I", str(touch_dir)],
+        ),
+    ]
+    make_archive("libNuwaTouch.a", touch_objs)
 
     # 11. firehose_kernel
     ldisp = work / "src/libdispatch"
