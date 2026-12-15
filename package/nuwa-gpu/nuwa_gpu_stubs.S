@@ -5,11 +5,6 @@
 
 .text
 .align 2
-.globl _native_legacy_gpu_complete
-_native_legacy_gpu_complete:
-	ret
-
-.align 2
 .globl _boot_log_export_put
 _boot_log_export_put:
 	mov x0, #0

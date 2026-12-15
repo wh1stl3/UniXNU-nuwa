@@ -13,6 +13,7 @@
 #include <mach/host_info.h>
 extern kern_return_t host_statistics64(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_number_t *count);
 #include <string.h>
+extern void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char *r47, size_t n47);
 extern void proc_selfname(char *, int);
 extern int proc_selfpid(void);
 #include <machine/machine_routines.h>
@@ -517,6 +518,41 @@ static void draw(unsigned now) {
     snprintf(b,sizeof(b),"UFS TIME vf=%llums rd=%llums blk=%llu %lluMiB req=%llu",
       vt*1000/freq,rt*1000/freq,blocks,blocks*4096>>20,__atomic_load_n(&native_ufs_block_reads,__ATOMIC_RELAXED));
     line(46,b,0xffffaa00);
+  }
+  {
+    char g44[80]="", g45[80]="", g47[80]="";
+    nuwa_gpu_boot_diag_rows(g44, sizeof(g44), g45, sizeof(g45), g47, sizeof(g47));
+    if (g44[0]) line(44, g44, 0xff00ffff);
+    if (g45[0]) line(45, g45, 0xff00ffff);
+    if (g47[0]) line(47, g47, 0xff00ffcc);
+  }
+  if (exit_snapshot.crashes) {
+    const char *ctext = NULL;
+    for (unsigned i = 0; i < 3 && i < exit_snapshot.crashes; ++i) {
+      const char *cand = exit_snapshot.crash[(exit_snapshot.crashes - 1 - i) % 3];
+      if (cand[0] && strnstr(cand, "backboardd", sizeof(exit_snapshot.crash[0]))) { ctext = cand; break; }
+    }
+    if (!ctext) ctext = exit_snapshot.crash[(exit_snapshot.crashes - 1) % 3];
+    size_t clen = strnlen(ctext, sizeof(exit_snapshot.crash[0]));
+    for (unsigned part = 0; part < 3; ++part) {
+      size_t off = part * 72;
+      if (off >= clen) break;
+      snprintf(b, sizeof(b), "%s%.72s", part ? "  " : "CR ", ctext + off);
+      line(23 + part, b, 0xffff5555);
+    }
+    if (exit_snapshot.reason[0]) {
+      size_t rlen = strnlen(exit_snapshot.reason, sizeof(exit_snapshot.reason));
+      for (unsigned part = 0; part < 2; ++part) {
+        size_t off = part * 72;
+        if (off >= rlen) break;
+        snprintf(b, sizeof(b), "%s%.72s", part ? "  " : "RS ", exit_snapshot.reason + off);
+        line(26 + part, b, 0xffffaa44);
+      }
+    }
+    if (exit_snapshot.thrown[0]) {
+      snprintf(b, sizeof(b), "TH %.72s", exit_snapshot.thrown);
+      line(28, b, 0xffffff66);
+    }
   }
   snprintf(b,sizeof(b),"MEM tot=%lluMiB free4K=%u act=%u inact=%u wired=%u spec=%u",
     max_mem>>20,vm_page_free_count,vm_page_active_count,vm_page_inactive_count,

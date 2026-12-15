@@ -1,3 +1,4 @@
 0001-ios16-mtldevice-528-and-language-version.patch
 0002-ios16-a11-target-families.patch
 0003-ios16-quartzcore-and-renderbox.patch
+0004-ios16-disable-feature-set-apple4.patch

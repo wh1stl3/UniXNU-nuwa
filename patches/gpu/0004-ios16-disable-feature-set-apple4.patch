@@ -1,0 +1,15 @@
+diff --git a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -4056,7 +4056,11 @@
+ // answers that family. The base implementation would read Apple tables this device does not have; answering NO had GFXBench refuse
+ // Car Chase (UNSUPPORTED_TC_TYPE: ASTC is iOS_GPUFamily2_v1) and turn off tessellation. macOS and tvOS sets are not this platform.
+ - (BOOL)supportsFeatureSet:(MTLFeatureSet)set {
+- static const uint8_t families[]={1,2,1,2,3,1,2,3,1,2,3,4,1,2,3,4,5};   // MTLFeatureSet_iOS_GPUFamily1_v1 (0) to iOS_GPUFamily5_v1 (16)
++ /* 20H392 QuartzCore::warmup_shaders gates Tipc (air.raster_order_group) pipelines on
++  * supportsFeatureSet:11 (iOS_GPUFamily4_v1), which Turnip+NativeAdrenoMetal reject.
++  * Map indices 11 and 15 to Apple5 (NO) while keeping supportsFamily:Apple4 intact. */
++ static const uint8_t families[]={1,2,1,2,3,1,2,3,1,2,3,5,1,2,3,5,5};   // MTLFeatureSet_iOS_GPUFamily1_v1 (0) to iOS_GPUFamily5_v1 (16)
+  if((NSUInteger)set>=sizeof families)return NO;
+  return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[set]-1)];
+ }

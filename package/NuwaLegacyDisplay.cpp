@@ -56,6 +56,12 @@ IOService *native_legacy_display_allocate(void); // Supplied by the component.
 // irreversible without the opt-in boot-diag-resume), 0 = a renderer pass was
 // still running. Thread context only.
 int boot_progress_prepare_scanout(void);
+#if !defined(NUWA_DISPLAY_HOST_CPU_ONLY)
+IOService *native_gop_presenter_create(void);
+void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
+bool native_gop_gpu_offer(IOService *presenter, void *display, IOMemoryDescriptor *memory,
+                          uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
+#endif
 #if defined(NUWA_DISPLAY_BRINGUP_DIAG)
 void boot_progress_diag_set(uint8_t stage, uint8_t reason);
 void boot_progress_prop_set(uint16_t properties);
@@ -63,6 +69,9 @@ void boot_progress_prop_set(uint16_t properties);
 }
 namespace {
 IOService *displayObject, *displayNub;
+#if !defined(NUWA_DISPLAY_HOST_CPU_ONLY)
+IOService *gopPresenter;
+#endif
 // Same stage numbering as the enuma provider, so "refused stage=N reason=M"
 // means the same thing on both boards: 1 early object created, 2 initialized,
 // 3 late probe entered, 4 registered.
@@ -204,6 +213,28 @@ void native_legacy_display_late_probe(void) {
   // (offline-legacy-gop=1 is that path's gate). registerService uses the core
   // guard and observer, not NGPPresent.
   displayNub = nub;
+#if !defined(NUWA_DISPLAY_HOST_CPU_ONLY)
+  {
+    IOService *presenter = native_gop_presenter_create();
+    if (presenter) {
+      if (presenter->init()) {
+        native_gop_presenter_set_source(presenter, nub);
+        if (presenter->attach(resource)) {
+          if (presenter->start(resource)) {
+            gopPresenter = presenter;
+          } else {
+            presenter->detach(resource);
+            presenter->release();
+          }
+        } else {
+          presenter->release();
+        }
+      } else {
+        presenter->release();
+      }
+    }
+  }
+#endif
   displayObject->registerService();
   stage = 4;
 #if defined(NUWA_DISPLAY_BRINGUP_DIAG)
@@ -278,7 +309,10 @@ bool native_legacy_prepare_scanout(void) {
 }
 // CPU-copy policy: refusing the GPU hand-off is not claiming a completed copy.
 #if !defined(NUWA_DISPLAY_HOST_CPU_ONLY)
-bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
+bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
+                             uint32_t width, uint32_t height, uint32_t format) {
+  return gopPresenter && native_gop_gpu_offer(gopPresenter, display, memory, stride, width, height, format);
+}
 void native_legacy_gpu_fallback_observed(int) {}
 #endif
 volatile uint32_t nuwa_dsp_reg, nuwa_dsp_cli, nuwa_dsp_vo, nuwa_dsp_vb, nuwa_dsp_ret;

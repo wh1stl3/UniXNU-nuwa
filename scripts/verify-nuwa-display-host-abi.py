@@ -217,25 +217,32 @@ def cpu_only_source(text, original):
 
 
 def no_software_vsync_source(text, original):
-    """Remove the GOP timer lifecycle from the pinned CPU-only source copy."""
+    """Remove the GOP timer lifecycle from the pinned source copy (CPU-only or GPU handoff)."""
+    has_direct = '    // Direct scanout state,' in text
+    r2_after = '    // Direct scanout state,' if has_direct else '    bool vsyncWanted() const {'
+    r3_after = "public:\n    // Called by the GPU client's completion" if has_direct else 'public:\n    void free() override {stopVsync();'
     for first, after in (
             ('// Display refresh tick (boot-arg sheng-vsync=', 'extern "C" __attribute__((weak)) unsigned native_legacy_refresh_hz(void) {'),
-            ("    // The refresh tick runs on the family's work loop,", '    bool vsyncWanted() const {'),
-            ('    bool vsyncWanted() const {', 'public:\n    void free() override {stopVsync();'),
+            ("    // The refresh tick runs on the family's work loop,", r2_after),
+            ('    bool vsyncWanted() const {', r3_after),
     ):
         if text.count(first) != 1 or text.count(after) != 1 or text.index(first) >= text.index(after):
             raise SystemExit(f'{original}: no-software-vsync range mismatch at {first}')
         text = text[:text.index(first)] + text[text.index(after):]
-    for before, after in (
-            ('#include <IOKit/IOTimerEventSource.h>\n', ''),
+    start_before = '        startVsync();startDirect();return true;' if has_direct else '        startVsync();return true;'
+    start_after = '        startDirect();return true;' if has_direct else '        return true;'
+    replacements = [
             ('extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);\n', ''),
             ('extern "C" uint64_t mach_continuous_time(void);\n', ''),
             (' override {stopVsync();if(logicalPM)', ' override {if(logicalPM)'),
             ('        stopVsync();\n', ''),
-            ('        startVsync();return true;', '        return true;'),
+            (start_before, start_after),
             ('        armVsync();\n', ''),
             ('        native_legacy_vsync_observed(5,hz);\n', ''),
-    ):
+    ]
+    if not has_direct:
+        replacements.insert(0, ('#include <IOKit/IOTimerEventSource.h>\n', ''))
+    for before, after in replacements:
         if text.count(before) != 1:
             raise SystemExit(f'{original}: no-software-vsync replacement mismatch at {before.strip()}')
         text = text.replace(before, after, 1)
@@ -323,21 +330,23 @@ def inspect_cpu_only(base, obj):
         raise SystemExit(f'{obj.name}: GPU/DPU boot-arg branch survived')
 
 
-def inspect_no_software_vsync(base, obj, *, driver):
+def inspect_no_software_vsync(base, obj, *, driver, allow_direct_timers=False):
     blob = obj.read_bytes()
     sections, symbols = object_layout(base, blob)
     refs = list(relocations(blob, sections, symbols))
     for name in {s[0] for s in symbols} | {name for _, _, _, name in refs}:
-        if 'vsync' in name.lower() or 'IOTimerEventSource' in name or name == '_mach_continuous_time':
+        if 'vsync' in name.lower() or (not allow_direct_timers and 'IOTimerEventSource' in name) or name == '_mach_continuous_time':
             raise SystemExit(f'{obj.name}: software vsync symbol/relocation survived: {name}')
     if driver:
         calls = {name for sec, _, kind, name in refs if sec['name'] == '__text' and kind == 0x2d}
         required = {
-            START_REFRESH, '__ZN19NativeLegacyDisplay14finishTransferEPK25OriginalLegacySwapRequestb',
+            START_REFRESH,
             '_native_legacy_prepare_scanout', '_flush_dcache64', '_native_legacy_copy_timing_observed',
             '_native_legacy_swap_validation_observed', '_native_legacy_transfer_observed',
             '_native_legacy_retirement_observed',
         }
+        if not allow_direct_timers:
+            required.add('__ZN19NativeLegacyDisplay14finishTransferEPK25OriginalLegacySwapRequestb')
         if not required <= calls:
             raise SystemExit(f'{obj.name}: missing CPU/refresh branches: {sorted(required - calls)}')
 

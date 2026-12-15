@@ -1520,7 +1520,8 @@ def build(headers_archive, xnu_dir, output):
     gfb_src_path = BASE / "drivers/GopFramebuffer/NativeLegacyDisplay.cpp"
     gfb_src_text = gfb_src_path.read_text()
     gfb_src_text = verify_abi.adapt_source(gfb_src_text, gfb_src_path)
-    gfb_src_text = verify_abi.cpu_only_source(gfb_src_text, gfb_src_path)
+    if not variant["gpu"]:
+        gfb_src_text = verify_abi.cpu_only_source(gfb_src_text, gfb_src_path)
     gfb_src_text = verify_abi.no_software_vsync_source(gfb_src_text, gfb_src_path)
     gfb_staged = work / "src/NativeLegacyDisplay.cpp"
     gfb_staged.parent.mkdir(parents=True, exist_ok=True)
@@ -1538,17 +1539,22 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/NuwaDisplayRefresh.o",
         ["-iquote", str(DEVICE / "scripts/host")],
     )
+    disp_flags = ["-DNUWA_DISPLAY_HOST_NO_SOFTWARE_VSYNC=1", "-I", str(derived), "-I", str(DEVICE / "package")]
+    if not variant["gpu"]:
+        disp_flags.insert(0, "-DNUWA_DISPLAY_HOST_CPU_ONLY=1")
     disp_o = replay_xnu_cpp(
         DEVICE / "package/NuwaLegacyDisplay.cpp",
         work / "obj/NuwaLegacyDisplay.o",
-        ["-DNUWA_DISPLAY_HOST_CPU_ONLY=1", "-DNUWA_DISPLAY_HOST_NO_SOFTWARE_VSYNC=1",
-         "-I", str(derived), "-I", str(DEVICE / "package")],
+        disp_flags,
     )
     disp_bind_o = compile_asm(derived / "original-bindings.S", work / "obj/disp-bindings.o")
     disp_addr_o = compile_asm(derived / "original-addresses.S", work / "obj/disp-addresses.o")
     for item in (gfb_o, gfb_late_o, disp_o, refresh_o, disp_bind_o, disp_addr_o):
-        verify_abi.inspect_cpu_only(BASE, item)
-        verify_abi.inspect_no_software_vsync(BASE, item, driver=item in (gfb_o, gfb_late_o))
+        if not variant["gpu"]:
+            verify_abi.inspect_cpu_only(BASE, item)
+        verify_abi.inspect_no_software_vsync(
+            BASE, item, driver=item in (gfb_o, gfb_late_o), allow_direct_timers=bool(variant["gpu"])
+        )
     disp_ar = make_archive("libNativeLegacyDisplay.a", [gfb_late_o, disp_o, disp_bind_o, disp_addr_o, refresh_o])
     disp_audit = verify_abi.inspect_archive(BASE, disp_ar, [gfb_late_o, disp_o, disp_bind_o, disp_addr_o, refresh_o], no_software_vsync=True)
     display_abi = json.loads((derived / "nuwa-display-abi.json").read_text())
@@ -1879,6 +1885,7 @@ def build(headers_archive, xnu_dir, output):
         "__attribute__((weak)) volatile uint32_t nuwa_dyld_flags_value = 0;\n"
         "__attribute__((weak)) volatile uint64_t nuwa_dyld_flags_read = 0;\n"
         "__attribute__((weak)) bool nuwa_battery_install(void) { return false; }\n"
+        "__attribute__((weak)) void nuwa_gpu_boot_diag_rows(char *r44, unsigned long n44, char *r45, unsigned long n45, char *r47, unsigned long n47) { (void)r44; (void)n44; (void)r45; (void)n45; (void)r47; (void)n47; }\n"
     )
     halt_flags = halt_restart_flags(variant)
     halt_o = replay_xnu_cpp(DEVICE / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", work / "obj/NuwaHaltRestart.o", halt_flags)
@@ -2066,14 +2073,19 @@ def build(headers_archive, xnu_dir, output):
         fw_cache_dir = DEVICE / ".cache/firmware/nuwa-gpu/qcom"
         gmu_fw_path = fw_cache_dir / "gmu_gen70200.bin"
         sqe_fw_path = fw_cache_dir / "a740_sqe.fw"
+        zap_fw_path = fw_cache_dir / "sm8550/nuwa/a740_zap.mbn"
         gmu_fw_bytes = gmu_fw_path.read_bytes()
         sqe_fw_bytes = sqe_fw_path.read_bytes()
+        zap_fw_bytes = zap_fw_path.read_bytes()
         gmu_fw_sha = hashlib.sha256(gmu_fw_bytes).hexdigest()
         sqe_fw_sha = hashlib.sha256(sqe_fw_bytes).hexdigest()
+        zap_fw_sha = hashlib.sha256(zap_fw_bytes).hexdigest()
         if len(gmu_fw_bytes) != 66844 or gmu_fw_sha != "1a2a419c39046d3141fc5fed5aa7f971de2db40cc7a1d89693c3e26fad64dd98":
             raise ValueError(f"gmu_gen70200.bin mismatch: len={len(gmu_fw_bytes)} sha256={gmu_fw_sha}")
         if len(sqe_fw_bytes) != 75380 or sqe_fw_sha != "6d38046654333a6a5a4ee77ab67abc24e3c0c5c68237513afe98e94da8fc9fcc":
             raise ValueError(f"a740_sqe.fw mismatch: len={len(sqe_fw_bytes)} sha256={sqe_fw_sha}")
+        if len(zap_fw_bytes) != 12088 or zap_fw_sha != "82270518ff11be7803bf50435860d455a52ebec9516b25dee6e83cf3304dd275":
+            raise ValueError(f"a740_zap.mbn mismatch: len={len(zap_fw_bytes)} sha256={zap_fw_sha}")
 
         def _c_byte_array(sym_name, data):
             lines = [f"const uint8_t {sym_name}[{len(data)}] = {{"]
@@ -2090,7 +2102,8 @@ def build(headers_archive, xnu_dir, output):
             "/* Generated from .cache/firmware/nuwa-gpu/qcom (not stored in Git). */\n"
             "#include <stdint.h>\n"
             + _c_byte_array("native_adreno_firmware_image", gmu_fw_bytes)
-            + _c_byte_array("native_adreno_sqe_firmware_image", sqe_fw_bytes),
+            + _c_byte_array("native_adreno_sqe_firmware_image", sqe_fw_bytes)
+            + _c_byte_array("nuwa_adreno_zap_firmware_image", zap_fw_bytes),
             encoding="utf-8",
         )
         fw_blob_o = compile_obj(CLANG, fw_blob_c, work / "obj/gpu-probe/nuwa_adreno_fw.o", gpu_c_base)
