@@ -6,6 +6,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include "../adsp/NuwaAdsp.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -492,6 +493,33 @@ bool NuwaBattery::readUsbinPresent(bool *outPresent) {
 
 void NuwaBattery::pollOnce(void) {
   ++pollCount_;
+#if !defined(NUWA_BATTERY_HOST_TEST)
+  NuwaBattmgrTelemetry t = {};
+  if (nuwa_adsp_get_telemetry(&t)) {
+    const uint32_t pct = t.capacityPct > 100U ? 100U : t.capacityPct;
+    setCurrentCapacity(pct);
+    setVoltage(NuwaPower::clampVoltageMv(t.voltageMv));
+    setAmperage(t.currentMa);
+    setAtWarnLevel(pct <= 20U);
+    setAtCriticalLevel(pct <= 5U);
+    (void)setNumberProperty(appleRawCurrentCapacityKey_,
+                            (NuwaPower::kRawMaxCapacityMah * pct) / 100U);
+    const int32_t dk = t.tempDeciC + 2732;
+    (void)setNumberProperty(temperatureKey_, dk > 0 ? static_cast<uint32_t>(dk) : NuwaPower::kNominalTemperatureDk);
+    const bool ext = (t.usbOnline != 0U);
+    const bool chg = (t.battStatus == 1U) || (ext && pct < 100U);
+    lastExternalConnected_ = ext;
+    setExternalConnected(ext);
+    setExternalChargeCapable(ext);
+    setIsCharging(chg);
+    lastReadValid_ = true;
+    ++usbinReadSuccessCount_;
+    if (settingsChangedSinceUpdate) {
+      updateStatus();
+    }
+    return;
+  }
+#endif
   bool externalConnected = lastExternalConnected_;
   if (readUsbinPresent(&externalConnected)) {
     lastReadValid_ = true;
@@ -561,6 +589,9 @@ bool nuwa_battery_install_with_transport(const NuwaSpmiTransport *transport) {
     battery->release();
     return false;
   }
+#if !defined(NUWA_BATTERY_HOST_TEST)
+  nuwa_adsp_start();
+#endif
 
   gNuwaBattery = battery;
   battery->registerService();

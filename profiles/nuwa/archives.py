@@ -383,6 +383,7 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    NuwaUfsDesc::Request desc{};\n"
         "    Command command = Command::Read;\n"
         "    uint8_t tag = 0;\n"
+        "    uint8_t readLun = 0;\n"
         "    uint32_t block = NuwaData::Block;\n"
         "    uint64_t blocks = 0;\n"
         "    uint64_t capacity = 0;\n"
@@ -404,7 +405,9 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "  static void put32 (uint8_t *p, uint32_t v) {\n"
         "    p[0] = uint8_t (v >> 24); p[1] = uint8_t (v >> 16); p[2] = uint8_t (v >> 8); p[3] = uint8_t (v);\n"
         "  }\n"
-        "  static unsigned lun (Command) { return 0; }\n"
+        "  static unsigned lun (Command c, uint8_t rl = 0) {\n"
+        "    return (c == Command::Read || c == Command::Capacity) ? rl : 0;\n"
+        "  }\n"
         "  static unsigned length (Command c, unsigned block, unsigned blocks = 1) {\n"
         "    if (c == Command::Capacity) return 8;\n"
         "    if (c == Command::ModeSense) return NuwaUfsDesc::ModeBytes;\n"
@@ -447,7 +450,7 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "  }\n"
         "  static bool encode (uint8_t *virt, uint64_t pa, Command c, unsigned tag, unsigned block,\n"
         "                      uint64_t lba, unsigned blocks = 1, const uint8_t *writeSource = nullptr,\n"
-        "                      NuwaUfsDesc::Request desc = {}) {\n"
+        "                      NuwaUfsDesc::Request desc = {}, uint8_t readLun = 0) {\n"
         "    if (!virt || !pa || (pa & 4095) || block != NuwaData::Block || tag == 0 || tag > 255)\n"
         "      return false;\n"
         "    if (c == Command::QueryDesc && !desc.valid ()) return false;\n"
@@ -481,7 +484,7 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    }\n"
         "    ucd[0] = (c == Command::Query || c == Command::QueryDesc) ? 0x16 : 0x01;\n"
         "    ucd[1] = n ? (writeSource ? 0x20 : 0x40) : 0;\n"
-        "    ucd[2] = uint8_t (lun (c));\n"
+        "    ucd[2] = uint8_t (lun (c, readLun));\n"
         "    ucd[3] = uint8_t (tag);\n"
         "    put32 (ucd + 12, n);\n"
         "    switch (c) {\n"
@@ -537,7 +540,7 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    s.finaldb = 0;\n"
         "    const uint64_t lba = (c == Command::Read || c == Command::WriteVolatile) ? s.readLba : 0;\n"
         "    const unsigned blocks = (c == Command::Read || c == Command::WriteVolatile) ? s.readBlocks : 1;\n"
-        "    if (!encode (hw.virt, hw.phys, c, s.tag, s.block, lba, blocks, writeSource, s.desc)) {\n"
+        "    if (!encode (hw.virt, hw.phys, c, s.tag, s.block, lba, blocks, writeSource, s.desc, s.readLun)) {\n"
         "      s.quarantined = true;\n"
         "      hw.poisoned = true;\n"
         "      hw.ready = false;\n"
@@ -1932,10 +1935,11 @@ def build(headers_archive, xnu_dir, output):
 
     # 10b. NuwaBattery (IOPMPowerSource + SM8550 SPMI Observer, gated by nuwa-battery=1)
     bat_dir = DEVICE / "package/power"
+    adsp_dir = DEVICE / "package/adsp"
     bat_o = replay_xnu_cpp(
         bat_dir / "NuwaBattery.cpp",
         work / "obj/NuwaBattery.o",
-        ["-I", str(bat_dir)],
+        ["-I", str(bat_dir), "-I", str(adsp_dir)],
     )
     bat_late_o = late_transform(
         bat_o,
@@ -1943,6 +1947,14 @@ def build(headers_archive, xnu_dir, output):
         "__GLOBAL__sub_I_NuwaBattery.cpp",
     )
     make_archive("libNuwaBattery.a", [bat_late_o])
+
+    # 10b1. NuwaAdsp (SM8550 ADSP PAS + AOP QMP + SMEM + GLINK + qcom_battmgr, gated by nuwa-adsp=0 opt-out)
+    adsp_o = replay_xnu_cpp(
+        adsp_dir / "NuwaAdsp.cpp",
+        work / "obj/NuwaAdsp.o",
+        ["-I", str(adsp_dir)],
+    )
+    make_archive("libNuwaAdsp.a", [adsp_o])
 
     # 10b2. NuwaBacklight (SM8550 MIPI DSI0 AMOLED DCS 0x51, independent of GPU/Battery, gated by nuwa-backlight=1)
     bl_o = replay_xnu_cpp(

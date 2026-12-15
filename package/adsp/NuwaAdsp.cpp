@@ -1,0 +1,665 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM8550 (nuwa) ADSP PAS + AOP QMP + SMEM + IPCC + GLINK-SMEM + qcom_battmgr.
+// Loads signed adsp_dtb.mdt/.bNN and adsp.mdt/.bNN read-only from UFS LUN 4
+// (modem_a FAT16 /image/), boots ADSP via TZ PAS SMC, opens PMIC_RTR_ADSP_APPS,
+// and polls real battery SoC / voltage / current / temperature / USB-PD status.
+
+#include "NuwaAdsp.h"
+#include "NuwaModemFat.h"
+
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+
+extern "C" {
+int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
+}
+
+namespace {
+
+// SM8550 nuwa physical addresses (verified against live.dts & uefipil.cfg)
+constexpr uint64_t kAdspDtbPhys   = 0x9E980000ULL;
+constexpr uint64_t kAdspDtbSize   = 0x00080000ULL;  // 512 KiB
+constexpr uint64_t kAdspPhys      = 0x9EA00000ULL;
+constexpr uint64_t kAdspSize      = 0x04680000ULL;  // 70.5 MiB
+constexpr uint32_t kPasIdAdspDtb  = 36u;
+constexpr uint32_t kPasIdAdsp     = 1u;
+
+constexpr uint64_t kSmemPhys      = 0x81D00000ULL;
+constexpr uint64_t kSmemSize      = 0x00200000ULL;  // 2 MiB
+constexpr uint64_t kIpccPhys      = 0x00408000ULL;
+constexpr uint64_t kIpccSize      = 0x00001000ULL;
+constexpr uint64_t kAopQmpPhys    = 0x0C300000ULL;
+constexpr uint64_t kAopQmpSize    = 0x00000400ULL;
+
+constexpr uint32_t kIpccSendDoorbell = 0x0Cu;
+constexpr uint32_t kIpccClientAop    = 0u;
+constexpr uint32_t kIpccClientAdsp   = 3u;
+constexpr uint32_t kIpccSigGlink     = 0u;
+
+// SMEM host / item IDs
+constexpr uint16_t kSmemHostApps      = 0u;
+constexpr uint16_t kSmemHostAdsp      = 2u;
+constexpr uint16_t kSmemItemGlinkDesc = 478u;
+constexpr uint16_t kSmemItemGlinkTx   = 479u;
+constexpr uint16_t kSmemItemGlinkRx   = 480u;
+
+// GLINK command IDs
+constexpr uint16_t kGlinkCmdVersion      = 0u;
+constexpr uint16_t kGlinkCmdVersionAck   = 1u;
+constexpr uint16_t kGlinkCmdOpen         = 2u;
+constexpr uint16_t kGlinkCmdClose        = 3u;
+constexpr uint16_t kGlinkCmdOpenAck      = 4u;
+constexpr uint16_t kGlinkCmdIntent       = 5u;
+constexpr uint16_t kGlinkCmdRxDone       = 6u;
+constexpr uint16_t kGlinkCmdRxIntentReq  = 7u;
+constexpr uint16_t kGlinkCmdRxIntentAck  = 8u;
+constexpr uint16_t kGlinkCmdTxData       = 9u;
+constexpr uint16_t kGlinkCmdCloseAck     = 11u;
+constexpr uint16_t kGlinkCmdRxDoneReuse  = 14u;
+
+// pmic_glink / qcom_battmgr (QCOM_BATTMGR_SM8350 / SM8550)
+constexpr uint32_t kPmicOwnerBattmgr     = 32778u;
+constexpr uint32_t kPmicTypeReqResp      = 1u;
+constexpr uint32_t kOpBattPropGet        = 0x30u;
+constexpr uint32_t kOpUsbPropGet         = 0x32u;
+
+// Battery property IDs
+constexpr uint32_t kBattPropStatus       = 0u;
+constexpr uint32_t kBattPropCapacity     = 4u;
+constexpr uint32_t kBattPropVoltNow      = 7u;
+constexpr uint32_t kBattPropCurrNow      = 9u;
+constexpr uint32_t kBattPropTemp         = 12u;
+
+// USB property IDs
+constexpr uint32_t kUsbPropOnline        = 0u;
+constexpr uint32_t kUsbPropVoltNow       = 1u;
+constexpr uint32_t kUsbPropCurrNow       = 3u;
+constexpr uint32_t kUsbPropCurrMax       = 4u;
+constexpr uint32_t kUsbPropAdapType      = 7u;
+
+// Global status for COM3 diagnostics
+volatile uint32_t gStage = 0;     // 0=init, 1=fat, 2=dtb_pas, 3=adsp_pas, 4=glink, 5=battmgr
+volatile int32_t  gDtbRc = -1;
+volatile int32_t  gAdspRc = -1;
+volatile int32_t  gQmpRc = -1;
+volatile int32_t  gGlinkRc = -1;
+volatile uint32_t gStarted = 0;
+volatile uint32_t gAdspMode = 0;  // 0=off, 1=dtb+qmp, 2=full adsp+glink+battmgr
+NuwaBattmgrTelemetry gTelem = {};
+
+// ---- Minimal ARM64 Qualcomm SCM SMC (matches NuwaGpuProbe.cpp) ----
+struct ScmRes {
+	int64_t a0;
+	uint64_t a1;
+};
+
+static inline ScmRes qcomScmSmc(uint32_t fid, uint32_t arginfo,
+                                uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+	register uint64_t x0 __asm__("x0") = fid;
+	register uint64_t x1 __asm__("x1") = arginfo;
+	register uint64_t x2 __asm__("x2") = a0;
+	register uint64_t x3 __asm__("x3") = a1;
+	register uint64_t x4 __asm__("x4") = a2;
+	register uint64_t x5 __asm__("x5") = a3;
+	register uint64_t x6 __asm__("x6") = 0;
+	__asm__ volatile("smc #0"
+	                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
+	                 :
+	                 : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	return {static_cast<int64_t>(x0), x1};
+}
+
+static inline int64_t scmErr(ScmRes r) {
+	return r.a0 ? r.a0 : static_cast<int64_t>(r.a1);
+}
+
+static void cacheCleanRange(const void *va, size_t len) {
+	uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~63ULL;
+	uintptr_t end = (reinterpret_cast<uintptr_t>(va) + len + 63ULL) & ~63ULL;
+	for (; p < end; p += 64u) {
+		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool ufsLun4Read(void *, uint64_t lba, uint32_t blocks, void *dst) {
+	return native_ufs_read_lun_blocks(4u, lba, blocks, dst) != 0;
+}
+
+// ---- ELF32 PIL Loader for .mdt + .bNN ----
+struct Elf32Ehdr {
+	uint8_t  e_ident[16];
+	uint16_t e_type, e_machine;
+	uint32_t e_version, e_entry, e_phoff, e_shoff, e_flags;
+	uint16_t e_ehsize, e_phentsize, e_phnum;
+};
+
+struct Elf32Phdr {
+	uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
+};
+
+static int loadAndBootPas(NuwaModemFat::Fs &fs, const char *prefix,
+                          uint32_t pasId, uint64_t regionPhys, uint64_t regionSize) {
+	char name[32];
+	snprintf(name, sizeof(name), "%s.mdt", prefix);
+	// Allocate 16 KiB physically-contiguous DMA buffer for .mdt metadata (adsp_dtb=4044B, adsp=8524B)
+	IOBufferMemoryDescriptor *mdtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 16384u, 0xfffffff000ULL);
+	if (!mdtDesc) return -10;
+	uint8_t *mdtBuf = static_cast<uint8_t *>(mdtDesc->getBytesNoCopy());
+	if (!mdtBuf) { mdtDesc->release(); return -11; }
+	const uint32_t mdtSz = fs.readFile(name, mdtBuf, 16384u);
+	if (mdtSz < sizeof(Elf32Ehdr)) {
+		mdtDesc->release();
+		return -13;
+	}
+	IOByteCount segLen = 0;
+	const addr64_t mdtPhys = mdtDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+	if (!mdtPhys || segLen < mdtSz) {
+		mdtDesc->release();
+		return -13;
+	}
+	cacheCleanRange(mdtBuf, mdtSz);
+
+	// Step 1: PAS_INIT_IMAGE (0x42000201, arginfo=0x82: nargs=2, arg0=VAL, arg1=RW_ADDR)
+	int64_t rc = scmErr(qcomScmSmc(0x42000201u, 0x82u, pasId, mdtPhys, 0, 0));
+	if (rc != 0) {
+		mdtDesc->release();
+		return static_cast<int>(rc);
+	}
+
+	// Step 2: Parse ELF32 phdrs and find min/max paddr
+	const auto *eh = reinterpret_cast<const Elf32Ehdr *>(mdtBuf);
+	if (eh->e_ident[0] != 0x7Fu || eh->e_ident[1] != 'E' || eh->e_phnum == 0u || eh->e_phnum > 96u ||
+	    eh->e_phentsize != sizeof(Elf32Phdr) || eh->e_phoff > mdtSz ||
+	    uint64_t(eh->e_phnum) * sizeof(Elf32Phdr) > mdtSz - eh->e_phoff) {
+		mdtDesc->release();
+		return -14;
+	}
+	uint64_t minPa = ~0ULL, maxPa = 0ULL;
+	const auto *ph = reinterpret_cast<const Elf32Phdr *>(mdtBuf + eh->e_phoff);
+	for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+		if (ph[i].p_type != 1u || ph[i].p_memsz == 0u) continue;
+		if ((ph[i].p_flags & (7u << 24)) == (2u << 24)) continue;  // hash segment
+		if (ph[i].p_paddr < minPa) minPa = ph[i].p_paddr;
+		const uint64_t end = uint64_t(ph[i].p_paddr) + ph[i].p_memsz;
+		if (end > maxPa) maxPa = end;
+	}
+	if (minPa >= maxPa || (maxPa - minPa) > regionSize) {
+		mdtDesc->release();
+		return -15;
+	}
+	const uint64_t loadSpan = (maxPa - minPa + 0xFFFULL) & ~0xFFFULL;
+
+	// Step 3: PAS_MEM_SETUP (0x42000202, arginfo=0x3: val, val, val)
+	rc = scmErr(qcomScmSmc(0x42000202u, 0x03u, pasId, regionPhys, loadSpan, 0));
+	if (rc != 0) {
+		mdtDesc->release();
+		return static_cast<int>(rc);
+	}
+
+	// Step 4: Map PIL carveout (write-combine, matching NuwaGpuProbe) and load each PT_LOAD .bNN segment
+	IODeviceMemory *pilMem = IODeviceMemory::withRange(regionPhys, regionSize);
+	IOMemoryMap *pilMap = pilMem ? pilMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+	if (pilMem) pilMem->release();
+	if (!pilMap) {
+		mdtDesc->release();
+		return -16;
+	}
+	uint8_t *pilVa = reinterpret_cast<uint8_t *>(pilMap->getVirtualAddress());
+	for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+		if (ph[i].p_type != 1u || ph[i].p_memsz == 0u) continue;
+		if ((ph[i].p_flags & (7u << 24)) == (2u << 24)) continue;
+		const uint64_t rel = uint64_t(ph[i].p_paddr) - minPa;
+		if (ph[i].p_filesz > ph[i].p_memsz || rel + ph[i].p_memsz > regionSize) {
+			pilMap->release(); mdtDesc->release();
+			return -17;
+		}
+		if (ph[i].p_filesz > 0u) {
+			snprintf(name, sizeof(name), "%s.b%02u", prefix, static_cast<unsigned>(i));
+			const uint32_t got = fs.readFile(name, pilVa + rel, ph[i].p_filesz);
+			if (got != ph[i].p_filesz) {
+				pilMap->release(); mdtDesc->release();
+				return -100 - static_cast<int>(i);
+			}
+		}
+		if (ph[i].p_memsz > ph[i].p_filesz) {
+			memset(pilVa + rel + ph[i].p_filesz, 0, ph[i].p_memsz - ph[i].p_filesz);
+		}
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	pilMap->release();
+
+	// Step 5: PAS_AUTH_AND_RESET (0x42000205, arginfo=0x1: val)
+	rc = scmErr(qcomScmSmc(0x42000205u, 0x01u, pasId, 0, 0, 0));
+	mdtDesc->release();
+	return static_cast<int>(rc);
+}
+
+// ---- AOP QMP load_state for ADSP ----
+static int sendAopQmpAdspOn(volatile uint32_t *ipccVa) {
+	IODeviceMemory *m = IODeviceMemory::withRange(kAopQmpPhys, kAopQmpSize);
+	IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (m) m->release();
+	if (!map) return -1;
+	volatile uint32_t *qmp = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+	const uint32_t magic = qmp[0];
+	if (magic != 0x4D41494Cu) {  // "MAIL"
+		map->release();
+		return -2;
+	}
+	// Core mbox descriptor: +0x34 = mboxSize, +0x38 = mboxOff into MSGRAM
+	static const char kMsg[] = "{class: image, res: load_state, name: adsp, val: on}";
+	const uint32_t len = (static_cast<uint32_t>(sizeof(kMsg)) + 3u) & ~3u;
+	const uint32_t mboxSize = qmp[0x34u / 4u];
+	const uint32_t mboxOff  = qmp[0x38u / 4u];
+	if ((mboxOff & 3u) != 0u || mboxOff < 0x40u || mboxOff + 4u + len > kAopQmpSize || len > mboxSize) {
+		map->release();
+		return -4;
+	}
+	uint8_t padded[96] = {};
+	memcpy(padded, kMsg, sizeof(kMsg));
+	volatile uint32_t *mbox = qmp + (mboxOff / 4u);
+	// Wait for mbox[0] == 0
+	for (unsigned i = 0; i < 1000u && mbox[0] != 0u; ++i) IODelay(50);
+	for (uint32_t w = 0; w < len / 4u; ++w) {
+		uint32_t v = 0;
+		memcpy(&v, padded + w * 4u, 4u);
+		mbox[1u + w] = v;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	mbox[0] = len;
+	__asm__ volatile("dsb sy" ::: "memory");
+	// Ring IPCC client=0 (AOP), signal=0
+	ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (unsigned i = 0; i < 2000u && mbox[0] != 0u; ++i) IODelay(100);
+	const int rc = (mbox[0] == 0u) ? 0 : -3;
+	map->release();
+	return rc;
+}
+
+// ---- SMEM TOC + GLINK-SMEM Ring ----
+struct SmemTocEntry {
+	uint32_t offset, size, flags;
+	uint16_t host0, host1;
+	uint32_t sizeCacheline, reserved[3];
+};
+
+struct SmemPrivEntry {
+	uint16_t canary, item;
+	uint32_t size;
+	uint16_t paddingData, paddingHdr;
+	uint32_t reserved;
+};
+
+static uint8_t *smemFindItem(uint8_t *smemBase, uint16_t hostA, uint16_t hostB,
+                             uint16_t wantItem, uint32_t *outSize) {
+	const uint8_t *toc = smemBase + (kSmemSize - 4096u);
+	if (memcmp(toc, "$TOC", 4) != 0) return nullptr;
+	const uint32_t numEnt = NuwaModemFat::rdLe32(toc + 8);
+	const auto *ents = reinterpret_cast<const SmemTocEntry *>(toc + 32);
+	for (uint32_t i = 0; i < numEnt && i < 64u; ++i) {
+		const bool match = (ents[i].host0 == hostA && ents[i].host1 == hostB) ||
+		                   (ents[i].host0 == hostB && ents[i].host1 == hostA);
+		if (!match || ents[i].offset + ents[i].size > kSmemSize) continue;
+		uint8_t *part = smemBase + ents[i].offset;
+		if (memcmp(part, "$PRT", 4) != 0) continue;
+		uint32_t offFreeUncached = NuwaModemFat::rdLe32(part + 12);
+		if (offFreeUncached > ents[i].size) offFreeUncached = ents[i].size;
+		uint32_t cur = 32u;
+		while (cur + sizeof(SmemPrivEntry) <= offFreeUncached) {
+			const auto *e = reinterpret_cast<const SmemPrivEntry *>(part + cur);
+			if (e->canary != 0xA5A5u) break;
+			const uint32_t dataOff = cur + static_cast<uint32_t>(sizeof(SmemPrivEntry)) + e->paddingHdr;
+			if (dataOff > ents[i].size || e->size > ents[i].size - dataOff || e->paddingData > e->size) break;
+			if (e->item == wantItem) {
+				if (outSize) *outSize = e->size - e->paddingData;
+				return part + dataOff;
+			}
+			cur = dataOff + e->size;
+		}
+	}
+	return nullptr;
+}
+
+struct GlinkRing {
+	volatile uint32_t *txTail = nullptr;
+	volatile uint32_t *txHead = nullptr;
+	volatile uint32_t *rxTail = nullptr;
+	volatile uint32_t *rxHead = nullptr;
+	volatile uint8_t  *txFifo = nullptr;
+	volatile uint8_t  *rxFifo = nullptr;
+	volatile uint32_t *ipccVa = nullptr;
+	uint32_t txSize = 0, rxSize = 0;
+	uint32_t remoteCid = 0, remoteIid = 0, remoteIidSize = 0;
+	bool openDone = false;
+
+	void ringDoorbell() {
+		__asm__ volatile("dsb sy" ::: "memory");
+		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAdsp << 16) | kIpccSigGlink;
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+
+	uint32_t rxAvail() const {
+		const uint32_t h = *rxHead, t = *rxTail;
+		if (h >= rxSize || t >= rxSize) return 0u;
+		return (h >= t) ? (h - t) : (rxSize - t + h);
+	}
+
+	void rxCopy(void *dst, uint32_t off, uint32_t len) const {
+		uint32_t pos = (*rxTail + off) % rxSize;
+		uint8_t *out = static_cast<uint8_t *>(dst);
+		for (uint32_t i = 0; i < len; ++i) {
+			out[i] = rxFifo[pos];
+			if (++pos == rxSize) pos = 0;
+		}
+	}
+
+	void rxAdvance(uint32_t len) {
+		const uint32_t aligned = (len + 7u) & ~7u;
+		*rxTail = (*rxTail + aligned) % rxSize;
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+
+	void txWrite(const void *hdr, uint32_t hdrLen, const void *body, uint32_t bodyLen) {
+		const uint32_t total = (hdrLen + bodyLen + 7u) & ~7u;
+		uint32_t pos = *txHead;
+		const uint8_t *h = static_cast<const uint8_t *>(hdr);
+		const uint8_t *b = static_cast<const uint8_t *>(body);
+		for (uint32_t i = 0; i < total; ++i) {
+			uint8_t v = 0;
+			if (i < hdrLen) v = h[i];
+			else if (i < hdrLen + bodyLen) v = b[i - hdrLen];
+			txFifo[pos] = v;
+			if (++pos == txSize) pos = 0;
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		*txHead = pos;
+		ringDoorbell();
+	}
+
+	void sendCmd(uint16_t cmd, uint16_t p1, uint32_t p2, const void *extra = nullptr, uint32_t extraLen = 0) {
+		uint8_t h[8];
+		h[0] = uint8_t(cmd); h[1] = uint8_t(cmd >> 8);
+		h[2] = uint8_t(p1);  h[3] = uint8_t(p1 >> 8);
+		h[4] = uint8_t(p2);  h[5] = uint8_t(p2 >> 8);
+		h[6] = uint8_t(p2 >> 16); h[7] = uint8_t(p2 >> 24);
+		txWrite(h, 8u, extra, extraLen);
+	}
+
+	// Process incoming GLINK packets; if a TX_DATA payload arrives, copies it to outPayload.
+	bool pollOnce(uint8_t *outPayload, uint32_t maxPayload, uint32_t *outLen) {
+		if (outLen) *outLen = 0;
+		if (rxAvail() < 8u) return false;
+		uint8_t h[8];
+		rxCopy(h, 0, 8u);
+		const uint16_t cmd = NuwaModemFat::rdLe16(h);
+		const uint16_t p1  = NuwaModemFat::rdLe16(h + 2);
+		const uint32_t p2  = NuwaModemFat::rdLe32(h + 4);
+		if (cmd == kGlinkCmdVersion) {
+			rxAdvance(8u);
+			sendCmd(kGlinkCmdVersionAck, p1, p2 & 0x0u);
+		} else if (cmd == kGlinkCmdVersionAck) {
+			rxAdvance(8u);
+		} else if (cmd == kGlinkCmdOpen) {
+			char cname[64] = {};
+			if (p2 > rxSize - 8u) { rxAdvance(8u); return false; }
+			const uint32_t nlen = p2 < sizeof(cname) - 1u ? p2 : sizeof(cname) - 1u;
+			if (rxAvail() < 8u + ((p2 + 7u) & ~7u)) return false;
+			rxCopy(cname, 8u, nlen);
+			rxAdvance(8u + p2);
+			if (strcmp(cname, "PMIC_RTR_ADSP_APPS") == 0) {
+				remoteCid = p1;
+				sendCmd(kGlinkCmdOpenAck, p1, 0u);
+				// Queue 2 RX intents (1024 B each) for ADSP responses on local cid=1
+				uint8_t intent[8] = {};
+				intent[0] = 0x00; intent[1] = 0x04;  // size = 1024
+				intent[4] = 1u;                      // iid = 1
+				sendCmd(kGlinkCmdIntent, 1u, 1u, intent, 8u);
+				intent[4] = 2u;                      // iid = 2
+				sendCmd(kGlinkCmdIntent, 1u, 1u, intent, 8u);
+			}
+		} else if (cmd == kGlinkCmdOpenAck) {
+			rxAdvance(8u);
+			if (p1 == 1u) openDone = true;
+		} else if (cmd == kGlinkCmdIntent) {
+			const uint32_t cnt = p2;
+			if (cnt > (rxSize - 8u) / 8u) { rxAdvance(8u); return false; }
+			if (rxAvail() < 8u + cnt * 8u) return false;
+			if (cnt > 0u && p1 == remoteCid) {
+				uint8_t rec[8];
+				rxCopy(rec, 8u, 8u);
+				remoteIidSize = NuwaModemFat::rdLe32(rec);
+				remoteIid = NuwaModemFat::rdLe32(rec + 4);
+			}
+			rxAdvance(8u + cnt * 8u);
+		} else if (cmd == kGlinkCmdRxIntentReq) {
+			rxAdvance(8u);
+			sendCmd(kGlinkCmdRxIntentAck, 1u, 1u);
+		} else if (cmd == kGlinkCmdRxDone) {
+			rxAdvance(8u);
+		} else if (cmd == kGlinkCmdTxData) {
+			if (rxAvail() < 16u) return false;
+			uint8_t dh[8];
+			rxCopy(dh, 8u, 8u);
+			const uint32_t chunkSize = NuwaModemFat::rdLe32(dh);
+			if (chunkSize > rxSize - 16u) { rxAdvance(16u); return false; }
+			const uint32_t total = 16u + ((chunkSize + 7u) & ~7u);
+			if (rxAvail() < total) return false;
+			if (outPayload && chunkSize <= maxPayload) {
+				rxCopy(outPayload, 16u, chunkSize);
+				if (outLen) *outLen = chunkSize;
+			}
+			rxAdvance(16u + chunkSize);
+			// Re-arm RX intent with reuse on local cid=1
+			sendCmd(kGlinkCmdRxDoneReuse, 1u, p2);
+			return (outLen && *outLen > 0u);
+		} else if (cmd == kGlinkCmdClose) {
+			rxAdvance(8u);
+			sendCmd(kGlinkCmdCloseAck, p1, 0u);
+		} else {
+			rxAdvance(8u);
+		}
+		return false;
+	}
+
+	bool queryBattmgrProp(uint32_t opcode, uint32_t propId, uint32_t *outVal) {
+		if (!openDone || !remoteIid) return false;
+		uint32_t req[6] = {kPmicOwnerBattmgr, kPmicTypeReqResp, opcode, 0u, propId, 0u};
+		uint32_t txHdr[4] = {
+			(static_cast<uint32_t>(1u) << 16) | kGlinkCmdTxData,
+			remoteIid,
+			sizeof(req),
+			0u
+		};
+		txWrite(txHdr, sizeof(txHdr), req, sizeof(req));
+		uint8_t rxBuf[128];
+		for (unsigned t = 0; t < 200u; ++t) {
+			uint32_t rxLen = 0;
+			if (pollOnce(rxBuf, sizeof(rxBuf), &rxLen) && rxLen >= 24u) {
+				const uint32_t rOwner = NuwaModemFat::rdLe32(rxBuf + 0);
+				const uint32_t rOp    = NuwaModemFat::rdLe32(rxBuf + 8);
+				const uint32_t rProp  = NuwaModemFat::rdLe32(rxBuf + 12);
+				const uint32_t rVal   = NuwaModemFat::rdLe32(rxBuf + 16);
+				const uint32_t rRes   = NuwaModemFat::rdLe32(rxBuf + 20);
+				if (rOwner == kPmicOwnerBattmgr && rOp == opcode && rProp == propId && rRes == 0u) {
+					*outVal = rVal;
+					return true;
+				}
+			}
+			IODelay(1000);
+		}
+		return false;
+	}
+};
+
+static void adspThreadEntry(void *, wait_result_t) {
+	// Wait briefly for ShengUfs LUN 0/4 to settle
+	IOSleep(1500);
+
+	// 1. Mount modem_a FAT16 on UFS LUN 4
+	NuwaModemFat::Fs fs;
+	if (!fs.mountFromGpt(ufsLun4Read, nullptr, "modem_a")) {
+		IOLog("nuwa-adsp: modem_a GPT/FAT16 mount failed\n");
+		return;
+	}
+	__atomic_store_n(&gStage, 1u, __ATOMIC_RELEASE);
+	IOLog("nuwa-adsp: modem_a mounted lba=%llu blocks=%llu\n",
+	      static_cast<unsigned long long>(fs.partStartLba),
+	      static_cast<unsigned long long>(fs.partBlocks));
+
+	// 2. Map IPCC
+	IODeviceMemory *ipccMem = IODeviceMemory::withRange(kIpccPhys, kIpccSize);
+	IOMemoryMap *ipccMap = ipccMem ? ipccMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (ipccMem) ipccMem->release();
+	if (!ipccMap) return;
+	volatile uint32_t *ipccVa = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress());
+
+	// 3. Boot ADSP DTB (SubsysID=36)
+	const int dtbRc = loadAndBootPas(fs, "adsp_dtb", kPasIdAdspDtb, kAdspDtbPhys, kAdspDtbSize);
+	__atomic_store_n(&gDtbRc, dtbRc, __ATOMIC_RELEASE);
+	IOLog("nuwa-adsp: adsp_dtb PAS rc=%d\n", dtbRc);
+	if (dtbRc != 0) return;
+	__atomic_store_n(&gStage, 2u, __ATOMIC_RELEASE);
+
+	// 4. Send AOP QMP load_state=on for ADSP
+	const int qmpRc = sendAopQmpAdspOn(ipccVa);
+	__atomic_store_n(&gQmpRc, qmpRc, __ATOMIC_RELEASE);
+	IOLog("nuwa-adsp: AOP QMP rc=%d\n", qmpRc);
+	if (__atomic_load_n(&gAdspMode, __ATOMIC_ACQUIRE) < 2u) {
+		return;
+	}
+
+	// 5. Boot main ADSP (SubsysID=1)
+	const int adspRc = loadAndBootPas(fs, "adsp", kPasIdAdsp, kAdspPhys, kAdspSize);
+	__atomic_store_n(&gAdspRc, adspRc, __ATOMIC_RELEASE);
+	IOLog("nuwa-adsp: adsp PAS rc=%d\n", adspRc);
+	if (adspRc != 0) return;
+	__atomic_store_n(&gStage, 3u, __ATOMIC_RELEASE);
+
+	// 6. Map SMEM and wait for ADSP GLINK-SMEM ring (items 478/479/480)
+	IODeviceMemory *smemMem = IODeviceMemory::withRange(kSmemPhys, kSmemSize);
+	IOMemoryMap *smemMap = smemMem ? smemMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (smemMem) smemMem->release();
+	if (!smemMap) return;
+	uint8_t *smemVa = reinterpret_cast<uint8_t *>(smemMap->getVirtualAddress());
+
+	GlinkRing glink;
+	glink.ipccVa = ipccVa;
+	uint8_t *desc = nullptr, *tx = nullptr, *rx = nullptr;
+	uint32_t descSz = 0, txSz = 0, rxSz = 0;
+	for (unsigned w = 0; w < 50u; ++w) {
+		desc = smemFindItem(smemVa, kSmemHostApps, kSmemHostAdsp, kSmemItemGlinkDesc, &descSz);
+		tx   = smemFindItem(smemVa, kSmemHostApps, kSmemHostAdsp, kSmemItemGlinkTx, &txSz);
+		rx   = smemFindItem(smemVa, kSmemHostApps, kSmemHostAdsp, kSmemItemGlinkRx, &rxSz);
+		if (desc && tx && rx && descSz >= 16u && txSz >= 1024u && rxSz >= 1024u) break;
+		IOSleep(100);
+	}
+	if (!desc || !tx || !rx) {
+		__atomic_store_n(&gGlinkRc, -1, __ATOMIC_RELEASE);
+		IOLog("nuwa-adsp: SMEM GLINK items not found\n");
+		return;
+	}
+	volatile uint32_t *d32 = reinterpret_cast<volatile uint32_t *>(desc);
+	glink.txTail = &d32[0]; glink.txHead = &d32[1];
+	glink.rxTail = &d32[2]; glink.rxHead = &d32[3];
+	glink.txFifo = tx; glink.txSize = txSz;
+	glink.rxFifo = rx; glink.rxSize = rxSz;
+
+	// Initiate GLINK VERSION + OPEN "PMIC_RTR_ADSP_APPS"
+	glink.sendCmd(kGlinkCmdVersion, 1u, 0u);
+	static const char kChanName[] = "PMIC_RTR_ADSP_APPS";
+	glink.sendCmd(kGlinkCmdOpen, 1u, static_cast<uint32_t>(sizeof(kChanName)), kChanName, sizeof(kChanName));
+
+	for (unsigned w = 0; w < 500u && (!glink.openDone || !glink.remoteIid); ++w) {
+		glink.pollOnce(nullptr, 0, nullptr);
+		IOSleep(10);
+	}
+	if (!glink.openDone) {
+		__atomic_store_n(&gGlinkRc, -2, __ATOMIC_RELEASE);
+		IOLog("nuwa-adsp: GLINK PMIC_RTR_ADSP_APPS open timeout\n");
+		return;
+	}
+	__atomic_store_n(&gGlinkRc, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&gStage, 4u, __ATOMIC_RELEASE);
+	IOLog("nuwa-adsp: GLINK PMIC_RTR_ADSP_APPS open (rcid=%u riid=%u)\n",
+	      glink.remoteCid, glink.remoteIid);
+
+	// 7. Continuous qcom_battmgr polling loop (every 2s)
+	for (;;) {
+		uint32_t cap = 0, mv = 0, ma = 0, temp = 0, st = 0;
+		uint32_t uOn = 0, uMv = 0, uMa = 0, uMax = 0, uType = 0;
+		const bool okCap = glink.queryBattmgrProp(kOpBattPropGet, kBattPropCapacity, &cap);
+		const bool okMv  = glink.queryBattmgrProp(kOpBattPropGet, kBattPropVoltNow, &mv);
+		(void)glink.queryBattmgrProp(kOpBattPropGet, kBattPropCurrNow, &ma);
+		(void)glink.queryBattmgrProp(kOpBattPropGet, kBattPropTemp, &temp);
+		(void)glink.queryBattmgrProp(kOpBattPropGet, kBattPropStatus, &st);
+		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropOnline, &uOn);
+		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropVoltNow, &uMv);
+		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropCurrNow, &uMa);
+		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropCurrMax, &uMax);
+		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropAdapType, &uType);
+		if (okCap && okMv) {
+			gTelem.capacityPct  = (cap > 100u) ? (cap / 100u) : cap;
+			gTelem.voltageMv    = (mv > 100000u) ? (mv / 1000u) : mv;
+			gTelem.currentMa    = static_cast<int32_t>(ma) / 1000;
+			gTelem.tempDeciC    = static_cast<int32_t>(temp);
+			gTelem.battStatus   = st;
+			gTelem.usbOnline    = uOn;
+			gTelem.usbVoltMv    = (uMv > 100000u) ? (uMv / 1000u) : uMv;
+			gTelem.usbCurrMa    = (uMa > 100000u) ? (uMa / 1000u) : uMa;
+			gTelem.usbCurrMaxMa = (uMax > 100000u) ? (uMax / 1000u) : uMax;
+			gTelem.usbAdapType  = uType;
+			gTelem.pollCount++;
+			__atomic_store_n(&gTelem.valid, 1u, __ATOMIC_RELEASE);
+			__atomic_store_n(&gStage, 5u, __ATOMIC_RELEASE);
+		}
+		IOSleep(2000);
+	}
+}
+
+}  // namespace
+
+extern "C" void nuwa_adsp_start(void) {
+	unsigned en = 0u;
+	(void)PE_parse_boot_argn("nuwa-adsp", &en, sizeof(en));
+	if (en == 0u) return;
+	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+	__atomic_store_n(&gAdspMode, en, __ATOMIC_RELEASE);
+	thread_t th = THREAD_NULL;
+	if (kernel_thread_start(adspThreadEntry, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
+		thread_deallocate(th);
+	}
+}
+
+extern "C" bool nuwa_adsp_get_telemetry(struct NuwaBattmgrTelemetry *out) {
+	if (!out || __atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE) == 0u) return false;
+	*out = gTelem;
+	return true;
+}
+
+extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
+	if (!buf || !cap) return;
+	const uint32_t st = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
+	if (__atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE)) {
+		snprintf(buf, cap,
+		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u) n=%u",
+		         st, gTelem.capacityPct, gTelem.voltageMv, gTelem.currentMa,
+		         gTelem.tempDeciC / 10, (gTelem.tempDeciC >= 0 ? gTelem.tempDeciC : -gTelem.tempDeciC) % 10,
+		         gTelem.battStatus, gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
+		         gTelem.usbCurrMaxMa, gTelem.pollCount);
+	} else {
+		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d",
+		         st, __atomic_load_n(&gDtbRc, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gQmpRc, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gAdspRc, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gGlinkRc, __ATOMIC_RELAXED));
+	}
+}

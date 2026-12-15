@@ -20,8 +20,8 @@
 | 120Hz（实测接近/达到 120fps） | **面板 120Hz 已通，冲刺 120fps 进行中** | `NuwaBacklight` 32 包 `timing@wqhd_120hz_index_01` 切换 `hz120=0` + `Mode::Fixed 120Hz` + `sheng-vsync-fixed=1` + `native_legacy_vsync_notify` 已落；当前实测峰值 `pk=47.7 fps`，待排查 `QuartzCore` 心跳频率与 DPU 直出流水线。 |
 | 壁纸 | **基础设施已落，待 USB 抓日志定位黑底** | `8796-zzy-native-gpu-addon-mount.patch` 第 3 个 bindfs 挂载 + `7400.WWDC_2022-480w-1067h@3x~iphone.wallpaper` PNG overlay 已入包；桌面背景已由洋红转为黑底，待 USB 拉 `PosterBoard` 日志收尾。 |
 | 图标 | **待 USB 抓 `iconservicesagent` 堆栈收尾** | `CoreUI` `09,375dc00` 已在 GPU 模式下移除；暂保持 `nuwa-lite=2`，待 USB 抓日志定位 `iconservicesagent` 阻塞后放开。 |
-| 真实电量与充电状态 | **进行中（Phase D-2）** | 已定位本地 OTA 包 `nuwa-ota_full-OS4.0.0.44` 中的 `modem`/`adsp.mdt` 固件，正在接入 SM8550 ADSP PAS + SMEM + IPCC + GLINK + `qcom_battmgr`。 |
-| 快充 | **进行中（Phase D-2，与电量共用 ADSP 基座）** | 安全挡 USB-PD/PPS（ADSP `pmic_glink` 18–33W，不做小米私有 120W 双电荷泵）。 |
+| 真实电量与充电状态 | **基础设施已落（Phase D-2a，LUN 4 实机通过）** | `ShengUfs` LUN 4 (`modem_a`) 只读接口 + `NuwaModemFat.h`（实机 `BBA12B13…` `ADSP st=1` 一次挂载通过，零影响 LUN 0 持久化）+ `NuwaAdsp.cpp`（PAS `SubsysID=36/1` + AOP QMP + SMEM + GLINK + `qcom_battmgr`，已加固 `ScmRes` 与 `nuwa-adsp=0/1/2` 分阶段开关，默认 `0` 保主线启动）；待设备回 `fastboot` 后分阶段验 `nuwa-adsp=1`（`adsp_dtb`+QMP）→ `nuwa-adsp=2`（完整 `qcom_battmgr`）。 |
+| 快充 | **就绪待 ADSP 通后收尾（Phase D-2b）** | 安全挡 USB-PD/PPS（ADSP `pmic_glink` 18–33W，不做小米私有 120W 双电荷泵）；依赖 `nuwa-adsp=2` 通 `PMIC_RTR_ADSP_APPS`。 |
 | 单包持久化 | **已实机通过** | `profiles/nuwa/payload.py` 在 `unixnu.toml` 内置 `id="xnu"`（默认持久日常启动）+ `id="install"`（`UniXNU (Reset Data)` 携带 `sheng-data-reset=1` 单次初始化），一套镜像免双刷，`EAD799D7…` 实机验证。 |
 | Wi-Fi | **待实施（跨仓盘点已完成）** | SM8550 WCN7850 (`17cb:1107`, PCIe0 `0x01c00000`, SMMU `0x1400`)，复用 `UniXNU/Ath12kWifi` + 对齐 `20H392` `IO80211Family`。 |
 | 外放 | **待实施（跨仓盘点已完成）** | 双 CS35L41（`0x40`/`0x42`, QUPv3_2 SE0 I2C, Sec TDM）复用 `enuma` `Cs35l41Amp` + `EnumaGeniI2c`，依赖 ADSP GPR/AudioReach 与 `mediaserverd` 修复。 |

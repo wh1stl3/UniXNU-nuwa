@@ -2,7 +2,7 @@
 static End response(State &s, const volatile uint8_t *r) {
   const unsigned type = s.command == Command::Query || s.command == Command::QueryDesc ? 0x36 : 0x21;
   const unsigned dl = unsigned(r[10]) << 8 | r[11];
-  if (r[0] != type || r[2] != lun(s.command) || r[3] != s.tag ||
+  if (r[0] != type || r[2] != lun(s.command, s.readLun) || r[3] != s.tag ||
       r[8] || dl > 480) return End::Response;
   if (s.command == Command::QueryDesc) {
     s.queryResult = r[6];

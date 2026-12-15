@@ -44,6 +44,7 @@ extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_legacy_direct[14];
 extern volatile uint32_t native_ufs_dpu_state;
 extern volatile uint32_t nuwa_dsp_vy;
+void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern void nuwa_backlight_force(uint32_t level);
 
@@ -505,6 +506,15 @@ static void dumpStatusToUsb() {
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
 			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4]);
 			logRingPush(geom, strlen(geom));
+		}
+		if (&nuwa_adsp_status_row != nullptr) {
+			char arow[160];
+			arow[0] = '\0';
+			nuwa_adsp_status_row(arow, sizeof(arow));
+			if (arow[0]) {
+				logRingPush(arow, strlen(arow));
+				logRingPush("\r\n", 2);
+			}
 		}
 	}
 	const char *ftr = "=== END STATUS ===\r\n";

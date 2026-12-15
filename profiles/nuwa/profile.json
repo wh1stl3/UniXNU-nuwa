@@ -421,6 +421,10 @@
           "kind": "source"
         },
         {
+          "path": "package/adsp",
+          "kind": "source"
+        },
+        {
           "path": "package/nuwa-touch",
           "kind": "source"
         },
