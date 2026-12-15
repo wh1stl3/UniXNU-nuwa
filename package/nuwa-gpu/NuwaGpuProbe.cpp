@@ -9,13 +9,23 @@
 
 #include "ShengGmuCommandDb.h"
 #include "ShengGmuCommandDbSource.h"
+#include "ShengGmu.h"
 #include "NuwaGmuVotesSource.h"
 #include "NuwaGmuSource.h"
 #include "NuwaGpuSmmuSource.h"
+#include "NativeAdrenoFirmware.h"
+#include "NativeAdrenoGmuContext.h"
+#include "NativeAdrenoGmuPlatform.h"
+#include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoKernelTime.h"
 
 extern "C" {
 extern char boot_progress_ext[8][48];
 extern char boot_progress_ext_wide[2][112];
+extern const uint8_t native_adreno_firmware_image[];
+extern const uint64_t native_adreno_firmware_image_size;
+extern const uint8_t native_adreno_sqe_firmware_image[];
+extern const uint64_t native_adreno_sqe_firmware_image_size;
 void nuwa_gpu_probe_install(void);
 }
 
@@ -27,7 +37,11 @@ constexpr size_t kNuwaCmdDbBytes = SHENG_GMU_COMMAND_DB_BYTES; /* 0x20000 */
 /* Verified mainline Linux SM8550 GCC & GPUCC offsets */
 constexpr uint64_t kGccBase = 0x00100000ULL;
 constexpr size_t kGccSize = 0x80000u;
+constexpr uint32_t kGccGpuGpll0VoteReg = 0x52000u;
+constexpr uint32_t kGccGpuGpll0Bit = 1u << 15;
 constexpr uint32_t kGccGpuCfgAhbCbcr = 0x71004u;
+constexpr uint32_t kGccGpuMemnocGfxCbcr = 0x71010u;
+constexpr uint32_t kGccDdrssGpuAxiCbcr = 0x71154u;
 
 constexpr uint64_t kGpuccBase = 0x03d90000ULL;
 constexpr size_t kGpuccSize = 0xa000u;
@@ -38,16 +52,32 @@ constexpr uint32_t kGpuccCxGdscr = 0x9108u;
 constexpr uint32_t kGpuccAhbCbcr = 0x911cu;
 constexpr uint32_t kGpuccCxGmuCbcr = 0x913cu;
 constexpr uint32_t kGpuccCxoCbcr = 0x9144u;
+constexpr uint32_t kGpuccHubCxIntCbcr = 0x9148u;
+constexpr uint32_t kGpuccGmuCmdRcgr = 0x9318u;
+constexpr uint32_t kGpuccHubAonCbcr = 0x93e8u;
+constexpr uint32_t kGpuccHubCmdRcgr = 0x93ecu;
 
 /* KGSL-SMMU & GMU windows from NuwaGpuSmmuSource.h / NuwaGmuSource.h */
-constexpr uint64_t kKgslSmmuBase = 0x03da0000ULL;
-constexpr size_t kKgslSmmuSize = 0x40000u;
+constexpr uint64_t kKgslSmmuBase = NUWA_GPU_SMMU_BASE;
+constexpr size_t kKgslSmmuSize = NUWA_GPU_SMMU_BYTES;
 constexpr uint64_t kGmuCoreBase = 0x03d6a000ULL;
 constexpr size_t kGmuCoreSize = 0x35000u;
 constexpr uint64_t kRsccBase = 0x03d50000ULL;
 constexpr size_t kRsccSize = 0x10000u;
 constexpr uint64_t kCxMiscBase = 0x03d9e000ULL;
 constexpr size_t kCxMiscSize = 0x1000u;
+
+/* Hardware-owned resources retained for the lifetime of the boot once Step 3 starts. */
+static AdrenoHfiStartupConfig gStartupCfg;
+static bool gStartupCfgReady = false;
+static IODeviceMemory *gSmmuMem = nullptr;
+static IOMemoryMap *gSmmuMap = nullptr;
+static IODeviceMemory *gPayloadMem[5] = {};
+static IOMemoryMap *gPayloadMap[5] = {};
+static IODeviceMemory *gGmuWinMem[ShengGmuWindows] = {};
+static IOMemoryMap *gGmuWinMap[ShengGmuWindows] = {};
+static NativeAdrenoGmuPlatform gGmuPlat;
+static ShengGmuDevice gGmuDev;
 
 static inline uint32_t mmioRead32(volatile uint8_t *base, uint32_t off) {
 	uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
@@ -128,6 +158,20 @@ static bool enableCbcr(volatile uint8_t *base, uint32_t off, uint32_t *outVal) {
 	return false;
 }
 
+static bool configureRcg2(volatile uint8_t *base, uint32_t cmdOff, uint32_t srcSel, uint32_t hidDiv) {
+	const uint32_t cfg = ((srcSel & 7u) << 8) | (hidDiv & 0x1fu);
+	mmioWrite32(base, cmdOff + 4u, cfg);
+	uint32_t cmd = mmioRead32(base, cmdOff);
+	mmioWrite32(base, cmdOff, cmd | 1u);
+	for (unsigned i = 0; i < 500u; ++i) {
+		if ((mmioRead32(base, cmdOff) & 1u) == 0u) {
+			return true;
+		}
+		IODelay(10);
+	}
+	return false;
+}
+
 static bool enableGdsc(volatile uint8_t *base, uint32_t off, uint32_t *outVal) {
 	uint32_t v = mmioRead32(base, off);
 	if ((v & 1u) != 0u) {
@@ -185,11 +229,14 @@ static void probeCommandDb() {
 
 	const ShengGmuDbStatus dbSt = ShengGmuCommandDbInputs(
 	    snap, kNuwaCmdDbBytes, NUWA_GMU_COMMAND_DB_EXPECTED_VERSION, &inputs);
-	AdrenoHfiStartupConfig cfg;
-	memset(&cfg, 0, sizeof(cfg));
+	memset(&gStartupCfg, 0, sizeof(gStartupCfg));
+	gStartupCfgReady = false;
 	int voteSt = -1;
 	if (dbSt == ShengGmuDbSuccess) {
-		voteSt = static_cast<int>(ShengGmuBuildStartup(&inputs, &cfg));
+		voteSt = static_cast<int>(ShengGmuBuildStartup(&inputs, &gStartupCfg));
+		if (voteSt == static_cast<int>(AdrenoHfiStartupSuccess)) {
+			gStartupCfgReady = true;
+		}
 	}
 
 	char row3[48];
@@ -217,7 +264,8 @@ static void probeCommandDb() {
 		         inputs.sh0.address, inputs.sh0.aux.bytes,
 		         inputs.mc0.address, inputs.mc0.aux.bytes,
 		         inputs.acv.address, inputs.acv.aux.bytes,
-		         inputs.cn0_address, cfg.gpu_count, cfg.gmu_count, cfg.bandwidth_count);
+		         inputs.cn0_address, gStartupCfg.gpu_count,
+		         gStartupCfg.gmu_count, gStartupCfg.bandwidth_count);
 		publishWide(0, wide0);
 		IOLog("nuwa-gpu-probe: %s | %s | %s\n", row3, row4, wide0);
 	} else {
@@ -227,8 +275,175 @@ static void probeCommandDb() {
 	IOFree(snap, kNuwaCmdDbBytes);
 }
 
-static void probeSmmuAndGmu() {
-	/* 1. Enable GCC_GPU_CFG_AHB_CLK before touching GPUCC. */
+static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk) {
+	if (!gStartupCfgReady || !gmuClkOk) {
+		char msg[48];
+		snprintf(msg, sizeof(msg), "step3 prereq cfg=%u gmuclk=%u",
+		         gStartupCfgReady ? 1u : 0u, gmuClkOk ? 1u : 0u);
+		publishExt(6, msg);
+		return;
+	}
+
+	/* 1. Build GMU SMMU context: bank=1, asid=1, SMR slot=1, SID=5. */
+	NativeAdrenoGmuContextReport gmuCtxRep;
+	memset(&gmuCtxRep, 0, sizeof(gmuCtxRep));
+	IOReturn st = NativeAdrenoGmuContextBringup(
+	    smmu, kKgslSmmuSize, 1u, 1u, 1u, NUWA_GPU_SMMU_GMU_SID, nullptr, &gmuCtxRep);
+	if (st != kIOReturnSuccess) {
+		char msg[48];
+		snprintf(msg, sizeof(msg), "gmuC fail st=%x s=%u p=%u/%u r=%u",
+		         static_cast<unsigned>(st), gmuCtxRep.step,
+		         gmuCtxRep.program_phase, gmuCtxRep.program_status, gmuCtxRep.route_status);
+		publishExt(6, msg);
+		IOLog("nuwa-gpu-step3: %s mm=%x\n", msg, gmuCtxRep.mismatch);
+		return;
+	}
+
+	/* 2. Map GMU payloads as Normal non-cacheable (matching GMU MAIR index 0) and retain forever. */
+	NativeAdrenoGmuPayload payloads[5];
+	memset(payloads, 0, sizeof(payloads));
+	st = NativeAdrenoGmuContextPayloads(payloads);
+	if (st != kIOReturnSuccess) {
+		char msg[48];
+		snprintf(msg, sizeof(msg), "gmuPay fail st=%x", static_cast<unsigned>(st));
+		publishExt(6, msg);
+		return;
+	}
+	for (unsigned i = 0; i < 5u; ++i) {
+		gPayloadMem[i] = IODeviceMemory::withRange(payloads[i].physical, payloads[i].bytes);
+		gPayloadMap[i] = gPayloadMem[i] ? gPayloadMem[i]->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (!gPayloadMap[i] || !gPayloadMap[i]->getVirtualAddress() ||
+		    gPayloadMap[i]->getLength() < payloads[i].bytes) {
+			char msg[48];
+			snprintf(msg, sizeof(msg), "gmuPay map%u fail", i);
+			publishExt(6, msg);
+			return;
+		}
+	}
+
+	/* 3. Map the 5 GMU MMIO windows and retain forever. */
+	NativeAdrenoGmuWindow gmuWins[ShengGmuWindows];
+	memset(gmuWins, 0, sizeof(gmuWins));
+	for (unsigned i = 0; i < ShengGmuWindows; ++i) {
+		gGmuWinMem[i] = IODeviceMemory::withRange(nuwa_gmu_window_physical[i], nuwa_gmu_window_bytes[i]);
+		gGmuWinMap[i] = gGmuWinMem[i] ? gGmuWinMem[i]->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (!gGmuWinMap[i] || !gGmuWinMap[i]->getVirtualAddress() ||
+		    gGmuWinMap[i]->getLength() < nuwa_gmu_window_bytes[i]) {
+			char msg[48];
+			snprintf(msg, sizeof(msg), "gmuWin map%u fail", i);
+			publishExt(6, msg);
+			return;
+		}
+		gmuWins[i].base = reinterpret_cast<volatile uint8_t *>(gGmuWinMap[i]->getVirtualAddress());
+		gmuWins[i].bytes = nuwa_gmu_window_bytes[i];
+	}
+
+	memset(&gGmuDev, 0, sizeof(gGmuDev));
+	st = gGmuPlat.bind(gmuWins, &gGmuDev.io);
+	if (st != kIOReturnSuccess) {
+		char msg[48];
+		snprintf(msg, sizeof(msg), "gmuBind fail st=%x", static_cast<unsigned>(st));
+		publishExt(6, msg);
+		return;
+	}
+	NativeAdrenoGmuTime gmuTime{nullptr, NativeAdrenoKernelTime::now_us, NativeAdrenoKernelTime::wait_us};
+	st = NativeAdrenoGmuPlatform::services(&gmuTime, &gGmuDev.services);
+	if (st != kIOReturnSuccess) {
+		char msg[48];
+		snprintf(msg, sizeof(msg), "gmuSvc fail st=%x", static_cast<unsigned>(st));
+		publishExt(6, msg);
+		return;
+	}
+
+	/* 4. Validate embedded GMU firmware and assemble ShengGmuConfig. */
+	NativeAdrenoFirmwareRules fwRules;
+	memset(&fwRules, 0, sizeof(fwRules));
+	fwRules.bytes = NUWA_GMU_FIRMWARE_BYTES;
+	memcpy(fwRules.sha256, nuwa_gmu_firmware_sha256, 32u);
+	NativeAdrenoFirmwareView fwView;
+	memset(&fwView, 0, sizeof(fwView));
+	st = NativeAdrenoFirmware::validate(
+	    native_adreno_firmware_image, native_adreno_firmware_image_size, &fwRules, &fwView);
+	if (st != kIOReturnSuccess) {
+		char msg[48];
+		snprintf(msg, sizeof(msg), "gmuFw fail st=%x sz=%llu",
+		         static_cast<unsigned>(st),
+		         static_cast<unsigned long long>(native_adreno_firmware_image_size));
+		publishExt(6, msg);
+		return;
+	}
+
+	ShengGmuConfig gmuCfg;
+	memset(&gmuCfg, 0, sizeof(gmuCfg));
+	gmuCfg.chip_id = NUWA_GMU_CHIP_ID;
+	gmuCfg.firmware = fwView.bytes;
+	gmuCfg.firmware_bytes = fwView.length;
+	gmuCfg.poll_budget = 1000u;
+	ShengGmuMemory *cfgMems[5] = {
+	    &gmuCfg.icache, &gmuCfg.dummy, &gmuCfg.debug, &gmuCfg.log, &gmuCfg.hfi
+	};
+	for (unsigned i = 0; i < 5u; ++i) {
+		cfgMems[i]->cpu = reinterpret_cast<volatile uint32_t *>(gPayloadMap[i]->getVirtualAddress());
+		cfgMems[i]->bytes = static_cast<size_t>(payloads[i].bytes);
+		cfgMems[i]->iova = payloads[i].iova;
+	}
+
+	/* 5. Execute ShengGmuColdStart (firmware load + CM3 boot + HFI startup exchange). */
+	ShengGmuStartupLimits limits{200u, 100u, 200000u, 1000000u};
+	ShengGmuStartupResult coldRes;
+	memset(&coldRes, 0, sizeof(coldRes));
+	const ShengGmuStatus coldSt = ShengGmuColdStart(&gGmuDev, &gmuCfg, &gStartupCfg, &limits, &coldRes);
+
+	char row5[48];
+	snprintf(row5, sizeof(row5), "gmu st=%d ph=%u fw=%u hfi=%u ps=%d sg=%u",
+	         static_cast<int>(coldSt), coldRes.load.phase,
+	         coldRes.load.firmware_ready_observed, coldRes.load.hfi_ready_observed,
+	         static_cast<int>(coldRes.protocol_status), coldRes.protocol.stage);
+	publishExt(6, row5);
+
+	char row6[48];
+	if (coldSt == ShengGmuSuccess) {
+		snprintf(row6, sizeof(row6), "gmu fi=%x hs=%x ao=%x cm3=%x",
+		         coldRes.load.firmware_init_result, coldRes.load.hfi_status,
+		         coldRes.load.ao_fault_status, coldRes.load.cm3_fault_status);
+	} else {
+		const uint32_t gfsr = mmioRead32(smmu, 0x48u);
+		const uint32_t idr1 = mmioRead32(smmu, 0x24u);
+		const unsigned pageShift = (idr1 >> 31) ? 16u : 12u;
+		const uint32_t pageBytes = 1u << pageShift;
+		const unsigned numPages = 1u << (((idr1 >> 28) & 7u) + 1u);
+		const uint32_t cb1Off = numPages * pageBytes + pageBytes;
+		uint32_t cb1Fsr = 0, cb1FarLo = 0;
+		if (cb1Off + 0x64u <= kKgslSmmuSize) {
+			cb1Fsr = mmioRead32(smmu, cb1Off + 0x58u);
+			cb1FarLo = mmioRead32(smmu, cb1Off + 0x60u);
+		}
+		snprintf(row6, sizeof(row6), "gmu fi=%x gf=%x f1=%x far=%x",
+		         coldRes.load.firmware_init_result, gfsr, cb1Fsr, cb1FarLo);
+	}
+	publishExt(7, row6);
+
+	/* 6. Build GPU SMMU context: bank=0, asid=2, SMR slots={0,2}, SIDs={0,1}. */
+	NativeAdrenoGmuContextReport gpuCtxRep;
+	memset(&gpuCtxRep, 0, sizeof(gpuCtxRep));
+	const IOReturn gpuCtxSt = NativeAdrenoGpuContextBringup(
+	    smmu, kKgslSmmuSize, 0u, 2u, 0u, nuwa_gpu_smmu_sids[0],
+	    2u, nuwa_gpu_smmu_sids[1], nullptr, &gpuCtxRep);
+
+	char wide1[112];
+	snprintf(wide1, sizeof(wide1),
+	         "gpuC st=%x s=%u ias=%u oas=%u sp=%u sqe=%llu tt=%llx",
+	         static_cast<unsigned>(gpuCtxSt), gpuCtxRep.step,
+	         NativeAdrenoGpuContextInputBits(), gpuCtxRep.output_bits,
+	         gpuCtxRep.spans,
+	         static_cast<unsigned long long>(native_adreno_sqe_firmware_image_size),
+	         static_cast<unsigned long long>(gpuCtxRep.ttbr0));
+	publishWide(1, wide1);
+	IOLog("nuwa-gpu-step3: %s | %s | %s\n", row5, row6, wide1);
+}
+
+static void probeSmmuAndGmu(uint32_t mode) {
+	/* 1. Enable GCC_GPU_CFG_AHB_CLK (+ memnoc/axi) before touching GPUCC. */
 	IODeviceMemory *gccMem = IODeviceMemory::withRange(kGccBase, kGccSize);
 	if (!gccMem) {
 		publishExt(6, "gcc: mem failed");
@@ -242,8 +457,17 @@ static void probeSmmuAndGmu() {
 		return;
 	}
 	volatile uint8_t *gcc = reinterpret_cast<volatile uint8_t *>(gccMap->getVirtualAddress());
-	uint32_t ahbVal = 0;
+	uint32_t ahbVal = 0, memnocVal = 0, axiVal = 0;
 	bool gccOk = enableCbcr(gcc, kGccGpuCfgAhbCbcr, &ahbVal);
+	if (mode >= 3u) {
+		uint32_t gpllVote = mmioRead32(gcc, kGccGpuGpll0VoteReg);
+		if ((gpllVote & kGccGpuGpll0Bit) == 0u) {
+			mmioWrite32(gcc, kGccGpuGpll0VoteReg, gpllVote | kGccGpuGpll0Bit);
+			IODelay(20);
+		}
+		(void)enableCbcr(gcc, kGccGpuMemnocGfxCbcr, &memnocVal);
+		(void)enableCbcr(gcc, kGccDdrssGpuAxiCbcr, &axiVal);
+	}
 	gccMap->release();
 	gccMem->release();
 	if (!gccOk) {
@@ -253,7 +477,7 @@ static void probeSmmuAndGmu() {
 		return;
 	}
 
-	/* 2. Enable GPUCC CX GDSC + GMU/AHB/SMMU clocks before touching SMMU/GMU. */
+	/* 2. Enable GPUCC CX GDSC + GMU/AHB/HUB/SMMU clocks before touching SMMU/GMU. */
 	IODeviceMemory *gpuccMem = IODeviceMemory::withRange(kGpuccBase, kGpuccSize);
 	if (!gpuccMem) {
 		publishExt(6, "gpucc: mem failed");
@@ -268,12 +492,22 @@ static void probeSmmuAndGmu() {
 	}
 	volatile uint8_t *gpucc = reinterpret_cast<volatile uint8_t *>(gpuccMap->getVirtualAddress());
 	uint32_t vCxoAon = 0, vDemet = 0, vGdsc = 0, vAhb = 0, vGmu = 0, vCxo = 0, vSmmu = 0;
+	uint32_t vHubAon = 0, vHubCx = 0;
 	(void)enableCbcr(gpucc, kGpuccCxoAonCbcr, &vCxoAon);
 	(void)enableCbcr(gpucc, kGpuccDemetCbcr, &vDemet);
 	bool gdscOk = enableGdsc(gpucc, kGpuccCxGdscr, &vGdsc);
 	(void)enableCbcr(gpucc, kGpuccAhbCbcr, &vAhb);
+	if (mode >= 3u) {
+		/* Set gpu_cc_gmu_clk_src (0x9318) & gpu_cc_hub_clk_src (0x93ec) to GPLL0 (600 MHz, sel=5) / 3 (hid_div=5) = 200 MHz. */
+		(void)configureRcg2(gpucc, kGpuccGmuCmdRcgr, 5u, 5u);
+		(void)configureRcg2(gpucc, kGpuccHubCmdRcgr, 5u, 5u);
+	}
 	bool gmuClkOk = enableCbcr(gpucc, kGpuccCxGmuCbcr, &vGmu);
 	(void)enableCbcr(gpucc, kGpuccCxoCbcr, &vCxo);
+	if (mode >= 3u) {
+		(void)enableCbcr(gpucc, kGpuccHubAonCbcr, &vHubAon);
+		(void)enableCbcr(gpucc, kGpuccHubCxIntCbcr, &vHubCx);
+	}
 	bool smmuClkOk = enableCbcr(gpucc, kGpuccHlos1VoteSmmuCbcr, &vSmmu);
 	gpuccMap->release();
 	gpuccMem->release();
@@ -286,9 +520,10 @@ static void probeSmmuAndGmu() {
 		return;
 	}
 
-	/* 3. Read-only KGSL-SMMU (0x03da0000) snapshot. */
+	/* 3. Map KGSL-SMMU (0x03da0000); retain RW mapping forever for mode >= 3. */
+	IOOptionBits smmuOpts = (mode >= 3u) ? kIOMapInhibitCache : (kIOMapInhibitCache | kIOMapReadOnly);
 	IODeviceMemory *smmuMem = IODeviceMemory::withRange(kKgslSmmuBase, kKgslSmmuSize);
-	IOMemoryMap *smmuMap = smmuMem ? smmuMem->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+	IOMemoryMap *smmuMap = smmuMem ? smmuMem->map(smmuOpts) : nullptr;
 	if (!smmuMap || !smmuMap->getVirtualAddress() || smmuMap->getLength() < kKgslSmmuSize) {
 		if (smmuMap) smmuMap->release();
 		if (smmuMem) smmuMem->release();
@@ -296,6 +531,14 @@ static void probeSmmuAndGmu() {
 		return;
 	}
 	volatile uint8_t *smmu = reinterpret_cast<volatile uint8_t *>(smmuMap->getVirtualAddress());
+
+	if (mode >= 3u) {
+		gSmmuMem = smmuMem;
+		gSmmuMap = smmuMap;
+		bringupGmuAndGpu(smmu, gmuClkOk);
+		return;
+	}
+
 	const uint32_t scr0 = mmioRead32(smmu, 0x00u);
 	const uint32_t idr0 = mmioRead32(smmu, 0x20u);
 	const uint32_t idr1 = mmioRead32(smmu, 0x24u);
@@ -408,6 +651,6 @@ extern "C" void nuwa_gpu_probe_install(void) {
 	}
 	probeCommandDb();
 	if (mode >= 2u) {
-		probeSmmuAndGmu();
+		probeSmmuAndGmu(mode);
 	}
 }
