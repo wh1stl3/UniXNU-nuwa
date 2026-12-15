@@ -306,6 +306,10 @@
           "kind": "source"
         },
         {
+          "path": "package/nuwa-usb-debug",
+          "kind": "source"
+        },
+        {
           "path": "../../UniXNU/drivers/Adreno740",
           "kind": "source"
         },

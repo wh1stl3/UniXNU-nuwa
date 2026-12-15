@@ -23,7 +23,7 @@ extern unsigned int processor_count;
 extern void processor_cpu_load_info(processor_t processor, uint32_t ticks[4]);
 extern volatile uint64_t nuwa_last_touch_ns;
 extern volatile uint32_t native_touch_hid_reports __attribute__((weak_import));
-extern volatile uint64_t native_gop_gpu_completions __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_gpu_dcvs[15];
 struct NuwaCpuMetalDiag {
 	uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type;
@@ -220,17 +220,15 @@ static void cpuFreqThread(void *, wait_result_t) {
 		uint64_t nowNs = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
 
-		/* Boot boost: hold all CPU domains + L3 at max non-turbo until GPU/SpringBoard
-		 * completes its first frames (native_gop_gpu_completions >= 3) or bootStartNs + gBootBoostMs. */
-		const uint64_t gopDone = (&native_gop_gpu_completions != nullptr)
-		                             ? __atomic_load_n(&native_gop_gpu_completions, __ATOMIC_RELAXED)
-		                             : 0ULL;
-		const bool bootBoost = (gBootBoostMs > 0u) && (gopDone < 3ULL) &&
+		/* Boot boost & UI-ready guard: backend-agnostic display flip count (native_legacy_swapstat[9],
+		 * works identically for CPU, GOP, and DPU direct scanout). */
+		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[9], __ATOMIC_RELAXED);
+		const bool uiReady = (dispFlips > 3u);
+		const bool bootBoost = (gBootBoostMs > 0u) && !uiReady &&
 		                       (nowNs >= bootStartNs) &&
 		                       ((nowNs - bootStartNs) < uint64_t(gBootBoostMs) * 1000000ULL);
 		__atomic_store_n(&gBootBoostActive, bootBoost ? 1u : 0u, __ATOMIC_RELAXED);
 
-		const bool uiReady = (gopDone >= 3ULL);
 		if (uiReady && &native_touch_hid_reports != nullptr) {
 			const uint32_t curRep = __atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED);
 			if (curRep != prevTouchRep) {

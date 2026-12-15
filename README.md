@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-16 全自动 USB 调试闭环（SM8550 DWC3 HS CDC-ACM `VID 1209:PID 316D` + Windows 免驱 `COM3` + 一键 `reboot-fastboot` 经 `BootResetCore.h` `SDAM 0x7148` + `PSCI_SYSTEM_RESET2` `0xc4000012` 热复位直达 `fastboot`）实机验收通过，并已完成撤掉屏幕 Banner 与编译期性能开关收敛（`variant.json` 切换 `diag_banner: false` + `diag_sb: false` + `usb_debug: true`，`993B530E…` 实机 `COM3` 实时回传完整开机日志与 `status`，`SCHED mean_late_us=557 >50ms=0`；同步将 UI 就绪/开机 Boost 守卫改为后端无关的 `native_legacy_swapstat[9] > 3`；方案 B 审查 PASS，未经 `deep_reviewer`）。**
+
 **2026-12-16 智能调频（SM8550 3+4+1+L3 EPSS 逐核动态 DVFS + 45s 开机 Boost + Adreno 740 GMU HFI DCVS）实机验收通过（`fe5ed56e` 实机 `4D339BE9…`：Adreno 740 Metal 桌面稳定运行、`CPU m4 d0:441 d1:1056 d2:1478 L3:729 gpu:348(L3,c36,t60)`、`flt=0`、开机 Boost 进锁屏后自动释放；同步补上 `native_gop_gpu_completions >= 3` 触摸 Boost 守卫，并已完成 WWDC 2022 壁纸 bindfs 挂载基础设施与 `CoreUI` `09,375dc00` GPU 模式下移除；方案 B 审查 PASS，未经 `deep_reviewer`）。**
 
 **2026-12-15 Adreno 740 GPU Phase 3 Step 5 硬件 Metal 锁屏与桌面实机通过（`fe5ed56e` 实机 `107612c7…` / 提交 `3089fc1`：ZAP 鉴权 `z=0/0`、MMU-500 `ACTLR=0x301`、`NativeGOPPresenter` 接线、`NativeAdrenoMetal` `supportsFeatureSet:11/15 -> Apple5` 补丁、视频实证锁屏/桌面硬件 Metal 流畅运行、`rbbm=1 flt=0`；方案 B 审查 PASS，未经 `deep_reviewer`）。**

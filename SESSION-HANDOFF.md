@@ -3,7 +3,8 @@
 - **设备**：`fe5ed56e`（Xiaomi 13 Pro / `nuwa` / SM8550，iOS 16.7.16 `20H392`，XNU `8796.141.3`，`slot a`）。
 - **最新实机里程碑**：
   - `3089fc1`（`107612c7…`）：Adreno 740 硬件 Metal 锁屏与桌面实机通过（`z=0/0`、`rbbm=1`、`flt=0`）。
-  - 本轮（`4D339BE9…`）：SM8550 3+4+1+L3 EPSS **逐核动态 DVFS + 45s 开机 Boost** + Adreno 740 GMU HFI DCVS 实机通过（`CPU m4 d0:441 d1:1056 d2:1478 L3:729 gpu:348(L3,c36,t60)`）；同步增加 UI 就绪守卫（`native_gop_gpu_completions >= 3` 前不触发触摸 boost）。
+  - `2d99b76`（`4D339BE9…`）：SM8550 3+4+1+L3 EPSS 逐核动态 DVFS + 开机 Boost + Adreno 740 GMU HFI DCVS 实机通过。
+  - 本轮（`2E21EC39…` / `993B530E…`）：**全自动 USB 调试闭环实机打通**（`COM3` 免驱双向日志 + `reboot-fastboot` 经 `SDAM 0x7148` + `PSCI_SYSTEM_RESET2` 零触碰直达 `fe5ed56e fastboot`），并已默认切换 **`diag_banner: false` + `diag_sb: false`** 撤掉屏幕 banner 且编译期裁掉所有诊断埋点/hook（`SCHED mean_late_us=557 >50ms=0`）；UI 就绪守卫升级为后端无关的 `native_legacy_swapstat[9] > 3`。
 
 ## 新阶段接入/适配清单进度
 
@@ -11,10 +12,10 @@
 |---|---|---|
 | 智能调频（含开机 Boost） | **已实机通过** | `NuwaCpuFreq.cpp`（EPSS 3+4+1+L3 逐核 96ms 滑动窗口 + 45s 开机 Boost + UI 就绪触摸 Boost）+ `NuwaGpuProbe.cpp`（GMU HFI DCVS 348–680 MHz），`4D339BE9…` 实机验证。 |
 | 音量键 | **底层已通，待 HUD 收尾** | `NuwaButtons.cpp` + `NuwaHidStandin.cpp` 已实机通过（`c7659c05…`），用户态音量条被 `mediaserverd sig11`（`NativeBridgeMetalFrontend.mm` 空 `NSDictionary`）阻塞。 |
-| 全自动调试（USB + `reboot-fastboot`） | **进行中（下一项）** | SM8550 USB 2.0 HS DWC3 (`0x0a600000`) + eUSB2 PHY (`0x088e3000`) + PM8550B repeater + CDC-ACM (`1209:316d`) + EP0 Vendor `0x40/0xFB/wValue=2` 写 SPMI `SID 0 0x7148` + PSCI `0x84000009` 进 fastboot。 |
-| 撤掉 Banner + 编译宏控制埋点/Hook | **待全自动调试完成后立即执行** | 闭环打通后默认关闭 banner，并用编译宏/variant 开关控制诊断埋点与 hook 编入/启用。 |
-| DPU 零拷贝 | **待实施（方案已就绪）** | SM8550 DPU 9.2 (`0x0ae01000`) 直扫 `sheng-dpu-scanout=2`。 |
-| 120Hz（实测接近/达到 120fps） | **待实施（方案已就绪）** | `Panel_M2_38_0c_0a_dsc_cmd` 120Hz DCS + `NuwaDisplayRefresh.h` + `native_legacy_vsync_notify`。 |
+| 全自动调试（USB + `reboot-fastboot`） | **已实机通过** | `NuwaUsbDebug.cpp` + `scripts/nuwa-usb-ctl.py`：`VID 1209:PID 316D` Windows 免驱 `COM3` 实时日志与 `ping`/`status`/`reboot-fastboot`（`SDAM apid=565 a=04` + `PSCI_SYSTEM_RESET2` `0xc4000012` 实机直达 `fe5ed56e fastboot`）。 |
+| 撤掉 Banner + 编译宏控制埋点/Hook | **已实机通过** | `variant.json` 默认 `diag_banner: false` + `diag_sb: false`（`NUWA_DIAG_BANNER=0` 零帧缓冲绘制，编译期裁掉 `nuwa_fault_probe`/`NuwaWaitchain`/`NUWA_SB_THREADS`），`993B530E…` 实机通过。 |
+| DPU 零拷贝 | **进行中（下一项）** | SM8550 DPU 9.2 (`0x0ae01000`) 直扫 `sheng-dpu-scanout=2`。 |
+| 120Hz（实测接近/达到 120fps） | **进行中（与 DPU 并行）** | `Panel_M2_38_0c_0a_dsc_cmd` 120Hz DCS + `NuwaDisplayRefresh.h` + `native_legacy_vsync_notify`。 |
 | 壁纸 | **基础设施已落，待 USB 抓日志定位黑底** | `8796-zzy-native-gpu-addon-mount.patch` 第 3 个 bindfs 挂载 + `7400.WWDC_2022-480w-1067h@3x~iphone.wallpaper` PNG overlay 已入包；桌面背景已由洋红转为黑底，待 USB 拉 `PosterBoard` 日志收尾。 |
 | 图标 | **待 USB 抓 `iconservicesagent` 堆栈收尾** | `CoreUI` `09,375dc00` 已在 GPU 模式下移除；暂保持 `nuwa-lite=2`，待 USB 抓日志定位 `iconservicesagent` 阻塞后放开。 |
 | 真实电量与充电状态 | **待实施（与快充共用 ADSP 基座）** | SM8550 ADSP PAS+SMEM+GLINK + `qcom_battmgr`。 |

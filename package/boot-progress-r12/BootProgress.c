@@ -145,6 +145,8 @@ extern volatile unsigned boot_ui_trace_index __attribute__((weak_import));
 extern void boot_process_capture(void) __attribute__((weak_import));
 extern void boot_process_snapshot(void) __attribute__((weak_import));
 extern void boot_log_tick(unsigned) __attribute__((weak_import));
+extern void nuwa_usb_log_putc(char) __attribute__((weak_import));
+extern char nuwa_usb_debug_row[96] __attribute__((weak_import));
 extern void sheng_cpufreq_poll(void) __attribute__((weak_import));
 extern char boot_process_rows[10][120] __attribute__((weak_import));
 extern unsigned boot_ui_trace_role_rows(unsigned,char [][120],unsigned,unsigned) __attribute__((weak_import));
@@ -412,6 +414,7 @@ static void draw(unsigned now) {
         armcpu_gic_stride,armcpu_gic_typer_probe[0],armcpu_gic_typer_probe[1]);
       line(31,b,0xff00ff88);
     }
+    if(&nuwa_usb_debug_row && nuwa_usb_debug_row[0])line(38,nuwa_usb_debug_row,0xff00ffcc);
     if(&native_cpufreq_stage && native_cpufreq_stage>=2)line(39,native_cpufreq_row,0xff00ccff);
     {
       // The same raw counter delta converted two ways: with the device-tree timebase (what the kernel and user space use)
@@ -701,10 +704,13 @@ void boot_progress_bind(uintptr_t base,unsigned w,unsigned h,unsigned rb,unsigne
   release();
 }
 void boot_progress_putc(char c) {
+  if (nuwa_usb_log_putc) nuwa_usb_log_putc(c);
   if (!enabled || !take()) return;
   bp_char(&state,c);
   unsigned now=seconds();
+#if !defined(NUWA_DIAG_BANNER) || NUWA_DIAG_BANNER
   if (!started && !state.frozen && c=='\n' && now!=last_draw) draw(now);
+#endif
   release();
 }
 void boot_progress_stage(const char *text) {
@@ -1154,6 +1160,7 @@ static void crash_banner(unsigned now) {
     for(unsigned i=0;i<3 && i<c;++i)snprintf(rows[n++],120,"%s",native_wi_log[(c-1-i)%4]);
   }
   if(&native_cpufreq_row && native_cpufreq_row[0])snprintf(rows[n++],120,"CPU   %.110s",native_cpufreq_row);
+  if(&nuwa_usb_debug_row && nuwa_usb_debug_row[0])snprintf(rows[n++],120,"USB   %.90s",nuwa_usb_debug_row);
   // The extension slots are drawn only on the boot page (display bound); the GPU slots 2-7 also go to the live banner.
   // Slots 2 and 3 carry the IPI self-test and the exec observer from the GPU probe once it has run (before that they hold the early
   // zap/interrupt lines, which are worth seeing too), so the banner shows slots 2-7 as GPU1-GPU6.
@@ -1170,6 +1177,14 @@ static void crash_banner(unsigned now) {
   unsigned cols=display.width/(6*display.scale);if(cols>119)cols=119;
   unsigned fit=bp_safe_rows(&display);
   if(fit<n+2)return;
+  char head[120];
+  snprintf(head,sizeof head," UniXNU live diagnostics  t=%us  crashes=%u exits=%u",now,crashes,failed);
+  memcpy(boot_progress_banner_text[0],head,120);
+  for(unsigned i=0;i<n;++i)memcpy(boot_progress_banner_text[i+1],rows[i],120);
+  boot_progress_banner_rows=n+1;
+#if defined(NUWA_DIAG_BANNER) && !NUWA_DIAG_BANNER
+  return;
+#endif
   // A title row above the panel; the panel grows upwards from the bottom edge. When it shrank since the last paint, the rows it
   // left behind are cleared so no stale line stays above the new title.
   unsigned title=bp_row_y(&display,fit-n-1);
@@ -1180,12 +1195,7 @@ static void crash_banner(unsigned now) {
       for(unsigned x=0;x<cols*6*display.scale;++x)*(volatile uint32_t *)(display.frame+(uintptr_t)y*display.stride+x*4)=0xff000000;
     }
   banner_top=title;
-  char head[120];
-  snprintf(head,sizeof head," UniXNU live diagnostics  t=%us  crashes=%u exits=%u",now,crashes,failed);
   px_text(0,title,head,cols,0xffffffff,BP_BAR_LIVE);
-  memcpy(boot_progress_banner_text[0],head,120);
-  for(unsigned i=0;i<n;++i)memcpy(boot_progress_banner_text[i+1],rows[i],120);
-  boot_progress_banner_rows=n+1;
   for(unsigned i=0;i<n;++i) {
     if(__atomic_load_n(&display.yield_requested,__ATOMIC_ACQUIRE))return;
     const char *r=rows[i];
