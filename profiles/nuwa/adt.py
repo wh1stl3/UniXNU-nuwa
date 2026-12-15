@@ -69,11 +69,11 @@ def build(output):
     payload_cfg["adt"] = adt_opts
     config = {"payload": payload_cfg, "adt": merged_adt}
     unique_chip_id = os.environ.get("UNIXNU_UNIQUE_CHIP_ID", "0x4acab8db00000001")
-    root_adt = dt.generate(dtb, config, unique_chip_id=unique_chip_id, data=True, trust=True)
-    tree = launch_ctx.parse(root_adt)
     variant_path = DEVICE / "profiles/nuwa/variant.json"
-    if variant_path.is_file():
-        variant = json.loads(variant_path.read_text(encoding="utf-8"))
+    variant = json.loads(variant_path.read_text(encoding="utf-8")) if variant_path.is_file() else {}
+    root_adt = dt.generate(dtb, config, unique_chip_id=unique_chip_id, data=True, trust=True, addon=bool(variant.get("gpu")))
+    tree = launch_ctx.parse(root_adt)
+    if variant:
         fixup_entries = []
         if variant.get("madgate_fixup"):
             fixup_entries.extend([

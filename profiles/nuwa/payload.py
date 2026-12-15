@@ -17,6 +17,10 @@ DEVICE = Path(__file__).resolve().parents[2]
 BOARD_TOML = DEVICE / "board.toml"
 VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
 TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
+GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
+GPU_TRUSTCACHE_SHA256 = "594f9dbb8d62991d318d595d47d56b20bc1e5cd012692c7daaed2c01e74a076f"
+GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
+GPU_ADDON_SHA256 = "0d89746a3c488a6a35524f6c43cc51e19320cb0bc0b01854a7946c706f23aea7"
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",
@@ -62,8 +66,9 @@ def build_boot_args(variant):
         tokens.append("build-tag=nuwa")
     if variant["data_persist"]:
         tokens.append("sheng-data-persist=2")
+    if not variant.get("gpu"):
+        tokens.append("sheng-log-reserve=1024")
     tokens.extend([
-        "sheng-log-reserve=1024",
         "offline-mobile-graphics-load=1", "offline-legacy-register=1",
         "offline-legacy-gop=1", "offline-legacy-pm=1",
         "offline-legacy-phase=4", "offline-legacy-validate=1",
@@ -72,7 +77,7 @@ def build_boot_args(variant):
     ])
     if variant["battery"]:
         tokens.append("nuwa-battery=1")
-    if variant["diag_sb"]:
+    if variant["diag_sb"] and not variant.get("gpu"):
         tokens.append("nuwa-waitchain=1")
     if variant["hid_kf"]:
         tokens.append("nuwa-hid-kf=1")
@@ -84,7 +89,7 @@ def build_boot_args(variant):
     if variant.get("smp_cpus"):
         tokens.extend(["sheng-smp=1", "armcpu-spi-ipi=1", f"cpus={variant['smp_cpus']}"])
     if variant.get("gpu"):
-        tokens.append("nuwa-gpu-probe=4")
+        tokens.extend(["nuwa-gpu-probe=5", "nuwa-gpu-addon=1", "nuwa-no-lc=1", "sheng-fb-gpu=1"])
     if variant["data_reset"]:
         tokens.append("sheng-data-reset=1")
     args = " ".join(tokens)
@@ -135,7 +140,16 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     kernel_bytes = (prelink_dir / "kernel.macho").read_bytes()
     parent_adt_bytes = (adt_dir / "parent.adt").read_bytes()
     loader_bytes = (firmware_dir / "boot-loader.img").read_bytes()
-    trust_bytes = TRUSTCACHE.read_bytes()
+    gpu_addon_bytes = None
+    if variant.get("gpu"):
+        trust_bytes = GPU_TRUSTCACHE.read_bytes()
+        if sha256_bytes(trust_bytes) != GPU_TRUSTCACHE_SHA256:
+            raise ValueError(f"gpu trustcache sha256 mismatch: {sha256_bytes(trust_bytes)} != {GPU_TRUSTCACHE_SHA256}")
+        gpu_addon_bytes = GPU_ADDON.read_bytes()
+        if sha256_bytes(gpu_addon_bytes) != GPU_ADDON_SHA256:
+            raise ValueError(f"gpu addon sha256 mismatch: {sha256_bytes(gpu_addon_bytes)} != {GPU_ADDON_SHA256}")
+    else:
+        trust_bytes = TRUSTCACHE.read_bytes()
     seed_bytes = seed_cfg["path"].read_bytes()
     if sha256_bytes(seed_bytes) != seed_cfg["sha256"]:
         raise ValueError(
@@ -146,6 +160,8 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     board = tomllib.loads(BOARD_TOML.read_text(encoding="utf-8"))
     payload_cfg = board.get("payload", {})
     payload_mib = int(payload_cfg.get("size_mib", PAYLOAD_MIB))
+    if variant.get("gpu"):
+        payload_mib = max(payload_mib, 80)
     volume_label = str(payload_cfg.get("volume", "NUWAESP"))
     title = str(payload_cfg.get("title", "UniXNU"))
     timeout = int(payload_cfg.get("timeout", 3))
@@ -197,6 +213,8 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     (payloads / "kernel.macho").write_bytes(kernel_bytes)
     (payloads / "kernel.macho.adt").write_bytes(final_adt_bytes)
     (payloads / "kernel.macho.trustcache").write_bytes(trust_bytes)
+    if gpu_addon_bytes is not None:
+        (payloads / "kernel.macho.gpuaddon").write_bytes(gpu_addon_bytes)
     (payloads / "scratch-data.img").write_bytes(seed_bytes)
     (stage / "EFI/UniXNU/unixnu.toml").write_text(toml_text, encoding="utf-8")
     (boot_efi / "BOOTAA64.EFI").write_bytes(loader_bytes)

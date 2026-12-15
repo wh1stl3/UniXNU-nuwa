@@ -1,11 +1,23 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/task.h>
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
+#include <mach/kmod.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "AdrenoPM4.h"
 
 #include "ShengGmuCommandDb.h"
 #include "ShengGmuCommandDbSource.h"
@@ -27,16 +39,50 @@
 #include "NativeAdrenoTimer.h"
 
 extern "C" {
+extern int get_preemption_level(void);
 extern char boot_progress_ext[8][48];
 extern char boot_progress_ext_wide[2][112];
+extern kmod_info_t g_kernel_kmod_info;
 extern const uint8_t native_adreno_firmware_image[];
 extern const uint64_t native_adreno_firmware_image_size;
 extern const uint8_t native_adreno_sqe_firmware_image[];
 extern const uint64_t native_adreno_sqe_firmware_image_size;
+extern const uint8_t nuwa_adreno_zap_firmware_image[];
+extern const uint64_t nuwa_adreno_zap_firmware_image_size;
+extern volatile int native_gpu_addon_stage;
+extern volatile int native_gpu_addon_status;
+extern volatile int native_gpu_addon2_stage;
+extern volatile int native_gpu_addon2_status;
+extern volatile int native_gpu_addon_files;
+extern volatile int native_gpu_addon_written;
+extern volatile int native_gpu_addon_same;
+extern volatile int native_gpu_addon_failed;
+extern volatile int native_gpu_addon_error;
+extern volatile uint32_t nuwa_dsp_cli, nuwa_dsp_vo, nuwa_dsp_vb;
+extern uint32_t nuwa_sc_calls;
+extern volatile uint32_t native_adreno_table_switches[8];
+extern volatile uint32_t native_adreno_wc_enabled;
+extern volatile uint32_t native_adreno_stall[24];
+extern volatile uint32_t native_adreno_stall_mem[59];
+bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+struct NuwaMetalDiagView {
+	uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status;
+	uint32_t ext_entries, ext_selector, ext_status, ext_in, ext_out, tunnel_calls, probes, sel_bits[8], mb_maps, mb_calls, marks_total, marks[16], chk_macf, chk_res, chk_type, type_pass_lo, type_pass_hi, attach_status, inflight, inflight_since_calls, forced_unmaps;
+	char opener[3][17];
+	char reader[3][17];
+	char name_reader[17];
+	char starter[3][17];
+	char report[64];
+	char report2[64];
+};
+extern struct NuwaMetalDiagView native_adreno_metal_diag;
+void nuwa_adreno_acc_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
+IOService *native_adreno_accelerator_allocate(void);
 IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit *submit, NativeAdrenoRing *ring,
     const NativeAdrenoRingClock *clock, const NativeAdrenoTimer *timer, const NativeAdrenoAbiDeviceInfo *info,
     uint32_t input_bits, uint32_t output_bits);
 void nuwa_gpu_probe_install(void);
+void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char *r47, size_t n47);
 }
 
 namespace {
@@ -101,7 +147,177 @@ static NativeAdrenoRingClock gRingClock = {};
 static NativeAdrenoRing gRing;
 static NativeAdrenoCpInit gCpInit;
 static NativeAdrenoSubmit gSubmit;
+static NativeAdrenoTimer gTimer;
+static NativeAdrenoTimeIo gTimerIo = {};
 static NativeAdrenoAbiDeviceInfo gAbiInfo = {};
+static volatile uint32_t gRingIdleEvent = 0;
+static volatile int gZapStage = -1;
+static volatile int64_t gZapSmcRes = 0;
+
+struct ScmRes {
+	int64_t a0;
+	uint64_t a1;
+};
+
+static int ringIdle(void *) {
+	if (ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
+		assert_wait_timeout(event_t(&gRingIdleEvent), THREAD_UNINT, 1000u, NSEC_PER_USEC);
+		(void)thread_block(THREAD_CONTINUE_NULL);
+	} else {
+		IODelay(20);
+	}
+	return 0;
+}
+
+static ScmRes qcomScmSmc(uint64_t fnId, uint64_t argInfo, uint64_t a0, uint64_t a1, uint64_t a2) {
+	uint64_t first = fnId;
+	uint64_t a6 = 0;
+	for (unsigned resume = 0, busy = 0; resume < 10000u;) {
+		register uint64_t x0 __asm__("x0") = first;
+		register uint64_t x1 __asm__("x1") = argInfo;
+		register uint64_t x2 __asm__("x2") = a0;
+		register uint64_t x3 __asm__("x3") = a1;
+		register uint64_t x4 __asm__("x4") = a2;
+		register uint64_t x5 __asm__("x5") = 0;
+		register uint64_t x6 __asm__("x6") = a6;
+		register uint64_t x7 __asm__("x7") = 0;
+		__asm__ volatile("smc #0"
+		                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+		                 :
+		                 : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+		if (x0 == 1ULL) {
+			first = 1ULL;
+			a6 = x6;
+			++resume;
+			continue;
+		}
+		if (static_cast<int64_t>(x0) == -12 && busy++ < 20u) {
+			first = fnId;
+			a6 = 0;
+			if (ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
+				IOSleep(30);
+			} else {
+				IODelay(30000);
+			}
+			continue;
+		}
+		return ScmRes{static_cast<int64_t>(x0), x1};
+	}
+	return ScmRes{-1000, 0};
+}
+
+static void cleanDcacheRange(const void *addr, size_t bytes) {
+	uintptr_t p = reinterpret_cast<uintptr_t>(addr) & ~uintptr_t(63);
+	uintptr_t end = reinterpret_cast<uintptr_t>(addr) + bytes;
+	for (; p < end; p += 64u) {
+		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint32_t readLe32(const uint8_t *p);
+
+static bool loadZapShaderAndUnsecure() {
+	/* nuwa /reserved-memory/gpu-micro-code-region@9b09a000 (0x2000), GPU_PAS_ID = 13.
+	 * a740_zap.mbn PH[1] PT_LOAD: paddr=0x1000, filesz=memsz=0x430 -> hi - lo = 0x1000. */
+	constexpr uint64_t kZapRegionPhys = 0x9b09a000ULL;
+	constexpr size_t kZapRegionSize = 0x2000u;
+	constexpr size_t kZapMemSetupSize = 0x1000u;
+	constexpr uint64_t kGpuPasId = 13ULL;
+	constexpr size_t kSeg0Size = 0x94u;
+	constexpr size_t kSeg1Off = 0x1000u;
+	constexpr size_t kSeg1Size = 0x430u;
+	constexpr size_t kSeg2Off = 0x2000u;
+	constexpr size_t kSeg2Size = 0xf38u;
+
+	gZapStage = 1;
+	if (nuwa_adreno_zap_firmware_image_size != 12088ULL) {
+		return false;
+	}
+
+	/* 1. Build 4 KiB physically contiguous metadata buffer (seg0 + seg2) for PAS_INIT_IMAGE. */
+	IOBufferMemoryDescriptor *metaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096u, 0xfffffff000ULL);
+	if (!metaBuf) {
+		gZapStage = 2;
+		return false;
+	}
+	uint8_t *metaPtr = static_cast<uint8_t *>(metaBuf->getBytesNoCopy());
+	IOByteCount metaSegLen = 0;
+	const addr64_t metaPhys = metaBuf->getPhysicalSegment(0, &metaSegLen, kIOMemoryMapperNone);
+	if (!metaPtr || !metaPhys || metaSegLen < 4096u) {
+		metaBuf->release();
+		gZapStage = 3;
+		return false;
+	}
+	memset(metaPtr, 0, 4096u);
+	memcpy(metaPtr, nuwa_adreno_zap_firmware_image, kSeg0Size);
+	memcpy(metaPtr + kSeg0Size, nuwa_adreno_zap_firmware_image + kSeg2Off, kSeg2Size);
+	cleanDcacheRange(metaPtr, 4096u);
+
+	/* 2. TZ SCM PAS_INIT_IMAGE (metadata) -> PAS_MEM_SETUP (before staging segment). */
+	gZapStage = 5;
+	ScmRes r = qcomScmSmc(0x42000201ULL, 0x82ULL, kGpuPasId, metaPhys, 0ULL);
+	metaBuf->release();
+	gZapSmcRes = r.a0 ? r.a0 : static_cast<int64_t>(r.a1);
+	if (r.a0 || r.a1) {
+		return false;
+	}
+
+	gZapStage = 6;
+	r = qcomScmSmc(0x42000202ULL, 0x03ULL, kGpuPasId, kZapRegionPhys, kZapMemSetupSize);
+	gZapSmcRes = r.a0 ? r.a0 : static_cast<int64_t>(r.a1);
+	if (r.a0 || r.a1) {
+		return false;
+	}
+
+	/* 3. Stage PT_LOAD (seg1, 0x430 bytes) into reserved 0x9b09a000 via NC mapping, then unmap. */
+	gZapStage = 4;
+	IODeviceMemory *zapMem = IODeviceMemory::withRange(kZapRegionPhys, kZapRegionSize);
+	IOMemoryMap *zapMap = zapMem ? zapMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+	if (!zapMap || !zapMap->getVirtualAddress() || zapMap->getLength() < kZapRegionSize) {
+		if (zapMap) zapMap->release();
+		if (zapMem) zapMem->release();
+		return false;
+	}
+	volatile uint32_t *zapDst = reinterpret_cast<volatile uint32_t *>(zapMap->getVirtualAddress());
+	for (size_t i = 0; i < kZapMemSetupSize / 4u; ++i) {
+		zapDst[i] = 0u;
+	}
+	for (size_t off = 0; off < kSeg1Size; off += 4u) {
+		zapDst[off / 4u] = readLe32(nuwa_adreno_zap_firmware_image + kSeg1Off + off);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	zapMap->release();
+	zapMem->release();
+
+	/* 4. TZ SCM PAS_AUTH_AND_RESET. */
+	gZapStage = 7;
+	r = qcomScmSmc(0x42000205ULL, 0x01ULL, kGpuPasId, 0ULL, 0ULL);
+	gZapSmcRes = r.a0 ? r.a0 : static_cast<int64_t>(r.a1);
+	if (r.a0 || r.a1) {
+		return false;
+	}
+
+	/* 5. Submit CP_SET_SECURE_MODE (0x66) = 0 to drop GPU out of secure mode! */
+	gZapStage = 8;
+	uint32_t pkt[2] = {0u, 0u};
+	if (AdrenoPM4Type7(0x66u, 1u, &pkt[0]) != AdrenoPM4Success) {
+		return false;
+	}
+	uint32_t zapFence = 0;
+	if (gRing.submit(pkt, 2u, &zapFence) != kIOReturnSuccess) {
+		gZapStage = 9;
+		return false;
+	}
+	if (gRing.wait(zapFence, &gRingClock, 500000u, nullptr) != NativeAdrenoRingFenceComplete) {
+		gZapStage = 10;
+		return false;
+	}
+	gZapStage = 0;
+	gZapSmcRes = 0;
+	return true;
+}
 
 static inline uint32_t mmioRead32(volatile uint8_t *base, uint32_t off) {
 	uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
@@ -447,7 +663,24 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 	}
 	publishExt(7, row6);
 
-	/* 6. Build GPU SMMU context: bank=0, asid=2, SMR slots={0,2}, SIDs={0,1}. */
+	/* 6. Clear MMU-500 CB0 CPRE (errata 841119/826419: ACTLR = 0x301 + TLBIALL) & build GPU SMMU context. */
+	{
+		const uint32_t idr1 = mmioRead32(smmu, 0x24u);
+		const unsigned pageShift = (idr1 >> 31) ? 16u : 12u;
+		const uint32_t pageBytes = 1u << pageShift;
+		const unsigned numPages = 1u << (((idr1 >> 28) & 7u) + 1u);
+		const uint32_t cb0Off = numPages * pageBytes;
+		if (cb0Off + 0x800u <= kKgslSmmuSize) {
+			mmioWrite32(smmu, cb0Off + 0x004u, 0x00000301u);
+			__asm__ volatile("dsb sy" ::: "memory");
+			mmioWrite32(smmu, cb0Off + 0x618u, 0u);
+			mmioWrite32(smmu, cb0Off + 0x7f0u, 0u);
+			__asm__ volatile("dsb sy" ::: "memory");
+			for (unsigned i = 0; i < 1000u && (mmioRead32(smmu, cb0Off + 0x7f4u) & 1u); ++i) {
+				IODelay(1);
+			}
+		}
+	}
 	NativeAdrenoGmuContextReport gpuCtxRep;
 	memset(&gpuCtxRep, 0, sizeof(gpuCtxRep));
 	const IOReturn gpuCtxSt = NativeAdrenoGpuContextBringup(
@@ -472,8 +705,6 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 	/* 7. Step 4: HFI GX Perf Vote + GMU OOB GPU_SET + A740 hw_init + SQE/Ring/CP + Publish. */
 	volatile uint8_t *gmuBase = reinterpret_cast<volatile uint8_t *>(gGmuWinMap[ShengGmuCore]->getVirtualAddress());
 	volatile uint8_t *gpuBase = reinterpret_cast<volatile uint8_t *>(gGmuWinMap[ShengGmuGpu]->getVirtualAddress());
-	gGpuWin.base = gpuBase;
-	gGpuWin.bytes = nuwa_gmu_window_bytes[ShengGmuGpu];
 
 	auto gmuWrite = [&](uint32_t dwordReg, uint32_t val) {
 		mmioWrite32(gmuBase, dwordReg * 4u - NUWA_GMU_CORE_GPU_DELTA, val);
@@ -533,6 +764,9 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 		return;
 	}
 
+	gGpuWin.bytes = nuwa_gmu_window_bytes[ShengGmuGpu];
+	__atomic_store_n(&gGpuWin.base, gpuBase, __ATOMIC_RELEASE);
+
 	/* 7.3 A740 hw_init (pinned from a6xx_gpu.c + NativeAdrenoA740HwInit.h). */
 	gpuWrite(A740_GBIF_HALT, 0u);
 	(void)gpuRead(A740_GBIF_HALT);
@@ -577,7 +811,7 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 
 	gpuWrite(A740_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffffu);
 	gpuWrite(A740_UCHE_CLIENT_PF, (1u << 7) | 1u);
-	gpuWrite(A740_CP_PROTECT_CNTL, 0x00000007u);
+	gpuWrite(A740_CP_PROTECT_CNTL, 0x0000000Bu);
 	for (unsigned i = 0; i < NATIVE_ADRENO_A740_PROTECT_COUNT; ++i) {
 		gpuWrite(A740_CP_PROTECT + NativeAdrenoA740Protect[i][0], NativeAdrenoA740Protect[i][1]);
 	}
@@ -670,7 +904,7 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 
 	gRingIo = {&gGpuWin, ringWrite32, ringRead32, ringBarrier, nullptr, nullptr};
 	gRingCache = {nullptr, ringPublish, ringAcquire};
-	gRingClock = {nullptr, ringNowUs, nullptr};
+	gRingClock = {nullptr, ringNowUs, ringIdle};
 
 	gpuWrite64(A740_CP_BV_RB_RPTR_ADDR, gpuBufs[2].iova + 8u);
 	IOReturn cpSt = gRing.attach(&gRingIo, &gRingCache,
@@ -682,7 +916,7 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 		__asm__ volatile("dsb sy" ::: "memory");
 		gpuWrite(A740_CP_SQE_CNTL, 1u);
 		__asm__ volatile("dsb sy" ::: "memory");
-		uint8_t pwrupStage[512];
+		alignas(4) uint8_t pwrupStage[512];
 		memset(pwrupStage, 0, sizeof(pwrupStage));
 		cpSt = NativeAdrenoPwrupList::buildA740(ringRead32, &gGpuWin, pwrupStage, sizeof(pwrupStage), &pwrupWritten);
 		if (cpSt == kIOReturnSuccess && pwrupWritten <= gpuBufs[3].bytes) {
@@ -700,6 +934,9 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 		if (cpSt == kIOReturnSuccess) {
 			waitRes = gRing.wait(startFence, &gRingClock, 500000u, nullptr);
 		}
+	}
+	if (mode >= 5u && cpSt == kIOReturnSuccess && waitRes == NativeAdrenoRingFenceComplete) {
+		(void)loadZapShaderAndUnsecure();
 	}
 	const uint32_t rbbmSt = gpuRead(A740_RBBM_STATUS);
 	const uint32_t cpFault = gpuRead(A740_CP_HW_FAULT);
@@ -722,22 +959,81 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 			gAbiInfo.macrotile_mode = 1u;
 			gAbiInfo.ubwc_version = 4u;
 			gAbiInfo.flags = NativeAdrenoDeviceClientIova;
+			/* Keep user BOs cacheable and cleaned before every submit (avoids stale WC zero-fill / missing line_audit). */
+			native_adreno_wc_enabled = 0u;
+			gTimerIo = {&gGpuWin, ringRead32};
+			const IOReturn timerSt = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
 			pubSt = native_adreno_publish(NativeAdrenoGpuContextVm(), &gSubmit, &gRing,
-			                              &gRingClock, nullptr, &gAbiInfo, ias, gpuCtxRep.output_bits);
+			                              &gRingClock, (timerSt == kIOReturnSuccess) ? &gTimer : nullptr,
+			                              &gAbiInfo, ias, gpuCtxRep.output_bits);
 		}
 	}
 
-	snprintf(row6, sizeof(row6), "cp st=%x w=%d f=%u/%u p=%x",
+	int accSt = -1;
+	if (mode >= 5u && pubSt == kIOReturnSuccess) {
+		static bool gAccMetaRegistered = false;
+		const OSReturn kextSt = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+		if (kextSt != kOSReturnSuccess) {
+			accSt = 1;
+		} else {
+			if (!gAccMetaRegistered) {
+				void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+				if (!handle) {
+					accSt = 2;
+				} else {
+					nuwa_adreno_acc_static_init();
+					if (OSMetaClass::postModLoad(handle) != kOSReturnSuccess) {
+						accSt = 3;
+					} else {
+						gAccMetaRegistered = true;
+					}
+				}
+			}
+			if (gAccMetaRegistered) {
+				IOService *acc = native_adreno_accelerator_allocate();
+				IOService *plat = IOService::getPlatform();
+				if (!acc || !plat) {
+					if (acc) acc->release();
+					accSt = 4;
+				} else if (!acc->init()) {
+					acc->release();
+					accSt = 5;
+				} else {
+					acc->setName("AGXAccelerator");
+					acc->setProperty("MetalPluginName", "NativeAdrenoMetal");
+					acc->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+					acc->setProperty("IOClass", "AGXAccelerator");
+					acc->setProperty("NativeSandboxGrantProcess",
+					                 "backboardd,SpringBoard,iconservicesagent,mediaserverd,adrenoprobed");
+					if (!acc->attach(plat)) {
+						acc->release();
+						accSt = 6;
+					} else if (!acc->start(plat)) {
+						acc->detach(plat);
+						acc->release();
+						accSt = 7;
+					} else {
+						acc->registerService();
+						acc->release();
+						accSt = 0;
+					}
+				}
+			}
+		}
+	}
+
+	snprintf(row6, sizeof(row6), "cp st=%x w=%d f=%u/%u z=%d/%llx p=%x",
 	         static_cast<unsigned>(cpSt), static_cast<int>(waitRes),
-	         obsFence, startFence, static_cast<unsigned>(pubSt));
+	         obsFence, startFence, gZapStage, static_cast<unsigned long long>(gZapSmcRes),
+	         static_cast<unsigned>(pubSt));
 	publishExt(7, row6);
 
 	snprintf(wide1, sizeof(wide1),
-	         "gpu4 gx=%x rbbm=%x flt=%x pw=%zu ias=%u pub=%x",
+	         "gpu5 gx=%x rbbm=%x flt=%x pw=%zu ias=%u pub=%x acc=%d",
 	         gxPwrSt, rbbmSt, cpFault, pwrupWritten,
-	         NativeAdrenoGpuContextInputBits(), static_cast<unsigned>(pubSt));
+	         NativeAdrenoGpuContextInputBits(), static_cast<unsigned>(pubSt), accSt);
 	publishWide(1, wide1);
-	IOLog("nuwa-gpu-step4: %s | %s\n", row6, wide1);
+	IOLog("nuwa-gpu-step5: %s | %s\n", row6, wide1);
 }
 
 static void probeSmmuAndGmu(uint32_t mode) {
@@ -832,7 +1128,7 @@ static void probeSmmuAndGmu(uint32_t mode) {
 
 	if (mode >= 3u) {
 		gSmmuMem = smmuMem;
-		gSmmuMap = smmuMap;
+		__atomic_store_n(&gSmmuMap, smmuMap, __ATOMIC_RELEASE);
 		bringupGmuAndGpu(smmu, gmuClkOk, mode);
 		return;
 	}
@@ -941,6 +1237,60 @@ static void probeSmmuAndGmu(uint32_t mode) {
 }
 
 }  // namespace
+
+extern "C" void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char *r47, size_t n47) {
+	if (r44 && n44) {
+		uint32_t sub = 0, ret = 0, rbbm = 0, flt = 0, fsr = 0;
+		(void)native_adreno_fences(&sub, &ret);
+		volatile uint8_t *gpuBase = __atomic_load_n(&gGpuWin.base, __ATOMIC_ACQUIRE);
+		if (gpuBase && gGpuWin.bytes >= 0x40000u) {
+			rbbm = mmioRead32(gpuBase, A740_RBBM_STATUS * 4u);
+			flt = mmioRead32(gpuBase, A740_CP_HW_FAULT * 4u);
+		}
+		IOMemoryMap *smmuMap = __atomic_load_n(&gSmmuMap, __ATOMIC_ACQUIRE);
+		if (smmuMap && smmuMap->getVirtualAddress() && smmuMap->getLength() >= kKgslSmmuSize) {
+			volatile uint8_t *smmu = reinterpret_cast<volatile uint8_t *>(smmuMap->getVirtualAddress());
+			const uint32_t idr1 = mmioRead32(smmu, 0x24u);
+			const unsigned pageShift = (idr1 >> 31) ? 16u : 12u;
+			const uint32_t pageBytes = 1u << pageShift;
+			const unsigned numPages = 1u << (((idr1 >> 28) & 7u) + 1u);
+			const uint32_t cb0Off = numPages * pageBytes;
+			if (cb0Off + 0x5cu <= kKgslSmmuSize) {
+				fsr = mmioRead32(smmu, cb0Off + 0x58u);
+			}
+		}
+		if (native_adreno_stall[0] != 0u) {
+			snprintf(r44, n44, "GPU f=%u/%u rbbm=%x rp=%x/%x rem=%x w0=%x z=%d",
+			         ret, sub, rbbm,
+			         native_adreno_stall[2 + 8] & 0xffffu,
+			         native_adreno_stall[2 + 9] & 0xffffu,
+			         native_adreno_stall[2 + 12],
+			         native_adreno_stall_mem[5],
+			         gZapStage);
+		} else {
+			snprintf(r44, n44, "GPU f=%u/%u z=%d/%lld rbbm=%x flt=%x fsr=%x sw=%x/%x",
+			         ret, sub, gZapStage, static_cast<long long>(gZapSmcRes), rbbm, flt, fsr,
+			         native_adreno_table_switches[1], native_adreno_table_switches[6]);
+		}
+	}
+	if (r45 && n45) {
+		snprintf(r45, n45, "ADDON f=%d w=%d s=%d fl=%d e=%d m1=%d/%d m2=%d/%d dsp=%u/%u/%u/%u",
+		         native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
+		         native_gpu_addon_failed, native_gpu_addon_error,
+		         native_gpu_addon_stage, native_gpu_addon_status,
+		         native_gpu_addon2_stage, native_gpu_addon2_status,
+		         nuwa_dsp_cli, nuwa_dsp_vo, nuwa_dsp_vb, nuwa_sc_calls);
+	}
+	if (r47 && n47) {
+		const char *rep = native_adreno_metal_diag.report[0] ? native_adreno_metal_diag.report
+		                                                     : native_adreno_metal_diag.report2;
+		snprintf(r47, n47, "MTL op=%u nr=%u c=%u s=%u/%x o=%.10s r=%.24s",
+		         native_adreno_metal_diag.opens, native_adreno_metal_diag.name_reads,
+		         native_adreno_metal_diag.calls, native_adreno_metal_diag.last_selector,
+		         native_adreno_metal_diag.last_status, native_adreno_metal_diag.opener[0],
+		         rep);
+	}
+}
 
 extern "C" void nuwa_gpu_probe_install(void) {
 	uint32_t mode = 0;

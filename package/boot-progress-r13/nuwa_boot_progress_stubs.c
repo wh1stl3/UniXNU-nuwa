@@ -145,10 +145,12 @@ __asm__(
 	"\t.set _native_legacy_copy_n, 0\n"
 	"\t.globl _native_legacy_copy_sum\n"
 	"\t.set _native_legacy_copy_sum, 0\n"
+#if !defined(NUWA_GPU_ENABLED) || !NUWA_GPU_ENABLED
 	"\t.globl _native_legacy_early_failures\n"
 	"\t.set _native_legacy_early_failures, 0\n"
 	"\t.globl _native_legacy_early_retires\n"
 	"\t.set _native_legacy_early_retires, 0\n"
+#endif
 	"\t.globl _native_legacy_frame_color_counts\n"
 	"\t.set _native_legacy_frame_color_counts, 0\n"
 	"\t.globl _native_legacy_frame_color_other\n"

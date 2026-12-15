@@ -426,12 +426,14 @@ class TestPackagingAndAdt(unittest.TestCase):
             "sheng-data-persist=2",
             "nuwa-lite=2",
             "nuwa-hid-standin=1",
-            "nuwa-waitchain=1",
             "sheng-smp=1",
             "armcpu-spi-ipi=1",
             "cpus=8",
             "nuwa-battery=1",
-            "nuwa-gpu-probe=4",
+            "nuwa-gpu-probe=5",
+            "nuwa-gpu-addon=1",
+            "nuwa-no-lc=1",
+            "sheng-fb-gpu=1",
         ):
             self.assertIn(token, self.payload.BOOT_ARGS)
         self.assertNotIn("banner-compact=0", self.payload.BOOT_ARGS.split())
@@ -477,11 +479,13 @@ class TestPackagingAndAdt(unittest.TestCase):
         daily_args = self.payload.build_boot_args(default_variant).split()
         self.assertIn("sheng-data-persist=2", daily_args)
         self.assertIn("nuwa-battery=1", daily_args)
-        self.assertIn("nuwa-gpu-probe=4", daily_args)
+        self.assertIn("nuwa-gpu-probe=5", daily_args)
+        self.assertIn("nuwa-gpu-addon=1", daily_args)
+        self.assertIn("nuwa-no-lc=1", daily_args)
         self.assertIn("nuwa-lite=2", daily_args)
         self.assertNotIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
         self.assertNotIn("sheng-data-reset=1", daily_args)
-        self.assertIn("nuwa-waitchain=1", daily_args)
+        self.assertNotIn("nuwa-waitchain=1", daily_args)
         self.assertNotIn("banner-compact=0", daily_args)
         self.assertIn("nuwa-hid-kf=1", daily_args)
         self.assertNotIn("nuwa-hid-rpt=1", daily_args)
@@ -492,7 +496,8 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertNotIn("armcpu-self-ipi=1", daily_args)
 
         nogpu_args = self.payload.build_boot_args({**default_variant, "gpu": False}).split()
-        self.assertNotIn("nuwa-gpu-probe=4", nogpu_args)
+        self.assertNotIn("nuwa-gpu-probe=5", nogpu_args)
+        self.assertIn("nuwa-waitchain=1", nogpu_args)
 
         nohid_args = self.payload.build_boot_args({**default_variant, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "smp_cpus": 0}).split()
         self.assertNotIn("nuwa-hid-kf=1", nohid_args)
@@ -500,7 +505,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertNotIn("nuwa-touch=4", nohid_args)
         self.assertNotIn("sheng-smp=1", nohid_args)
 
-        diag_args_str = self.payload.build_boot_args({**default_variant, "diag_sb": True, "smp_cpus": 0})
+        diag_args_str = self.payload.build_boot_args({**default_variant, "diag_sb": True, "gpu": False, "smp_cpus": 0})
         self.assertIn("nuwa-waitchain=1", diag_args_str.split())
         self.assertLess(len(diag_args_str.encode("ascii")), 608)
         quiet_args = self.payload.build_boot_args({**default_variant, "diag_sb": False}).split()
@@ -509,7 +514,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         nobat_args = self.payload.build_boot_args({**default_variant, "battery": False}).split()
         self.assertNotIn("nuwa-battery=1", nobat_args)
 
-        reset_args_str = self.payload.build_boot_args({**default_variant, "battery": True, "data_reset": True, "diag_sb": True, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "smp_cpus": 0, "seed_profile": "skip_setup"})
+        reset_args_str = self.payload.build_boot_args({**default_variant, "battery": True, "data_reset": True, "diag_sb": True, "gpu": False, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "smp_cpus": 0, "seed_profile": "skip_setup"})
         self.assertLess(len(reset_args_str.encode("ascii")), 608)
         self.assertIn("sheng-data-reset=1", reset_args_str.split())
         self.assertIn("sheng-data-persist=2", reset_args_str.split())
