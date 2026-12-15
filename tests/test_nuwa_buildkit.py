@@ -430,6 +430,8 @@ class TestPackagingAndAdt(unittest.TestCase):
             "sheng-smp=1",
             "armcpu-spi-ipi=1",
             "cpus=8",
+            "nuwa-battery=1",
+            "nuwa-gpu-probe=2",
         ):
             self.assertIn(token, self.payload.BOOT_ARGS)
         self.assertNotIn("banner-compact=0", self.payload.BOOT_ARGS.split())
@@ -453,11 +455,12 @@ class TestPackagingAndAdt(unittest.TestCase):
         archives_mod = load_module("nuwa_archives_variant", PROFILES_DIR / "archives.py")
         default_variant = self.payload.load_variant()
         self.assertEqual(default_variant, {
-            "battery": False,
+            "battery": True,
             "data_layer": "retained",
             "data_persist": True,
             "data_reset": False,
             "diag_sb": True,
+            "gpu": True,
             "halt_hold": False,
             "hid_kf": True,
             "hid_rpt": False,
@@ -473,7 +476,8 @@ class TestPackagingAndAdt(unittest.TestCase):
         # Boot args toggles
         daily_args = self.payload.build_boot_args(default_variant).split()
         self.assertIn("sheng-data-persist=2", daily_args)
-        self.assertNotIn("nuwa-battery=1", daily_args)
+        self.assertIn("nuwa-battery=1", daily_args)
+        self.assertIn("nuwa-gpu-probe=2", daily_args)
         self.assertIn("nuwa-lite=2", daily_args)
         self.assertNotIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
         self.assertNotIn("sheng-data-reset=1", daily_args)
@@ -486,6 +490,9 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertIn("armcpu-spi-ipi=1", daily_args)
         self.assertIn("cpus=8", daily_args)
         self.assertNotIn("armcpu-self-ipi=1", daily_args)
+
+        nogpu_args = self.payload.build_boot_args({**default_variant, "gpu": False}).split()
+        self.assertNotIn("nuwa-gpu-probe=2", nogpu_args)
 
         nohid_args = self.payload.build_boot_args({**default_variant, "hid_kf": False, "hid_rpt": False, "touch_stage": 0, "smp_cpus": 0}).split()
         self.assertNotIn("nuwa-hid-kf=1", nohid_args)
@@ -925,7 +932,7 @@ int main(void) {
 	ROW("GPU1  DATA st=2"); ROW("GPU2  pres=1"); ROW("TOUCH t=1"); ROW("TOUCH2 t=2");
 	assert(n == 44);
 	bp_dsb_compact(rows, &n);
-	assert(n == 12);
+	assert(n == 13);
 	assert(!strcmp(rows[0], "CRASH  p1 sig6 PC=..."));
 	assert(rows[1][0] == ' ');
 	assert(!strcmp(rows[2], "CRASH  p2 sig6 PC=..."));
@@ -944,7 +951,7 @@ int main(void) {
 	assert(count_prefix(rows, n, "SBU") == 0 && count_prefix(rows, n, "SBW") == 0);
 	assert(count_prefix(rows, n, "CR ") == 0 && count_prefix(rows, n, "ARK") == 0 &&
 	       count_prefix(rows, n, "LSD") == 0);
-	assert(count_prefix(rows, n, "LOAD") == 0 && count_prefix(rows, n, "UFS") == 0 &&
+	assert(count_prefix(rows, n, "LOAD") == 1 && count_prefix(rows, n, "UFS") == 0 &&
 	       count_prefix(rows, n, "SCHED") == 0);
 	assert(count_prefix(rows, n, "GPU1") == 0 && count_prefix(rows, n, "GPU2") == 0);
 	assert(count_prefix(rows, n, "TOUCH") == 2);

@@ -93,6 +93,7 @@ __asm__(
 	"\t.set _native_adreno_audit_attr, 0\n"
 	"\t.globl _native_adreno_audit_ticks\n"
 	"\t.set _native_adreno_audit_ticks, 0\n"
+#if !defined(NUWA_GPU_ENABLED) || !NUWA_GPU_ENABLED
 	"\t.globl _native_adreno_cache_stats\n"
 	"\t.set _native_adreno_cache_stats, 0\n"
 	"\t.globl _native_adreno_coherence\n"
@@ -103,10 +104,12 @@ __asm__(
 	"\t.set _native_adreno_wc_audit, 0\n"
 	"\t.globl _native_adreno_wc_distrusted\n"
 	"\t.set _native_adreno_wc_distrusted, 0\n"
+#endif
 	"\t.globl _native_cpufreq_row\n"
 	"\t.set _native_cpufreq_row, 0\n"
 	"\t.globl _native_cpufreq_stage\n"
 	"\t.set _native_cpufreq_stage, 0\n"
+#if !defined(NUWA_GPU_ENABLED) || !NUWA_GPU_ENABLED
 	"\t.globl _native_gop_gpu_abandoned\n"
 	"\t.set _native_gop_gpu_abandoned, 0\n"
 	"\t.globl _native_gop_gpu_completions\n"
@@ -115,6 +118,7 @@ __asm__(
 	"\t.set _native_gop_gpu_failures, 0\n"
 	"\t.globl _native_gop_gpu_offers\n"
 	"\t.set _native_gop_gpu_offers, 0\n"
+#endif
 	"\t.globl _native_hid_input_events\n"
 	"\t.set _native_hid_input_events, 0\n"
 	"\t.globl _native_hid_input_results\n"

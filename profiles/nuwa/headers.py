@@ -3,6 +3,7 @@
 
 import argparse
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -42,7 +43,20 @@ OPT_IN_PATCHES = (
 )
 
 
-def resolve_series():
+def load_gpu_enabled():
+    variant_path = DEVICE / "profiles/nuwa/variant.json"
+    if not variant_path.is_file():
+        return False
+    cfg = json.loads(variant_path.read_text(encoding="utf-8"))
+    gpu = cfg.get("gpu", False)
+    if type(gpu) is not bool:
+        raise ValueError(f"gpu in variant.json must be boolean: {gpu!r}")
+    return gpu
+
+
+def resolve_series(gpu=None):
+    if gpu is None:
+        gpu = load_gpu_enabled()
     series = DEVICE / "patches/xnu/series"
     arch_dir = BASE / "profiles/arch/arm64/patches/xnu"
     patches = []
@@ -58,6 +72,14 @@ def resolve_series():
         patches.append(path)
     for rel in OPT_IN_PATCHES:
         patches.append((DEVICE / rel).resolve())
+    if gpu:
+        gpu_series = DEVICE / "patches/gpu/xnu/series"
+        for raw in gpu_series.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            patches.append((gpu_series.parent / line).resolve())
+        patches.append((DEVICE / "patches/xnu/8796-nuwa-gpu-probe.patch").resolve())
     return patches
 
 

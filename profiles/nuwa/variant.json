@@ -1,9 +1,10 @@
 {
-  "battery": false,
+  "battery": true,
   "data_layer": "retained",
   "data_persist": true,
   "data_reset": false,
   "diag_sb": true,
+  "gpu": true,
   "halt_hold": false,
   "hid_kf": true,
   "hid_rpt": false,
