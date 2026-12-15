@@ -260,8 +260,8 @@ extern "C" IOReturn nuwa_hid_send_buttons(uint8_t mask) {
 namespace edge {
 enum { kSlots = 219, kDispatch = 198, kGetType = 18, kGetInteger = 23, kSetInteger = 24, kGetFixed = 25, kContacts = 256 };
 enum : uint32_t { kDigitizer = 11, kX = 0xB0000, kY = 0xB0001, kIndex = 0xB0005, kMask = 0xB0007, kTouch = 0xB0009, kMaskTouch = 2, kFromEdgeTip = 0x800 };
-static constexpr int32_t kEdgeX = 48 * 65536 / 1440;
-static constexpr int32_t kEdgeY = 80 * 65536 / 3200;
+static constexpr int32_t kEdgeX = 72 * 65536 / 1440;
+static constexpr int32_t kEdgeY = 180 * 65536 / 3200;
 static uintptr_t wrappedVtable[kSlots];
 static uintptr_t originalDispatch;
 static bool fromEdge[kContacts];
@@ -371,8 +371,9 @@ extern "C" void native_hid_live_checkpoint(IOService *device) {
 }
 
 extern "C" void nuwa_hid_standin_probe() {
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("nuwa-hid-standin", &enabled, sizeof(enabled)) || enabled != 1)
+    unsigned enabled = 1;
+    (void)PE_parse_boot_argn("nuwa-hid-standin", &enabled, sizeof(enabled));
+    if (enabled == 0)
         return;
     __atomic_store_n(&nuwa_hid_stage, 1u, __ATOMIC_RELAXED);
     kern_return_t status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");

@@ -18,8 +18,11 @@
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
+extern volatile uint32_t native_legacy_swapstat[16];
 void nuwa_backlight_static_init(void) __asm__("__GLOBAL__sub_I_NuwaBacklight.cpp");
 void nuwa_backlight_install(void);
+void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
+void nuwa_backlight_force(uint32_t level);
 }
 
 namespace {
@@ -41,13 +44,32 @@ constexpr uint32_t kDsiIntError = 1u << 24;
 constexpr uint32_t kDsiIntDmaDone = 1u << 0;
 
 constexpr uint32_t kMaxLevel = 2047u;   // mi,mdss-dsi-fac-bl-max-level = 0x7ff
-constexpr uint32_t kMinLevel = 8u;      // floor to avoid blacking out panel before sleep/wake
-constexpr uint32_t kInitLevel = 1535u;  // 75% initial level
+constexpr uint32_t kMinLevel = 48u;     // indoor-visible minimum DBV above AOD LBM (0x14)
+constexpr uint32_t kBootMinLevel = 1024u; // 50% boot floor until UI flips > 3
+constexpr uint32_t kInitLevel = 1024u;  // 50% initial level
 constexpr uint32_t kStepMs = 16u;
+
+// 17-point concave integer LUT (u^0.55 knee) compensating iOS double-gamma on Samsung E6 OLED:
+// maps UI brightness 0..2047 (in 128-step buckets) -> DBV 48..2047 smoothly without premature blackout.
+uint32_t uiToDbv(uint32_t ui) {
+	static constexpr uint16_t kLut[17] = {
+		48, 360, 520, 660, 790, 910, 1024, 1132,
+		1236, 1338, 1438, 1538, 1638, 1738, 1840, 1942, 2047
+	};
+	if (ui >= kMaxLevel) return kMaxLevel;
+	const uint32_t idx = ui >> 7;
+	const uint32_t frac = ui & 127u;
+	const uint32_t a = kLut[idx];
+	const uint32_t b = kLut[idx + 1u];
+	return a + (((b - a) * frac) >> 7);
+}
 
 IOMemoryMap *gDsiMap = nullptr;
 volatile uint32_t *gDsiVa = nullptr;
 volatile uint64_t gRequest = 0;
+volatile uint32_t gLastReq = kInitLevel;
+volatile uint32_t gLastWr = kInitLevel;
+volatile int32_t gHz120Rc = -1;
 bool gDsiHalt = false;
 bool gMetaRegistered = false;
 
@@ -63,8 +85,8 @@ static inline void wr(uint32_t reg, uint32_t value) {
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static int dsiSend(uint32_t header, uint32_t payload, unsigned words) {
-	if (!gDsiVa) return 7;
+static int dsiSendWords(const uint32_t *words, unsigned count) {
+	if (!gDsiVa || !words || count == 0u || count > 8u) return 7;
 	if ((rd(kDsiCtrl) & 5u) != 5u) return 1;      // controller enabled + command mode
 	if (rd(kDsiStatus) & 2u) return 2;            // command DMA busy
 	if (rd(kDsiTpgCtrl)) return 3;                // TPG FIFO busy
@@ -76,11 +98,12 @@ static int dsiSend(uint32_t header, uint32_t payload, unsigned words) {
 
 	wr(kDsiIntCtrl, (rd(kDsiIntCtrl) & ~kDsiIntStatusBits) | kDsiIntDmaDone);
 	wr(kDsiTpgCtrl, 0x30006u);
-	wr(kDsiTpgFifo, header);
-	wr(kDsiTpgFifo, words == 2u ? payload : 0u);
+	for (unsigned i = 0; i < count; ++i) {
+		wr(kDsiTpgFifo, words[i]);
+	}
 	wr(kDsiDmaCtrl, (dma & 0x2bffffffu) | 0x10000000u);
 	wr(kDsiDmaSchedule, schedule & ~2u);
-	wr(kDsiDmaLen, words * 4u);
+	wr(kDsiDmaLen, count * 4u);
 	wr(kDsiDmaTrigger, 1u);
 
 	int rc = 6;
@@ -102,11 +125,81 @@ static int dsiSend(uint32_t header, uint32_t payload, unsigned words) {
 	return rc;
 }
 
+static int dsiSendDcs(uint8_t dt, const uint8_t *bytes, unsigned len) {
+	if (!bytes || len == 0u || len > 16u) return 7;
+	uint32_t w[5] = {};
+	if (dt == 0x15u && len == 2u) {
+		w[0] = (0x80u << 24) | (0x15u << 16) | (static_cast<uint32_t>(bytes[1]) << 8) | bytes[0];
+		return dsiSendWords(w, 1u);
+	}
+	w[0] = (0xc0u << 24) | (static_cast<uint32_t>(dt) << 16) | (len & 0xffffu);
+	const unsigned pWords = (len + 3u) / 4u;
+	for (unsigned i = 0; i < pWords; ++i) {
+		uint32_t v = 0u;
+		for (unsigned b = 0; b < 4u; ++b) {
+			const unsigned idx = i * 4u + b;
+			const uint32_t byteVal = (idx < len) ? bytes[idx] : 0xffu;
+			v |= (byteVal << (b * 8u));
+		}
+		w[1u + i] = v;
+	}
+	return dsiSendWords(w, 1u + pWords);
+}
+
 // DCS 0x51 (set_display_brightness), 12-bit big-endian (qcom,mdss-dsi-bl-inverted-dbv)
 static int dsiSetBrightness(uint32_t level) {
-	const uint32_t payload =
-	    0xff000051u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8);
-	return dsiSend(0xc0390003u, payload, 2u);
+	const uint8_t cmd[3] = {
+		0x51u,
+		static_cast<uint8_t>((level >> 8) & 0xffu),
+		static_cast<uint8_t>(level & 0xffu),
+	};
+	return dsiSendDcs(0x39u, cmd, 3u);
+}
+
+// Exact 32-packet timing@wqhd_120hz_index_01 DCS sequence from nuwa live.dts (L34826).
+static int dsiSwitch120Hz() {
+	struct DcsPkt { uint8_t dt; uint8_t len; uint8_t data[15]; };
+	static const DcsPkt kSeq[32] = {
+		{0x39,  5, {0x2a,0x00,0x00,0x05,0x9f}},
+		{0x39,  5, {0x2b,0x00,0x00,0x0c,0x7f}},
+		{0x39,  3, {0xf0,0x5a,0x5a}},
+		{0x39,  2, {0xc3,0x0c}},
+		{0x39,  3, {0xf0,0xa5,0xa5}},
+		{0x39,  3, {0xf0,0x5a,0x5a}},
+		{0x15,  2, {0xb9,0x41}},
+		{0x39,  4, {0xb0,0x00,0x06,0xb9}},
+		{0x39,  7, {0xb9,0x0c,0x9e,0x0c,0x9e,0x00,0x1d}},
+		{0x39,  2, {0xf7,0x0f}},
+		{0x39,  3, {0xf0,0xa5,0xa5}},
+		{0x39,  3, {0xf0,0x5a,0x5a}},
+		{0x39,  4, {0xb0,0x00,0x08,0xcb}},
+		{0x39,  2, {0xcb,0x12}},
+		{0x39,  3, {0xbd,0x21,0x02}},
+		{0x39,  4, {0xb0,0x00,0x10,0xbd}},
+		{0x39,  2, {0xbd,0x00}},
+		{0x39,  4, {0xb0,0x00,0x21,0xbd}},
+		{0x39, 15, {0xbd,0x01,0x00,0x02,0x00,0x03,0x00,0x04,0x00,0x05,0x00,0x07,0x00,0x0b,0x00}},
+		{0x39,  4, {0xb0,0x00,0x61,0xbd}},
+		{0x39, 10, {0xbd,0x01,0x00,0x02,0x00,0x03,0x00,0x04,0x00,0x1d}},
+		{0x39,  4, {0xb0,0x00,0x12,0xbd}},
+		{0x39,  2, {0xbd,0x00}},
+		{0x39,  4, {0xb0,0x00,0x17,0xbd}},
+		{0x39,  2, {0xbd,0x00}},
+		{0x39,  2, {0xbd,0x23}},
+		{0x39,  4, {0xb0,0x00,0x14,0xbd}},
+		{0x39,  2, {0xbd,0x01}},
+		{0x39,  4, {0xb0,0x00,0x16,0xbd}},
+		{0x39,  3, {0xbd,0x00,0x00}},
+		{0x39,  2, {0xf7,0x0f}},
+		{0x39,  3, {0xf0,0xa5,0xa5}},
+	};
+	for (unsigned i = 0; i < 32u; ++i) {
+		int rc = dsiSendDcs(kSeq[i].dt, kSeq[i].data, kSeq[i].len);
+		if (rc != 0) {
+			return static_cast<int>(i * 10u + static_cast<unsigned>(rc));
+		}
+	}
+	return 0;
 }
 
 }  // namespace
@@ -131,12 +224,16 @@ class NuwaBacklight : public IOService {
 
 	void writeHw(uint32_t goal) {
 		if (gDsiHalt || !published_) return;
+		const uint32_t flips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
+		const uint32_t floorLvl = (flips > 3u) ? kMinLevel : kBootMinLevel;
+		const uint32_t mapped = uiToDbv(goal);
 		const uint32_t clamped =
-		    goal > kMaxLevel ? kMaxLevel : (goal < kMinLevel ? kMinLevel : goal);
+		    mapped > kMaxLevel ? kMaxLevel : (mapped < floorLvl ? floorLvl : mapped);
 		if (written_ == static_cast<int32_t>(clamped)) return;
 		const int rc = dsiSetBrightness(clamped);
 		if (rc == 0) {
 			written_ = static_cast<int32_t>(clamped);
+			__atomic_store_n(&gLastWr, clamped, __ATOMIC_RELAXED);
 		} else if (rc >= 5) {
 			written_ = static_cast<int32_t>(clamped);
 			gDsiHalt = true;
@@ -212,6 +309,8 @@ class NuwaBacklight : public IOService {
 	}
 
 public:
+	static inline NuwaBacklight *gInstance = nullptr;
+
 	bool startBacklight() {
 		loop_ = IOWorkLoop::workLoop();
 		fade_ = IOTimerEventSource::timerEventSource(this, &NuwaBacklight::fadeStep);
@@ -226,6 +325,16 @@ public:
 			setProperty("backlight-control", true);
 		}
 		published_ = true;
+		__atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
+		unsigned vsyncHz = 0u;
+		(void)PE_parse_boot_argn("sheng-vsync", &vsyncHz, sizeof(vsyncHz));
+		unsigned hz120 = (vsyncHz >= 120u) ? 1u : 0u;
+		(void)PE_parse_boot_argn("nuwa-120hz", &hz120, sizeof(hz120));
+		if (hz120) {
+			const int rc120 = dsiSwitch120Hz();
+			__atomic_store_n(&gHz120Rc, rc120, __ATOMIC_RELAXED);
+			IOLog("nuwa-backlight: 120Hz DCS switch rc=%d\n", rc120);
+		}
 		publishParams(level_);
 		registerService();
 		IOLog("nuwa-backlight: started impersonated=%d ctrl=%08x stat=%08x\n",
@@ -242,12 +351,21 @@ public:
 		const int32_t requested = static_cast<int32_t>(brt->unsigned32BitValue());
 		const uint32_t goal = requested < 0 ? 0u :
 		    (static_cast<uint32_t>(requested) > kMaxLevel ? kMaxLevel : static_cast<uint32_t>(requested));
+		__atomic_store_n(&gLastReq, goal, __ATOMIC_RELAXED);
 		uint64_t ms = fadePeriod ? ((static_cast<uint64_t>(fadePeriod->unsigned32BitValue()) * 1000ULL) >> 16) : 0ULL;
 		if (ms > 5000ULL) ms = 5000ULL;
+		IOLog("nuwa-backlight: setProperties req=%d goal=%u ms=%llu\n", requested, goal, ms);
 		__atomic_store_n(&gRequest, (1ULL << 63) | (static_cast<uint64_t>(goal) << 16) | ms, __ATOMIC_RELEASE);
 		request_->setTimeoutUS(1);
 		publishParams(goal);
 		return kIOReturnSuccess;
+	}
+
+	void postForce(uint32_t level) {
+		if (level > kMaxLevel) level = kMaxLevel;
+		__atomic_store_n(&gLastReq, level, __ATOMIC_RELAXED);
+		__atomic_store_n(&gRequest, (1ULL << 63) | (static_cast<uint64_t>(level) << 16), __ATOMIC_RELEASE);
+		if (request_) request_->setTimeoutUS(1);
 	}
 };
 
@@ -262,12 +380,26 @@ const OSMetaClass *NuwaBacklight::getMetaClass() const {
 OSMetaClassConstructorInit(NuwaBacklight, IOService, )
 OSDefineDefaultStructors(NuwaBacklight, IOService)
 
+extern "C" void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc) {
+	if (lastReq) *lastReq = __atomic_load_n(&gLastReq, __ATOMIC_RELAXED);
+	if (lastWr)  *lastWr  = __atomic_load_n(&gLastWr, __ATOMIC_RELAXED);
+	if (hz120Rc) *hz120Rc = __atomic_load_n(&gHz120Rc, __ATOMIC_RELAXED);
+}
+
+extern "C" void nuwa_backlight_force(uint32_t level) {
+	if (level > kMaxLevel) level = kMaxLevel;
+	if (NuwaBacklight *inst = __atomic_load_n(&NuwaBacklight::gInstance, __ATOMIC_ACQUIRE)) {
+		inst->postForce(level);
+	}
+}
+
 extern "C" void nuwa_backlight_install(void) {
 	if (gDsiVa) {
 		return;
 	}
-	uint32_t enabled = 0;
-	if (!PE_parse_boot_argn("nuwa-backlight", &enabled, sizeof(enabled)) || enabled == 0) {
+	uint32_t enabled = 1u;
+	(void)PE_parse_boot_argn("nuwa-backlight", &enabled, sizeof(enabled));
+	if (enabled == 0u) {
 		return;
 	}
 	IODeviceMemory *mem = IODeviceMemory::withRange(kDsi0Base, kDsi0Size);

@@ -156,14 +156,15 @@ void nuwa_mg_reset(proc_t p, user_addr_t scratch, int readonly);
 void
 nuwa_mg_reset(proc_t p, user_addr_t scratch, int readonly)
 {
-	unsigned enabled = 0, renamed = 0, failed = 0;
+	unsigned enabled = 1, renamed = 0, failed = 0;
 	int root = -1, db = -1, journal = -1, pref = -1, cache = -1;
 	int journal_error, pref_error, cache_error, sensitive = 1;
 	struct stat64 st;
 	dev_t dev;
 	int32_t result;
 
-	if (!PE_parse_boot_argn("nuwa-mg-reset", &enabled, sizeof(enabled)) || enabled != 1) {
+	(void)PE_parse_boot_argn("nuwa-mg-reset", &enabled, sizeof(enabled));
+	if (enabled == 0) {
 		return;
 	}
 	/* NativeRamBlock::attachStore: 2 is an existing overlay resumed read-write. */

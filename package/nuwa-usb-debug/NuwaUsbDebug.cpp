@@ -40,6 +40,11 @@ void boot_log_tick(unsigned now);
 extern char boot_progress_banner_text[49][120] __attribute__((weak_import));
 extern volatile unsigned boot_progress_banner_rows __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swapstat[16];
+extern volatile uint32_t native_legacy_direct[14];
+extern volatile uint32_t native_ufs_dpu_state;
+extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
+extern void nuwa_backlight_force(uint32_t level);
 
 char nuwa_usb_debug_row[96] = "";
 }
@@ -211,6 +216,12 @@ static uint32_t gBulkOutRsc = 0;
 static volatile uint32_t gTxBytes = 0;
 static volatile uint32_t gRxBytes = 0;
 static volatile uint32_t gEvtTotal = 0;
+static volatile uint32_t gDispFpsX10 = 0;
+static volatile uint32_t gDirFpsX10 = 0;
+static volatile uint32_t gPeakFpsX10 = 0;
+static volatile uint32_t gPeakDirFpsX10 = 0;
+static IOMemoryMap *gMdpMap = nullptr;
+static volatile uint32_t *gMdpVa = nullptr;
 static volatile uint32_t gRebootAction = 0; /* 1=normal, 2=fastboot */
 static bool     gStarted = false;
 static char     gCmdLine[128] = "";
@@ -460,6 +471,40 @@ static void dumpStatusToUsb() {
 		logRingPush(native_cpufreq_row, strnlen(native_cpufreq_row, 119u));
 		logRingPush("\r\n", 2u);
 	}
+	{
+		uint32_t blReq = 0, blWr = 0;
+		int32_t hzRc = -1;
+		nuwa_backlight_get_stats(&blReq, &blWr, &hzRc);
+		const uint32_t fps10 = __atomic_load_n(&gDispFpsX10, __ATOMIC_RELAXED);
+		const uint32_t dfps10 = __atomic_load_n(&gDirFpsX10, __ATOMIC_RELAXED);
+		const uint32_t pk10 = __atomic_load_n(&gPeakFpsX10, __ATOMIC_RELAXED);
+		const uint32_t dpk10 = __atomic_load_n(&gPeakDirFpsX10, __ATOMIC_RELAXED);
+		char disp[192];
+		snprintf(disp, sizeof(disp),
+		         "DISP fps=%u.%u dir_fps=%u.%u pk=%u.%u/%u.%u flips=%u lat=%u ret=%u dir=%u cpy=%u d2=%u d7=%u w8=%u dpu=%08x bl=%u/%u hz120=%d\r\n",
+		         fps10 / 10u, fps10 % 10u, dfps10 / 10u, dfps10 % 10u,
+		         pk10 / 10u, pk10 % 10u, dpk10 / 10u, dpk10 % 10u,
+		         native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
+		         native_legacy_direct[0], native_legacy_swapstat[7],
+		         native_legacy_direct[2], native_legacy_direct[7], native_legacy_direct[13],
+		         native_ufs_dpu_state, blReq, blWr, hzRc);
+		logRingPush(disp, strlen(disp));
+		if ((native_ufs_dpu_state >> 31) && !gMdpVa) {
+			if (IODeviceMemory *m = IODeviceMemory::withRange(0x0ae01000ULL, 0x8000ULL)) {
+				gMdpMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+				m->release();
+				if (gMdpMap) gMdpVa = reinterpret_cast<volatile uint32_t *>(gMdpMap->getVirtualAddress());
+			}
+		}
+		if (gMdpVa) {
+			char geom[128];
+			snprintf(geom, sizeof(geom),
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x\r\n",
+			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
+			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4]);
+			logRingPush(geom, strlen(geom));
+		}
+	}
 	const char *ftr = "=== END STATUS ===\r\n";
 	logRingPush(ftr, strlen(ftr));
 }
@@ -478,8 +523,21 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "OK reboot\r\n";
 		logRingPush(r, strlen(r));
 		__atomic_store_n(&gRebootAction, 1u, __ATOMIC_RELEASE);
+	} else if (strncmp(cmd, "bl ", 3) == 0) {
+		unsigned lvl = 0;
+		for (const char *p = cmd + 3; *p >= '0' && *p <= '9'; ++p) {
+			lvl = lvl * 10u + static_cast<unsigned>(*p - '0');
+			if (lvl > 2047u) {
+				lvl = 2047u;
+				break;
+			}
+		}
+		nuwa_backlight_force(lvl);
+		char r[64];
+		snprintf(r, sizeof(r), "OK bl=%u\r\n", lvl);
+		logRingPush(r, strlen(r));
 	} else if (cmd[0]) {
-		const char *r = "ERR unknown cmd (ping|status|reboot|reboot-fastboot)\r\n";
+		const char *r = "ERR unknown cmd (ping|status|bl <0..2047>|reboot|reboot-fastboot)\r\n";
 		logRingPush(r, strlen(r));
 	}
 }
@@ -812,6 +870,10 @@ static void smmuWr(void *ctx, unsigned off, uint32_t val) {
 
 static void usbDebugThread(void *, wait_result_t) {
 	uint32_t tick = 0;
+	uint64_t fpsWinStartNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &fpsWinStartNs);
+	uint32_t fpsWinFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
+	uint32_t fpsWinDir = native_legacy_direct[0];
 	for (;;) {
 		const uint32_t act = __atomic_load_n(&gRebootAction, __ATOMIC_ACQUIRE);
 		if (act != 0u) {
@@ -824,6 +886,26 @@ static void usbDebugThread(void *, wait_result_t) {
 			kickBulkIn();
 		}
 		if ((++tick & 0x3fu) == 0u) {
+			uint64_t nowNs = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+			if (nowNs >= fpsWinStartNs + 1000000000ULL) {
+				const uint64_t dtNs = nowNs - fpsWinStartNs;
+				const uint32_t curFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
+				const uint32_t curDir = __atomic_load_n(&native_legacy_direct[0], __ATOMIC_RELAXED);
+				const uint32_t dFlips = curFlips - fpsWinFlips;
+				const uint32_t dDir = curDir - fpsWinDir;
+				const uint32_t curFps10 = static_cast<uint32_t>((uint64_t(dFlips) * 10000000000ULL) / dtNs);
+				const uint32_t curDir10 = static_cast<uint32_t>((uint64_t(dDir) * 10000000000ULL) / dtNs);
+				__atomic_store_n(&gDispFpsX10, curFps10, __ATOMIC_RELAXED);
+				__atomic_store_n(&gDirFpsX10, curDir10, __ATOMIC_RELAXED);
+				if (curFps10 > __atomic_load_n(&gPeakFpsX10, __ATOMIC_RELAXED))
+					__atomic_store_n(&gPeakFpsX10, curFps10, __ATOMIC_RELAXED);
+				if (curDir10 > __atomic_load_n(&gPeakDirFpsX10, __ATOMIC_RELAXED))
+					__atomic_store_n(&gPeakDirFpsX10, curDir10, __ATOMIC_RELAXED);
+				fpsWinStartNs = nowNs;
+				fpsWinFlips = curFlips;
+				fpsWinDir = curDir;
+			}
 			const uint32_t dsts = gDwc3 ? rd32(gDwc3, kDsts) : 0u;
 			snprintf(nuwa_usb_debug_row, sizeof(nuwa_usb_debug_row),
 			         "USB cfg=%u dtr=%u ev=%u tx=%u rx=%u ds=%x",
