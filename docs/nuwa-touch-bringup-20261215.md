@@ -27,3 +27,20 @@
   - `6ad835403ed9e970578b2538a1524a47dbdc20152a87ae939ab8865626fe49f8` (HID lift fix: `Touch Valid=0x02`, `lastId`, `ContactCount=1`):
     - Real-finger touch responds on lockscreen; user successfully pulled down Control Center (sluggish under CPU GOP software rendering).
     - New observation after Control Center pull-down: `SpringBoard p25 sig6` (`NSInternalInconsistencyException`, reason: `'Failed to create work interval'`), then respawned as `p209:RUN`.
+
+## 3. Edge-Gesture Unlock (`0x800`), Hardware Buttons, & `work_interval` Fix (2026-12-15)
+- **Changes**:
+  - `package/NuwaHidStandin.cpp`:
+    - Added 20H392 (`IOHIDFamily-1915.140.3.702.1`, arm64) `IOHIDEventDriver::dispatchEvent` vtable wrapper (`edge::install`, verified against `kernelcache.decompressed`: 219 slots, `dispatchEvent` slot 198, `IOHIDEvent` slots 18/23/24/25, `_children` `+24`) to set `kIOHIDDigitizerEventFromEdgeTip` (`0x800`) on edge-started contacts.
+    - Appended 33-byte Consumer Control Report ID 2 collection (Home `0x40`, Power `0x30`, Vol+ `0xe9`, Vol- `0xea`) and `nuwa_hid_send_buttons(uint8_t mask)`.
+  - `package/nuwa-touch/NuwaButtons.cpp` (+ `BootResetCore.h`, `FuxiButtonsCore.h`, `profiles/nuwa/archives.py`, `NuwaTouchProbe.cpp`):
+    - Read-only SPMI PMIC Arbiter v7 observer polling of PMK8550 PON (`PPID 0x013`, `INT_RT_STS 0x10`) and PM8550 GPIO6 (`PPID 0x18d`, `INT_RT_STS 0x10`) every 4 ms after `nuwa_hid_stage == 5`, wired into `nuwa_touch_install()` when `stage >= 4` (0 extra `BOOT_ARGS` bytes).
+  - `patches/xnu/8796-nuwa-work-interval-soft-fail.patch` & `patches/xnu/8796-nuwa-priv-work-interval.patch` (added to `patches/xnu/series`):
+    - 8796 ports of `UniXNU`'s `native-work-interval-soft-fail` and `native-priv-work-interval` patches to eliminate `SpringBoard` `NSInternalInconsistencyException: 'Failed to create work interval'`.
+  - `package/boot-progress/BootProgress.c`: lowered `crash_banner` refresh throttle from 2 s to 1 s.
+- **Review & Host Verification**:
+  - Scheme B Reviewer: **PASS**（方案 B 审查，未经 `deep_reviewer`）。
+  - `tests/test_nuwa_buildkit.py`: 18/18 OK；`bk check inputs --deny-history`: 87/87 PASS；`bk build`: exit 0 (`out/current/vendor-boot-0.bin`, SHA-256 `c7659c0591cf181e69a9f68d9b3ad3296b8b4771eb3fbf5e41b8ab66975512a1`).
+- **Hardware Verification (`fe5ed56e`, `c7659c05...`)**:
+  - Bottom home-bar swipe-up unlocked lockscreen into Home Screen with `SpringBoard` (`SB 25:RUN`) staying alive and 0 `SpringBoard` crashes.
+  - All 3 hardware buttons (Power / Vol+ / Vol-) captured via SPMI v7 and delivered to `IOHIDEventDriver`: `FTS s4/4 e0 id3640 fw0017 irq1 ev241 c0 4448,2605 btn1/0/6`, `TOUCH st=5 kf=1 ok=225 off=0 err=0` (volume HUD still gated by `mediaserverd`, screen sleep/wake gated by backlight driver).

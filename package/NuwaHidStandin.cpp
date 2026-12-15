@@ -4,6 +4,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSKext.h>
@@ -80,14 +81,17 @@ static const uint8_t descriptor[] = {
     0x75,0x08,0x95,0x06,0x81,0x00,0xc0
 };
 
-// Keyboard-first composite variant (opt-in via nuwa-hid-kf=1): Generic Keyboard ID 1
-// followed by 1-finger Touch Screen ID 3 (8-byte input report).
+// Keyboard-first composite variant (opt-in via nuwa-hid-kf=1): Generic Keyboard ID 1,
+// Consumer Control ID 2 (Home/Power/Vol+/Vol-), and 1-finger Touch Screen ID 3 (8-byte report).
 static const uint8_t descriptor_kbd_first[] = {
     0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,
     0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x08,0x81,0x02,0x75,0x08,0x95,0x01,0x81,0x03,
     0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
     0x75,0x08,0x95,0x06,0x81,0x00,0xc0,
+    0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
+    0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
+    0x75,0x01,0x95,0x04,0x81,0x02,0x75,0x04,0x95,0x01,0x81,0x03,0xc0,
     0x05,0x0d,0x09,0x04,0xa1,0x01,0x85,0x03,
     0x09,0x22,0xa1,0x02,0x09,0x42,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x01,0x81,0x02,0x09,0x47,0x81,0x02,
@@ -222,6 +226,92 @@ extern "C" IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y,
     return rc;
 }
 
+extern "C" IOReturn nuwa_hid_send_buttons(uint8_t mask) {
+    IOHIDDevice *dev = __atomic_load_n(&g_nuwa_hid_device, __ATOMIC_ACQUIRE);
+    if (!dev) {
+        return kIOReturnNotReady;
+    }
+    uint8_t pkt[2] = {2, static_cast<uint8_t>(mask & 0x0fu)};
+    IOMemoryDescriptor *desc = IOBufferMemoryDescriptor::withBytes(pkt, sizeof(pkt), kIODirectionNone);
+    if (!desc) {
+        return kIOReturnNoMemory;
+    }
+    IOReturn rc = dev->handleReport(desc, kIOHIDReportTypeInput, 0);
+    desc->release();
+    if (rc == kIOReturnSuccess) {
+        __atomic_fetch_add(&nuwa_hid_rpt_ok, 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&nuwa_hid_rpt_err, 1u, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
+// 20H392 (IOHIDFamily-1915.140.3.702.1, arm64) edge-contact wrapper for IOHIDEventDriver:
+// sets kIOHIDDigitizerEventFromEdgeTip (0x800) on contacts starting near a panel edge so
+// SpringBoard home-bar swipe-up unlock and edge gestures recognize them.
+namespace edge {
+enum { kSlots = 219, kDispatch = 198, kGetType = 18, kGetInteger = 23, kSetInteger = 24, kGetFixed = 25, kContacts = 256 };
+enum : uint32_t { kDigitizer = 11, kX = 0xB0000, kY = 0xB0001, kIndex = 0xB0005, kMask = 0xB0007, kTouch = 0xB0009, kMaskTouch = 2, kFromEdgeTip = 0x800 };
+static constexpr int32_t kEdgeX = 48 * 65536 / 1440;
+static constexpr int32_t kEdgeY = 80 * 65536 / 3200;
+static uintptr_t wrappedVtable[kSlots];
+static uintptr_t originalDispatch;
+static bool fromEdge[kContacts];
+
+template <typename R, typename... A>
+static R call(void *object, unsigned slot, A... args) {
+    return reinterpret_cast<R (*)(void *, A...)>((*reinterpret_cast<uintptr_t **>(object))[slot])(object, args...);
+}
+
+static bool mark(void *child) {
+    if (call<uint32_t, IOOptionBits>(child, kGetType, 0) != kDigitizer) return false;
+    const uint32_t index = static_cast<uint32_t>(call<int32_t, uint32_t, IOOptionBits>(child, kGetInteger, kIndex, 0));
+    if (index >= kContacts) return false;
+    const uint32_t mask = static_cast<uint32_t>(call<int32_t, uint32_t, IOOptionBits>(child, kGetInteger, kMask, 0));
+    const bool touch = call<int32_t, uint32_t, IOOptionBits>(child, kGetInteger, kTouch, 0) != 0;
+    if ((mask & kMaskTouch) && touch) {
+        const int32_t x = call<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kX, 0);
+        const int32_t y = call<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kY, 0);
+        fromEdge[index] = x < kEdgeX || x > 65536 - kEdgeX || y < kEdgeY || y > 65536 - kEdgeY;
+    }
+    const bool edged = fromEdge[index];
+    if (edged) call<void, uint32_t, int32_t, IOOptionBits>(child, kSetInteger, kMask, static_cast<int32_t>(mask | kFromEdgeTip), 0);
+    if (!touch && (mask & kMaskTouch)) fromEdge[index] = false;
+    return edged;
+}
+
+static void dispatch(IOService *self, OSObject *event, IOOptionBits options) {
+    if (event && call<uint32_t, IOOptionBits>(event, kGetType, 0) == kDigitizer) {
+        OSArray *children = *reinterpret_cast<OSArray **>(reinterpret_cast<uint8_t *>(event) + 24);
+        if (children && OSDynamicCast(OSArray, children) && children->getCount()) {
+            bool any = false;
+            for (unsigned i = 0; i < children->getCount(); ++i) {
+                OSObject *child = children->getObject(i);
+                if (child && child->metaCast("IOHIDEvent")) any |= mark(child);
+            }
+            if (any) {
+                const uint32_t mask = static_cast<uint32_t>(call<int32_t, uint32_t, IOOptionBits>(event, kGetInteger, kMask, 0));
+                call<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kMask, static_cast<int32_t>(mask | kFromEdgeTip), 0);
+            }
+        } else if (!children) {
+            mark(event);
+        }
+    }
+    reinterpret_cast<void (*)(IOService *, OSObject *, IOOptionBits)>(originalDispatch)(self, event, options);
+}
+
+static void install(IOService *driver) {
+    if (!driver || originalDispatch) return;
+    uintptr_t **vptr = reinterpret_cast<uintptr_t **>(driver);
+    uintptr_t *orig = *vptr;
+    if (!orig || !orig[kDispatch]) return;
+    for (unsigned i = 0; i < kSlots; ++i) wrappedVtable[i] = orig[i];
+    originalDispatch = orig[kDispatch];
+    wrappedVtable[kDispatch] = reinterpret_cast<uintptr_t>(&dispatch);
+    *vptr = wrappedVtable;
+}
+}  // namespace edge
+
 extern "C" void native_hid_live_checkpoint(IOService *device) {
     // On the existing post-IOBSD thread, wait for this device's own matching
     // chain. Never change the candidate provider or its pre-match usage.
@@ -246,6 +336,9 @@ extern "C" void native_hid_live_checkpoint(IOService *device) {
                 logServiceChildren(device, "dev");
                 logServiceChildren(interface, "iface");
                 bool published = publishDigitizer(driver) && publishDigitizer(interface);
+                if (published && g_nuwa_hid_kbd_first && driver->metaCast("IOHIDEventDriver")) {
+                    edge::install(driver);
+                }
                 __atomic_store_n(&nuwa_hid_stage, published ? 5u : 7u, __ATOMIC_RELAXED);
                 driver->release();
                 interface->release();

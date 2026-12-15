@@ -938,7 +938,7 @@ static unsigned banner_second,banner_top;
 static uint64_t banner_copy_n,banner_signature,banner_ufs_v,banner_ufs_r,banner_ufs_n,banner_ufs_b;
 static uint32_t banner_load[4];
 static void crash_banner(unsigned now) {
-  if(!boot_progress_display_owned || display.bound || !display.frame || !display.scale || now-banner_second<2)return;
+  if(!boot_progress_display_owned || display.bound || !display.frame || !display.scale || now-banner_second<1)return;
   // Each repaint is about a million device stores. A swap overwrites the whole frame, so repaint only when a swap has happened
   // since the last paint or the crash records changed; an idle screen keeps the banner.
   uint64_t gpu_sig=0;
@@ -946,7 +946,7 @@ static void crash_banner(unsigned now) {
   for(unsigned i=0;i<2;++i)for(unsigned k=0;k<111;++k)gpu_sig=gpu_sig*131ULL+(unsigned char)boot_progress_ext_wide[i][k];
   for(unsigned k=0;k<255;++k)gpu_sig=gpu_sig*131ULL+(unsigned char)boot_progress_panic_text[k];
   uint64_t swaps=(&native_legacy_swap_validation_calls?native_legacy_swap_validation_calls:0)*31ULL+(&native_gop_gpu_offers?native_gop_gpu_offers+native_gop_gpu_completions*3:0);
-  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+(now/10)*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;
+  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+now*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;
   if(signature==banner_signature)return;
   banner_signature=signature;banner_second=now;
   char rows[48][120];unsigned n=0;

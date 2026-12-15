@@ -22,6 +22,9 @@ extern "C" {
 
 IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y,
                                uint8_t contact_id, uint8_t count) __attribute__((weak_import));
+void nuwa_buttons_install(void);
+extern volatile uint32_t nuwa_btn_mask, nuwa_btn_events;
+extern volatile int32_t nuwa_btn_state;
 extern uint32_t nuwa_hid_stage __attribute__((weak_import));
 
 char nuwa_fts_row[120];
@@ -137,11 +140,11 @@ void publishRow(const Session &s) {
     uint32_t evCount = s.core.enters + s.core.motions + s.core.leaves;
     if (evCount > 0) {
         snprintf(nuwa_fts_row, sizeof nuwa_fts_row,
-                 "FTS s%u/%u e%d id%02x%02x fw%04x p%ux%u irq%u nz%u ev%u c%u %d,%d",
+                 "FTS s%u/%u e%d id%02x%02x fw%04x irq%u ev%u c%u %d,%d btn%d/%x/%u",
                  nuwa_fts_stage_done, nuwa_fts_stage_req, nuwa_fts_error,
-                 s.chip.id[0], s.chip.id[1], s.fwVer, s.panelX, s.panelY, irq,
-                 s.reads ? s.nonZero : 0u, evCount,
-                 s.core.down, s.lastX, s.lastY);
+                 s.chip.id[0], s.chip.id[1], s.fwVer, irq, evCount,
+                 s.core.down, s.lastX, s.lastY,
+                 nuwa_btn_state, nuwa_btn_mask, nuwa_btn_events);
     } else {
         unsigned rst = s.tlmm.va ? (rd32(s.tlmm.va, NTB_GPIO_RESET * NTB_GPIO_STRIDE + 4) & 3u) : 9u;
         snprintf(nuwa_fts_row, sizeof nuwa_fts_row,
@@ -556,5 +559,8 @@ extern "C" void nuwa_touch_install(void) {
         thread_deallocate(thread);
     } else {
         fail(g_session, 0, static_cast<int>(kr));
+    }
+    if (stage >= 4) {
+        nuwa_buttons_install();
     }
 }

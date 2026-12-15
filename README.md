@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-15 真实手指上滑解锁进桌面 + 三颗硬按键（电源/音量加减）SPMI/HID 打通 + `work_interval` 修复（`fe5ed56e` 实机 `c7659c05…`：`edge::install` `0x800` 上滑解锁成功且 `SpringBoard p25` 全程存活无崩溃、`btn1/0/6` 三键 6 事件送达 `IOHIDEventDriver`、`ok=225 err=0`；方案 B 审查 PASS，未经 `deep_reviewer`）：** [观察](docs/nuwa-touch-bringup-20261215.md)。
+
 **2026-12-15 真实手指触控打通并可下拉控制中心（ST FTM5 `36 40` / `fw0017` + `C0 21 01` 关 THP + `NuwaHidStandin` `IOHIDEventDriver` 抬手修复；`fe5ed56e` 实机 `6ad83540…` 下拉控制中心生效、随后触发 `SpringBoard` `Failed to create work interval` 崩溃；边缘手势 `0x800` 与硬按键待下一轮；方案 B 审查 PASS，未经 `deep_reviewer`）：** [观察](docs/nuwa-touch-bringup-20261215.md)。
 
 **2026-12-15 到达锁屏并验证重启回锁屏（seed skip-setup 属主修复 + `sb_fixup` + waitchain/诊断 + battery 集成；`fastboot reboot` 后仍回同一锁屏；`mobileactivationd` 仍 sig5；真实触控/显示官方验收/认证未达；compact-r2 候选已构建未上机；Reviewer 复评 PASS WITH CONDITIONS，方案 B 审查，未经 deep_reviewer，提交前条件已关闭）：** [观察](docs/nuwa-seed-ownerfix-20261214.md)。
