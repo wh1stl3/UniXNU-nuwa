@@ -84,7 +84,7 @@ def build_boot_args(variant):
     if variant.get("smp_cpus"):
         tokens.extend(["sheng-smp=1", "armcpu-spi-ipi=1", f"cpus={variant['smp_cpus']}"])
     if variant.get("gpu"):
-        tokens.append("nuwa-gpu-probe=3")
+        tokens.append("nuwa-gpu-probe=4")
     if variant["data_reset"]:
         tokens.append("sheng-data-reset=1")
     args = " ".join(tokens)
