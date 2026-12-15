@@ -168,7 +168,7 @@ def make_arguments(tree, real_tree):
         "pcb.o_CFLAGS_ADD=-march=armv8.1-a",
         "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a",
         "startup.o_CFLAGS_ADD=-DXNU_NUWA_TRUST_CACHE_INIT=1",
-        "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1 -DXNU_NUWA_ROOT_CDIR_REF=1 -DXNU_NUWA_BOOT_TIME=1 -DXNU_NUWA_BATTERY=1",
+        "bsd_init.o_CFLAGS_ADD=-DXNU_NUWA_ROOT_AUTH_SKIP=1 -DXNU_NUWA_ROOT_CDIR_REF=1 -DXNU_NUWA_BOOT_TIME=1 -DXNU_NUWA_BATTERY=1 -DXNU_NUWA_TOUCH=1",
         "kern_exec.o_CFLAGS_ADD=-DXNU_NUWA_EXEC_POLICY_SKIP=1 -DXNU_NUWA_SYSTEMOS_MOUNT=1 -DXNU_NUWA_DATA_MOUNT=1",
         "kern_codesigning.o_CFLAGS_ADD=-DXNU_NUWA_CS_OBSERVE=1",
         "kern_shutdown.o_CFLAGS_ADD=-DXNU_NUWA_REBOOT_OBSERVE=1",

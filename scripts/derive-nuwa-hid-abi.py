@@ -78,6 +78,8 @@ def derive(base, donor):
     _, slots = candidates[0]
     require(slots[7] == 0xfffffff005726bc8 and slots[86] == 0xfffffff005726f90,
             "getMetaClass/start slot moved")
+    require(slots[181] == 0xfffffff00572a730 and slots[197] == 0xfffffff00572b83c,
+            "handleReport/handleReportWithTime slot moved")
     for a, raw, why in [
         (C2, "fd7bbfa9 fd030091 c2d60094 c8ac0090 08410b91 080000f9 fd7bc1a8 c0035fd6 bfd60014",
          "protected C2 vptr store and D2 tail call"),
@@ -87,6 +89,9 @@ def derive(base, donor):
         (0xfffffff00572703c, "680240f9 08bd41f9 e00313aa 00013fd6", "start calls getWorkLoop"),
         (0xfffffff0057271a8, "680240f9 08d142f9 e1630091 e00313aa 00013fd6 a02d0035 e00f40f9 602d00b4",
          "start calls slot 180 with descriptor out pointer and checks status"),
+        (slots[181]+0x34, "68c24239 28020034", "handleReport checks open flag at +0xb0"),
+        (slots[181]+0x4c, "680240f9 081543f9", "handleReport dispatches to slot 197 (handleReportWithTime)"),
+        (slots[181]+0x7c, "f45a8052 1400bc72", "handleReport returns kIOReturnOffline when closed"),
     ]:
         expected = bytes.fromhex(raw)
         require(image.read(a, len(expected)) == expected, f"{a:#x}: {why}")
@@ -111,6 +116,12 @@ def header():
 #pragma once
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
+enum IOHIDReportType {
+    kIOHIDReportTypeInput = 0,
+    kIOHIDReportTypeOutput,
+    kIOHIDReportTypeFeature,
+    kIOHIDReportTypeCount
+};
 static_assert(sizeof(IOService) == 136, "20H392 IOService size");
 class IOHIDDevice : public IOService {
     OSDeclareAbstractStructors(IOHIDDevice)
@@ -134,8 +145,14 @@ public:
     IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override;
 """
     for slot in range(BASE, SLOTS):
-        h += ("    virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const = 0;\n"
-              if slot == 180 else f'    virtual __attribute__((deprecated("ABI only"))) void opaque{slot}();\n')
+        if slot == 180:
+            h += "    virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const = 0;\n"
+        elif slot == 181:
+            h += ("    virtual IOReturn handleReport(IOMemoryDescriptor *report,\n"
+                  "                                  IOHIDReportType reportType = kIOHIDReportTypeInput,\n"
+                  "                                  IOOptionBits options = 0);\n")
+        else:
+            h += f'    virtual __attribute__((deprecated("ABI only"))) void opaque{slot}();\n'
     return h + '};\nstatic_assert(sizeof(IOHIDDevice) == 208, "20H392 IOHIDDevice size");\n'
 
 
@@ -291,10 +308,15 @@ def audit_linked(blob, abi):
                                        "_native_legacy_display_late_probe"])
     # The compiler calls HID on the zero-result path before testing the
     # separate display condition. Verify that the gate skips that call.
-    branch, = struct.unpack("<I", read(boot_calls[0]+4, 4))
-    require(branch & 0xff00001f == 0x35000000, "post-IOBSD success gate is not CBNZ w0")
+    w1, w2 = struct.unpack("<II", read(boot_calls[0]+4, 8))
+    if w1 & 0xff00001f == 0x35000000:
+        gate_pc, branch = boot_calls[0]+4, w1
+    elif (w1 & 0xffe0ffe0) == 0xaa0003e0 and (w2 & 0xff00001f) == 0x35000000:
+        gate_pc, branch = boot_calls[0]+8, w2
+    else:
+        raise SystemExit("nuwa HID ABI: post-IOBSD success gate is not CBNZ w0")
     skip = (branch >> 5) & 0x7ffff
-    require(boot_calls[0]+4 + ((skip ^ 0x40000)-0x40000)*4 > boot_calls[1],
+    require(gate_pc + ((skip ^ 0x40000)-0x40000)*4 > boot_calls[1],
             "post-IOBSD failure does not skip the probe")
     probe_calls = calls("_nuwa_hid_standin_probe", [
         "_PE_parse_boot_argn", "_OSKextLoadKextWithIdentifier",

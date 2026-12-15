@@ -3,7 +3,7 @@ patches/xnu/offline-legacy-start.patch; after the early device patch.
 
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1119,7 +1119,28 @@ bsd_autoconf(void)
+@@ -1119,7 +1119,36 @@ bsd_autoconf(void)
  		}
  	}
  
@@ -26,6 +26,14 @@ patches/xnu/offline-legacy-start.patch; after the early device patch.
 +		extern bool nuwa_battery_install(void) __attribute__((weak_import));
 +		if (&nuwa_battery_install) {
 +			(void)nuwa_battery_install();
++		}
++	}
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NUWA_TOUCH) && XNU_NUWA_TOUCH
++	if (result == KERN_SUCCESS) {
++		extern void nuwa_touch_install(void) __attribute__((weak_import));
++		if (&nuwa_touch_install) {
++			nuwa_touch_install();
 +		}
 +	}
 +#endif

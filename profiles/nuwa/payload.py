@@ -34,14 +34,16 @@ EPOCH = 315532800
 
 def load_variant(path=VARIANT_JSON):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile"}
+    expected_keys = {"battery", "data_layer", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup", "seed_profile", "touch_stage"}
     if not isinstance(cfg, dict) or set(cfg) != expected_keys:
         raise ValueError(f"variant.json must have exact keys {sorted(expected_keys)}: {cfg!r}")
     if cfg["data_layer"] not in ("retained", "candidate"):
         raise ValueError(f"invalid data_layer in variant.json: {cfg['data_layer']!r}")
-    for key in ("battery", "data_persist", "data_reset", "diag_sb", "halt_hold", "ls_fixup", "madgate_fixup", "sb_fixup"):
+    for key in ("battery", "data_persist", "data_reset", "diag_sb", "halt_hold", "hid_kf", "hid_rpt", "ls_fixup", "madgate_fixup", "sb_fixup"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} in variant.json must be boolean: {cfg[key]!r}")
+    if type(cfg["touch_stage"]) is not int or not (0 <= cfg["touch_stage"] <= 4):
+        raise ValueError(f"touch_stage in variant.json must be 0..4: {cfg['touch_stage']!r}")
     if cfg["seed_profile"] not in SEED_PROFILES:
         raise ValueError(f"invalid seed_profile in variant.json: {cfg['seed_profile']!r}")
     return cfg
@@ -69,6 +71,12 @@ def build_boot_args(variant):
     tokens.append("disable-jobs=com.apple.iconservices.iconservicesagent")
     if variant["diag_sb"]:
         tokens.append("nuwa-waitchain=1")
+    if variant["hid_kf"]:
+        tokens.append("nuwa-hid-kf=1")
+    if variant["hid_rpt"]:
+        tokens.append("nuwa-hid-rpt=1")
+    if variant["touch_stage"]:
+        tokens.append(f"nuwa-touch={variant['touch_stage']}")
     if variant["data_reset"]:
         tokens.append("sheng-data-reset=1")
     args = " ".join(tokens)
