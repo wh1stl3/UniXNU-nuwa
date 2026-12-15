@@ -1,5 +1,9 @@
 # UniXNU-nuwa
 
+**2026-12-16 智能调频（SM8550 3+4+1+L3 EPSS 逐核动态 DVFS + 45s 开机 Boost + Adreno 740 GMU HFI DCVS）实机验收通过（`fe5ed56e` 实机 `4D339BE9…`：Adreno 740 Metal 桌面稳定运行、`CPU m4 d0:441 d1:1056 d2:1478 L3:729 gpu:348(L3,c36,t60)`、`flt=0`、开机 Boost 进锁屏后自动释放；同步补上 `native_gop_gpu_completions >= 3` 触摸 Boost 守卫，并已完成 WWDC 2022 壁纸 bindfs 挂载基础设施与 `CoreUI` `09,375dc00` GPU 模式下移除；方案 B 审查 PASS，未经 `deep_reviewer`）。**
+
+**2026-12-15 Adreno 740 GPU Phase 3 Step 5 硬件 Metal 锁屏与桌面实机通过（`fe5ed56e` 实机 `107612c7…` / 提交 `3089fc1`：ZAP 鉴权 `z=0/0`、MMU-500 `ACTLR=0x301`、`NativeGOPPresenter` 接线、`NativeAdrenoMetal` `supportsFeatureSet:11/15 -> Apple5` 补丁、视频实证锁屏/桌面硬件 Metal 流畅运行、`rbbm=1 flt=0`；方案 B 审查 PASS，未经 `deep_reviewer`）。**
+
 **2026-12-15 真 8 核全核在线（`ticks 800`，`t=119s` 进锁屏）+ AMOLED MIPI DSI0 亮度调节实机可用（`NuwaBacklight` + 控制中心实时调光）+ GPU Phase 3 Step 1–2 全量内核链接与实机预检全绿（`fe5ed56e` 实机 `dcc48c03…`：`cmdb v=1 db=0 vs=0`、`smmu cr0=2e0406 smr=24/24 cb=22/22`、`gmu rst=1 ret=0 rsc=0 hfi=0`；方案 B 审查 PASS，未经 `deep_reviewer`）：** [观察](docs/nuwa-gpu-step2-backlight-8core-20261215.md)。
 
 **2026-12-15 多核 SMP（`cpus=2` `ticks 197` 进锁屏，`cpus=8` `ticks 402` 四核在线）+ `RetainedPersist` SMP 持久化修复（`DATA st=2 wr=37745 er=0`）+ `display` 329 修复 + 桌面首次出现 App 图标格/Dock 并打开「设置 → 通用」（`fe5ed56e` 实机 `eb6d7207…` / `3df06e12…`，点「关于本机」后 `SpringBoard` 重启回锁屏，另 4 核未起待查；方案 B 审查 PASS，未经 `deep_reviewer`）：** [观察](docs/nuwa-smp-homescreen-20261215.md)。

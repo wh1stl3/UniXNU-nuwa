@@ -15,6 +15,3 @@ _boot_log_export_put:
 _native_pmap_user_mappings:
 	mov x0, #0
 	ret
-
-.globl _native_gpu_dcvs
-.set _native_gpu_dcvs, 0

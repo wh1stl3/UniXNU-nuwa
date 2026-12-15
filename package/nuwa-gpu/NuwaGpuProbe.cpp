@@ -64,6 +64,11 @@ extern volatile uint32_t native_adreno_table_switches[8];
 extern volatile uint32_t native_adreno_wc_enabled;
 extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_mem[59];
+extern volatile uint32_t native_touch_hid_reports;
+extern volatile uint64_t native_gop_gpu_completions __attribute__((weak_import));
+volatile uint32_t native_gpu_dcvs[15] = {};
+void nuwa_cpufreq_install(void);
+void nuwa_stage1_usb_dpu_probe(void);
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 struct NuwaMetalDiagView {
 	uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status;
@@ -216,6 +221,181 @@ static void cleanDcacheRange(const void *addr, size_t bytes) {
 }
 
 static uint32_t readLe32(const uint8_t *p);
+static inline uint32_t mmioRead32(volatile uint8_t *base, uint32_t off);
+static inline void mmioWrite32(volatile uint8_t *base, uint32_t off, uint32_t v);
+
+static constexpr uint32_t kGpuMhz[9] = {0u, 220u, 295u, 348u, 401u, 475u, 550u, 615u, 680u};
+static constexpr unsigned kGpuTop = 8u;
+
+static unsigned gpuLevelFor(uint32_t mhz) {
+	for (unsigned l = 1u; l <= kGpuTop; ++l) {
+		if (kGpuMhz[l] >= mhz) return l;
+	}
+	return kGpuTop;
+}
+
+static uint64_t gmuReadBusyCounter(volatile uint8_t *gmuBase) {
+	constexpr uint32_t kHiOff = 0x1f845u * 4u - NUWA_GMU_CORE_GPU_DELTA;
+	constexpr uint32_t kLoOff = 0x1f844u * 4u - NUWA_GMU_CORE_GPU_DELTA;
+	for (unsigned i = 0; i < 4u; ++i) {
+		const uint32_t h1 = mmioRead32(gmuBase, kHiOff);
+		const uint32_t lo = mmioRead32(gmuBase, kLoOff);
+		const uint32_t h2 = mmioRead32(gmuBase, kHiOff);
+		if (h1 == h2) {
+			return (uint64_t(h1) << 32) | lo;
+		}
+	}
+	return 0ULL;
+}
+
+static void gpuDcvsThread(void *, wait_result_t) {
+	volatile uint8_t *gmuBase = gGmuWinMap[ShengGmuCore]
+	    ? reinterpret_cast<volatile uint8_t *>(gGmuWinMap[ShengGmuCore]->getVirtualAddress())
+	    : nullptr;
+	volatile uint8_t *gpuBase = __atomic_load_n(&gGpuWin.base, __ATOMIC_ACQUIRE);
+	if (!gmuBase || !gpuBase) return;
+
+	auto gmuWr = [&](uint32_t dw, uint32_t v) { mmioWrite32(gmuBase, dw * 4u - NUWA_GMU_CORE_GPU_DELTA, v); };
+	auto gmuRd = [&](uint32_t dw) -> uint32_t { return mmioRead32(gmuBase, dw * 4u - NUWA_GMU_CORE_GPU_DELTA); };
+	auto dcvsHfiWait = [](void *) -> int { IODelay(20); return 0; };
+
+	/* Enable GMU XO power counter 0 (countable 5 = GPU CX busy, 19.2 MHz). */
+	gmuWr(0x23b0eu, 0xff000000u);
+	const uint32_t sel0 = gmuRd(0x1f841u);
+	gmuWr(0x1f841u, (sel0 & ~0xffu) | (1u << 5));
+	gmuWr(0x1f840u, 1u);
+
+	unsigned floor = 3u, boostMs = 1000u;
+	(void)PE_parse_boot_argn("nuwa-gpu-dcvs-min", &floor, sizeof(floor));
+	if (floor < 1u) floor = 1u;
+	if (floor > kGpuTop) floor = kGpuTop;
+	(void)PE_parse_boot_argn("nuwa-gpu-dcvs-boost-ms", &boostMs, sizeof(boostMs));
+
+	unsigned cur = 1u, down = 0u, hold = 0u;
+	bool idle = true;
+	uint64_t lastBusy = gmuReadBusyCounter(gmuBase);
+	uint64_t lastT = mach_absolute_time();
+	uint64_t idleSince = lastT, wakeEnd = 0, touchEnd = 0, runNs = 0;
+	uint64_t wakeAbs = 0, boostAbs = 0, idleDropAbs = 0;
+	nanoseconds_to_absolutetime(50000000ULL, &wakeAbs);
+	nanoseconds_to_absolutetime(uint64_t(boostMs) * 1000000ULL, &boostAbs);
+	nanoseconds_to_absolutetime(80000000ULL, &idleDropAbs);
+	uint32_t prevTouch = __atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED);
+
+	auto voteLevel = [&](unsigned lvl) {
+		unsigned bw = 1u;
+		(void)ShengGmuPerfVote(lvl, &bw);
+		uint32_t gxVote[3] = {1u, lvl, bw};
+		uint32_t ackBuf[16] = {};
+		size_t ackWords = 0;
+		uint32_t fwErr = 0;
+		const AdrenoHfiStatus st = AdrenoHfiExchange(&gGmuDev.hfi, 30u, gxVote, 3u, 500u,
+		                                             dcvsHfiWait, ackBuf, 16u, &ackWords, &fwErr);
+		if (st == AdrenoHfiSuccess) {
+			cur = lvl;
+			native_gpu_dcvs[1] = cur;
+			native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1u;
+		} else {
+			native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u;
+		}
+	};
+
+	native_gpu_dcvs[0] = 1u;
+	voteLevel(floor);
+
+	for (;;) {
+		IOSleep(16);
+		const uint64_t t = mach_absolute_time();
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(t - lastT, &ns);
+		lastT = t;
+		if (ns < 1000000ULL) continue;
+
+		const uint64_t busy = gmuReadBusyCounter(gmuBase);
+		const uint64_t dTicks = (busy >= lastBusy) ? (busy - lastBusy) : 0ULL;
+		lastBusy = busy;
+		uint64_t busyNs = (dTicks * 625ULL) / 12ULL; /* 19.2 MHz -> ns */
+		if (busyNs > ns) busyNs = ns;
+
+		const uint32_t rptr = mmioRead32(gpuBase, A740_CP_RB_RPTR * 4u);
+		const uint32_t wptr = mmioRead32(gpuBase, A740_CP_RB_WPTR * 4u);
+		const bool active = (busyNs > 0ULL) || (rptr != wptr);
+		native_gpu_dcvs[4] = static_cast<uint32_t>((busyNs * 100ULL) / ns);
+
+		const uint64_t gopDone = (&native_gop_gpu_completions != nullptr)
+		                             ? __atomic_load_n(&native_gop_gpu_completions, __ATOMIC_RELAXED)
+		                             : 0ULL;
+		const uint32_t curTouch = __atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED);
+		if (curTouch != prevTouch) {
+			prevTouch = curTouch;
+			if (gopDone >= 3ULL && boostAbs) {
+				touchEnd = t + boostAbs;
+				native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1u;
+			}
+		}
+
+		if (active && idle) {
+			idle = false;
+			wakeEnd = t + wakeAbs;
+			native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1u;
+		} else if (!active && !idle) {
+			idle = true;
+			idleSince = t;
+		}
+
+		runNs = (busyNs * 100ULL >= ns * 95ULL) ? (runNs + ns) : 0ULL;
+		const uint32_t needMhz = static_cast<uint32_t>((busyNs * uint64_t(kGpuMhz[cur]) * 2ULL) / ns);
+		unsigned want = cur;
+
+		if (busyNs * 100ULL > ns * 85ULL || runNs >= 50000000ULL) {
+			want = kGpuTop;
+			down = 0u;
+			hold = 1u;
+		} else {
+			const unsigned upLvl = gpuLevelFor((needMhz * 11u) / 10u);
+			if (upLvl > cur) {
+				want = upLvl;
+				down = 0u;
+				hold = 1u;
+			} else if (active && cur > floor && (needMhz * 10u) <= (kGpuMhz[cur - 1u] * 8u)) {
+				if (++down >= 4u + hold) {
+					want = cur - 1u;
+					down = 0u;
+					hold = 0u;
+				}
+			} else if (!active && (t - idleSince) >= idleDropAbs) {
+				want = floor;
+				down = 0u;
+				hold = 0u;
+			} else {
+				down = 0u;
+			}
+		}
+
+		if (wakeEnd && t < wakeEnd) {
+			const uint32_t wMhz = (kGpuMhz[cur] * 2u > 578u) ? (kGpuMhz[cur] * 2u) : 578u;
+			const unsigned wLvl = gpuLevelFor(wMhz);
+			if (want < wLvl) want = wLvl;
+		}
+		if (touchEnd && t < touchEnd) {
+			want = kGpuTop;
+		}
+		if (want < floor) want = floor;
+		if (want != cur) {
+			voteLevel(want);
+		}
+	}
+}
+
+static void startGpuDcvs() {
+	unsigned en = 1u;
+	(void)PE_parse_boot_argn("nuwa-gpu-dcvs", &en, sizeof(en));
+	if (!en) return;
+	thread_t th = nullptr;
+	if (kernel_thread_start(gpuDcvsThread, nullptr, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	}
+}
 
 static bool loadZapShaderAndUnsecure() {
 	/* nuwa /reserved-memory/gpu-micro-code-region@9b09a000 (0x2000), GPU_PAS_ID = 13.
@@ -1004,7 +1184,10 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 					acc->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 					acc->setProperty("IOClass", "AGXAccelerator");
 					acc->setProperty("NativeSandboxGrantProcess",
-					                 "backboardd,SpringBoard,iconservicesagent,mediaserverd,adrenoprobed");
+					                 "backboardd,SpringBoard,iconservicesagent,mediaserverd,adrenoprobed,"
+					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,PhotosPosterProvider,"
+					                 "GradientPosterExtension,EmojiPosterExtension,PridePosterExtension,"
+					                 "UnityPosterExtension,ExtragalacticPoster,WidgetRenderer_Default");
 					if (!acc->attach(plat)) {
 						acc->release();
 						accSt = 6;
@@ -1016,6 +1199,7 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 						acc->registerService();
 						acc->release();
 						accSt = 0;
+						startGpuDcvs();
 					}
 				}
 			}
@@ -1301,4 +1485,5 @@ extern "C" void nuwa_gpu_probe_install(void) {
 	if (mode >= 2u) {
 		probeSmmuAndGmu(mode);
 	}
+	nuwa_cpufreq_install();
 }
