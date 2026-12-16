@@ -16,8 +16,14 @@
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>iPhoneOS</string>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>MinimumOSVersion</key>
+	<string>16.0</string>
 	<key>CFPlugInFactories</key>
 	<dict>
 		<key>7E51C0DE-4E55-5741-4155-44494F303031</key>

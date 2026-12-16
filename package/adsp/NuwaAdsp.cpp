@@ -277,26 +277,11 @@ static int sendAopQmpAdspOn(volatile uint32_t *ipccVa) {
 		map->release();
 		return -2;
 	}
-	// qcom_aoss.c offsets: +0x10=mcore_link_state, +0x14=ucore_link_state,
-	// +0x18=mcore_link_state_ack, +0x1C=ucore_link_state_ack,
-	// +0x20=mcore_ch_state, +0x24=ucore_ch_state, +0x28=mcore_ch_state_ack, +0x2C=ucore_ch_state_ack
 	const uint32_t mLink = qmp[0x10u / 4u];
 	const uint32_t mCh   = qmp[0x20u / 4u];
 	__atomic_store_n(&nuwa_adsp_qmp_st, (mLink & 0xFFFFu) | ((mCh & 0xFFFFu) << 16), __ATOMIC_RELAXED);
-	if (qmp[0x14u / 4u] != 1u || qmp[0x24u / 4u] != 1u) {
-		qmp[0x14u / 4u] = 1u; // ucore_link_state = UP
-		__asm__ volatile("dsb sy" ::: "memory");
-		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
-		for (unsigned i = 0; i < 1000u && qmp[0x1Cu / 4u] != 1u; ++i) IODelay(50);
-		qmp[0x18u / 4u] = qmp[0x10u / 4u]; // ack mcore_link_state
-		qmp[0x24u / 4u] = 1u;              // ucore_ch_state = UP
-		__asm__ volatile("dsb sy" ::: "memory");
-		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
-		for (unsigned i = 0; i < 1000u && qmp[0x2Cu / 4u] != 1u; ++i) IODelay(50);
-		qmp[0x28u / 4u] = qmp[0x20u / 4u]; // ack mcore_ch_state
-		__asm__ volatile("dsb sy" ::: "memory");
-		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
-	}
+	// UEFI already brings the AOP QMP link/channel UP (UCORE_LINK_STATE_ACK == 0xFFFF).
+	// Do not overwrite QMP state words here; go straight to the mbox descriptor.
 	// Core mbox descriptor: +0x34 = mboxSize, +0x38 = mboxOff into MSGRAM
 	static const char kMsg[] = "{class: image, res: load_state, name: adsp, val: on}";
 	const uint32_t len = (static_cast<uint32_t>(sizeof(kMsg)) + 3u) & ~3u;
@@ -583,10 +568,9 @@ struct GlinkRing {
 };
 
 static void adspThreadEntry(void *, wait_result_t) {
-	// Stagger ADSP bring-up at t=6s (matching verified dfeebb9 where GLINK-SMEM reached st=5;
-	// deferring to uiReady t=70s caused ring=0/120/0/0). Pre-UI 78% CPU cap + 320 DBV dim
-	// protect against low-battery brownout.
-	IOSleep(6000);
+	// Stagger ADSP bring-up at t=10s (past early BootProgress/UFS peak, well before uiReady t=70s).
+	// Pre-UI 78% CPU cap + 320 DBV dim protect against low-battery brownout.
+	IOSleep(10000);
 
 	// 1. Mount modem_a FAT16 on UFS LUN 4
 	NuwaModemFat::Fs fs;
@@ -693,6 +677,14 @@ static void adspThreadEntry(void *, wait_result_t) {
 
 	// 7. Continuous qcom_battmgr polling loop (every 2s)
 	for (;;) {
+		// Always drain incoming GLINK control frames (late remote OPEN / INTENT) so st=4 never wedges.
+		for (unsigned d = 0; d < 32u && glink.rxAvail() >= 8u; ++d) {
+			(void)glink.pollOnce(nullptr, 0, nullptr);
+		}
+		if (glink.openDone && glink.remoteCid && !glink.remoteIid) {
+			glink.sendCmd(kGlinkCmdRxIntentReq, 1u, 128u);
+		}
+		glink.saveRingSnap();
 		uint32_t cap = 0, mv = 0, ma = 0, temp = 0, st = 0;
 		uint32_t uOn = 0, uMv = 0, uMa = 0, uMax = 0, uType = 0;
 		const bool okCap = glink.queryBattmgrProp(kOpBattPropGet, kBattPropCapacity, &cap);

@@ -310,7 +310,7 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 +	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper";
 +	static const char wallpaper_point[] = "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers";
 +	static const char audio_source[] = "/private/var/ngpu/audio";
-+	static const char audio_point[] = "/Library/Audio/Plug-Ins/HAL";
++	static const char audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
 +	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
 +	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA11.bundle",
 +	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
@@ -325,8 +325,8 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 +	    &nuwa_wallpaper_stage, &nuwa_wallpaper_status);
 +	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point,
 +	    sizeof(audio_point),
-+	    "/Library/Audio/Plug-Ins/HAL",
-+	    "/Library/Audio/Plug-Ins/HAL/NuwaAudio.driver/Info.plist",
++	    "/System/Library/Audio/Plug-Ins/HAL",
++	    "/System/Library/Audio/Plug-Ins/HAL/NuwaAudio.driver/Info.plist",
 +	    &nuwa_audio_stage, &nuwa_audio_status);
 +}
  

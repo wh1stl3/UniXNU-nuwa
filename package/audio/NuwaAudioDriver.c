@@ -210,10 +210,23 @@ static void nuwaInitTimebaseLocked(void) {
 }
 
 static HRESULT drvQueryInterface(void *inDriver, CFUUIDBytes inUUID, LPVOID *outInterface) {
-	(void)inDriver; (void)inUUID;
-	if (!outInterface) return -2147483645; // E_POINTER
-	*outInterface = &gDriverPtr;
-	return 0;
+	(void)inDriver;
+	if (!outInterface) return (HRESULT)0x80000005u; // Apple CFPlugInCOM E_POINTER
+	*outInterface = NULL;
+	static const CFUUIDBytes kIUnknownUUID = {
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+	};
+	static const CFUUIDBytes kDriverV1UUID = {
+		0xEE, 0xA5, 0x77, 0x3D, 0xCC, 0x43, 0x49, 0xF1,
+		0x8E, 0x00, 0x8F, 0x96, 0xE7, 0xD2, 0x3B, 0x17
+	};
+	if (memcmp(&inUUID, &kIUnknownUUID, sizeof(CFUUIDBytes)) == 0 ||
+	    memcmp(&inUUID, &kDriverV1UUID, sizeof(CFUUIDBytes)) == 0) {
+		*outInterface = &gDriverPtr;
+		return 0; // S_OK
+	}
+	return (HRESULT)0x80000004u; // Apple CFPlugInCOM E_NOINTERFACE
 }
 static ULONG drvAddRef(void *inDriver) { (void)inDriver; return 1; }
 static ULONG drvRelease(void *inDriver) { (void)inDriver; return 1; }

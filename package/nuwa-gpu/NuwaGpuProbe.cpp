@@ -1210,7 +1210,7 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 					acc->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 					acc->setProperty("IOClass", "AGXAccelerator");
 					acc->setProperty("NativeSandboxGrantProcess",
-					                 "backboardd,SpringBoard,iconservicesagent,mediaserverd,adrenoprobed,"
+					                 "backboardd,SpringBoard,iconservicesagent,"
 					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,PhotosPosterProvider,"
 					                 "GradientPosterExtension,EmojiPosterExtension,PridePosterExtension,"
 					                 "UnityPosterExtension,ExtragalacticPoster,WidgetRenderer_Default");
