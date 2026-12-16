@@ -55,6 +55,7 @@ def build(output):
     merged_adt = merge_tables(os_cfg.get("adt", {}), override_adt)
     chosen_u32 = dict(merged_adt.get("chosen", {}).get("u32", {}))
     chosen_u32.pop("chip-id", None)
+    chosen_u32["display-scale"] = 3
     merged_adt["chosen"] = merge_tables(merged_adt.get("chosen", {}), {"u32": chosen_u32})
     defaults_u32 = dict(merged_adt.get("defaults", {}).get("u32", {}))
     defaults_u32["no-effaceable-storage"] = 1

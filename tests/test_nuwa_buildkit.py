@@ -444,7 +444,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertNotIn("sheng-data-reset=1", self.payload.BOOT_ARGS.split())
         self.assertLess(len(self.payload.BOOT_ARGS.encode("ascii")), 608)
         payload_src = (PROFILES_DIR / "payload.py").read_text(encoding="utf-8")
-        for line in ('"version = 1\\n"', '\'type = "xnu"\\n\'', '\'path = "Payloads/kernel.macho"\\n\'', 'timeout = 1', '\'id = "tools"\\n\''):
+        for line in ('"version = 1\\n"', '\'type = "xnu"\\n\'', '\'path = "Payloads/kernel.macho"\\n\'', 'timeout = 3', '\'id = "tools"\\n\''):
             self.assertIn(line, payload_src)
         self.assertNotIn('\'id = "install"\\n\'', payload_src)
         xnu_obj_src = (PROFILES_DIR / "xnu-objects.py").read_text(encoding="utf-8")
@@ -471,7 +471,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             "hid_kf": True,
             "hid_rpt": False,
             "ls_fixup": True,
-            "madgate_fixup": False,
+            "madgate_fixup": True,
             "sb_fixup": True,
             "seed_profile": "skip_setup",
             "smp_cpus": 8,
@@ -626,7 +626,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             chosen_props = {k: v for k, _flags, v in chosen["properties"]}
             for key in ("dram-base", "dram-size", "darwinboot-memory-size", "display-scale", "chip-id", "unique-chip-id"):
                 self.assertIn(key, chosen_props)
-            self.assertEqual(chosen_props["display-scale"], struct.pack("<I", 2))
+            self.assertEqual(chosen_props["display-scale"], struct.pack("<I", 3))
             defaults = self.launch_ctx.find(tree, "/defaults")
             defaults_props = {k: v for k, _flags, v in defaults["properties"]}
             self.assertEqual(defaults_props.get("no-effaceable-storage"), struct.pack("<I", 1))

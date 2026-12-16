@@ -93,6 +93,10 @@ mix-n-match-prevention-status = 0
 # profile is read-only here; these os_overrides carry them. See packaging findings for offsets.
 [os_overrides."ios-16.7.16-20H392".adt.product.u32]
 artwork-device-subtype = 2436
+# UDID v2 (ChipID-ECID from /chosen): prevents MobileGestalt UniqueDeviceIDData from falling back
+# to legacy v1 WifiAddress -> IONetworkController 5s hard timeout per built-in app during lsd seeding
+# (matching upstream UniXNU zizhan.md:709).
+udid-version = 2
 
 [os_overrides."ios-16.7.16-20H392".adt.product.bytes]
 product-id = "fd079b298144a7deb4d7c87fef3eb474d8f0e7eb"
