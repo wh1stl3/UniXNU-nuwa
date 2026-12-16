@@ -125,13 +125,17 @@ struct Region {
 	uintptr_t va = 0;
 };
 
-// Stage: 0=idle, 1=rails, 2=gdsc/clks, 3=phy_ok, 4=link_up, 5=id_ok, 6=err_map, 7=err_phy, 8=err_link
+// Stage: 0=idle, 1=rails, 2=gdsc/clks, 3=phy_ok, 4=link_up, 5=id_ok, 6=err_map, 7=err_phy, 8=err_link, 12=mhi_ok
 static volatile uint32_t gWifiStage = 0;
 static volatile uint32_t gWifiRailsOk = 0;
 static volatile uint32_t gWifiPhyOk = 0;
 static volatile uint32_t gWifiLtssm = 0;
 static volatile uint32_t gWifiLinkSts = 0;
 static volatile uint32_t gWifiVidDid = 0;
+static volatile uint32_t gWifiMhiVer = 0;
+static volatile uint32_t gWifiMhiSt = 0;
+static volatile uint32_t gWifiBhieOff = 0;
+static volatile uint32_t gWifiBhiEe = 0;
 static bool gStarted = false;
 
 bool mapRegion(uint64_t phys, uint64_t len, Region &r) {
@@ -387,7 +391,50 @@ void wifiBringupThread(void *, wait_result_t) {
 
 	uint32_t viddid = rd32(ecam.va, 0x0u);
 	gWifiVidDid = viddid;
-	gWifiStage = (viddid == 0x110717CBu) ? 5u : 4u;
+	if (viddid != 0x110717CBu) {
+		gWifiStage = 4u;
+		return;
+	}
+	gWifiStage = 5u;
+
+	// 6. Stage 2a: Program RC/EP MEM BAR0 (0x60200000, 2 MiB) + iATU Region 1 (MEM)
+	// and read WCN7850 MHI / BHI / BHIe registers.
+	constexpr uint64_t kBar0Phys = 0x60200000ULL;
+	constexpr uint64_t kBar0Size = 0x00200000ULL;
+	wr32(dbi.va, 0x20u, 0x60306020u); // RC Memory Base=0x60200000, Limit=0x603FFFFF
+	wr32(dbi.va, 0x04u, rd32(dbi.va, 0x04u) | 0x0006u); // RC MEM | BUS_MASTER
+	wr32(ecam.va, 0x10u, static_cast<uint32_t>(kBar0Phys));
+	wr32(ecam.va, 0x14u, 0u);
+	wr32(ecam.va, 0x04u, rd32(ecam.va, 0x04u) | 0x0006u); // EP MEM | BUS_MASTER
+	// iATU Outbound Region 1 at iatu + 0x200
+	wr32(iatu, 0x208u, static_cast<uint32_t>(kBar0Phys));
+	wr32(iatu, 0x20Cu, 0u);
+	wr32(iatu, 0x210u, static_cast<uint32_t>(kBar0Phys + kBar0Size - 1u));
+	wr32(iatu, 0x214u, static_cast<uint32_t>(kBar0Phys));
+	wr32(iatu, 0x218u, 0u);
+	wr32(iatu, 0x200u, 0x00000000u); // CTRL1: MEM
+	wr32(iatu, 0x204u, 0x80000000u); // CTRL2: REGION_EN
+	IODelay(100);
+
+	Region bar0;
+	if (mapRegion(kBar0Phys, kBar0Size, bar0)) {
+		const uint32_t mhiVer  = rd32(bar0.va, 0x08u);
+		const uint32_t bhiOff  = rd32(bar0.va, 0x28u);
+		const uint32_t bhieOff = rd32(bar0.va, 0x2Cu);
+		const uint32_t mhiSt   = rd32(bar0.va, 0x48u);
+		uint32_t bhiEe = 0xFFFFFFFFu;
+		if (bhiOff > 0u && (bhiOff & 3u) == 0u &&
+		    static_cast<uint64_t>(bhiOff) + 0x30ULL <= kBar0Size) {
+			bhiEe = rd32(bar0.va, bhiOff + 0x28u);
+		}
+		gWifiMhiVer = mhiVer;
+		gWifiMhiSt  = mhiSt;
+		gWifiBhieOff = bhieOff;
+		gWifiBhiEe  = bhiEe;
+		if (mhiVer != 0u && mhiVer != 0xFFFFFFFFu) {
+			gWifiStage = 12u;
+		}
+	}
 }
 
 }  // namespace
@@ -409,11 +456,15 @@ extern "C" void nuwa_wifi_start(void) {
 extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "WIFI st=%u rails=%u/8 phy=%u ltssm=%02x lnk=%x id=%08x",
+	         "WIFI st=%u rails=%u/8 phy=%u ltssm=%02x lnk=%x id=%08x mhi=%x/%x bhie=%x ee=%x",
 	         static_cast<unsigned>(gWifiStage),
 	         static_cast<unsigned>(gWifiRailsOk),
 	         static_cast<unsigned>(gWifiPhyOk),
 	         static_cast<unsigned>(gWifiLtssm),
 	         static_cast<unsigned>(gWifiLinkSts),
-	         static_cast<unsigned>(gWifiVidDid));
+	         static_cast<unsigned>(gWifiVidDid),
+	         static_cast<unsigned>(gWifiMhiVer),
+	         static_cast<unsigned>(gWifiMhiSt),
+	         static_cast<unsigned>(gWifiBhieOff),
+	         static_cast<unsigned>(gWifiBhiEe));
 }

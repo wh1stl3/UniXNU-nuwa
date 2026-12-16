@@ -3,6 +3,7 @@
 
 #if !defined(NUWA_BATTERY_HOST_TEST)
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -13,6 +14,9 @@
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void nuwa_battery_static_init(void) __asm__("__GLOBAL__sub_I_NuwaBattery.cpp");
+void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
+volatile uint32_t nuwa_rtc_raw = 0;
+volatile int32_t nuwa_rtc_status = -1;
 }
 #else
 static void nuwa_battery_static_init(void) {
@@ -139,6 +143,79 @@ bool NuwaBattery::start(IOService *provider) {
     transport_.mmioRead32 = &NuwaBattery::kernelMmioRead32;
     transport_.mmioWrite32 = &NuwaBattery::kernelMmioWrite32;
   }
+
+#if !defined(NUWA_BATTERY_HOST_TEST)
+  // Sync XNU wall clock from PMK8550 SPMI RTC (SID 0, 0x6100, PPID 0x061, RTC_READ 0x6148..0x614B).
+  if (transport_.mmioRead32 && transport_.mmioWrite32) {
+    constexpr uint16_t kPmk8550RtcPpid = 0x061U;
+    uint16_t rtcApid = 0U;
+    bool foundRtc = false;
+    for (uint32_t apid = 0U; apid < NuwaPower::kSpmiMaxApids; ++apid) {
+      uint32_t mapWord = 0U;
+      if (!mmioRead32Safe(NuwaPower::kSpmiCoreBase,
+                          NuwaPower::kSpmiCoreApidMapBase + 4U * apid, &mapWord)) {
+        break;
+      }
+      if (mapWord != 0U && NuwaPower::spmiExtractApidPpid(mapWord) == kPmk8550RtcPpid) {
+        rtcApid = static_cast<uint16_t>(apid);
+        foundRtc = true;
+        break;
+      }
+    }
+    if (!foundRtc) {
+      __atomic_store_n(&nuwa_rtc_status, -2, __ATOMIC_RELEASE);
+    } else {
+      auto readRtcByte = [&](uint16_t addr, uint8_t *outB) -> bool {
+        const uint64_t chOff64 = NuwaPower::spmiObserverChannelOffset(transport_.ee, rtcApid);
+        if (chOff64 + NuwaPower::kSpmiRegRdata0 + 4ULL > NuwaPower::kSpmiObserverSize) return false;
+        const uint32_t chOff = static_cast<uint32_t>(chOff64);
+        const uint32_t cmd = NuwaPower::spmiFormatReadCmd(NuwaPower::kSpmiOpExtReadL, addr, 0U);
+        if (!mmioWrite32Safe(NuwaPower::kSpmiObserverBase, chOff + NuwaPower::kSpmiRegCmd, cmd)) return false;
+        const uint32_t budget = transport_.pollBudget ? transport_.pollBudget : NuwaPower::kSpmiDefaultPollBudget;
+        for (uint32_t attempt = 0U; attempt < budget; ++attempt) {
+          uint32_t st = 0U;
+          if (!mmioRead32Safe(NuwaPower::kSpmiObserverBase, chOff + NuwaPower::kSpmiRegStatus, &st)) return false;
+          if (st & NuwaPower::kSpmiStatusDone) {
+            if (st & NuwaPower::kSpmiStatusErrorMask) return false;
+            uint32_t rdata = 0U;
+            if (!mmioRead32Safe(NuwaPower::kSpmiObserverBase, chOff + NuwaPower::kSpmiRegRdata0, &rdata)) return false;
+            *outB = static_cast<uint8_t>(rdata & 0xFFU);
+            return true;
+          }
+        }
+        return false;
+      };
+      auto readRtcSecs = [&](uint32_t *outSecs) -> bool {
+        uint8_t b[4] = {};
+        for (uint16_t i = 0U; i < 4U; ++i) {
+          if (!readRtcByte(static_cast<uint16_t>(0x6148U + i), &b[i])) return false;
+        }
+        *outSecs = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+                   (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+        return true;
+      };
+      uint32_t s1 = 0U, s2 = 0U;
+      bool ok = false;
+      for (unsigned tries = 0U; tries < 4U; ++tries) {
+        if (readRtcSecs(&s1) && readRtcSecs(&s2) && s1 == s2) {
+          ok = true;
+          break;
+        }
+      }
+      if (!ok) {
+        __atomic_store_n(&nuwa_rtc_status, -3, __ATOMIC_RELEASE);
+      } else {
+        __atomic_store_n(&nuwa_rtc_raw, s1, __ATOMIC_RELEASE);
+        if (s1 > 1577836800U) {  // > 2020-01-01 UTC
+          clock_set_calendar_microtime(static_cast<clock_sec_t>(s1), 0);
+          __atomic_store_n(&nuwa_rtc_status, 0, __ATOMIC_RELEASE);
+        } else {
+          __atomic_store_n(&nuwa_rtc_status, 1, __ATOMIC_RELEASE);
+        }
+      }
+    }
+  }
+#endif
 
   applyStaticParameters();
   pollingActive_ = true;
