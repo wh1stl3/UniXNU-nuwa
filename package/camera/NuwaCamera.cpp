@@ -204,7 +204,7 @@ void setRcgXo(uintptr_t camcc, uint32_t rcgOff) {
 }
 
 bool cciResetAndInit(uintptr_t cci) {
-	wr32(cci, 0x0C04u, 0x19011011u); // IRQ_MASK_0: M0/M1 RD/Q0/ERR + RST_DONE
+	wr32(cci, 0x0C04u, 0xFFFFFFFFu); // Unmask ALL IRQ_MASK_0 bits (incl. NACK/ARB_LOST/RD_DONE)
 	wr32(cci, 0x0C08u, 0xFFFFFFFFu);
 	wr32(cci, 0x0C00u, 1u);
 	wr32(cci, 0x0008u, 0x03F73F7Fu); // RESET_MASK
@@ -230,11 +230,11 @@ bool cciResetAndInit(uintptr_t cci) {
 
 bool cciReadReg16(uintptr_t cci, uint32_t master, uint8_t addr7, uint16_t reg, uint16_t *outVal) {
 	const uint32_t rdDone = (master == 0u) ? (1u << 0)  : (1u << 12);
-	const uint32_t errBit = (master == 0u) ? (1u << 27) : (1u << 28);
+	const uint32_t errBit = 0xFE000000u; // All CCI M0/M1 error/NACK/ARB_LOST bits (25..31)
 	const uint32_t qLoad  = 0x0300u + master * 0x200u;
 	const uint32_t qCnt   = 0x0304u + master * 0x200u;
 	const uint32_t rdReg  = 0x0214u + master * 0x100u;
-	wr32(cci, 0x0C08u, rdDone | errBit | ((master == 0u) ? (1u << 4) : (1u << 16)));
+	wr32(cci, 0x0C08u, 0xFFFFFFFFu);
 	wr32(cci, 0x0C00u, 1u);
 
 	const uint32_t w0 = 1u | (static_cast<uint32_t>((addr7 << 1) & 0xFFu) << 4);
