@@ -197,9 +197,9 @@ bool enableCbcr(uintptr_t base, uint32_t off, bool pollOff) {
 }
 
 void setRcgXo(uintptr_t camcc, uint32_t rcgOff) {
-	// P_BI_TCXO = SRC_SEL 0, HID_DIV 1 (19.2 MHz)
+	// P_BI_TCXO = SRC_SEL 0, HID_DIV 1 (19.2 MHz); force ROOT_EN (bit 1) + UPDATE (bit 0)
 	wr32(camcc, rcgOff + 4u, 0u);
-	wr32(camcc, rcgOff, rd32(camcc, rcgOff) | 1u);
+	wr32(camcc, rcgOff, rd32(camcc, rcgOff) | 3u);
 	for (unsigned i = 0; i < 1000u && (rd32(camcc, rcgOff) & 1u) != 0u; ++i) IODelay(5);
 }
 
@@ -207,8 +207,7 @@ bool cciResetAndInit(uintptr_t cci) {
 	wr32(cci, 0x0C04u, 0xFFFFFFFFu); // Unmask ALL IRQ_MASK_0 bits (incl. NACK/ARB_LOST/RD_DONE)
 	wr32(cci, 0x0C08u, 0xFFFFFFFFu);
 	wr32(cci, 0x0C00u, 1u);
-	wr32(cci, 0x0008u, 0x03F73F7Fu); // RESET_MASK
-	wr32(cci, 0x0004u, 0x03F73F7Fu); // RESET_CMD
+	wr32(cci, 0x0004u, 0x03F73F7Fu); // CCI_RESET_CMD (0x0004)
 	bool ok = false;
 	for (unsigned i = 0; i < 2000u; ++i) {
 		if (rd32(cci, 0x0C0Cu) & (1u << 24)) { ok = true; break; }
@@ -216,9 +215,9 @@ bool cciResetAndInit(uintptr_t cci) {
 	}
 	wr32(cci, 0x0C08u, 0xFFFFFFFFu);
 	wr32(cci, 0x0C00u, 1u);
-	// Standard 100 kHz timing (safe at both 37.5 MHz and 19.2 MHz TCXO)
+	// Mainline Linux drivers/i2c/busses/i2c-qcom-cci.c: CCI_I2C_Mm_SCL_CTL = 0x100 + 0x100*m
 	for (uint32_t m = 0; m < 2u; ++m) {
-		const uint32_t mb = 0x0200u + m * 0x100u;
+		const uint32_t mb = 0x0100u + m * 0x100u;
 		wr32(cci, mb + 0x00u, 0x00C900AEu); // SCL_CTL
 		wr32(cci, mb + 0x04u, 0x00CC00E7u); // SDA_CTL_0
 		wr32(cci, mb + 0x08u, 0x001600A2u); // SDA_CTL_1
@@ -231,20 +230,25 @@ bool cciResetAndInit(uintptr_t cci) {
 bool cciReadReg16(uintptr_t cci, uint32_t master, uint8_t addr7, uint16_t reg, uint16_t *outVal) {
 	const uint32_t rdDone = (master == 0u) ? (1u << 0)  : (1u << 12);
 	const uint32_t errBit = 0xFE000000u; // All CCI M0/M1 error/NACK/ARB_LOST bits (25..31)
-	const uint32_t qLoad  = 0x0300u + master * 0x200u;
-	const uint32_t qCnt   = 0x0304u + master * 0x200u;
-	const uint32_t rdReg  = 0x0214u + master * 0x100u;
+	// Mainline Linux i2c-qcom-cci.c: Q0 EXEC_WORD_CNT=0x300, CUR_WORD_CNT=0x304, LOAD_DATA=0x310;
+	// READ_DATA=0x118 + m*0x100; QUEUE_START=0x0008.
+	const uint32_t qCnt   = 0x0300u + master * 0x200u;
+	const uint32_t qCur   = 0x0304u + master * 0x200u;
+	const uint32_t qLoad  = 0x0310u + master * 0x200u;
+	const uint32_t rdReg  = 0x0118u + master * 0x100u;
 	wr32(cci, 0x0C08u, 0xFFFFFFFFu);
 	wr32(cci, 0x0C00u, 1u);
 
-	const uint32_t w0 = 1u | (static_cast<uint32_t>((addr7 << 1) & 0xFFu) << 4);
-	const uint32_t w1 = 3u | (2u << 4) | (static_cast<uint32_t>(reg >> 8) << 8) | (static_cast<uint32_t>(reg & 0xFFu) << 16);
-	const uint32_t w2 = 4u | (2u << 4); // 2-byte I2C_READ
+	// Mainline Linux drivers/i2c/busses/i2c-qcom-cci.c command opcodes:
+	// SET_PARAM=1 (sid=addr7<<4), REPORT=8, WRITE=9, READ=10.
+	const uint32_t w0 = 1u | (static_cast<uint32_t>(addr7 & 0x7Fu) << 4);
+	const uint32_t w1 = 9u | (2u << 4) | (static_cast<uint32_t>(reg >> 8) << 8) | (static_cast<uint32_t>(reg & 0xFFu) << 16);
+	const uint32_t w2 = 10u | (2u << 4); // 2-byte CCI_I2C_READ
 	wr32(cci, qLoad, w0);
 	wr32(cci, qLoad, w1);
 	wr32(cci, qLoad, w2);
 	wr32(cci, qCnt, 3u);
-	wr32(cci, 0x000Cu, (master == 0u) ? (1u << 0) : (1u << 2));
+	wr32(cci, 0x0008u, (master == 0u) ? (1u << 0) : (1u << 2));
 
 	for (unsigned i = 0; i < 4000u; ++i) {
 		const uint32_t st = rd32(cci, 0x0C0Cu);
@@ -263,7 +267,7 @@ bool cciReadReg16(uintptr_t cci, uint32_t master, uint8_t addr7, uint16_t reg, u
 		}
 		IODelay(10);
 	}
-	gCamLastIrq = rd32(cci, 0x0C0Cu) | 0x80000000u;
+	gCamLastIrq = 0x80000000u | (rd32(cci, qCur) & 0xFFFFu);
 	return false;
 }
 

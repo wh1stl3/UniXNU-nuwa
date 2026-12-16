@@ -96,6 +96,10 @@ volatile uint32_t gStarted = 0;
 volatile uint32_t gAdspLun4Done = 0;
 volatile uint32_t gAdspMode = 0;  // 0=off, 1=dtb+qmp, 2=full adsp+glink+battmgr
 volatile uint32_t gGlinkRingSnap[4] = {0u, 0u, 0u, 0u};  // txTail, txHead, rxTail, rxHead
+volatile uint32_t gGlinkRemoteCid = 0;
+volatile uint32_t gGlinkRemoteIid = 0;
+volatile uint32_t gGlinkOpenCnt = 0;
+char gGlinkLastChan[24] = "";
 NuwaBattmgrTelemetry gTelem = {};
 
 // ---- Minimal ARM64 Qualcomm SCM SMC (matches NuwaGpuProbe.cpp) ----
@@ -502,8 +506,11 @@ struct GlinkRing {
 			if (rxAvail() < 8u + ((p2 + 7u) & ~7u)) return false;
 			rxCopy(cname, 8u, nlen);
 			rxAdvance(8u + p2);
+			gGlinkOpenCnt = gGlinkOpenCnt + 1u;
+			strlcpy(gGlinkLastChan, cname, sizeof(gGlinkLastChan));
 			if (strcmp(cname, "PMIC_RTR_ADSP_APPS") == 0) {
 				remoteCid = p1;
+				__atomic_store_n(&gGlinkRemoteCid, p1, __ATOMIC_RELEASE);
 				sendCmd(kGlinkCmdOpenAck, p1, 0u);
 				// Queue 2 RX intents (1024 B each) for ADSP responses on local cid=1
 				uint8_t intent[8] = {};
@@ -525,6 +532,7 @@ struct GlinkRing {
 				rxCopy(rec, 8u, 8u);
 				remoteIidSize = NuwaModemFat::rdLe32(rec);
 				remoteIid = NuwaModemFat::rdLe32(rec + 4);
+				__atomic_store_n(&gGlinkRemoteIid, remoteIid, __ATOMIC_RELEASE);
 			}
 			rxAdvance(8u + cnt * 8u);
 		} else if (cmd == kGlinkCmdRxIntentReq) {
@@ -814,10 +822,14 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 		         gTelem.battStatus, gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
 		         gTelem.usbCurrMaxMa, gTelem.pollCount);
 	} else {
-		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d",
+		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d rc=%u/%u/%u(%s)",
 		         st, __atomic_load_n(&gDtbRc, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gQmpRc, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gAdspRc, __ATOMIC_RELAXED),
-		         __atomic_load_n(&gGlinkRc, __ATOMIC_RELAXED));
+		         __atomic_load_n(&gGlinkRc, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gGlinkRemoteCid, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gGlinkRemoteIid, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gGlinkOpenCnt, __ATOMIC_RELAXED),
+		         gGlinkLastChan);
 	}
 }
