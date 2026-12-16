@@ -55,9 +55,6 @@ def build(output):
     merged_adt = merge_tables(os_cfg.get("adt", {}), override_adt)
     chosen_u32 = dict(merged_adt.get("chosen", {}).get("u32", {}))
     chosen_u32.pop("chip-id", None)
-    # Integer 720x1600pt on native 1440x3200 panel (matching ishtar/venus) to avoid
-    # fractional 3200/3 = 1066.67pt bottom clipping/glitch strip.
-    chosen_u32["display-scale"] = 2
     merged_adt["chosen"] = merge_tables(merged_adt.get("chosen", {}), {"u32": chosen_u32})
     defaults_u32 = dict(merged_adt.get("defaults", {}).get("u32", {}))
     defaults_u32["no-effaceable-storage"] = 1
@@ -114,7 +111,23 @@ def build(output):
     manifest = launch_ctx.find(tree, "/chosen/manifest-properties")
     manifest["properties"] = [p for p in manifest["properties"] if p[0] != "BNCH"]
     manifest["properties"].append(("BNCH", 0, bytes(48)))
-    (output / "parent.adt").write_bytes(launch_ctx.encode(tree))
+    # Emit AMP cluster-type ('E' for cpu0..2, 'P' for cpu3..7) directly into ADT
+    # so sched_amp_cpu_init_completed() sees 2 clusters (ecore_set + pcore_set).
+    cpus_node = launch_ctx.find(tree, "/cpus")
+    if cpus_node is not None:
+        for idx in range(8):
+            cpu_node = launch_ctx.find(tree, f"/cpus/cpu{idx}")
+            if cpu_node is not None:
+                kind = ord("E") if idx < 3 else ord("P")
+                cpu_node["properties"] = [p for p in cpu_node["properties"] if p[0] != "cluster-type"]
+                cpu_node["properties"].append(("cluster-type", 0, struct.pack("<I", kind)))
+    encoded = launch_ctx.encode(tree)
+    # Hard post-build gate: AMP 2-cluster kernel panics in sched_amp_cpu_init_completed()
+    # if cluster-type is missing from ADT.
+    ct_count = encoded.count(b"cluster-type\x00")
+    if ct_count != 8:
+        raise RuntimeError(f"ADT cluster-type count mismatch: expected 8, got {ct_count}")
+    (output / "parent.adt").write_bytes(encoded)
 
 
 def main():

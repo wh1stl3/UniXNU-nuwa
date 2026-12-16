@@ -1,0 +1,19 @@
+From: nuwa AMP bring-up
+Subject: [PATCH] pexpert: enable 2-cluster AMP (__ARM_AMP__) on BCM2837 for SM8550
+
+SM8550 has 3x Cortex-A510 efficiency cores (cpu0..2) and 5x Cortex-A715/A710/X3
+performance cores (cpu3..7). Bump MAX_CPU_CLUSTERS to 2 and define __ARM_AMP__
+so XNU 8796 switches from homogeneous sched_clutch_dispatch to sched_amp_dispatch.
+
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -91,7 +91,8 @@
+ #include <pexpert/arm64/BCM2837.h>
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8 /* nuwa: SM8550 has eight cores */
+-#define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               2 /* nuwa: E (cpu0..2) + P (cpu3..7) */
++#define __ARM_AMP__                    1
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */

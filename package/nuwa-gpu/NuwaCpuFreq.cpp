@@ -253,21 +253,45 @@ static void cpuFreqThread(void *, wait_result_t) {
 			int32_t gMax = readMaxDeciC(tsensVa[2], 1u, 8u);
 			int32_t socMax = (cBig > cLit) ? cBig : cLit;
 			if (gMax > socMax) socMax = gMax;
-			if (socMax >= 950) thermLvl = 3u;
-			else if (thermLvl == 3u && socMax < 850) thermLvl = (socMax >= 800) ? 1u : 0u;
-			else if (thermLvl < 3u) {
-				if (socMax >= 880) thermLvl = 2u;
-				else if (thermLvl == 2u && socMax < 820) thermLvl = (socMax >= 800) ? 1u : 0u;
-				else if (thermLvl < 2u) {
-					if (socMax >= 800) thermLvl = 1u;
-					else if (thermLvl == 1u && socMax < 750) thermLvl = 0u;
+			/* Smooth integer PI thermal controller (~256ms cadence):
+			 * Target 78.0C (780 deciC), deadband < 75.0C decays integral smoothly;
+			 * >= 95.0C hard safety clamp (30% CPU / L3 GPU). */
+			static int32_t thermInt = 0; // integral term in deciC*ticks, clamped [0, 3000]
+			uint32_t cpuCap = 100u;
+			uint32_t gpuCap = 8u;
+			if (socMax >= 950) {
+				thermInt = 3000;
+				cpuCap = 30u;
+				gpuCap = 3u;
+				thermLvl = 3u;
+			} else if (socMax > 780) {
+				const int32_t err = socMax - 780; // deciC above 78.0C
+				thermInt += err;
+				if (thermInt > 3000) thermInt = 3000;
+				// Reduction percentage: P = err * 0.35 + I * 0.015 (clamped 0..70%)
+				int32_t red = (err * 35) / 100 + (thermInt * 15) / 1000;
+				if (red > 70) red = 70;
+				if (red < 0) red = 0;
+				cpuCap = static_cast<uint32_t>(100 - red);
+				// Map cpuCap [30..100] smoothly to GPU max level [3..8]
+				gpuCap = 3u + ((cpuCap - 30u) * 5u) / 70u;
+				if (gpuCap > 8u) gpuCap = 8u;
+				thermLvl = (cpuCap <= 45u) ? 3u : (cpuCap <= 70u) ? 2u : 1u;
+			} else {
+				if (socMax < 750 && thermInt > 0) {
+					thermInt -= (750 - socMax);
+					if (thermInt < 0) thermInt = 0;
 				}
+				int32_t red = (thermInt * 15) / 1000;
+				if (red > 70) red = 70;
+				cpuCap = static_cast<uint32_t>(100 - red);
+				gpuCap = 3u + ((cpuCap - 30u) * 5u) / 70u;
+				if (gpuCap > 8u) gpuCap = 8u;
+				thermLvl = (red > 0) ? 1u : 0u;
 			}
-			static constexpr uint32_t kCpuCapTbl[4] = { 100u, 80u, 60u, 30u };
-			static constexpr uint32_t kGpuCapTbl[4] = { 8u, 7u, 5u, 3u };
 			__atomic_store_n(&nuwa_therm_level, thermLvl, __ATOMIC_RELAXED);
-			__atomic_store_n(&nuwa_therm_cpu_cap_pct, kCpuCapTbl[thermLvl], __ATOMIC_RELAXED);
-			__atomic_store_n(&nuwa_therm_gpu_max_lvl, kGpuCapTbl[thermLvl], __ATOMIC_RELAXED);
+			__atomic_store_n(&nuwa_therm_cpu_cap_pct, cpuCap, __ATOMIC_RELAXED);
+			__atomic_store_n(&nuwa_therm_gpu_max_lvl, gpuCap, __ATOMIC_RELAXED);
 		}
 		const uint32_t thermCapPct = __atomic_load_n(&nuwa_therm_cpu_cap_pct, __ATOMIC_RELAXED);
 		IOSleep(16);

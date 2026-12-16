@@ -4,7 +4,7 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6625,6 +6625,319 @@
+@@ -6625,6 +6625,327 @@
  	return error;
  }
  
@@ -295,6 +295,7 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 +	}
 +}
 +volatile int nuwa_wallpaper_stage = 0, nuwa_wallpaper_status = -1;
++volatile int nuwa_audio_stage = 0, nuwa_audio_status = -1;
 +static void
 +native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
 +{
@@ -308,6 +309,8 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 +	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
 +	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper";
 +	static const char wallpaper_point[] = "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers";
++	static const char audio_source[] = "/private/var/ngpu/audio";
++	static const char audio_point[] = "/Library/Audio/Plug-Ins/HAL";
 +	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
 +	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA11.bundle",
 +	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
@@ -320,11 +323,16 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 +	    "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers",
 +	    "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-480w-1067h@3x~iphone.wallpaper/Wallpaper.plist",
 +	    &nuwa_wallpaper_stage, &nuwa_wallpaper_status);
++	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point,
++	    sizeof(audio_point),
++	    "/Library/Audio/Plug-Ins/HAL",
++	    "/Library/Audio/Plug-Ins/HAL/NuwaAudio.driver/Info.plist",
++	    &nuwa_audio_stage, &nuwa_audio_status);
 +}
  
  /*
   * create_unix_stack
-@@ -6883,6 +7196,7 @@
+@@ -6883,6 +7204,7 @@
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */

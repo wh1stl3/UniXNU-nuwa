@@ -13,6 +13,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include "../common/NuwaRpmhVrm.h"
 
 namespace {
 
@@ -413,6 +414,19 @@ void speakerBringupThread(void *, wait_result_t) {
 	gSpkPin = (rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) |
 	          ((rd32(tlmm.va, kGpioI2cScl * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 1);
 
+	// Vote 1.8V peripheral LDO (ldob15, non-always-on in live.dts) ON for CS35L41 VA/I2C logic.
+	{
+		Region cmddb, rsc;
+		if (mapRegion(nuwa_rpmh::kCmdDbPhys, nuwa_rpmh::kCmdDbSize, cmddb) &&
+		    mapRegion(nuwa_rpmh::kRscDrv2Phys, nuwa_rpmh::kRscDrv2Size, rsc)) {
+			uint32_t addr = 0;
+			if (nuwa_rpmh::cmdDbFind(reinterpret_cast<const volatile uint8_t *>(cmddb.va), "ldob15", addr)) {
+				(void)nuwa_rpmh::enableVrm(rsc.va, addr, 1800u, 4u);
+				IOSleep(2);
+			}
+		}
+	}
+
 	// Hardware reset pulse on both CS35L41 amps (GPIO 182 & 183, 16mA drive per live.dts).
 	tlmmConfigPin(tlmm.va, kGpioResetRight, 0u, 0u, 7u, true, false);
 	tlmmConfigPin(tlmm.va, kGpioResetLeft,  0u, 0u, 7u, true, false);
@@ -432,6 +446,18 @@ void speakerBringupThread(void *, wait_result_t) {
 
 	int rc0 = probeAndConfigAmp(se.va, gAmps[0]);
 	int rc1 = probeAndConfigAmp(se.va, gAmps[1]);
+	if (rc0 != 0 || rc1 != 0) {
+		uint32_t acks = 0, first = 0;
+		uint8_t dummy = 0;
+		for (uint8_t addr = 0x08u; addr <= 0x77u; ++addr) {
+			if (geniI2cRead(se.va, addr, &dummy, 1u) == 0) {
+				if (acks == 0u) first = addr;
+				++acks;
+			}
+		}
+		gSpkAckCount = acks;
+		gSpkFirstAck = first;
+	}
 	gSpkSeSts = rd32(se.va, kGeniSeStatus);
 	gSpkStage = (rc0 == 0 && rc1 == 0) ? 3u : 6u;
 }

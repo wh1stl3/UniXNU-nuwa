@@ -47,6 +47,8 @@ extern volatile uint32_t native_ufs_dpu_state;
 extern volatile uint32_t nuwa_dsp_vy;
 extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
 extern volatile int nuwa_wallpaper_status __attribute__((weak_import));
+extern volatile int nuwa_audio_stage __attribute__((weak_import));
+extern volatile int nuwa_audio_status __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
@@ -539,13 +541,15 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (gMdpVa) {
-			char geom[160];
+			char geom[176];
 			snprintf(geom, sizeof(geom),
-			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x wp=%d/%d map=%u/%u lat_us=%u\r\n",
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x wp=%d/%d au=%d/%d map=%u/%u lat_us=%u\r\n",
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
 			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4],
 			         (&nuwa_wallpaper_stage != nullptr ? __atomic_load_n(&nuwa_wallpaper_stage, __ATOMIC_RELAXED) : 0),
 			         (&nuwa_wallpaper_status != nullptr ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1),
+			         (&nuwa_audio_stage != nullptr ? __atomic_load_n(&nuwa_audio_stage, __ATOMIC_RELAXED) : 0),
+			         (&nuwa_audio_status != nullptr ? __atomic_load_n(&nuwa_audio_status, __ATOMIC_RELAXED) : -1),
 			         static_cast<unsigned>(native_legacy_direct[1]),
 			         static_cast<unsigned>(native_legacy_direct[6]),
 			         static_cast<unsigned>(native_legacy_direct[11]));
@@ -1003,6 +1007,99 @@ static void executeReboot(uint32_t action) {
 	                 "x11", "x12", "x13", "x14", "x15", "x16", "x17");
 }
 
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+/* Pre-mapped SPMI v7 pointers for zero-allocation panic-to-fastboot (36 KiB total). */
+static volatile uint32_t *gPanicSpmiCore = nullptr;
+static volatile uint32_t *gPanicSpmiCnfg = nullptr;
+static volatile uint32_t *gPanicSpmiObs  = nullptr;
+static volatile uint32_t *gPanicSpmiChn  = nullptr;
+static int gPanicSpmiApid = -1;
+
+static void premapPanicSpmi(void) {
+	if (gPanicSpmiApid >= 0) return;
+	vm_offset_t vaCore = ml_io_map(kSpmiCoreBase, 0x3000u);
+	vm_offset_t vaCnfg = ml_io_map(kSpmiCnfgBase, 0x4000u);
+	if (!vaCore || !vaCnfg) return;
+	struct br_arbiter arb = {
+		reinterpret_cast<volatile uint32_t *>(vaCore),
+		reinterpret_cast<volatile uint32_t *>(vaCnfg),
+		0u
+	};
+	struct br_found found = {};
+	if (br_find(&arb, &found) != 0 || found.apid < 0) return;
+	const uint64_t obsOff  = static_cast<uint64_t>(found.apid) * 0x20ULL;
+	const uint64_t obsBase = (kSpmiObsBase + obsOff) & ~0xFFFULL;
+	const uint64_t chnOff  = static_cast<uint64_t>(found.apid) * 0x1000ULL;
+	vm_offset_t vaObsPage  = ml_io_map(obsBase, 0x1000u);
+	vm_offset_t vaChnPage  = ml_io_map(kSpmiChnlsBase + chnOff, 0x1000u);
+	if (!vaObsPage || !vaChnPage) return;
+	gPanicSpmiCore = reinterpret_cast<volatile uint32_t *>(vaCore);
+	gPanicSpmiCnfg = reinterpret_cast<volatile uint32_t *>(vaCnfg);
+	gPanicSpmiObs  = reinterpret_cast<volatile uint32_t *>(vaObsPage + ((kSpmiObsBase + obsOff) & 0xFFFULL) - obsOff);
+	gPanicSpmiChn  = reinterpret_cast<volatile uint32_t *>(vaChnPage - chnOff);
+	__atomic_store_n(&gPanicSpmiApid, found.apid, __ATOMIC_RELEASE);
+}
+
+/* Early-panic recovery hook called from osfmk/kern/debug.c (default ON, opt-out via
+ * nuwa-panic-fastboot=0). Busy-waits 3s on cntpct_el0 so the panic screen is readable,
+ * uses pre-mapped SPMI pages (or falls back to minimal 36 KiB ml_io_map for pre-IOKit
+ * panics) to write PMIC SDAM 0x7148, and issues PSCI_1_1_FN64_SYSTEM_RESET2. */
+extern "C" void nuwa_panic_reboot_fastboot(void) {
+	static volatile uint32_t gInPanicFastboot = 0;
+	if (__atomic_exchange_n(&gInPanicFastboot, 1u, __ATOMIC_ACQ_REL) != 0u) {
+		return;
+	}
+	uint64_t freq = 0, t0 = 0, now = 0;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+	if (freq == 0) freq = 19200000ULL;
+	const uint64_t waitTicks = freq * 3ULL;
+	do {
+		__asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+	} while ((now - t0) < waitTicks);
+
+	int apid = __atomic_load_n(&gPanicSpmiApid, __ATOMIC_ACQUIRE);
+	if (apid >= 0 && gPanicSpmiCore && gPanicSpmiCnfg && gPanicSpmiObs && gPanicSpmiChn) {
+		struct br_arbiter arb = { gPanicSpmiCore, gPanicSpmiCnfg, 0u };
+		uint8_t before = 0, after = 0;
+		(void)br_set_bootloader(gPanicSpmiObs, gPanicSpmiChn, &arb, apid, &before, &after);
+	} else {
+		vm_offset_t vaCore = ml_io_map(kSpmiCoreBase, 0x3000u);
+		vm_offset_t vaCnfg = ml_io_map(kSpmiCnfgBase, 0x4000u);
+		if (vaCore && vaCnfg) {
+			struct br_arbiter arb = {
+				reinterpret_cast<volatile uint32_t *>(vaCore),
+				reinterpret_cast<volatile uint32_t *>(vaCnfg),
+				0u
+			};
+			struct br_found found = {};
+			if (br_find(&arb, &found) == 0 && found.apid >= 0) {
+				const uint64_t obsOff  = static_cast<uint64_t>(found.apid) * 0x20ULL;
+				const uint64_t obsBase = (kSpmiObsBase + obsOff) & ~0xFFFULL;
+				const uint64_t chnOff  = static_cast<uint64_t>(found.apid) * 0x1000ULL;
+				vm_offset_t vaObsPage  = ml_io_map(obsBase, 0x1000u);
+				vm_offset_t vaChnPage  = ml_io_map(kSpmiChnlsBase + chnOff, 0x1000u);
+				if (vaObsPage && vaChnPage) {
+					volatile uint32_t *obsPtr = reinterpret_cast<volatile uint32_t *>(
+					    vaObsPage + ((kSpmiObsBase + obsOff) & 0xFFFULL) - obsOff);
+					volatile uint32_t *chnPtr = reinterpret_cast<volatile uint32_t *>(
+					    vaChnPage - chnOff);
+					uint8_t before = 0, after = 0;
+					(void)br_set_bootloader(obsPtr, chnPtr, &arb, found.apid, &before, &after);
+				}
+			}
+		}
+	}
+	register uint64_t x0 __asm__("x0") = 0xc4000012ULL; /* PSCI_1_1_FN64_SYSTEM_RESET2 */
+	register uint64_t x1 __asm__("x1") = 0;             /* SYSTEM_WARM_RESET */
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
+	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) ::
+	                 "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+	                 "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+}
+
 static uint32_t smmuRd(void *ctx, unsigned off) {
 	return rd32(reinterpret_cast<volatile uint8_t *>(ctx), off);
 }
@@ -1323,6 +1420,7 @@ extern "C" void nuwa_usb_debug_install(void) {
 	wr32(gDwc3, kDevten, (1u << 0) | (1u << 1) | (1u << 2));
 	wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) | (1u << 31)); /* RunStop = 1 */
 
+	premapPanicSpmi();
 	const char *hello = "\r\n[nuwa-usb-debug] DWC3 HS CDC-ACM ready (cmds: ping|status|reboot|reboot-fastboot)\r\n";
 	logRingPush(hello, strlen(hello));
 	snprintf(nuwa_usb_debug_row, sizeof(nuwa_usb_debug_row), "USB id=%x up", snpsid & 0xffffu);

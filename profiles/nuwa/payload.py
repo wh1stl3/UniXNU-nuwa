@@ -18,9 +18,9 @@ BOARD_TOML = DEVICE / "board.toml"
 VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
 TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
 GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
-GPU_TRUSTCACHE_SHA256 = "209b4ed3d7221c31915077b6c57c985dd4cae12546253f79bebb4f63eb672f6b"
+GPU_TRUSTCACHE_SHA256 = "cd5e9b9e367c9f3f5109c907614e408b2152e6e623931d6d71f1a222bf79fe5d"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
-GPU_ADDON_SHA256 = "b993dac2251db6505fa51af924e3758b2b2df4e41af2a6db04ffb565fa27f89b"
+GPU_ADDON_SHA256 = "df7f223942aa8dd1534db92b9108346a0da4a45b41e60cc24f4ddeda3d673828"
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",
@@ -176,7 +176,7 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     # automatically detect blank/foreign/seed-mismatched/interrupted overlays and
     # initialize them on first boot, then resume on subsequent boots.
     # Keep timeout=1 (instead of 0) so UEFI USB30_PRIM/DWC3 clocks settle cleanly.
-    timeout = 1
+    timeout = 3
     install_entry = ""
 
     toml_text = (
