@@ -184,6 +184,11 @@ void tlmmConfigPin(uintptr_t tlmm, uint32_t gpio, uint32_t func, uint32_t pull,
 	}
 	uint32_t cfg = (pull & 0x3u) | ((func & 0xFu) << 2) | ((drive & 0x7u) << 6) |
 	               (output ? (1u << 9) : 0u);
+	// On SM8550, bit 11 is EGPIO_PRESENT (RO) and bit 12 is EGPIO_ENABLE (RW: 1 = APSS TLMM owns pin,
+	// 0 = LPASS/island owns pin). GPIO 182/183 have bit 11 set and must set bit 12 to release CS35L41 reset.
+	if (rd32(tlmm, off + kTlmmGpioCfgOff) & (1u << 11)) {
+		cfg |= (1u << 12);
+	}
 	wr32(tlmm, off + kTlmmGpioCfgOff, cfg);
 }
 
