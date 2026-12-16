@@ -586,9 +586,12 @@ struct GlinkRing {
 };
 
 static void adspThreadEntry(void *, wait_result_t) {
-	// Stagger ADSP bring-up at t=10s (past early BootProgress/UFS peak, well before uiReady t=70s).
-	// Pre-UI 78% CPU cap + 320 DBV dim protect against low-battery brownout.
-	IOSleep(10000);
+	// Wait until UI is up (flips > 3) + 2s settle so 70.5 MiB UFS LUN 4 read and
+	// TZ PAS_AUTH_AND_RESET never collide with cold-boot BootProgress peak power.
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+		IOSleep(500);
+	}
+	IOSleep(2000);
 
 	// 1. Mount modem_b (active slot b) with fallback to modem_a FAT16 on UFS LUN 4
 	NuwaModemFat::Fs fs;
