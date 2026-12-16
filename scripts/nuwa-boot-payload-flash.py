@@ -470,12 +470,16 @@ def main(argv=None):
 
         reboot = None
         if args.reboot:
+            set_active_res = call(args.fastboot, ['-s', args.serial, 'set_active', 'a'], timeout=60)
             result = call(args.fastboot, ['-s', args.serial, 'reboot'], timeout=60)
-            reboot = {'command': 'fastboot -s <nuwa serial> reboot',
+            reboot = {'command': 'fastboot -s <nuwa serial> set_active a && fastboot -s <nuwa serial> reboot',
+                      'set_active_lines': [redact(line, args.serial)
+                                           for line in (set_active_res['stdout'] + set_active_res['stderr']).splitlines()
+                                           if line.strip()],
                       'output_lines': [redact(line, args.serial)
                                        for line in (result['stdout'] + result['stderr']).splitlines()
                                        if line.strip()],
-                      'variant': 'normal reboot (no recovery/bootloader target, no fastboot boot)'}
+                      'variant': 'set_active a + normal reboot (prevents slot-retry-count exhaustion)'}
 
         record_path = args.record or OUT / ('WRITE-%s.json' % args.target)
         payload = {

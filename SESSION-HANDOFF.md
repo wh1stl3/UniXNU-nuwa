@@ -1,6 +1,6 @@
 # nuwa 会话交接与阶段进度 — 2026-12-16
 
-- **设备**：`fe5ed56e`（Xiaomi 13 Pro / `nuwa` / SM8550，iOS 16.7.16 `20H392`，XNU `8796.141.3`，`slot a`）。当前稳停 `fastboot`，已刷入 `19555E23…`。
+- **设备**：`fe5ed56e`（Xiaomi 13 Pro / `nuwa` / SM8550，iOS 16.7.16 `20H392`，XNU `8796.141.3`，`slot a`）。**强制刷机/重启规则**：每次 `fastboot -s fe5ed56e reboot` 前必须先执行 `fastboot -s fe5ed56e set_active a`（防止 `slot-retry-count:a` 归零触发 `slot-unbootable:a`；已同步至 `scripts/nuwa-boot-payload-flash.py`）。
 - **最新实机里程碑（`main`）**：
   - `3089fc1`（`107612c7…`）：Adreno 740 硬件 Metal 锁屏与桌面实机通过（`z=0/0`、`rbbm=1`、`flt=0`）。
   - `2d99b76`（`4D339BE9…`）：SM8550 3+4+1+L3 EPSS 逐核动态 DVFS + 开机 Boost + Adreno 740 GMU HFI DCVS 实机通过。
@@ -9,7 +9,9 @@
   - `20b2b85`（`EAD799D7…`）：`mobileactivationd sig5` 清零、`mediaserverd sig11` 修复、`vy=0` 遥测。
   - `c911cf0` / `3d4d9be` / `dfeebb9`：**ADSP 真实电量与温度全通 + `t=7s` 欠压复位根治 + `mediaserverd` 0 崩溃**（`ADSP st=5 bat=6% 3350mV 1417mA 29.6C ... n=31`，`IOSleep(6000)` 错峰 + SMEM 预清零，`CMCapture` 绕过后 `t=114s crashes=0`）。
   - `fdd6b89` / `7658099` / `723387f`：**零菜单自动持久化（`timeout=1`）+ `NuwaUsbDebug` `stopEp0()` 拔插/软重连修复 + 独立 `package/NuwaBootPrefs.c`**（一次性清理壁纸黑缓存 + 写入 `com.apple.purplebuddy.plist` 跳过引导）。
-  - `ef88000` / `80ed778` / `fea0f99` / `5c62308` / `d4f7ef1`（`19555E23…`）：**峰值帧率翻倍至 `86.5 FPS`（`w8` 腰斩至 5.1%）**、`madgate_fixup` 移除、`display-scale = 2`（整数 `720×1600pt` 保持 `1440×3200` 点对点）、**SM8550 `tsens-v2` 测温 + 主动迟滞温控护栏实机通过**（CPU 从 `86.4°C` 稳压至 `54.2°C`，`cap=100%/L8`）。
+  - `ef88000` / `80ed778` / `fea0f99` / `5c62308` / `d4f7ef1`（`19555E23…`）：**峰值帧率翻倍至 `86.5 FPS`（`w8` 腰斩至 5.1%）**、`madgate_fixup` 移除、**SM8550 `tsens-v2` 测温 + 主动迟滞温控护栏实机通过**（CPU 从 `86.4°C` 稳压至 `54.2°C`，`cap=100%/L8`）。
+  - `1d3e644`（`D686F47B…`）：**满血 120Hz 实机突破（`pk=119.7 FPS`、`avg=65.0 FPS`、`w8=0/3781`、`t=307s crashes=0`）** — AMP 2-cluster 大小核调度 + `adt.py` 8 核 `cluster-type` 构建后硬断言、`DEVELOPMENT` 热点裁剪、`NuwaAudio.driver` 第四路 `bindfs` 挂载实机通过（`au=5/0`）、平滑 PI 温控（稳态 `44.7°C`）、默认开启 36 KiB 预映射零分配 `nuwa-panic-fastboot`、WCN7850 8 路投票时钟、`NuwaSpeaker` `ldob15` 上电 + I2C 总线扫描、`timeout=3`、酷态科 10 号实测 9–13W。`display-scale=2` 已实测否决并撤回 `3`。
+  - **2026-12-16 晚（`b8012b06…` / `fb7f7233…` / `e38bbbdd…`，Scheme B 复核 PASS，18/18 单测通过）**：**`udid-version = 2` 根治 `data_reset` 后 20 分钟 `lsd` 建库卡死（缩至 ~25s 直进锁屏，0 崩溃）** — 反汇编 20H392 dyld cache 定位 `UniqueDeviceIDData` 缺 `/product/udid-version` 退化查 `WifiAddressData` → `IONetworkController` 每 App 硬等 5s，补 `board.toml` `udid-version = 2` 即彻底消除；落地 `uiReady` 防欠压门控（CPU `!uiReady` 78% 封顶、ADSP/Speaker 门控在 `uiReady` 后错峰、背光 `!uiReady` 压 320 DBV 并在 `uiReady` 后平滑恢复 `backboardd` 记忆亮度 `bl=350/91` + 凸曲线 `u^2.0` OLED LUT）；`NuwaAdsp.cpp` 补 `PAS` 后 1.5s 稳态等待（待充电后复测 `ADSP st=5` 与凸曲线手感）；`scripts/nuwa-boot-payload-flash.py` 强制 `set_active a` 后再 `reboot`。
 
 ## 接入/适配清单进度
 
@@ -25,7 +27,7 @@
 | 真实电量与温度 | **已实机通过** | `c911cf0` + `3d4d9be` + `dfeebb9`：实测 `ADSP st=5 bat=6% 3350mV 29.6C`，`IOSleep(6000)` 错峰消除 `t=7s` 低电复位。 |
 | 快充 | **ADSP `pmic_glink` 已活，待插 PD 头实测** | 待用户值守时外接 PD/QC 墙插实测 18–33W 功率。 |
 | 壁纸 | **待用户目视验收** | `wp=5/0` + `NuwaBootPrefs.c` 清理旧 `.cpbitmap` 黑缓存 + `com.apple.purplebuddy.plist` 跳过引导已刷入 `19555E23…`。 |
-| 音量键 UI HUD | **`mediaserverd` 已 0 崩溃，待 `NuwaAudio.driver`** | `dfeebb9`（`CMCapture` 绕过）使 `mediaserverd` 零崩溃存活（`t=114s crashes=0`）；待在 macOS VM 编译最小 `AudioServerPlugIn`（`'thun'`）点亮音量条/HUD。 |
+| 音量键 UI HUD | **`au=5/0` 已挂载，音量条已亮，待补 `PropertiesChanged` 回调** | 控制中心音量条已不再灰显；查明 `NuwaAudioDriver.c` `drvInitialize` 未保存 `inHost`、`drvSetData` 未回调 `PropertiesChanged`，待在 macOS VM 重编 `NuwaAudio.driver` 并刷新 overlay/trustcache。 |
 | 外放（双 CS35L41） | **Stage 1 骨架已入库（`7c49c22`）** | `QUPv3_2 SE0` `fw=303`、`pin=3` 已确认，排除 `fn=2`（`ibi_i3c`）；待查 `fn=1` `ios=0` 读出 `0x00035A40` 后接 ADSP AudioReach GPR。 |
 | Wi-Fi（WCN7850 `17cb:1107`） | **Stage 1 骨架已入库（`7c49c22`，默认关闭）** | 8 路 RPMh VRM + 111 项 QMP v6.5 PHY 已写完；待补全 `gcc-sm8550.c` PCIe0/NoC 投票时钟后开启 `nuwa-wifi=1` 枚举 `17cb:1107` 并接 `Ath12kWifi`。 |
 | 图标 | **待抓 `iconservicesagent` 收尾** | `CoreUI` `09,375dc00` 已移除；待放开 `nuwa-lite` 观察。 |
