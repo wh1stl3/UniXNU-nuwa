@@ -99,6 +99,11 @@ def build(output):
             fixup_entries.append(
                 b"dyld_shared_cache_arm64.21,2cda72c,a51f2194,1f2003d5",
             )
+            # CMCapture: skip +[BWCoreImageFilterRenderer _prewarmCoreImagePortraitFilterV1]
+            # to isolate mediaserverd sig=6 on SM8550 (Item #11).
+            fixup_entries.append(
+                b"dyld_shared_cache_arm64.09,6a0dc44,e923b96d,c0035fd6",
+            )
         if fixup_entries:
             chosen = launch_ctx.find(tree, "/chosen")
             fixups = b"\0".join(fixup_entries) + b"\0"
