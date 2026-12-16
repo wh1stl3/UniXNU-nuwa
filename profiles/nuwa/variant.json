@@ -10,7 +10,7 @@
   "hid_kf": true,
   "hid_rpt": false,
   "ls_fixup": true,
-  "madgate_fixup": true,
+  "madgate_fixup": false,
   "sb_fixup": true,
   "seed_profile": "skip_setup",
   "smp_cpus": 8,

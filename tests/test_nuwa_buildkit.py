@@ -471,7 +471,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             "hid_kf": True,
             "hid_rpt": False,
             "ls_fixup": True,
-            "madgate_fixup": True,
+            "madgate_fixup": False,
             "sb_fixup": True,
             "seed_profile": "skip_setup",
             "smp_cpus": 8,
