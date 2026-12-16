@@ -423,7 +423,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             "aks=1",
             "disable-watchdogd=1",
             "sheng-data-persist=2",
-            "nuwa-lite=2",
+            "nuwa-lite=1",
             "sheng-smp=1",
             "armcpu-spi-ipi=1",
             "cpus=8",
@@ -487,7 +487,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertIn("nuwa-gpu-probe=5", daily_args)
         self.assertIn("nuwa-gpu-addon=1", daily_args)
         self.assertIn("nuwa-no-lc=1", daily_args)
-        self.assertIn("nuwa-lite=2", daily_args)
+        self.assertIn("nuwa-lite=1", daily_args)
         self.assertNotIn("disable-jobs=com.apple.iconservices.iconservicesagent", daily_args)
         self.assertNotIn("sheng-data-reset=1", daily_args)
         self.assertNotIn("nuwa-waitchain=1", daily_args)
@@ -505,6 +505,7 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertNotIn("sheng-dpu-scanout=2", nogpu_args)
         self.assertNotIn("sheng-vsync=120", nogpu_args)
         self.assertIn("nuwa-waitchain=1", nogpu_args)
+        self.assertIn("nuwa-lite=2", nogpu_args)
 
         banner_args = self.payload.build_boot_args({**default_variant, "diag_banner": True}).split()
         self.assertIn("boot-progress-scale=3", banner_args)
