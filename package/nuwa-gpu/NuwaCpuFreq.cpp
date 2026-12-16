@@ -33,6 +33,9 @@ extern struct NuwaCpuMetalDiag native_adreno_metal_diag;
 
 char native_cpufreq_row[120] = "";
 volatile uint32_t native_cpufreq_stage = 0;
+volatile uint32_t nuwa_therm_cpu_cap_pct = 100u;
+volatile uint32_t nuwa_therm_gpu_max_lvl = 8u;
+volatile uint32_t nuwa_therm_level = 0u;
 
 void nuwa_cpufreq_install(void);
 void nuwa_cpufreq_set_step(const char *msg);
@@ -215,7 +218,58 @@ static void cpuFreqThread(void *, wait_result_t) {
 
 	uint32_t prevMetalCalls = native_adreno_metal_diag.calls;
 	uint8_t gpuHist = 0;
+	static constexpr uint64_t kTsensPhys[3] = { 0x0c271000ULL, 0x0c272000ULL, 0x0c273000ULL };
+	IOMemoryMap *tsensMap[3] = { nullptr, nullptr, nullptr };
+	volatile uint32_t *tsensVa[3] = { nullptr, nullptr, nullptr };
+	for (unsigned i = 0; i < 3u; ++i) {
+		if (IODeviceMemory *m = IODeviceMemory::withRange(kTsensPhys[i], 0x1000u)) {
+			tsensMap[i] = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+			m->release();
+			if (tsensMap[i]) {
+				tsensVa[i] = reinterpret_cast<volatile uint32_t *>(tsensMap[i]->getVirtualAddress());
+			}
+		}
+	}
+	uint32_t thermTick = 0u;
+	uint32_t thermLvl = 0u;
+
 	for (;;) {
+		if ((thermTick++ & 0xfu) == 0u) {
+			auto readMaxDeciC = [](volatile uint32_t *va, unsigned lo, unsigned hi) -> int32_t {
+				if (!va) return -999;
+				int32_t mx = -999;
+				for (unsigned n = lo; n <= hi; ++n) {
+					uint32_t v = va[(0x0a0u + 4u * n) / 4u];
+					if (v & (1u << 21)) {
+						int32_t t = static_cast<int32_t>(v & 0xfffu);
+						if (t & 0x800) t |= ~0xfff;
+						if (t > mx) mx = t;
+					}
+				}
+				return mx;
+			};
+			int32_t cBig = readMaxDeciC(tsensVa[0], 1u, 15u);
+			int32_t cLit = readMaxDeciC(tsensVa[1], 1u, 3u);
+			int32_t gMax = readMaxDeciC(tsensVa[2], 1u, 8u);
+			int32_t socMax = (cBig > cLit) ? cBig : cLit;
+			if (gMax > socMax) socMax = gMax;
+			if (socMax >= 950) thermLvl = 3u;
+			else if (thermLvl == 3u && socMax < 850) thermLvl = (socMax >= 800) ? 1u : 0u;
+			else if (thermLvl < 3u) {
+				if (socMax >= 880) thermLvl = 2u;
+				else if (thermLvl == 2u && socMax < 820) thermLvl = (socMax >= 800) ? 1u : 0u;
+				else if (thermLvl < 2u) {
+					if (socMax >= 800) thermLvl = 1u;
+					else if (thermLvl == 1u && socMax < 750) thermLvl = 0u;
+				}
+			}
+			static constexpr uint32_t kCpuCapTbl[4] = { 100u, 80u, 60u, 30u };
+			static constexpr uint32_t kGpuCapTbl[4] = { 8u, 7u, 5u, 3u };
+			__atomic_store_n(&nuwa_therm_level, thermLvl, __ATOMIC_RELAXED);
+			__atomic_store_n(&nuwa_therm_cpu_cap_pct, kCpuCapTbl[thermLvl], __ATOMIC_RELAXED);
+			__atomic_store_n(&nuwa_therm_gpu_max_lvl, kGpuCapTbl[thermLvl], __ATOMIC_RELAXED);
+		}
+		const uint32_t thermCapPct = __atomic_load_n(&nuwa_therm_cpu_cap_pct, __ATOMIC_RELAXED);
 		IOSleep(16);
 		uint64_t nowNs = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
@@ -306,8 +360,13 @@ static void cpuFreqThread(void *, wait_result_t) {
 					if (needKhz < floorKhz) needKhz = floorKhz;
 				}
 			}
+			const uint32_t thermMaxKhz = (maxKhz * thermCapPct) / 100u;
+			if (needKhz > thermMaxKhz) needKhz = thermMaxKhz;
 			const uint32_t want = pickLevelAtOrAbove(gDom[d], needKhz);
 			if (want > gDom[d].cur) {
+				writeLevel(gDom[d], want, false);
+				gDom[d].lowStreak = 0u;
+			} else if (thermCapPct < 100u && want < gDom[d].cur) {
 				writeLevel(gDom[d], want, false);
 				gDom[d].lowStreak = 0u;
 			} else if (!bootBoost && gDom[d].cur > 0u &&

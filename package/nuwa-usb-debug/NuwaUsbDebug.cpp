@@ -50,6 +50,8 @@ extern volatile int nuwa_wallpaper_status __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t nuwa_therm_cpu_cap_pct __attribute__((weak_import));
+extern volatile uint32_t nuwa_therm_gpu_max_lvl __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern void nuwa_backlight_force(uint32_t level);
 
@@ -617,11 +619,16 @@ static void dumpStatusToUsb() {
 			int32_t ddrT   = readMaxDeciC(gTsensVa[1], 9u, 9u);
 			int32_t gpuMax = readMaxDeciC(gTsensVa[2], 1u, 8u);
 			char trow[128];
+			const unsigned cCap = (&nuwa_therm_cpu_cap_pct != nullptr)
+			    ? __atomic_load_n(&nuwa_therm_cpu_cap_pct, __ATOMIC_RELAXED) : 100u;
+			const unsigned gCap = (&nuwa_therm_gpu_max_lvl != nullptr)
+			    ? __atomic_load_n(&nuwa_therm_gpu_max_lvl, __ATOMIC_RELAXED) : 8u;
 			snprintf(trow, sizeof(trow),
-			         "THERM cpu=%d.%dC gpu=%d.%dC ddr=%d.%dC\r\n",
+			         "THERM cpu=%d.%dC gpu=%d.%dC ddr=%d.%dC cap=%u%%/L%u\r\n",
 			         cpuMax / 10, (cpuMax >= 0 ? cpuMax : -cpuMax) % 10,
 			         gpuMax / 10, (gpuMax >= 0 ? gpuMax : -gpuMax) % 10,
-			         ddrT / 10, (ddrT >= 0 ? ddrT : -ddrT) % 10);
+			         ddrT / 10, (ddrT >= 0 ? ddrT : -ddrT) % 10,
+			         cCap, gCap);
 			logRingPush(trow, strlen(trow));
 		}
 	}
