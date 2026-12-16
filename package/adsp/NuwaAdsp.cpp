@@ -112,6 +112,8 @@ volatile uint32_t gSmp2pState = 0;
 volatile uint32_t gArcVotesOk = 0;
 volatile uint32_t gGprRemoteCid = 0;
 volatile uint32_t gGprRemoteIid = 0;
+volatile uint32_t gSpfState = 0;
+volatile uint32_t gSpfRspOp = 0;
 volatile uint32_t gChgBoostApplied = 0;
 volatile uint32_t gUsbSdpLimitMa = 900u;
 char gGlinkLastChan[24] = "";
@@ -552,11 +554,30 @@ struct GlinkRing {
 	uint32_t txSize = 0, rxSize = 0;
 	uint32_t remoteCid = 0, remoteIid = 0, remoteIidSize = 0;
 	uint32_t gprRemoteCid = 0, gprRemoteIid = 0;
+	uint32_t gprIids[32] = {};
+	uint32_t gprIidHead = 0, gprIidTail = 0;
 	bool versionDone = false;
 	bool openSent = false;
 	bool openDone = false;
 	bool gprOpenSent = false;
 	bool gprOpenDone = false;
+
+	void gprPushIid(uint32_t iid) {
+		if (!iid) return;
+		const uint32_t next = (gprIidHead + 1u) & 31u;
+		if (next != gprIidTail) {
+			gprIids[gprIidHead] = iid;
+			gprIidHead = next;
+		}
+		gprRemoteIid = iid;
+		__atomic_store_n(&gGprRemoteIid, iid, __ATOMIC_RELEASE);
+	}
+	uint32_t gprPopIid() {
+		if (gprIidTail == gprIidHead) return 0u;
+		const uint32_t iid = gprIids[gprIidTail];
+		gprIidTail = (gprIidTail + 1u) & 31u;
+		return iid;
+	}
 
 	void ringDoorbell() {
 		__asm__ volatile("dsb sy" ::: "memory");
@@ -674,17 +695,22 @@ struct GlinkRing {
 				remoteIid = NuwaModemFat::rdLe32(rec + 4);
 				__atomic_store_n(&gGlinkRemoteIid, remoteIid, __ATOMIC_RELEASE);
 			} else if (cnt > 0u && gprRemoteCid != 0u && p1 == gprRemoteCid) {
-				uint8_t rec[8];
-				rxCopy(rec, 8u, 8u);
-				gprRemoteIid = NuwaModemFat::rdLe32(rec + 4);
-				__atomic_store_n(&gGprRemoteIid, gprRemoteIid, __ATOMIC_RELEASE);
+				const uint32_t n = (cnt > 24u) ? 24u : cnt;
+				for (uint32_t k = 0; k < n; ++k) {
+					uint8_t rec[8];
+					rxCopy(rec, 8u + k * 8u, 8u);
+					gprPushIid(NuwaModemFat::rdLe32(rec + 4));
+				}
 			}
 			rxAdvance(8u + cnt * 8u);
 		} else if (cmd == kGlinkCmdRxIntentReq) {
 			rxAdvance(8u);
-			sendCmd(kGlinkCmdRxIntentAck, 1u, 1u);
-		} else if (cmd == kGlinkCmdRxDone) {
+			sendCmd(kGlinkCmdRxIntentAck, p1, 1u);
+		} else if (cmd == kGlinkCmdRxDone || cmd == kGlinkCmdRxDoneReuse) {
 			rxAdvance(8u);
+			if (cmd == kGlinkCmdRxDoneReuse && gprRemoteCid != 0u && p1 == gprRemoteCid) {
+				gprPushIid(p2);
+			}
 		} else if (cmd == kGlinkCmdTxData) {
 			if (rxAvail() < 16u) return false;
 			uint8_t dh[8];
@@ -698,8 +724,9 @@ struct GlinkRing {
 				if (outLen) *outLen = chunkSize;
 			}
 			rxAdvance(16u + chunkSize);
-			// Re-arm RX intent with reuse on local cid=1
-			sendCmd(kGlinkCmdRxDoneReuse, 1u, p2);
+			// Re-arm RX intent with reuse on the matching local channel ID (1=PMIC_RTR, 2=adsp_apps)
+			const uint16_t rxLcid = (gprRemoteCid != 0u && p1 == gprRemoteCid) ? 2u : 1u;
+			sendCmd(kGlinkCmdRxDoneReuse, rxLcid, p2);
 			return (outLen && *outLen > 0u);
 		} else if (cmd == kGlinkCmdClose) {
 			rxAdvance(8u);
@@ -756,6 +783,45 @@ struct GlinkRing {
 				const uint32_t rOwner = NuwaModemFat::rdLe32(rxBuf + 0);
 				const uint32_t rOp    = NuwaModemFat::rdLe32(rxBuf + 8);
 				if (rOwner == kPmicOwnerBattmgr && rOp == opcode) {
+					return true;
+				}
+			}
+			IODelay(1000);
+		}
+		return false;
+	}
+
+	bool querySpfState(uint32_t *outState, uint32_t *outOp) {
+		if (!gprOpenDone) return false;
+		const uint32_t iid = gprPopIid();
+		if (!iid) return false;
+		// Standard 24-byte Qualcomm AudioReach GPR header (include/linux/soc/qcom/apr.h):
+		// w0: version=0 | hdr_size=6 (6*4=24B) << 4 | pkt_size=24 << 8
+		// w1: dest_domain=2 (GPR_DOMAIN_ID_ADSP) | src_domain=3 (GPR_DOMAIN_ID_APPS) << 8
+		// w2: src_port=0x2000 (APPS client), w3: dest_port=1 (APM_MODULE_INSTANCE_ID), w4: token=1, w5: APM_CMD_GET_SPF_STATE
+		uint32_t pkt[6] = {
+			(24u << 8) | (6u << 4) | 0u,
+			(3u << 8) | 2u,
+			0x2000u,
+			1u,
+			1u,
+			0x01001021u
+		};
+		uint32_t txHdr[4] = {
+			(static_cast<uint32_t>(2u) << 16) | kGlinkCmdTxData,
+			iid,
+			sizeof(pkt),
+			0u
+		};
+		txWrite(txHdr, sizeof(txHdr), pkt, sizeof(pkt));
+		uint8_t rxBuf[128];
+		for (unsigned t = 0; t < 200u; ++t) {
+			uint32_t rxLen = 0;
+			if (pollOnce(rxBuf, sizeof(rxBuf), &rxLen) && rxLen >= 24u) {
+				const uint32_t rOp = NuwaModemFat::rdLe32(rxBuf + 20);
+				if (outOp) *outOp = rOp;
+				if (rOp == 0x02001007u && rxLen >= 28u) { // APM_CMD_RSP_GET_SPF_STATE
+					if (outState) *outState = NuwaModemFat::rdLe32(rxBuf + 24);
 					return true;
 				}
 			}
@@ -923,6 +989,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 
 	// 7. Continuous qcom_battmgr polling loop (every 2s) + USB SDP limit & screen-off fast charging
 	bool lastScreenOff = false;
+	bool spfQueried = false;
 	uint32_t lastAppliedLimitMa = 0u;
 	for (;;) {
 		// Always drain incoming GLINK control frames (late remote OPEN / INTENT) so st=4 never wedges.
@@ -934,6 +1001,16 @@ static void adspThreadEntry(void *, wait_result_t) {
 		}
 		if (glink.gprOpenDone && glink.gprRemoteCid && !glink.gprRemoteIid) {
 			glink.sendCmd(kGlinkCmdRxIntentReq, 2u, 128u);
+		}
+		if (!spfQueried && glink.gprOpenDone && glink.gprIidTail != glink.gprIidHead) {
+			spfQueried = true;
+			uint32_t spf = 0, op = 0;
+			if (glink.querySpfState(&spf, &op)) {
+				__atomic_store_n(&gSpfState, spf, __ATOMIC_RELEASE);
+			}
+			if (op != 0u) {
+				__atomic_store_n(&gSpfRspOp, op, __ATOMIC_RELEASE);
+			}
 		}
 		glink.saveRingSnap();
 		uint32_t cap = 0, mv = 0, ma = 0, temp = 0, st = 0;
@@ -979,7 +1056,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 			if (&nuwa_backlight_get_stats != nullptr) {
 				nuwa_backlight_get_stats(&blReq, &blWr, &hzRc);
 			}
-			const bool screenOff = (blWr == 0u);
+			const bool screenOff = (blReq == 0u);
 			const uint32_t sdpMa = __atomic_load_n(&gUsbSdpLimitMa, __ATOMIC_RELAXED);
 			if (uOn != 0u && sdpMa > 0u) {
 				const uint32_t curMaxMa = gTelem.usbCurrMaxMa;
@@ -1049,13 +1126,15 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 	const uint32_t st = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
 	if (__atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE)) {
 		snprintf(buf, cap,
-		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u/lim%u) gpr=%u/%u n=%u",
+		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u/lim%u) gpr=%u/%u spf=%u/%x n=%u",
 		         st, gTelem.capacityPct, gTelem.voltageMv, gTelem.currentMa,
 		         gTelem.tempDeciC / 10, (gTelem.tempDeciC >= 0 ? gTelem.tempDeciC : -gTelem.tempDeciC) % 10,
 		         gTelem.battStatus, gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
 		         gTelem.usbCurrMaxMa, __atomic_load_n(&gChgBoostApplied, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gGprRemoteCid, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gGprRemoteIid, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gSpfState, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gSpfRspOp, __ATOMIC_RELAXED),
 		         gTelem.pollCount);
 	} else {
 		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d arc=%u smp2p=%x rc=%u/%u/%u(%s)",
