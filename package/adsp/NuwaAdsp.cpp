@@ -19,6 +19,8 @@
 extern "C" {
 int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
 extern volatile uint32_t native_legacy_swapstat[16];
+volatile uint32_t nuwa_adsp_ipcc_id = 0;
+volatile uint32_t nuwa_adsp_qmp_st = 0;
 }
 
 namespace {
@@ -262,8 +264,9 @@ static int loadAndBootPas(NuwaModemFat::Fs &fs, const char *prefix,
 	return static_cast<int>(rc);
 }
 
-// ---- AOP QMP load_state for ADSP ----
+// ---- AOP QMP load_state for ADSP (with qcom_aoss qmp_open handshake) ----
 static int sendAopQmpAdspOn(volatile uint32_t *ipccVa) {
+	__atomic_store_n(&nuwa_adsp_ipcc_id, ipccVa[0], __ATOMIC_RELAXED);
 	IODeviceMemory *m = IODeviceMemory::withRange(kAopQmpPhys, kAopQmpSize);
 	IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
 	if (m) m->release();
@@ -273,6 +276,26 @@ static int sendAopQmpAdspOn(volatile uint32_t *ipccVa) {
 	if (magic != 0x4D41494Cu) {  // "MAIL"
 		map->release();
 		return -2;
+	}
+	// qcom_aoss.c offsets: +0x10=mcore_link_state, +0x14=ucore_link_state,
+	// +0x18=mcore_link_state_ack, +0x1C=ucore_link_state_ack,
+	// +0x20=mcore_ch_state, +0x24=ucore_ch_state, +0x28=mcore_ch_state_ack, +0x2C=ucore_ch_state_ack
+	const uint32_t mLink = qmp[0x10u / 4u];
+	const uint32_t mCh   = qmp[0x20u / 4u];
+	__atomic_store_n(&nuwa_adsp_qmp_st, (mLink & 0xFFFFu) | ((mCh & 0xFFFFu) << 16), __ATOMIC_RELAXED);
+	if (qmp[0x14u / 4u] != 1u || qmp[0x24u / 4u] != 1u) {
+		qmp[0x14u / 4u] = 1u; // ucore_link_state = UP
+		__asm__ volatile("dsb sy" ::: "memory");
+		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
+		for (unsigned i = 0; i < 1000u && qmp[0x1Cu / 4u] != 1u; ++i) IODelay(50);
+		qmp[0x18u / 4u] = qmp[0x10u / 4u]; // ack mcore_link_state
+		qmp[0x24u / 4u] = 1u;              // ucore_ch_state = UP
+		__asm__ volatile("dsb sy" ::: "memory");
+		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
+		for (unsigned i = 0; i < 1000u && qmp[0x2Cu / 4u] != 1u; ++i) IODelay(50);
+		qmp[0x28u / 4u] = qmp[0x20u / 4u]; // ack mcore_ch_state
+		__asm__ volatile("dsb sy" ::: "memory");
+		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
 	}
 	// Core mbox descriptor: +0x34 = mboxSize, +0x38 = mboxOff into MSGRAM
 	static const char kMsg[] = "{class: image, res: load_state, name: adsp, val: on}";

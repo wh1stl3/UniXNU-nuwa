@@ -43,6 +43,9 @@ extern char boot_process_rows[10][120] __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_legacy_direct[14];
+extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import));
+extern volatile uint32_t nuwa_adsp_ipcc_id __attribute__((weak_import));
+extern volatile uint32_t nuwa_adsp_qmp_st __attribute__((weak_import));
 extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state;
 extern volatile uint32_t nuwa_dsp_vy;
@@ -555,9 +558,9 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (gMdpVa) {
-			char geom[224];
+			char geom[240];
 			snprintf(geom, sizeof(geom),
-			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u iova=%08x str=%x\r\n",
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u iova=%08x str=%x slen=%u\r\n",
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
 			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4],
 			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[0], __ATOMIC_RELAXED) : 0u),
@@ -570,7 +573,8 @@ static void dumpStatusToUsb() {
 			         static_cast<unsigned>(native_legacy_direct[1]),
 			         static_cast<unsigned>(native_legacy_direct[6]),
 			         static_cast<unsigned>(native_legacy_direct[11]),
-			         gMdpVa[0x4014 / 4], gMdpVa[0x4024 / 4]);
+			         gMdpVa[0x4014 / 4], gMdpVa[0x4024 / 4],
+			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[2]) : 0u));
 			logRingPush(geom, strlen(geom));
 		}
 		if (&native_adreno_fence_wait[0] != nullptr) {
@@ -597,8 +601,10 @@ static void dumpStatusToUsb() {
 					nuwa_adsp_get_glink_ring(gr);
 					const size_t len = strlen(arow);
 					if (len < sizeof(arow) - 1u) {
-						snprintf(arow + len, sizeof(arow) - len, " ring=%u/%u/%u/%u",
-						         gr[0], gr[1], gr[2], gr[3]);
+						snprintf(arow + len, sizeof(arow) - len, " ring=%u/%u/%u/%u ipcc=%x qmpst=%x",
+						         gr[0], gr[1], gr[2], gr[3],
+						         (&nuwa_adsp_ipcc_id != nullptr ? __atomic_load_n(&nuwa_adsp_ipcc_id, __ATOMIC_RELAXED) : 0u),
+						         (&nuwa_adsp_qmp_st != nullptr ? __atomic_load_n(&nuwa_adsp_qmp_st, __ATOMIC_RELAXED) : 0u));
 					}
 				}
 				logRingPush(arow, strlen(arow));
