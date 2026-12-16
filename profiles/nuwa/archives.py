@@ -2010,6 +2010,15 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libNuwaWifi.a", [wifi_o])
 
+    # 10b1d. NuwaCamera (SM8550 CAM_CC + CCI0/1 read-only Front/Rear Sensor Chip ID probe)
+    cam_dir = DEVICE / "package/camera"
+    cam_o = replay_xnu_cpp(
+        cam_dir / "NuwaCamera.cpp",
+        work / "obj/NuwaCamera.o",
+        ["-I", str(cam_dir)],
+    )
+    make_archive("libNuwaCamera.a", [cam_o])
+
     # 10b2. NuwaBacklight (SM8550 MIPI DSI0 AMOLED DCS 0x51, independent of GPU/Battery, gated by nuwa-backlight=1)
     bl_o = replay_xnu_cpp(
         bat_dir / "NuwaBacklight.cpp",
