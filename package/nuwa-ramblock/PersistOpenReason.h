@@ -10,6 +10,10 @@ static inline const char *nuwa_persist_open_reason(int ok, const char *why)
     if (why && !strcmp(why, "legacy-reset-1")) return "ok rst=in1";
     if (why && !strcmp(why, "legacy-reset-2")) return "ok rst=in2";
     if (why && !strcmp(why, "legacy-reset-3")) return "ok rst=in3";
+    if (why && !strcmp(why, "auto-reset-0")) return "ok auto=in0";
+    if (why && !strcmp(why, "auto-reset-1")) return "ok auto=in1";
+    if (why && !strcmp(why, "auto-reset-2")) return "ok auto=in2";
+    if (why && !strcmp(why, "auto-reset-3")) return "ok auto=in3";
     return "ok";
   }
   if (!why) return "unknown";
@@ -36,6 +40,10 @@ static inline const char *nuwa_persist_open_reason(int ok, const char *why)
 // Bit 0/1 of the suffix identify the physical legacy anchors cleared.
 static inline const char *nuwa_persist_reset_done_reason(const char *why)
 {
+  if (!strcmp(why, "auto-reset-1")) return "ok auto=done1";
+  if (!strcmp(why, "auto-reset-2")) return "ok auto=done2";
+  if (!strcmp(why, "auto-reset-3")) return "ok auto=done3";
+  if (!strcmp(why, "auto-reset-0")) return "ok auto=done0";
   if (!strcmp(why, "legacy-reset-1")) return "ok rst=done1";
   if (!strcmp(why, "legacy-reset-2")) return "ok rst=done2";
   if (!strcmp(why, "legacy-reset-3")) return "ok rst=done3";

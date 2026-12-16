@@ -444,8 +444,9 @@ class TestPackagingAndAdt(unittest.TestCase):
         self.assertNotIn("sheng-data-reset=1", self.payload.BOOT_ARGS.split())
         self.assertLess(len(self.payload.BOOT_ARGS.encode("ascii")), 608)
         payload_src = (PROFILES_DIR / "payload.py").read_text(encoding="utf-8")
-        for line in ('"version = 1\\n"', '\'type = "xnu"\\n\'', '\'path = "Payloads/kernel.macho"\\n\'', '\'id = "install"\\n\'', '\'id = "tools"\\n\''):
+        for line in ('"version = 1\\n"', '\'type = "xnu"\\n\'', '\'path = "Payloads/kernel.macho"\\n\'', 'timeout = 1', '\'id = "tools"\\n\''):
             self.assertIn(line, payload_src)
+        self.assertNotIn('\'id = "install"\\n\'', payload_src)
         xnu_obj_src = (PROFILES_DIR / "xnu-objects.py").read_text(encoding="utf-8")
         self.assertIn('"start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=1"', xnu_obj_src)
         archives_src = (PROFILES_DIR / "archives.py").read_text(encoding="utf-8")

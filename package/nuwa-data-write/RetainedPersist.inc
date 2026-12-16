@@ -39,8 +39,8 @@ static bool persistReadLocked(uint64_t lba, unsigned n, void *dst) {
 static bool persistClearLegacyAnchorLocked(uint64_t lba, const uint8_t *zeroBlock);
 static bool persistWriteLocked(uint64_t lba, unsigned n, const uint8_t *src);
 
-static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool reset,
-                                    GptBuffers &g, unsigned &cleared, const char **why) {
+static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool &reset,
+                                    bool &autoReset, GptBuffers &g, unsigned &cleared, const char **why) {
   const auto &id = nuwaDataIdentity;
   const auto cap = id.capacity;
   if (!retainedReadyLocked() || combined_state.blocks != cap ||
@@ -76,10 +76,17 @@ static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool reset,
         return false;
       }
       disposable[i] = Disposable::Overlay::hasSuperblockMarker(g.ph, i);
-      if (disposable[i] && !reset) { *why = "legacy-disposable"; return false; }
       if (disposable[i] && !Disposable::Overlay::validSuperblockForSeed(g.ph, i, Disposable::Seed)) {
         *why = "legacy-reset-invalid";
         return false;
+      }
+      if (i == 1 && disposable[1]) {
+        *why = "legacy-reset-sb1";
+        return false;
+      }
+      if (i == 0 && disposable[0] && !reset) {
+        reset = true;
+        autoReset = true;
       }
     }
     if (disposable[0]) {
@@ -101,9 +108,9 @@ static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool reset,
       if (reset) *why = "legacy-reset-read";
       return false;
     }
-    if (!reset && V1ResetMarker::present(g.bh)) {
-      *why = "legacy-reset-pending";
-      return false;
+    if (!reset && (V1ResetMarker::present(g.bh) || memcmp(g.bh, "SHNGDATA", 8) != 0)) {
+      reset = true;
+      autoReset = true;
     }
     if (reset) {
       if (!retainedSlot.dataAllowed(retainedReadyLocked()) || !retainedOwnershipLocked()) {
@@ -185,8 +192,9 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
       !blocks || blocks > partition - reserve) return 0;
   const Window window{end - reserve - blocks, blocks};
   uint32_t resetValue = 0;
-  const bool reset = PE_parse_boot_argn("sheng-data-reset", &resetValue, sizeof resetValue) &&
-                     (resetValue == 1 || resetValue == 2);
+  bool reset = PE_parse_boot_argn("sheng-data-reset", &resetValue, sizeof resetValue) &&
+               (resetValue == 1 || resetValue == 2);
+  bool autoReset = false;
   auto *g = static_cast<GptBuffers *>(IOMallocZero(sizeof(GptBuffers)));
   if (!g) return 0;
   bool ok;
@@ -198,15 +206,18 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
          gStoreGeometry.first == id.userdataFirst && gStoreGeometry.last == id.userdataLast &&
          Disposable::seedMatches(native_ram_block_seed_sha256) &&
          placement(id, gStoreGeometry.imageBytes, reserve, window) &&
-         persistCheckMediaLocked(window, reserve, reset, *g, cleared, &failure);
+         persistCheckMediaLocked(window, reserve, reset, autoReset, *g, cleared, &failure);
     if (ok) persistWindow = window;
   }
   IOFree(g, sizeof(GptBuffers));
   if (!ok) { if (why) *why = failure; return 0; }
   if (firstLba) *firstLba = window.first;
-  if (why) *why = reset ? (cleared == 3 ? "legacy-reset-3" :
-                           cleared == 2 ? "legacy-reset-2" :
-                           cleared == 1 ? "legacy-reset-1" : "legacy-reset-0") : "";
+  if (why) *why = autoReset ? (cleared == 3 ? "auto-reset-3" :
+                               cleared == 2 ? "auto-reset-2" :
+                               cleared == 1 ? "auto-reset-1" : "auto-reset-0")
+                            : (reset ? (cleared == 3 ? "legacy-reset-3" :
+                                        cleared == 2 ? "legacy-reset-2" :
+                                        cleared == 1 ? "legacy-reset-1" : "legacy-reset-0") : "");
   return 1;
 }
 

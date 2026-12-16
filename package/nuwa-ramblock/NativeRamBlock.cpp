@@ -317,12 +317,21 @@ public:
         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
         stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
         StoreOps ops;
+        const bool autoReset = why && !strncmp(why, "auto-reset-", 11);
+        bool resetting = mode == 2 && (discardRequested() || autoReset);
 #if defined(NUWA_V1_NODUR)
-        const bool resetting = mode == 2 && discardRequested();
         if (resetting) ops.resetHeader = stage;
 #endif
-        persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
+        persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, resetting)
                                                           : persist::Open::Failed;
+        if (!resetting && mode == 2 && result == persist::Open::Kept && overlayBits && stage) {
+          resetting = true;
+#if defined(NUWA_V1_NODUR)
+          ops.resetHeader = stage;
+#endif
+          result = overlay.open(ops, pages, seedHash, false, overlayBits, true);
+          why = "auto-reset-0";
+        }
 #if defined(NUWA_V1_NODUR)
         if (resetting && result == persist::Open::Fresh) {
           if (!ops.finishReset()) {
