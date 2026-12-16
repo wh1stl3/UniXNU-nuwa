@@ -280,32 +280,31 @@ static int sendAopQmpAdspOn(volatile uint32_t *ipccVa) {
 		map->release();
 		return -2;
 	}
-	// Exact qcom_aoss.c qmp_open() state machine:
-	// ucore (AOP):  0x0C link, 0x10 link_ack, 0x14 ch, 0x18 ch_ack, 0x1C mbox_sz, 0x20 mbox_off
-	// mcore (APPS): 0x24 link, 0x28 link_ack, 0x2C ch, 0x30 ch_ack, 0x34 mbox_sz, 0x38 mbox_off
+	// Exact Linux drivers/soc/qcom/qcom_aoss.c qmp_open() state machine:
+	// ucore (AOP):  0x0C link (AOP wr), 0x10 link_ack (APPS wr), 0x14 ch (AOP wr), 0x18 ch_ack (APPS wr)
+	// mcore (APPS): 0x24 link (APPS wr), 0x28 link_ack (AOP wr), 0x2C ch (APPS wr), 0x30 ch_ack (AOP wr)
+	//               0x34 mbox_sz, 0x38 mbox_off
 	constexpr uint32_t kQmpStateUp = 0x0000FFFFu;
-	const uint32_t mLink = qmp[0x24u / 4u];
-	const uint32_t mCh   = qmp[0x2Cu / 4u];
-	__atomic_store_n(&nuwa_adsp_qmp_st, (mLink & 0xFFFFu) | ((mCh & 0xFFFFu) << 16), __ATOMIC_RELAXED);
-	if (mLink != kQmpStateUp || qmp[0x28u / 4u] != kQmpStateUp) {
+	if (qmp[0x10u / 4u] != kQmpStateUp || qmp[0x24u / 4u] != kQmpStateUp || qmp[0x28u / 4u] != kQmpStateUp) {
+		for (unsigned i = 0; i < 2000u && qmp[0x0Cu / 4u] != kQmpStateUp; ++i) IODelay(50);
+		qmp[0x10u / 4u] = kQmpStateUp; // UCORE_LINK_STATE_ACK (APPS acks AOP link)
 		qmp[0x24u / 4u] = kQmpStateUp; // MCORE_LINK_STATE = UP
 		__asm__ volatile("dsb sy" ::: "memory");
 		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
-		for (unsigned i = 0; i < 2000u && (qmp[0x0Cu / 4u] != kQmpStateUp || qmp[0x10u / 4u] != kQmpStateUp); ++i) IODelay(50);
-		qmp[0x28u / 4u] = kQmpStateUp; // MCORE_LINK_STATE_ACK
-		__asm__ volatile("dsb sy" ::: "memory");
-		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
+		for (unsigned i = 0; i < 2000u && qmp[0x28u / 4u] != kQmpStateUp; ++i) IODelay(50);
 	}
-	if (mCh != kQmpStateUp || qmp[0x30u / 4u] != kQmpStateUp) {
+	if (qmp[0x18u / 4u] != kQmpStateUp || qmp[0x2Cu / 4u] != kQmpStateUp || qmp[0x30u / 4u] != kQmpStateUp) {
 		qmp[0x2Cu / 4u] = kQmpStateUp; // MCORE_CH_STATE = UP
 		__asm__ volatile("dsb sy" ::: "memory");
 		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
-		for (unsigned i = 0; i < 2000u && (qmp[0x14u / 4u] != kQmpStateUp || qmp[0x18u / 4u] != kQmpStateUp); ++i) IODelay(50);
-		qmp[0x30u / 4u] = kQmpStateUp; // MCORE_CH_STATE_ACK
+		for (unsigned i = 0; i < 2000u && qmp[0x30u / 4u] != kQmpStateUp; ++i) IODelay(50);
+		for (unsigned i = 0; i < 2000u && qmp[0x14u / 4u] != kQmpStateUp; ++i) IODelay(50);
+		qmp[0x18u / 4u] = kQmpStateUp; // UCORE_CH_STATE_ACK (APPS acks AOP channel)
 		__asm__ volatile("dsb sy" ::: "memory");
 		ipccVa[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
 	}
-	__atomic_store_n(&nuwa_adsp_qmp_st, (qmp[0x24u / 4u] & 0xFFFFu) | ((qmp[0x2Cu / 4u] & 0xFFFFu) << 16), __ATOMIC_RELAXED);
+	// Telemetry: pack AOP's MCORE_LINK_ACK (low 16) and MCORE_CH_ACK (high 16)
+	__atomic_store_n(&nuwa_adsp_qmp_st, (qmp[0x28u / 4u] & 0xFFFFu) | ((qmp[0x30u / 4u] & 0xFFFFu) << 16), __ATOMIC_RELAXED);
 	// Core mbox descriptor: +0x34 = mboxSize, +0x38 = mboxOff into MSGRAM
 	static const char kMsg[] = "{class: image, res: load_state, name: adsp, val: on}";
 	const uint32_t len = (static_cast<uint32_t>(sizeof(kMsg)) + 3u) & ~3u;
@@ -333,6 +332,10 @@ static int sendAopQmpAdspOn(volatile uint32_t *ipccVa) {
 	__asm__ volatile("dsb sy" ::: "memory");
 	for (unsigned i = 0; i < 2000u && mbox[0] != 0u; ++i) IODelay(100);
 	const int rc = (mbox[0] == 0u) ? 0 : -3;
+	if (rc != 0) {
+		mbox[0] = 0u; // clear wedged slot per qcom_aoss.c
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
 	map->release();
 	return rc;
 }
@@ -766,7 +769,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 }  // namespace
 
 extern "C" void nuwa_adsp_start(void) {
-	unsigned en = 0u;
+	unsigned en = 2u;
 	(void)PE_parse_boot_argn("nuwa-adsp", &en, sizeof(en));
 	if (en == 0u) {
 		__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);

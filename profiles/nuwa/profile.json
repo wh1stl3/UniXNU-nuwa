@@ -433,6 +433,10 @@
           "kind": "source"
         },
         {
+          "path": "package/camera",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaBootPrefs.h",
           "kind": "source"
         },
