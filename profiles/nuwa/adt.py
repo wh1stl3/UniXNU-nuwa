@@ -55,7 +55,9 @@ def build(output):
     merged_adt = merge_tables(os_cfg.get("adt", {}), override_adt)
     chosen_u32 = dict(merged_adt.get("chosen", {}).get("u32", {}))
     chosen_u32.pop("chip-id", None)
-    chosen_u32["display-scale"] = 3
+    # Integer 720x1600pt on native 1440x3200 panel (matching ishtar/venus) to avoid
+    # fractional 3200/3 = 1066.67pt bottom clipping/glitch strip.
+    chosen_u32["display-scale"] = 2
     merged_adt["chosen"] = merge_tables(merged_adt.get("chosen", {}), {"u32": chosen_u32})
     defaults_u32 = dict(merged_adt.get("defaults", {}).get("u32", {}))
     defaults_u32["no-effaceable-storage"] = 1

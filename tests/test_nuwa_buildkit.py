@@ -626,7 +626,7 @@ class TestPackagingAndAdt(unittest.TestCase):
             chosen_props = {k: v for k, _flags, v in chosen["properties"]}
             for key in ("dram-base", "dram-size", "darwinboot-memory-size", "display-scale", "chip-id", "unique-chip-id"):
                 self.assertIn(key, chosen_props)
-            self.assertEqual(chosen_props["display-scale"], struct.pack("<I", 3))
+            self.assertEqual(chosen_props["display-scale"], struct.pack("<I", 2))
             defaults = self.launch_ctx.find(tree, "/defaults")
             defaults_props = {k: v for k, _flags, v in defaults["properties"]}
             self.assertEqual(defaults_props.get("no-effaceable-storage"), struct.pack("<I", 1))
