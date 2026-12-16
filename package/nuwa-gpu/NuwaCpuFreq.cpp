@@ -14,6 +14,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
+#include "../nuwa-usb-debug/NuwaAutotestCore.h"
 #include <string.h>
 
 extern "C" {
@@ -302,6 +303,7 @@ static void cpuFreqThread(void *, wait_result_t) {
 		 * works identically for CPU, GOP, and DPU direct scanout). Cap pre-UI CPU to 78% so peak
 		 * boot + UFS + ADSP current never triggers low-battery PM8550B UVLO (t=13s reset). */
 		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
+		nuwa_trace_event(NUWA_TR_CPU, 1u, rawThermCapPct, dispFlips);
 		const bool uiReady = (dispFlips > 3u);
 		const uint32_t thermCapPct = (!uiReady && rawThermCapPct > 78u) ? 78u : rawThermCapPct;
 		const bool bootBoost = (gBootBoostMs > 0u) && !uiReady &&

@@ -1553,6 +1553,36 @@ def build(headers_archive, xnu_dir, output):
             'unsigned locked=1;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));',
             1,
         )
+        # Workloop-serialized safe snapshot helper + zero-overhead DPU trace hook for COM3 autotest.
+        snap_anchor = 'extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}'
+        assert snap_anchor in gfb_src_text, "expected native_legacy_direct_snapshot anchor in NativeLegacyDisplay.cpp"
+        gfb_src_text = gfb_src_text.replace(
+            snap_anchor,
+            snap_anchor + '\n'
+            'extern "C" void native_legacy_direct_snapshot_sync(void) {\n'
+            '    if(!gDirectDisplay)return;\n'
+            '    IOWorkLoop *wl=gDirectDisplay->getWorkLoop();\n'
+            '    if(!wl){native_legacy_direct_snapshot();return;}\n'
+            '    (void)wl->runAction([](OSObject *,void *,void *,void *,void *)->IOReturn{\n'
+            '        native_legacy_direct_snapshot();\n'
+            '        return kIOReturnSuccess;\n'
+            '    },gDirectDisplay);\n'
+            '}',
+            1,
+        )
+        flip_tr_anchor = "flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;"
+        if flip_tr_anchor in gfb_src_text:
+            gfb_src_text = (
+                'extern "C" { extern volatile unsigned int nuwa_trace_active; '
+                'void nuwa_trace_emit_ts(unsigned long long ts, unsigned short cat, unsigned short op, unsigned int a0, unsigned long long a1); }\n'
+                + gfb_src_text.replace(
+                    flip_tr_anchor,
+                    "if(__builtin_expect(__atomic_load_n(&nuwa_trace_active,__ATOMIC_RELAXED)!=0u,0))"
+                    "nuwa_trace_emit_ts(mach_absolute_time(),4u,1u,uint32_t(slot),uint64_t(sourceStride));\n"
+                    "                " + flip_tr_anchor,
+                    1,
+                )
+            )
     gfb_staged = work / "src/NativeLegacyDisplay.cpp"
     gfb_staged.parent.mkdir(parents=True, exist_ok=True)
     gfb_staged.write_text(gfb_src_text)
@@ -1935,6 +1965,7 @@ def build(headers_archive, xnu_dir, output):
         halt_late_o,
         halt_install_o,
         compile_obj(CLANG, stubs_c, work / "obj/nuwa_link_stubs.o"),
+        compile_obj(CLANG, DEVICE / "package/nuwa-usb-debug/NuwaAutotestCore.c", work / "obj/NuwaAutotestCore.o"),
     ]
     make_archive("libNuwaSupport.a", support_objs)
 

@@ -25,9 +25,15 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/dirent.h>
+#include <sys/fcntl.h>
+#include <sys/msgbuf.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
 
 #include "../nuwa-touch/BootResetCore.h"
 #include "../nuwa-touch/SmmuBypass.h"
+#include "NuwaAutotestCore.h"
 
 extern "C" {
 void nuwa_usb_debug_install(void);
@@ -66,6 +72,14 @@ extern volatile uint32_t nuwa_therm_cpu_cap_pct __attribute__((weak_import));
 extern volatile uint32_t nuwa_therm_gpu_max_lvl __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern void nuwa_backlight_force(uint32_t level);
+extern IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y, uint8_t contact_id, uint8_t count) __attribute__((weak_import));
+extern IOReturn nuwa_hid_send_buttons(uint8_t mask) __attribute__((weak_import));
+extern volatile uint32_t nuwa_hid_stage __attribute__((weak_import));
+extern void native_legacy_direct_snapshot_sync(void) __attribute__((weak_import));
+extern void nuwa_boot_progress_copy_crashes(char *out, size_t cap) __attribute__((weak_import));
+extern void bsd_log_lock_safe(void);
+extern void bsd_log_unlock(void);
+extern vnode_t rootvnode;
 
 char nuwa_usb_debug_row[96] = "";
 }
@@ -284,7 +298,12 @@ static inline void dmaInv(void *addr, size_t len) {
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+static volatile uint32_t gBinTxActive = 0;
+
 static void logRingPush(const char *s, size_t n) {
+	if (__atomic_load_n(&gBinTxActive, __ATOMIC_ACQUIRE) != 0u) {
+		return;
+	}
 	for (size_t i = 0; i < n; ++i) {
 		uint32_t w = __atomic_load_n(&gLogWr, __ATOMIC_RELAXED);
 		for (;;) {
@@ -462,6 +481,387 @@ static void kickBulkIn() {
 		gBulkInRsc = (out >> 16) & 0x7fu;
 		gBulkInBusy = true;
 		gTxBytes = gTxBytes + static_cast<uint32_t>(n);
+	}
+}
+
+static void processEvents();
+
+static bool usbStreamDrain() {
+	for (unsigned i = 0; i < 4000u; ++i) {
+		processEvents();
+		if (gConfigVal) kickBulkIn();
+		if (!gBulkInBusy && __atomic_load_n(&gLogWr, __ATOMIC_ACQUIRE) == __atomic_load_n(&gLogRd, __ATOMIC_ACQUIRE)) {
+			return true;
+		}
+		IODelay(50);
+	}
+	return !gBulkInBusy;
+}
+
+static bool usbStreamRaw(const void *data, size_t len) {
+	const uint8_t *p = static_cast<const uint8_t *>(data);
+	size_t sent = 0;
+	while (sent < len) {
+		if (!gConfigVal) return false;
+		size_t chunk = len - sent;
+		if (chunk > kBulkInMax) chunk = kBulkInMax;
+		memcpy(gDmaVa + kBulkInBufOff, p + sent, chunk);
+		dmaClean(gDmaVa + kBulkInBufOff, chunk);
+		Dwc3Trb *trb = reinterpret_cast<Dwc3Trb *>(gDmaVa + kBulkInTrbOff);
+		const uint64_t bufPa = gDmaPa + kBulkInBufOff;
+		const uint64_t trbPa = gDmaPa + kBulkInTrbOff;
+		trb->bpl  = static_cast<uint32_t>(bufPa & 0xffffffffu);
+		trb->bph  = static_cast<uint32_t>(bufPa >> 32);
+		trb->size = static_cast<uint32_t>(chunk);
+		trb->ctrl = kTrbHwo | kTrbLst | kTrbIoc | kTrbCtlNormal;
+		dmaClean(trb, sizeof(*trb));
+		uint32_t out = 0;
+		if (!depCmd(3u, kCmdStartTransfer, static_cast<uint32_t>(trbPa >> 32),
+		            static_cast<uint32_t>(trbPa & 0xffffffffu), 0u, &out)) {
+			return false;
+		}
+		gBulkInRsc = (out >> 16) & 0x7fu;
+		gBulkInBusy = true;
+		gTxBytes = gTxBytes + static_cast<uint32_t>(chunk);
+		for (unsigned w = 0; w < 20000u && gBulkInBusy && gConfigVal; ++w) {
+			processEvents();
+			IODelay(25);
+		}
+		if (gBulkInBusy || !gConfigVal) return false;
+		sent += chunk;
+	}
+	return true;
+}
+
+/* ---- Non-blocking synthetic HID injector (tap / swipe / key) ---- */
+struct InjectState {
+	uint8_t  mode; /* 0=idle, 1=touch(tap/swipe), 2=key */
+	uint8_t  keyMask;
+	int32_t  x1, y1, x2, y2;
+	uint64_t startNs;
+	uint64_t durNs;
+	uint64_t lastStepNs;
+	uint16_t lastHx, lastHy;
+};
+static InjectState gInject = {};
+
+static void tickInject() {
+	if (gInject.mode == 0u) return;
+	uint64_t nowNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+	const uint64_t elapsed = (nowNs >= gInject.startNs) ? (nowNs - gInject.startNs) : 0ULL;
+	if (gInject.mode == 1u) {
+		if (elapsed >= gInject.durNs) {
+			uint16_t hx = 0, hy = 0;
+			nuwa_hid_clamp_scale(gInject.x2, gInject.y2, &hx, &hy);
+			if (&nuwa_hid_send_1finger != nullptr) {
+				(void)nuwa_hid_send_1finger(false, hx, hy, 1u, 0u);
+			}
+			gInject.mode = 0u;
+			return;
+		}
+		if (nowNs >= gInject.lastStepNs + 8000000ULL) { /* ~120Hz interpolation */
+			gInject.lastStepNs = nowNs;
+			const int64_t dx = static_cast<int64_t>(gInject.x2 - gInject.x1);
+			const int64_t dy = static_cast<int64_t>(gInject.y2 - gInject.y1);
+			const int32_t cx = gInject.x1 + static_cast<int32_t>((dx * static_cast<int64_t>(elapsed)) / static_cast<int64_t>(gInject.durNs));
+			const int32_t cy = gInject.y1 + static_cast<int32_t>((dy * static_cast<int64_t>(elapsed)) / static_cast<int64_t>(gInject.durNs));
+			uint16_t hx = 0, hy = 0;
+			nuwa_hid_clamp_scale(cx, cy, &hx, &hy);
+			if (hx != gInject.lastHx || hy != gInject.lastHy) {
+				gInject.lastHx = hx;
+				gInject.lastHy = hy;
+				if (&nuwa_hid_send_1finger != nullptr) {
+					(void)nuwa_hid_send_1finger(true, hx, hy, 1u, 1u);
+				}
+			}
+		}
+	} else if (gInject.mode == 2u) {
+		if (elapsed >= gInject.durNs) {
+			if (&nuwa_hid_send_buttons != nullptr) {
+				(void)nuwa_hid_send_buttons(0u);
+			}
+			gInject.mode = 0u;
+		}
+	}
+}
+
+/* ---- Deferred streaming commands (run outside processEvents()) ---- */
+enum PendingOp : uint8_t {
+	kPendNone = 0,
+	kPendSnapPreview,
+	kPendSnapFull,
+	kPendLs,
+	kPendCat,
+	kPendKlog,
+	kPendCrash,
+	kPendTraceDump,
+};
+static volatile uint8_t gPendOp = kPendNone;
+static char     gPendPath[256] = {};
+static uint64_t gPendOff = 0;
+static uint32_t gPendLen = 0;
+
+static void execSnap(bool full) {
+	if (&native_legacy_direct_snapshot_sync != nullptr) {
+		native_legacy_direct_snapshot_sync();
+	}
+	PE_Video video = {};
+	if (PE_current_console(&video) != 0 || video.v_baseAddr == 0 ||
+	    video.v_width == 0 || video.v_height == 0 || video.v_rowBytes < video.v_width * 4u) {
+		const char *e = "ERR snap no console\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	const size_t fbBytes = static_cast<size_t>(video.v_rowBytes) * static_cast<size_t>(video.v_height);
+	IODeviceMemory *mem = IODeviceMemory::withRange(video.v_baseAddr, fbBytes);
+	IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
+	if (mem) mem->release();
+	if (!map) {
+		const char *e = "ERR snap map fail\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	const volatile uint8_t *fb = reinterpret_cast<const volatile uint8_t *>(map->getVirtualAddress());
+	const uint32_t step = full ? 1u : 4u;
+	const uint32_t outW = static_cast<uint32_t>(video.v_width) / step;
+	const uint32_t outH = static_cast<uint32_t>(video.v_height) / step;
+	const uint32_t rowRgbBytes = outW * 3u;
+	const uint32_t payloadLen = rowRgbBytes * outH;
+
+	uint8_t rowBuf[NUWA_SCREEN_W * 3u];
+	if (rowRgbBytes > sizeof(rowBuf)) {
+		map->release();
+		const char *e = "ERR snap width\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	/* Pass 1: compute CRC32 over RGB24 pixels */
+	uint32_t crc = 0xFFFFFFFFu;
+	for (uint32_t y = 0; y < outH; ++y) {
+		const volatile uint8_t *srcRow = fb + static_cast<size_t>(y * step) * static_cast<size_t>(video.v_rowBytes);
+		for (uint32_t x = 0; x < outW; ++x) {
+			const uint32_t px = *reinterpret_cast<const volatile uint32_t *>(srcRow + static_cast<size_t>(x * step) * 4u);
+			rowBuf[x * 3u + 0u] = static_cast<uint8_t>((px >> 16) & 0xFFu); /* R */
+			rowBuf[x * 3u + 1u] = static_cast<uint8_t>((px >> 8) & 0xFFu);  /* G */
+			rowBuf[x * 3u + 2u] = static_cast<uint8_t>(px & 0xFFu);         /* B */
+		}
+		crc = nuwa_crc32_update(crc, rowBuf, rowRgbBytes);
+	}
+	struct nuwa_bin_hdr hdr = {};
+	memcpy(hdr.magic, NUWA_BIN_MAGIC, 8u);
+	hdr.type = NUWA_BIN_TYPE_SNAP;
+	hdr.width = outW;
+	hdr.height = outH;
+	hdr.payload_len = payloadLen;
+	hdr.crc32 = nuwa_crc32_finish(crc);
+
+	__atomic_store_n(&gBinTxActive, 1u, __ATOMIC_RELEASE);
+	(void)usbStreamDrain();
+	bool ok = usbStreamRaw(&hdr, sizeof(hdr));
+	for (uint32_t y = 0; ok && y < outH; ++y) {
+		const volatile uint8_t *srcRow = fb + static_cast<size_t>(y * step) * static_cast<size_t>(video.v_rowBytes);
+		for (uint32_t x = 0; x < outW; ++x) {
+			const uint32_t px = *reinterpret_cast<const volatile uint32_t *>(srcRow + static_cast<size_t>(x * step) * 4u);
+			rowBuf[x * 3u + 0u] = static_cast<uint8_t>((px >> 16) & 0xFFu);
+			rowBuf[x * 3u + 1u] = static_cast<uint8_t>((px >> 8) & 0xFFu);
+			rowBuf[x * 3u + 2u] = static_cast<uint8_t>(px & 0xFFu);
+		}
+		ok = usbStreamRaw(rowBuf, rowRgbBytes);
+	}
+	__atomic_store_n(&gBinTxActive, 0u, __ATOMIC_RELEASE);
+	map->release();
+}
+
+static void execLs(const char *path) {
+	if (!nuwa_vfs_path_allowed(path)) {
+		const char *e = "ERR ls path denied\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	if (!rootvnode) {
+		const char *e = "ERR ls no rootvnode\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	errno_t err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+	if (err || !vp) {
+		char e[96];
+		snprintf(e, sizeof(e), "ERR ls open rc=%d\r\n", err);
+		logRingPush(e, strlen(e));
+		return;
+	}
+	if (!vnode_isdir(vp)) {
+		(void)vnode_close(vp, FREAD, ctx);
+		const char *e = "ERR ls not dir\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	static char dbuf[4096];
+	off_t off = 0;
+	int eofflag = 0;
+	unsigned count = 0;
+	const char *hdr = "=== LS BEGIN ===\r\n";
+	logRingPush(hdr, strlen(hdr));
+	while (!eofflag && count < 256u) {
+		uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
+		if (!uio) break;
+		uio_addiov(uio, reinterpret_cast<user_addr_t>(dbuf), sizeof(dbuf));
+		int nument = 0;
+		err = VNOP_READDIR(vp, uio, 0, &eofflag, &nument, ctx);
+		const size_t got = sizeof(dbuf) - static_cast<size_t>(uio_resid(uio));
+		off = uio_offset(uio);
+		uio_free(uio);
+		if (err || got == 0u) break;
+		size_t pos = 0;
+		while (pos + offsetof(struct dirent, d_name) <= got && count < 256u) {
+			const struct dirent *de = reinterpret_cast<const struct dirent *>(dbuf + pos);
+			if (de->d_reclen < offsetof(struct dirent, d_name) || pos + de->d_reclen > got) break;
+			if (de->d_ino != 0 && de->d_namlen > 0) {
+				char line[300];
+				const char t = (de->d_type == DT_DIR) ? 'd' : ((de->d_type == DT_REG) ? 'f' : '?');
+				snprintf(line, sizeof(line), "%c %.*s\r\n", t, static_cast<int>(de->d_namlen), de->d_name);
+				(void)usbStreamDrain();
+				logRingPush(line, strlen(line));
+				++count;
+			}
+			pos += de->d_reclen;
+		}
+	}
+	(void)vnode_close(vp, FREAD, ctx);
+	(void)usbStreamDrain();
+	const char *ftr = "=== LS END ===\r\n";
+	logRingPush(ftr, strlen(ftr));
+}
+
+static void execCat(const char *path, uint64_t off, uint32_t maxLen) {
+	if (!nuwa_vfs_path_allowed(path)) {
+		const char *e = "ERR cat path denied\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	if (!rootvnode) {
+		const char *e = "ERR cat no rootvnode\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	if (maxLen == 0u || maxLen > 262144u) maxLen = 65536u;
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	errno_t err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+	if (err || !vp) {
+		char e[96];
+		snprintf(e, sizeof(e), "ERR cat open rc=%d\r\n", err);
+		logRingPush(e, strlen(e));
+		return;
+	}
+	if (!vnode_isreg(vp)) {
+		(void)vnode_close(vp, FREAD, ctx);
+		const char *e = "ERR cat not file\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	static char rbuf[4096];
+	uint32_t total = 0;
+	const char *hdr = "=== CAT BEGIN ===\r\n";
+	logRingPush(hdr, strlen(hdr));
+	while (total < maxLen) {
+		uint32_t want = maxLen - total;
+		if (want > sizeof(rbuf)) want = sizeof(rbuf);
+		int resid = 0;
+		err = vn_rdwr(UIO_READ, vp, rbuf, static_cast<int>(want),
+		              static_cast<off_t>(off + total), UIO_SYSSPACE,
+		              IO_NOAUTH | IO_NOCACHE, vfs_context_ucred(ctx),
+		              &resid, vfs_context_proc(ctx));
+		const uint32_t got = (err == 0 && resid <= static_cast<int>(want)) ? (want - static_cast<uint32_t>(resid)) : 0u;
+		if (got == 0u) break;
+		(void)usbStreamDrain();
+		logRingPush(rbuf, got);
+		total += got;
+		if (got < want) break;
+	}
+	(void)vnode_close(vp, FREAD, ctx);
+	(void)usbStreamDrain();
+	const char *ftr = "\r\n=== CAT END ===\r\n";
+	logRingPush(ftr, strlen(ftr));
+}
+
+static void execKlog(uint32_t maxBytes) {
+	if (maxBytes == 0u || maxBytes > 65536u) maxBytes = 16384u;
+	static char kbuf[65536];
+	uint32_t got = 0;
+	bsd_log_lock_safe();
+	if (msgbufp && msgbufp->msg_magic == MSG_MAGIC && msgbufp->msg_bufc && msgbufp->msg_size > 0) {
+		const uint32_t sz = static_cast<uint32_t>(msgbufp->msg_size);
+		const uint32_t wr = static_cast<uint32_t>(msgbufp->msg_bufx) % sz;
+		const uint32_t want = (maxBytes < sz) ? maxBytes : sz;
+		const uint32_t start = (wr + sz - want) % sz;
+		for (uint32_t i = 0; i < want; ++i) {
+			const char c = msgbufp->msg_bufc[(start + i) % sz];
+			if (c != '\0') kbuf[got++] = c;
+		}
+	}
+	bsd_log_unlock();
+	const char *hdr = "=== KLOG BEGIN ===\r\n";
+	logRingPush(hdr, strlen(hdr));
+	for (uint32_t off = 0; off < got; ) {
+		uint32_t chunk = got - off;
+		if (chunk > 2048u) chunk = 2048u;
+		(void)usbStreamDrain();
+		logRingPush(kbuf + off, chunk);
+		off += chunk;
+	}
+	(void)usbStreamDrain();
+	const char *ftr = "\r\n=== KLOG END ===\r\n";
+	logRingPush(ftr, strlen(ftr));
+}
+
+static void execCrash() {
+	static char cbuf[4096];
+	cbuf[0] = '\0';
+	if (&nuwa_boot_progress_copy_crashes != nullptr) {
+		nuwa_boot_progress_copy_crashes(cbuf, sizeof(cbuf));
+	}
+	if (!cbuf[0]) snprintf(cbuf, sizeof(cbuf), "CRASHES unavailable\r\n");
+	(void)usbStreamDrain();
+	logRingPush(cbuf, strlen(cbuf));
+}
+
+static void execTraceDump() {
+	static struct nuwa_trace_entry tbuf[NUWA_TRACE_CAP];
+	const uint32_t n = nuwa_trace_copy_out(tbuf, NUWA_TRACE_CAP);
+	const uint32_t payloadLen = n * static_cast<uint32_t>(sizeof(struct nuwa_trace_entry));
+	uint32_t crc = nuwa_crc32_finish(nuwa_crc32_update(0xFFFFFFFFu, tbuf, payloadLen));
+	uint64_t nsFor1M = 0;
+	absolutetime_to_nanoseconds(1000000ULL, &nsFor1M);
+	struct nuwa_bin_hdr hdr = {};
+	memcpy(hdr.magic, NUWA_BIN_MAGIC, 8u);
+	hdr.type = NUWA_BIN_TYPE_TRACE;
+	hdr.width = static_cast<uint32_t>(nsFor1M);  /* ns per 1,000,000 ticks */
+	hdr.height = n;
+	hdr.payload_len = payloadLen;
+	hdr.crc32 = crc;
+	__atomic_store_n(&gBinTxActive, 1u, __ATOMIC_RELEASE);
+	(void)usbStreamDrain();
+	if (usbStreamRaw(&hdr, sizeof(hdr)) && payloadLen > 0u) {
+		(void)usbStreamRaw(tbuf, payloadLen);
+	}
+	__atomic_store_n(&gBinTxActive, 0u, __ATOMIC_RELEASE);
+}
+
+static void runPendingOp() {
+	const uint8_t op = __atomic_exchange_n(&gPendOp, kPendNone, __ATOMIC_ACQ_REL);
+	switch (op) {
+	case kPendSnapPreview: execSnap(false); break;
+	case kPendSnapFull:    execSnap(true); break;
+	case kPendLs:          execLs(gPendPath); break;
+	case kPendCat:         execCat(gPendPath, gPendOff, gPendLen); break;
+	case kPendKlog:        execKlog(gPendLen); break;
+	case kPendCrash:       execCrash(); break;
+	case kPendTraceDump:   execTraceDump(); break;
+	default: break;
 	}
 }
 
@@ -695,7 +1095,7 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "pong nuwa-usb-debug\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "help") == 0) {
-		const char *r = "cmds: ping|status|dpu|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set <unix>|bl <0..2047>|reboot|fastboot\r\n";
+		const char *r = "cmds: ping|status|dpu|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|snap|ls|cat|klog|crash|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
@@ -788,6 +1188,133 @@ static void handleBulkCmd(const char *cmd) {
 			const char *r = "ERR rtc-set range (1577836801..4102444799)\r\n";
 			logRingPush(r, strlen(r));
 		}
+	} else if (strncmp(cmd, "tap ", 4) == 0) {
+		int32_t x = 0, y = 0, ms = 50;
+		const char *p = cmd + 4;
+		auto parseI = [](const char *&s, int32_t &out) -> bool {
+			while (*s == ' ') ++s;
+			if (!(*s >= '0' && *s <= '9') && *s != '-') return false;
+			bool neg = (*s == '-'); if (neg) ++s;
+			int32_t v = 0;
+			while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); ++s; }
+			out = neg ? -v : v;
+			return true;
+		};
+		if (parseI(p, x) && parseI(p, y)) {
+			(void)parseI(p, ms);
+			if (ms < 10) ms = 10; else if (ms > 2000) ms = 2000;
+			if (&nuwa_hid_stage != nullptr && __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u &&
+			    &nuwa_hid_send_1finger != nullptr) {
+				uint16_t hx = 0, hy = 0;
+				nuwa_hid_clamp_scale(x, y, &hx, &hy);
+				uint64_t nowNs = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+				gInject = {1u, 0u, x, y, x, y, nowNs, static_cast<uint64_t>(ms) * 1000000ULL, nowNs, hx, hy};
+				(void)nuwa_hid_send_1finger(true, hx, hy, 1u, 1u);
+				char r[80]; snprintf(r, sizeof(r), "OK tap %d,%d %dms\r\n", x, y, ms); logRingPush(r, strlen(r));
+			} else {
+				const char *e = "ERR hid not ready\r\n"; logRingPush(e, strlen(e));
+			}
+		} else {
+			const char *e = "ERR usage: tap <x> <y> [ms]\r\n"; logRingPush(e, strlen(e));
+		}
+	} else if (strncmp(cmd, "swipe ", 6) == 0) {
+		int32_t x1 = 0, y1 = 0, x2 = 0, y2 = 0, ms = 300;
+		const char *p = cmd + 6;
+		auto parseI = [](const char *&s, int32_t &out) -> bool {
+			while (*s == ' ') ++s;
+			if (!(*s >= '0' && *s <= '9') && *s != '-') return false;
+			bool neg = (*s == '-'); if (neg) ++s;
+			int32_t v = 0;
+			while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); ++s; }
+			out = neg ? -v : v;
+			return true;
+		};
+		if (parseI(p, x1) && parseI(p, y1) && parseI(p, x2) && parseI(p, y2)) {
+			(void)parseI(p, ms);
+			if (ms < 40) ms = 40; else if (ms > 3000) ms = 3000;
+			if (&nuwa_hid_stage != nullptr && __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u &&
+			    &nuwa_hid_send_1finger != nullptr) {
+				uint16_t hx = 0, hy = 0;
+				nuwa_hid_clamp_scale(x1, y1, &hx, &hy);
+				uint64_t nowNs = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+				gInject = {1u, 0u, x1, y1, x2, y2, nowNs, static_cast<uint64_t>(ms) * 1000000ULL, nowNs, hx, hy};
+				(void)nuwa_hid_send_1finger(true, hx, hy, 1u, 1u);
+				char r[96]; snprintf(r, sizeof(r), "OK swipe %d,%d->%d,%d %dms\r\n", x1, y1, x2, y2, ms); logRingPush(r, strlen(r));
+			} else {
+				const char *e = "ERR hid not ready\r\n"; logRingPush(e, strlen(e));
+			}
+		} else {
+			const char *e = "ERR usage: swipe <x1> <y1> <x2> <y2> [ms]\r\n"; logRingPush(e, strlen(e));
+		}
+	} else if (strncmp(cmd, "key ", 4) == 0) {
+		uint8_t mask = 0;
+		const char *p = cmd + 4;
+		if (strncmp(p, "power", 5) == 0) { mask = 0x02u; p += 5; }
+		else if (strncmp(p, "volup", 5) == 0) { mask = 0x04u; p += 5; }
+		else if (strncmp(p, "voldown", 7) == 0) { mask = 0x08u; p += 7; }
+		else if (strncmp(p, "home", 4) == 0) { mask = 0x01u; p += 4; }
+		int32_t ms = 100;
+		while (*p == ' ') ++p;
+		if (*p >= '0' && *p <= '9') {
+			ms = 0;
+			while (*p >= '0' && *p <= '9') { ms = ms * 10 + (*p - '0'); ++p; }
+		}
+		if (ms < 20) ms = 20; else if (ms > 2000) ms = 2000;
+		if (mask && &nuwa_hid_stage != nullptr && __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u &&
+		    &nuwa_hid_send_buttons != nullptr) {
+			uint64_t nowNs = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+			gInject = {2u, mask, 0, 0, 0, 0, nowNs, static_cast<uint64_t>(ms) * 1000000ULL, nowNs, 0, 0};
+			(void)nuwa_hid_send_buttons(mask);
+			char r[64]; snprintf(r, sizeof(r), "OK key=0x%x %dms\r\n", mask, ms); logRingPush(r, strlen(r));
+		} else {
+			const char *e = "ERR usage: key <power|volup|voldown|home> [ms]\r\n"; logRingPush(e, strlen(e));
+		}
+	} else if (strcmp(cmd, "snap") == 0 || strcmp(cmd, "snap preview") == 0) {
+		__atomic_store_n(&gPendOp, kPendSnapPreview, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "snap full") == 0) {
+		__atomic_store_n(&gPendOp, kPendSnapFull, __ATOMIC_RELEASE);
+	} else if (strncmp(cmd, "ls ", 3) == 0) {
+		strlcpy(gPendPath, cmd + 3, sizeof(gPendPath));
+		__atomic_store_n(&gPendOp, kPendLs, __ATOMIC_RELEASE);
+	} else if (strncmp(cmd, "cat ", 4) == 0) {
+		const char *p = cmd + 4;
+		size_t i = 0;
+		while (p[i] && p[i] != ' ' && i + 1u < sizeof(gPendPath)) { gPendPath[i] = p[i]; ++i; }
+		gPendPath[i] = '\0';
+		uint64_t off = 0; uint32_t len = 65536u;
+		p += i;
+		while (*p == ' ') ++p;
+		if (*p >= '0' && *p <= '9') {
+			while (*p >= '0' && *p <= '9') { off = off * 10ULL + static_cast<uint64_t>(*p - '0'); ++p; }
+			while (*p == ' ') ++p;
+			if (*p >= '0' && *p <= '9') {
+				len = 0;
+				while (*p >= '0' && *p <= '9') { len = len * 10u + static_cast<uint32_t>(*p - '0'); ++p; }
+			}
+		}
+		gPendOff = off; gPendLen = len;
+		__atomic_store_n(&gPendOp, kPendCat, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "klog") == 0 || strncmp(cmd, "klog ", 5) == 0) {
+		uint32_t n = 16384u;
+		if (cmd[4] == ' ') {
+			n = 0;
+			for (const char *p = cmd + 5; *p >= '0' && *p <= '9'; ++p) n = n * 10u + static_cast<uint32_t>(*p - '0');
+		}
+		gPendLen = n;
+		__atomic_store_n(&gPendOp, kPendKlog, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "crash") == 0) {
+		__atomic_store_n(&gPendOp, kPendCrash, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "trace-start") == 0) {
+		nuwa_trace_start();
+		const char *r = "OK trace-start\r\n"; logRingPush(r, strlen(r));
+	} else if (strcmp(cmd, "trace-stop") == 0) {
+		nuwa_trace_stop();
+		char r[64]; snprintf(r, sizeof(r), "OK trace-stop count=%u\r\n", nuwa_trace_count()); logRingPush(r, strlen(r));
+	} else if (strcmp(cmd, "trace-dump") == 0) {
+		__atomic_store_n(&gPendOp, kPendTraceDump, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "reboot-fastboot") == 0 || strcmp(cmd, "fastboot") == 0) {
 		const char *r = "OK reboot-fastboot\r\n";
 		logRingPush(r, strlen(r));
@@ -1264,7 +1791,9 @@ static void usbDebugThread(void *, wait_result_t) {
 			__atomic_store_n(&gRebootAction, 0u, __ATOMIC_RELEASE);
 		}
 		processEvents();
+		tickInject();
 		if (gConfigVal) {
+			runPendingOp();
 			uncfgTicks = 0;
 			armBulkOut();
 			kickBulkIn();
