@@ -30,3 +30,13 @@
 	 * TODO: wlan / bluetooth / 各外设节点，按 nuwa 证据逐项 status = "okay"。
 	 */
 };
+
+/* SM8550 AMP 2-cluster topology: 3x Silver A510 (E) + 4x Gold A715/A710 + 1x Prime X3 (P). */
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "P"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };

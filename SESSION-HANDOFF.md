@@ -31,4 +31,10 @@
 | 图标 | **待抓 `iconservicesagent` 收尾** | `CoreUI` `09,375dc00` 已移除；待放开 `nuwa-lite` 观察。 |
 | `text-fixup` 收敛为 plist | **已移除 `CoreUI` + `madgate_fixup`** | `80ed778` 移除 2 条 `madgate_fixup`（`crashes=0`）；独立 `package/NuwaBootPrefs.c` 已承接启动期 plist。 |
 | 厂商级调频 + AMP 大小核 + `DEVELOPMENT` 热点裁剪 | **排期靠后（已审计）** | `MAX_CPU_CLUSTERS=2` + `__ARM_AMP__` + `DEVELOPMENT` 调试热点裁剪将在一次 XNU 重编中打包落地；完整 OEM DVFS/IFPC 排在功能收齐后。 |
+| 桌面图标只有底板（双层修复） | **方案已锁定，待当前包验收后做** | 1) `profiles/nuwa/payload.py:77` 改为 `"nuwa-lite=1" if variant.get("gpu") else "nuwa-lite=2"`（不再禁用 `iconservicesagent`）；2) `nuwa_watchdog_policy.c:190-192` 将 `systemgroup.com.apple.lsd.iconscache/Library/Caches` 从 `0:0 0755` 放开为 `0777`（`iconservicesagent` 以 `_iconservices` 运行防 `EACCES`），并在 `NuwaBootPrefs.c` 补一次性旧 `com.apple.IconsCache` 清理。 |
+| 熄屏加速充电（亮/熄屏温控联动） | **排在图标修复之后** | 监听 `bl == 0`（熄屏）压低 CPU/GPU 上限降底噪，并结合 `pmic_glink` 区分亮/熄屏 `BATT_CHG_CTRL_LIM` 温控档位（亮屏保守、熄屏放宽、45°C 红线兜底）。 |
+| 麦克风（Microphone） | **待启动** | SM8550 ADSP / AudioHAL 录音通路与 `NuwaAudio.driver` 输入设备接入。 |
+| 前置摄像头（Front Camera） | **待启动** | SM8550 CCI / CSIPHY / CAMSS 前摄传感器探测与 `mediaserverd` / `CMCapture` 通路接入。 |
+| 后置摄像头（Rear Camera） | **待启动** | SM8550 CCI / CSIPHY / CAMSS 后摄主摄/副摄传感器探测与 `mediaserverd` / `CMCapture` 通路接入。 |
+| 基带与蜂窝网络（Baseband / Cellular） | **待启动** | SM8550 MPSS / QMI / QRTR / IPA 基带适配，目标打通**短信、通话、双卡与 4G/5G 上网**（`CommCenter` 接入）。 |
 | 同步上游代码并验证功能等价 | **最终验收目标** | 所有清单项完成后同步上游 `UniXNU`（含 `NativeLatchSchedule.h` 等）并做全项功能等价验收。 |

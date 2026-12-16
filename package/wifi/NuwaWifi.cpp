@@ -42,22 +42,31 @@ constexpr uint32_t kGpioPerst     = 94u;
 constexpr uint32_t kGpioClkreq    = 95u;
 constexpr uint32_t kGpioWake      = 96u;
 
-// ---- GCC Offsets ----
+// ---- GCC Offsets (upstream Linux drivers/clk/qcom/gcc-sm8550.c) ----
 constexpr uint32_t kGccCollapseVote = 0x52020u;
 constexpr uint32_t kGccPcie0Bcr     = 0x6B000u;
 constexpr uint32_t kGccPcie0Gdscr   = 0x6B004u;
-constexpr uint32_t kGccPcie0SlvQ2a  = 0x6B018u;
-constexpr uint32_t kGccPcie0SlvAxi  = 0x6B01Cu;
-constexpr uint32_t kGccPcie0MstrAxi = 0x6B020u;
-constexpr uint32_t kGccPcie0CfgAhb  = 0x6B024u;
-constexpr uint32_t kGccPcie0AuxClk  = 0x6B028u;
-constexpr uint32_t kGccPcie0PhyRch  = 0x6B02Cu;
-constexpr uint32_t kGccPcie0PipeClk = 0x6B04Cu;
 constexpr uint32_t kGccPcie0PipeMux = 0x6B050u;
 constexpr uint32_t kGccPcie0PhyGdsc = 0x6C000u;
 constexpr uint32_t kGccPcie0PhyBcr  = 0x6C01Cu;
-constexpr uint32_t kGccDdrssPcieSf  = 0x71158u;
-constexpr uint32_t kGccAggrePcieAxi = 0x82014u;
+
+struct VotedClkSpec {
+	uint32_t enableReg;
+	uint32_t enableMask;
+	uint32_t haltReg;
+	bool pollHalt;
+};
+static constexpr VotedClkSpec kPcie0Clks[] = {
+	{ 0x52008u, 1u << 3,  0x6B03Cu, true  }, // gcc_pcie_0_aux_clk
+	{ 0x52008u, 1u << 2,  0x6B038u, true  }, // gcc_pcie_0_cfg_ahb_clk
+	{ 0x52008u, 1u << 1,  0x6B02Cu, false }, // gcc_pcie_0_mstr_axi_clk (BRANCH_HALT_SKIP)
+	{ 0x52008u, 1u << 0,  0x6B020u, true  }, // gcc_pcie_0_slv_axi_clk
+	{ 0x52008u, 1u << 5,  0x6B01Cu, true  }, // gcc_pcie_0_slv_q2a_axi_clk
+	{ 0x52000u, 1u << 22, 0x6B054u, true  }, // gcc_pcie_0_phy_rchng_clk
+	{ 0x52000u, 1u << 12, 0x1003Cu, false }, // gcc_aggre_noc_pcie_axi_clk (BRANCH_HALT_SKIP)
+	{ 0x52000u, 1u << 19, 0x1004Cu, false }, // gcc_ddrss_pcie_sf_qtb_clk (BRANCH_HALT_SKIP)
+};
+static constexpr VotedClkSpec kPcie0PipeClk = { 0x52008u, 1u << 4, 0x6B048u, false };
 
 // ---- Exact QMP v6.5 PHY init sequence from nuwa live.dts:21956 ----
 struct PhyPair { uint16_t off; uint8_t val; };
@@ -226,10 +235,14 @@ void tlmmConfigPin(uintptr_t tlmm, uint32_t gpio, uint32_t func, uint32_t pull,
 	wr32(tlmm, off, (pull & 3u) | ((func & 0xFu) << 2) | ((drive & 7u) << 6) | (output ? (1u << 9) : 0u));
 }
 
-bool enableClk(uintptr_t gcc, uint32_t cbcr) {
-	wr32(gcc, cbcr, rd32(gcc, cbcr) | 1u);
+bool enableVotedClk(uintptr_t gcc, const VotedClkSpec &c) {
+	wr32(gcc, c.enableReg, rd32(gcc, c.enableReg) | c.enableMask);
+	if (!c.pollHalt) {
+		IODelay(10);
+		return true;
+	}
 	for (unsigned i = 0; i < 2000u; ++i) {
-		if ((rd32(gcc, cbcr) & (1u << 31)) == 0u) return true;
+		if ((rd32(gcc, c.haltReg) & (1u << 31)) == 0u) return true;
 		IODelay(10);
 	}
 	return false;
@@ -293,16 +306,11 @@ void wifiBringupThread(void *, wait_result_t) {
 	IODelay(1000);
 	wr32(gcc.va, kGccPcie0Bcr, 0u);
 
-	if (!enableClk(gcc.va, kGccPcie0AuxClk) ||
-	    !enableClk(gcc.va, kGccPcie0CfgAhb) ||
-	    !enableClk(gcc.va, kGccPcie0MstrAxi) ||
-	    !enableClk(gcc.va, kGccPcie0SlvAxi) ||
-	    !enableClk(gcc.va, kGccPcie0SlvQ2a) ||
-	    !enableClk(gcc.va, kGccPcie0PhyRch) ||
-	    !enableClk(gcc.va, kGccAggrePcieAxi) ||
-	    !enableClk(gcc.va, kGccDdrssPcieSf)) {
-		gWifiStage = 10;
-		return;
+	for (unsigned i = 0; i < sizeof(kPcie0Clks) / sizeof(kPcie0Clks[0]); ++i) {
+		if (!enableVotedClk(gcc.va, kPcie0Clks[i])) {
+			gWifiStage = 10;
+			return;
+		}
 	}
 	gWifiStage = 2;
 
@@ -324,7 +332,7 @@ void wifiBringupThread(void *, wait_result_t) {
 	if (!phyOk) { gWifiStage = 7; return; }
 
 	wr32(gcc.va, kGccPcie0PipeMux, 0u);
-	(void)enableClk(gcc.va, kGccPcie0PipeClk);
+	(void)enableVotedClk(gcc.va, kPcie0PipeClk);
 	gWifiStage = 3;
 
 	// 4. PARF RC mode, deassert PERST# HIGH, enable LTSSM

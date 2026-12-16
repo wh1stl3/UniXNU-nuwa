@@ -80,3 +80,6 @@ arch:../../../patches/xnu/source-pthread-bootstrap.patch
 8796-nuwa-work-interval-soft-fail.patch
 8796-nuwa-priv-work-interval.patch
 8796-nuwa-smp-max-cpus.patch
+8796-nuwa-amp-2clusters.patch
+8796-nuwa-dev-hotspots-trim.patch
+8796-nuwa-panic-fastboot.patch
