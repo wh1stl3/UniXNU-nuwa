@@ -1,5 +1,7 @@
 # UniXNU-nuwa
 
+**2026-12-16 Phase D-2：SM8550 ADSP 全链路（UFS LUN 4 `modem_a` 只读 FAT16 加载 `adsp_dtb`/`adsp` + TZ PAS `SubsysID=36/1` + SMEM 48B `$TOC` + GLINK-SMEM `PMIC_RTR_ADSP_APPS` + `qcom_battmgr` 实时电池/充电/USB 遥测）实机验收通过（`fe5ed56e` 实机 `50D672DB…C107`：`ADSP st=5 bat=6% 3345mV 880mA bst=1 usb=1/4944mV/356mA(max500) n=62`，iOS 状态栏同步显示真实电量 `6%` 与充电状态；同步验证 `flips=248 dir=248 cpy=0` 零拷贝与 `mobileactivationd` 零崩溃；方案 B 审查 PASS，未经 `deep_reviewer`）。**
+
 **2026-12-16 Phase D-1：`mobileactivationd sig5` 彻底清零（`nuwa_watchdog_policy.c` `nuwa_lite_jobs` 写入 `disabled.plist`）+ 单包持久化（`unixnu.toml` 新增 `id="install"` 一键重置项，默认 `id="xnu"` 日常持久）+ `mediaserverd sig11` 空 `NSDictionary` 崩溃修复（`NativeAdrenoMetal` `0x21d88` 单指令修复并更新 CodeDirectory/`trustcache`/`gpuaddon`）+ `vy` VSync 计数遥测实机验证（`fe5ed56e` 实机 `EAD799D7…0D80`：`t=105s` 零 `mobileactivationd` 崩溃、`mediaserverd` 越过 `sig=11` 推进至 `sig=6`、确认 `vy=0` 揭示 `d22ap` `QuartzCore` 未注册 VSync 客户端、`dir=33 cpy=0 dpu=80000003 hz120=0`，测完自动 `reboot-fastboot`；方案 B 审查 PASS，未经 `deep_reviewer`）。**
 
 **2026-12-16 Phase C：DPU 9.2 硬件零拷贝直出（`sheng-dpu-scanout=2` + `kBootStride=0x1680` + 懒初始化 `startDirect()`）+ 面板 120Hz DCS 切换（`timing@wqhd_120hz_index_01` 32 包 `hz120=0`）+ 三星 E6 OLED 背光感知曲线 LUT（`kMinLevel=48` + 50% 开机保底）+ 边缘手势优化（`kEdgeY=180px`）实机验收通过（`fe5ed56e` 实机 `71F3553C…3D3B`：`flips=1246 lat=1246 dir=1246 cpy=0 d2=0 d7=0 dpu=80000003 hz120=0`、`DPU v0/v1=0c8002d0` 确认硬件严格 `720×3200×2`、`pk=47.7/47.7` 峰值帧率遥测、`bl=727/987`、解锁与控制中心下拉顺畅；120fps 实测冲刺待下一阶段排查 `QuartzCore` 心跳与直出流水线；方案 B 审查 PASS，未经 `deep_reviewer`）。**

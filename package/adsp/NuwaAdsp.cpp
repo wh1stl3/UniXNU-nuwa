@@ -101,18 +101,36 @@ struct ScmRes {
 
 static inline ScmRes qcomScmSmc(uint32_t fid, uint32_t arginfo,
                                 uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-	register uint64_t x0 __asm__("x0") = fid;
-	register uint64_t x1 __asm__("x1") = arginfo;
-	register uint64_t x2 __asm__("x2") = a0;
-	register uint64_t x3 __asm__("x3") = a1;
-	register uint64_t x4 __asm__("x4") = a2;
-	register uint64_t x5 __asm__("x5") = a3;
-	register uint64_t x6 __asm__("x6") = 0;
-	__asm__ volatile("smc #0"
-	                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
-	                 :
-	                 : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-	return {static_cast<int64_t>(x0), x1};
+	uint64_t first = fid;
+	uint64_t a6 = 0;
+	for (unsigned resume = 0, busy = 0; resume < 10000u;) {
+		register uint64_t x0 __asm__("x0") = first;
+		register uint64_t x1 __asm__("x1") = arginfo;
+		register uint64_t x2 __asm__("x2") = a0;
+		register uint64_t x3 __asm__("x3") = a1;
+		register uint64_t x4 __asm__("x4") = a2;
+		register uint64_t x5 __asm__("x5") = a3;
+		register uint64_t x6 __asm__("x6") = a6;
+		register uint64_t x7 __asm__("x7") = 0;
+		__asm__ volatile("smc #0"
+		                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+		                 :
+		                 : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+		if (x0 == 1ULL) {
+			first = 1ULL;
+			a6 = x6;
+			++resume;
+			continue;
+		}
+		if (static_cast<int64_t>(x0) == -12 && busy++ < 20u) {
+			first = fid;
+			a6 = 0;
+			IOSleep(30);
+			continue;
+		}
+		return {static_cast<int64_t>(x0), x1};
+	}
+	return {-1000, 0};
 }
 
 static inline int64_t scmErr(ScmRes r) {
@@ -289,7 +307,7 @@ static int sendAopQmpAdspOn(volatile uint32_t *ipccVa) {
 struct SmemTocEntry {
 	uint32_t offset, size, flags;
 	uint16_t host0, host1;
-	uint32_t sizeCacheline, reserved[3];
+	uint32_t sizeCacheline, reserved[7];
 };
 
 struct SmemPrivEntry {
@@ -299,8 +317,8 @@ struct SmemPrivEntry {
 	uint32_t reserved;
 };
 
-static uint8_t *smemFindItem(uint8_t *smemBase, uint16_t hostA, uint16_t hostB,
-                             uint16_t wantItem, uint32_t *outSize) {
+static uint8_t *smemFindPartition(uint8_t *smemBase, uint16_t hostA, uint16_t hostB,
+                                  uint32_t *outSize) {
 	const uint8_t *toc = smemBase + (kSmemSize - 4096u);
 	if (memcmp(toc, "$TOC", 4) != 0) return nullptr;
 	const uint32_t numEnt = NuwaModemFat::rdLe32(toc + 8);
@@ -308,25 +326,53 @@ static uint8_t *smemFindItem(uint8_t *smemBase, uint16_t hostA, uint16_t hostB,
 	for (uint32_t i = 0; i < numEnt && i < 64u; ++i) {
 		const bool match = (ents[i].host0 == hostA && ents[i].host1 == hostB) ||
 		                   (ents[i].host0 == hostB && ents[i].host1 == hostA);
-		if (!match || ents[i].offset + ents[i].size > kSmemSize) continue;
+		if (!match || ents[i].size < 32u || ents[i].offset + ents[i].size > kSmemSize) continue;
 		uint8_t *part = smemBase + ents[i].offset;
 		if (memcmp(part, "$PRT", 4) != 0) continue;
-		uint32_t offFreeUncached = NuwaModemFat::rdLe32(part + 12);
-		if (offFreeUncached > ents[i].size) offFreeUncached = ents[i].size;
-		uint32_t cur = 32u;
-		while (cur + sizeof(SmemPrivEntry) <= offFreeUncached) {
-			const auto *e = reinterpret_cast<const SmemPrivEntry *>(part + cur);
-			if (e->canary != 0xA5A5u) break;
-			const uint32_t dataOff = cur + static_cast<uint32_t>(sizeof(SmemPrivEntry)) + e->paddingHdr;
-			if (dataOff > ents[i].size || e->size > ents[i].size - dataOff || e->paddingData > e->size) break;
-			if (e->item == wantItem) {
-				if (outSize) *outSize = e->size - e->paddingData;
-				return part + dataOff;
-			}
-			cur = dataOff + e->size;
-		}
+		if (outSize) *outSize = ents[i].size;
+		return part;
 	}
 	return nullptr;
+}
+
+static uint8_t *smemFindOrAllocItem(uint8_t *part, uint32_t partSize,
+                                    uint16_t wantItem, uint32_t reqSize, uint32_t *outSize) {
+	uint32_t offFreeUncached = NuwaModemFat::rdLe32(part + 12);
+	if (offFreeUncached > partSize) offFreeUncached = partSize;
+	uint32_t cur = 32u;
+	while (cur + sizeof(SmemPrivEntry) <= offFreeUncached) {
+		const auto *e = reinterpret_cast<const SmemPrivEntry *>(part + cur);
+		if (e->canary != 0xA5A5u) break;
+		const uint32_t dataOff = cur + static_cast<uint32_t>(sizeof(SmemPrivEntry)) + e->paddingHdr;
+		if (dataOff > partSize || e->size > partSize - dataOff || e->paddingData > e->size) break;
+		if (e->item == wantItem) {
+			if (outSize) *outSize = e->size - e->paddingData;
+			return part + dataOff;
+		}
+		cur = dataOff + e->size;
+	}
+	if (reqSize == 0u || offFreeUncached < 32u) return nullptr;
+	const uint32_t alignedSz = (reqSize + 7u) & ~7u;
+	const uint16_t padData = static_cast<uint16_t>(alignedSz - reqSize);
+	const uint32_t need = 16u + alignedSz;
+	if (need > partSize || offFreeUncached > partSize - need) return nullptr;
+	volatile uint8_t *dst = part + offFreeUncached;
+	uint8_t hdr[16] = {};
+	hdr[0] = 0xA5u; hdr[1] = 0xA5u;
+	hdr[2] = uint8_t(wantItem); hdr[3] = uint8_t(wantItem >> 8);
+	hdr[4] = uint8_t(alignedSz); hdr[5] = uint8_t(alignedSz >> 8);
+	hdr[6] = uint8_t(alignedSz >> 16); hdr[7] = uint8_t(alignedSz >> 24);
+	hdr[8] = uint8_t(padData); hdr[9] = uint8_t(padData >> 8);
+	for (uint32_t i = 0; i < 16u; ++i) dst[i] = hdr[i];
+	for (uint32_t i = 0; i < alignedSz; ++i) dst[16u + i] = 0u;
+	__asm__ volatile("dsb sy" ::: "memory");
+	const uint32_t newFree = offFreeUncached + need;
+	volatile uint8_t *pf = part + 12u;
+	pf[0] = uint8_t(newFree); pf[1] = uint8_t(newFree >> 8);
+	pf[2] = uint8_t(newFree >> 16); pf[3] = uint8_t(newFree >> 24);
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (outSize) *outSize = reqSize;
+	return part + offFreeUncached + 16u;
 }
 
 struct GlinkRing {
@@ -553,18 +599,20 @@ static void adspThreadEntry(void *, wait_result_t) {
 
 	GlinkRing glink;
 	glink.ipccVa = ipccVa;
-	uint8_t *desc = nullptr, *tx = nullptr, *rx = nullptr;
-	uint32_t descSz = 0, txSz = 0, rxSz = 0;
-	for (unsigned w = 0; w < 50u; ++w) {
-		desc = smemFindItem(smemVa, kSmemHostApps, kSmemHostAdsp, kSmemItemGlinkDesc, &descSz);
-		tx   = smemFindItem(smemVa, kSmemHostApps, kSmemHostAdsp, kSmemItemGlinkTx, &txSz);
-		rx   = smemFindItem(smemVa, kSmemHostApps, kSmemHostAdsp, kSmemItemGlinkRx, &rxSz);
-		if (desc && tx && rx && descSz >= 16u && txSz >= 1024u && rxSz >= 1024u) break;
-		IOSleep(100);
+	uint32_t partSz = 0;
+	uint8_t *part = smemFindPartition(smemVa, kSmemHostApps, kSmemHostAdsp, &partSz);
+	if (!part) {
+		__atomic_store_n(&gGlinkRc, -11, __ATOMIC_RELEASE);
+		IOLog("nuwa-adsp: SMEM 0<->2 partition not found\n");
+		return;
 	}
-	if (!desc || !tx || !rx) {
-		__atomic_store_n(&gGlinkRc, -1, __ATOMIC_RELEASE);
-		IOLog("nuwa-adsp: SMEM GLINK items not found\n");
+	uint32_t descSz = 0, txSz = 0, rxSz = 0;
+	uint8_t *desc = smemFindOrAllocItem(part, partSz, kSmemItemGlinkDesc, 16u, &descSz);
+	uint8_t *tx   = smemFindOrAllocItem(part, partSz, kSmemItemGlinkTx, 16384u, &txSz);
+	uint8_t *rx   = smemFindOrAllocItem(part, partSz, kSmemItemGlinkRx, 16384u, &rxSz);
+	if (!desc || !tx || !rx || descSz < 16u || txSz < 1024u || rxSz < 1024u) {
+		__atomic_store_n(&gGlinkRc, -12, __ATOMIC_RELEASE);
+		IOLog("nuwa-adsp: SMEM GLINK alloc failed\n");
 		return;
 	}
 	volatile uint32_t *d32 = reinterpret_cast<volatile uint32_t *>(desc);
@@ -628,7 +676,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 }  // namespace
 
 extern "C" void nuwa_adsp_start(void) {
-	unsigned en = 0u;
+	unsigned en = 2u;
 	(void)PE_parse_boot_argn("nuwa-adsp", &en, sizeof(en));
 	if (en == 0u) return;
 	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
