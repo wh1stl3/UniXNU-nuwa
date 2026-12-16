@@ -76,7 +76,7 @@ static EpssDom gDom[3];
 static EpssDom gL3;
 static uint32_t gCpuMode = 4u;
 static uint32_t gCapKhz = 0u;
-static uint32_t gBoostMs = 500u;
+static uint32_t gBoostMs = 1000u;
 static uint32_t gBootBoostMs = 70000u;
 static bool gTurbo = false;
 static bool gStarted = false;
@@ -203,7 +203,7 @@ static void updateBannerRow() {
 static void cpuFreqThread(void *, wait_result_t) {
 	static constexpr uint32_t kDomCpuStart[3] = {0u, 3u, 7u};
 	static constexpr uint32_t kDomCpuCount[3] = {3u, 4u, 1u};
-	static constexpr uint32_t kRingLen = 6u; /* 6 * 16ms = ~96ms sliding window */
+	static constexpr uint32_t kRingLen = 3u; /* 3 * 16ms = ~48ms sliding window */
 	uint32_t histBusy[kRingLen][8] = {};
 	uint32_t histTot[kRingLen][8] = {};
 	uint32_t ringIdx = 0u;
@@ -374,15 +374,14 @@ static void cpuFreqThread(void *, wait_result_t) {
 				needKhz = (maxKhz * domUtilPm * 5u) / 4000u; /* 1.25x headroom on busiest CPU */
 				if (touchBoost) {
 					if (d == 1u) {
-						const uint32_t floorKhz = (maxKhz * 85u) / 100u;
-						if (needKhz < floorKhz) needKhz = floorKhz;
+						needKhz = (maxKhz * 90u) / 100u;
 					} else if (d == 2u) {
-						const uint32_t floorKhz = (maxKhz * 75u) / 100u;
-						if (needKhz < floorKhz) needKhz = floorKhz;
+						needKhz = (maxKhz * 85u) / 100u;
 					}
 				}
-				if (gpuFloor && (d == 0u || d == 1u)) {
-					const uint32_t floorKhz = (maxKhz * 60u) / 100u;
+				if (gpuFloor) {
+					const uint32_t pct = (d == 2u) ? 70u : 60u;
+					const uint32_t floorKhz = (maxKhz * pct) / 100u;
 					if (needKhz < floorKhz) needKhz = floorKhz;
 				}
 			}
@@ -408,11 +407,19 @@ static void cpuFreqThread(void *, wait_result_t) {
 			if (ratioPm > maxRatioPm) maxRatioPm = ratioPm;
 		}
 		if (gL3.enabled) {
-			const uint32_t l3Need = bootBoost
-			                            ? gL3.khz[gL3.rows - 1u]
-			                            : (gL3.khz[gL3.rows - 1u] * maxRatioPm) / 1000u;
+			uint32_t l3RatioPm = maxRatioPm;
+			if (bootBoost || touchBoost) {
+				l3RatioPm = 1000u;
+			} else if (gpuFloor && l3RatioPm < 700u) {
+				l3RatioPm = 700u;
+			}
+			if (l3RatioPm > thermCapPct * 10u) l3RatioPm = thermCapPct * 10u;
+			const uint32_t l3Need = (gL3.khz[gL3.rows - 1u] * l3RatioPm) / 1000u;
 			const uint32_t l3Want = pickLevelAtOrAbove(gL3, l3Need);
 			if (l3Want > gL3.cur) {
+				writeLevel(gL3, l3Want, true);
+				gL3.lowStreak = 0u;
+			} else if (thermCapPct < 100u && l3Want < gL3.cur) {
 				writeLevel(gL3, l3Want, true);
 				gL3.lowStreak = 0u;
 			} else if (!bootBoost && gL3.cur > 0u && l3Want < gL3.cur) {

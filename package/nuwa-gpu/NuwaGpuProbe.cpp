@@ -65,6 +65,7 @@ extern volatile uint32_t native_adreno_wc_enabled;
 extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_mem[59];
 extern volatile uint32_t native_touch_hid_reports;
+extern volatile uint64_t nuwa_last_touch_ns;
 extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t nuwa_therm_gpu_max_lvl __attribute__((weak_import));
 volatile uint32_t native_gpu_dcvs[15] = {};
@@ -260,10 +261,10 @@ static void gpuDcvsThread(void *, wait_result_t) {
 	auto gmuRd = [&](uint32_t dw) -> uint32_t { return mmioRead32(gmuBase, dw * 4u - NUWA_GMU_CORE_GPU_DELTA); };
 	auto dcvsHfiWait = [](void *) -> int { IODelay(20); return 0; };
 
-	/* Enable GMU XO power counter 0 (countable 5 = GPU CX busy, 19.2 MHz). */
+	/* Enable GMU XO power counter 0 (countable index 5 = GPU CX busy, 19.2 MHz). */
 	gmuWr(0x23b0eu, 0xff000000u);
 	const uint32_t sel0 = gmuRd(0x1f841u);
-	gmuWr(0x1f841u, (sel0 & ~0xffu) | (1u << 5));
+	gmuWr(0x1f841u, (sel0 & ~0xffu) | 5u);
 	gmuWr(0x1f840u, 1u);
 
 	unsigned floor = 3u, boostMs = 1000u;
@@ -280,8 +281,10 @@ static void gpuDcvsThread(void *, wait_result_t) {
 	uint64_t wakeAbs = 0, boostAbs = 0, idleDropAbs = 0;
 	nanoseconds_to_absolutetime(50000000ULL, &wakeAbs);
 	nanoseconds_to_absolutetime(uint64_t(boostMs) * 1000000ULL, &boostAbs);
-	nanoseconds_to_absolutetime(80000000ULL, &idleDropAbs);
+	nanoseconds_to_absolutetime(280000000ULL, &idleDropAbs);
 	uint32_t prevTouch = __atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED);
+	uint32_t prevMetalCalls = native_adreno_metal_diag.calls;
+	uint8_t metalHist = 0u;
 
 	auto voteLevel = [&](unsigned lvl) {
 		unsigned bw = 1u;
@@ -332,6 +335,20 @@ static void gpuDcvsThread(void *, wait_result_t) {
 				native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1u;
 			}
 		}
+		uint64_t nowNs = 0;
+		absolutetime_to_nanoseconds(t, &nowNs);
+		const uint64_t lastTouchNs = __atomic_load_n(&nuwa_last_touch_ns, __ATOMIC_RELAXED);
+		const bool touchActive = (dispFlips > 3u) && (boostMs > 0u) &&
+		                         ((touchEnd && t < touchEnd) ||
+		                          (lastTouchNs && nowNs >= lastTouchNs &&
+		                           (nowNs - lastTouchNs) <= uint64_t(boostMs) * 1000000ULL));
+
+		const uint32_t curMetalCalls = native_adreno_metal_diag.calls;
+		metalHist = static_cast<uint8_t>(((metalHist << 1) | (curMetalCalls != prevMetalCalls ? 1u : 0u)) & 0x0fu);
+		prevMetalCalls = curMetalCalls;
+		uint32_t metalPop = 0u;
+		for (uint32_t b = 0; b < 4u; ++b) metalPop += (metalHist >> b) & 1u;
+		const bool metalActive = (dispFlips > 3u) && (metalPop >= 2u);
 
 		if (active && idle) {
 			idle = false;
@@ -362,8 +379,10 @@ static void gpuDcvsThread(void *, wait_result_t) {
 					down = 0u;
 					hold = 0u;
 				}
-			} else if (!active && (t - idleSince) >= idleDropAbs) {
-				want = floor;
+			} else if (!active && cur > floor && (t - idleSince) >= idleDropAbs) {
+				/* Smooth step-down (1 OPP per idleDropAbs) instead of cliff-dropping to L3. */
+				want = cur - 1u;
+				idleSince = t;
 				down = 0u;
 				hold = 0u;
 			} else {
@@ -376,7 +395,11 @@ static void gpuDcvsThread(void *, wait_result_t) {
 			const unsigned wLvl = gpuLevelFor(wMhz);
 			if (want < wLvl) want = wLvl;
 		}
-		if (touchEnd && t < touchEnd) {
+		if (metalActive) {
+			const unsigned mLvl = (kGpuTop >= 6u) ? 6u : kGpuTop;
+			if (want < mLvl) want = mLvl;
+		}
+		if (touchActive) {
 			want = kGpuTop;
 		}
 		if (&nuwa_therm_gpu_max_lvl != nullptr) {
