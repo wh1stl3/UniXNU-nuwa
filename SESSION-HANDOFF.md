@@ -19,7 +19,7 @@
 | 撤掉 Banner + 编译宏控制埋点/Hook | **已实机通过** | `variant.json` 默认 `diag_banner: false` + `diag_sb: false`（`NUWA_DIAG_BANNER=0` 零帧缓冲绘制，编译期裁掉 `nuwa_fault_probe`/`NuwaWaitchain`/`NUWA_SB_THREADS`），`993B530E…` 实机通过。 |
 | DPU 零拷贝 | **已实机通过** | SM8550 DPU 9.2 (`0x0ae01000`) `sheng-dpu-scanout=2` + `kBootStride=0x1680` + `kickOnce()` 懒初始化 `startDirect()`：`71F3553C…` 实机 `1246/1246` 帧 100% 硬件直出（`dir=1246 cpy=0 d2=0 d7=0 dpu=80000003`）。 |
 | 120Hz（实测接近/达到 120fps） | **面板 120Hz 已通，冲刺 120fps 进行中** | `NuwaBacklight` 32 包 `timing@wqhd_120hz_index_01` 切换 `hz120=0` + `Mode::Fixed 120Hz` + `sheng-vsync-fixed=1` + `native_legacy_vsync_notify` 已落；当前实测峰值 `pk=47.7 fps`，待排查 `QuartzCore` 心跳频率与 DPU 直出流水线。 |
-| 壁纸 | **基础设施已落，待 USB 抓日志定位黑底** | `8796-zzy-native-gpu-addon-mount.patch` 第 3 个 bindfs 挂载 + `7400.WWDC_2022-480w-1067h@3x~iphone.wallpaper` PNG overlay 已入包；桌面背景已由洋红转为黑底，待 USB 拉 `PosterBoard` 日志收尾。 |
+| 壁纸 | **bindfs 挂载已实机验证（`wp=5/0`），待目视确认** | `8796-zzy-native-gpu-addon-mount.patch` 第 3 个 bindfs 挂载实机 `wp=5/0`（`80701C2A…`），已同时打包 `375w-812h` 与 `480w-1067h` WWDC 2022 PNG overlay；待亮屏目视确认锁屏/桌面渲染效果。 |
 | 图标 | **待 USB 抓 `iconservicesagent` 堆栈收尾** | `CoreUI` `09,375dc00` 已在 GPU 模式下移除；暂保持 `nuwa-lite=2`，待 USB 抓日志定位 `iconservicesagent` 阻塞后放开。 |
 | 真实电量与充电状态 | **已实机通过** | `NuwaAdsp.cpp` + `NuwaModemFat.h`（LUN 4 `modem_a` 只读加载 `adsp_dtb`/`adsp` + TZ PAS `SubsysID=36/1` + SMEM 48B `$TOC` + GLINK `PMIC_RTR_ADSP_APPS` + `qcom_battmgr`）+ `NuwaBattery.cpp`：`50D672DB…` 实机 `ADSP st=5 bat=6% 3345mV 880mA bst=1 usb=1/4944mV/356mA(max500)`，iOS 状态栏同步显示真实电量。 |
 | 快充 | **ADSP `pmic_glink` 已活，待插 PD 头实测功率** | ADSP ChargerPD 已运行在 `PMIC_RTR_ADSP_APPS`，插 PD 墙插即可由 ADSP 自动协商安全挡 USB-PD/PPS（18–33W，不做小米私有 120W 双电荷泵）；待接 PD 头实测 `usbVoltMv`/`usbCurrMa` 并补温度单位缩放。 |

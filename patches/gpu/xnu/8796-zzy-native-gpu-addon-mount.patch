@@ -294,6 +294,7 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 +		at += (packed + 7) & ~7ULL;
 +	}
 +}
++volatile int nuwa_wallpaper_stage = 0, nuwa_wallpaper_status = -1;
 +static void
 +native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
 +{
@@ -307,7 +308,6 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 +	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
 +	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper";
 +	static const char wallpaper_point[] = "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers";
-+	static volatile int wallpaper_stage = 0, wallpaper_status = -1;
 +	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
 +	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA11.bundle",
 +	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
@@ -317,9 +317,9 @@ Placed cleanly against both patches/xnu/series and OPT_IN_PATCHES (after SystemO
 +	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
 +	native_gpu_addon_mount(p, scratch, 0x800, wallpaper_source, sizeof(wallpaper_source), wallpaper_point,
 +	    sizeof(wallpaper_point),
-+	    "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/Wallpaper.plist",
++	    "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers",
 +	    "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-480w-1067h@3x~iphone.wallpaper/Wallpaper.plist",
-+	    &wallpaper_stage, &wallpaper_status);
++	    &nuwa_wallpaper_stage, &nuwa_wallpaper_status);
 +}
  
  /*
