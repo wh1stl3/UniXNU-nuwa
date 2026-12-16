@@ -547,8 +547,9 @@ struct GlinkRing {
 };
 
 static void adspThreadEntry(void *, wait_result_t) {
-	// Wait briefly for ShengUfs LUN 0/4 to settle
-	IOSleep(1500);
+	// Stagger ADSP bring-up past the t=4..7s launchd/UFS/GPU cold-boot current spike
+	// so low-battery boots never trip PMIC UVLO brownout.
+	IOSleep(6000);
 
 	// 1. Mount modem_a FAT16 on UFS LUN 4
 	NuwaModemFat::Fs fs;
@@ -583,14 +584,8 @@ static void adspThreadEntry(void *, wait_result_t) {
 		return;
 	}
 
-	// 5. Boot main ADSP (SubsysID=1)
-	const int adspRc = loadAndBootPas(fs, "adsp", kPasIdAdsp, kAdspPhys, kAdspSize);
-	__atomic_store_n(&gAdspRc, adspRc, __ATOMIC_RELEASE);
-	IOLog("nuwa-adsp: adsp PAS rc=%d\n", adspRc);
-	if (adspRc != 0) return;
-	__atomic_store_n(&gStage, 3u, __ATOMIC_RELEASE);
-
-	// 6. Map SMEM and wait for ADSP GLINK-SMEM ring (items 478/479/480)
+	// 5. Map SMEM & pre-zero GLINK-SMEM ring (items 478/479/480) BEFORE booting ADSP
+	// so ADSP never races with stale warm-reboot ring pointers on PAS_AUTH_AND_RESET.
 	IODeviceMemory *smemMem = IODeviceMemory::withRange(kSmemPhys, kSmemSize);
 	IOMemoryMap *smemMap = smemMem ? smemMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
 	if (smemMem) smemMem->release();
@@ -616,13 +611,19 @@ static void adspThreadEntry(void *, wait_result_t) {
 		return;
 	}
 	volatile uint32_t *d32 = reinterpret_cast<volatile uint32_t *>(desc);
-	// Fresh ADSP boot: reset ring pointers before VERSION/OPEN handshake so warm reboots never stall.
 	d32[0] = 0u; d32[1] = 0u; d32[2] = 0u; d32[3] = 0u;
 	__asm__ volatile("dsb sy" ::: "memory");
 	glink.txTail = &d32[0]; glink.txHead = &d32[1];
 	glink.rxTail = &d32[2]; glink.rxHead = &d32[3];
 	glink.txFifo = tx; glink.txSize = txSz;
 	glink.rxFifo = rx; glink.rxSize = rxSz;
+
+	// 6. Boot main ADSP (SubsysID=1) now that SMEM rings are cleanly zeroed.
+	const int adspRc = loadAndBootPas(fs, "adsp", kPasIdAdsp, kAdspPhys, kAdspSize);
+	__atomic_store_n(&gAdspRc, adspRc, __ATOMIC_RELEASE);
+	IOLog("nuwa-adsp: adsp PAS rc=%d\n", adspRc);
+	if (adspRc != 0) return;
+	__atomic_store_n(&gStage, 3u, __ATOMIC_RELEASE);
 
 	// Initiate GLINK VERSION + OPEN "PMIC_RTR_ADSP_APPS" (retry OPEN up to 15s for slow UFS boots)
 	static const char kChanName[] = "PMIC_RTR_ADSP_APPS";
