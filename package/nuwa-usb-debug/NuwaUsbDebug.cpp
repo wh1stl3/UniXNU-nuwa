@@ -47,6 +47,7 @@ extern volatile uint32_t nuwa_dsp_vy;
 extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
 extern volatile int nuwa_wallpaper_status __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern void nuwa_backlight_force(uint32_t level);
 
@@ -217,6 +218,8 @@ static bool     gBulkInBusy = false;
 static bool     gBulkOutArmed = false;
 static uint32_t gBulkInRsc = 0;
 static uint32_t gBulkOutRsc = 0;
+static uint32_t gEp0OutRsc = 0;
+static uint32_t gEp0InRsc = 0;
 static volatile uint32_t gTxBytes = 0;
 static volatile uint32_t gRxBytes = 0;
 static volatile uint32_t gEvtTotal = 0;
@@ -310,6 +313,19 @@ static bool depCmd(unsigned pep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_
 	return false;
 }
 
+static void stopEp0() {
+	if (gEp0OutRsc) {
+		(void)depCmd(0u, kCmdEndTransfer | (1u << 11) | (gEp0OutRsc << 16), 0u, 0u, 0u);
+		gEp0OutRsc = 0u;
+	}
+	if (gEp0InRsc) {
+		(void)depCmd(1u, kCmdEndTransfer | (1u << 11) | (gEp0InRsc << 16), 0u, 0u, 0u);
+		gEp0InRsc = 0u;
+	}
+	gEp0OutArmed = false;
+	gEp0State = kEp0Setup;
+}
+
 static void queueEp0Setup() {
 	if (gEp0OutArmed) return;
 	Dwc3Trb *trb = reinterpret_cast<Dwc3Trb *>(gDmaVa + kEp0OutTrbOff);
@@ -322,8 +338,10 @@ static void queueEp0Setup() {
 	dmaClean(trb, sizeof(*trb));
 	dmaInv(gDmaVa + kSetupBufOff, 64u);
 	gEp0State = kEp0Setup;
+	uint32_t out = 0u;
 	if (depCmd(0u, kCmdStartTransfer, static_cast<uint32_t>(trbPa >> 32),
-	           static_cast<uint32_t>(trbPa & 0xffffffffu), 0u)) {
+	           static_cast<uint32_t>(trbPa & 0xffffffffu), 0u, &out)) {
+		gEp0OutRsc = (out >> 16) & 0x7fu;
 		gEp0OutArmed = true;
 	}
 }
@@ -346,8 +364,12 @@ static void queueEp0Data(bool dirIn, size_t len) {
 	trb->ctrl = kTrbHwo | kTrbLst | kTrbIoc | kTrbCtlCtrlData;
 	dmaClean(trb, sizeof(*trb));
 	gEp0State = dirIn ? kEp0DataIn : kEp0DataOut;
-	(void)depCmd(dirIn ? 1u : 0u, kCmdStartTransfer, static_cast<uint32_t>(trbPa >> 32),
-	             static_cast<uint32_t>(trbPa & 0xffffffffu), 0u);
+	uint32_t out = 0u;
+	if (depCmd(dirIn ? 1u : 0u, kCmdStartTransfer, static_cast<uint32_t>(trbPa >> 32),
+	           static_cast<uint32_t>(trbPa & 0xffffffffu), 0u, &out)) {
+		if (dirIn) gEp0InRsc = (out >> 16) & 0x7fu;
+		else       gEp0OutRsc = (out >> 16) & 0x7fu;
+	}
 }
 
 static void queueEp0Status(bool dirIn, bool threeStage) {
@@ -360,8 +382,12 @@ static void queueEp0Status(bool dirIn, bool threeStage) {
 	trb->ctrl = kTrbHwo | kTrbLst | kTrbIoc | (threeStage ? kTrbCtlStatus3 : kTrbCtlStatus2);
 	dmaClean(trb, sizeof(*trb));
 	gEp0State = dirIn ? kEp0StatusIn : kEp0StatusOut;
-	(void)depCmd(dirIn ? 1u : 0u, kCmdStartTransfer, static_cast<uint32_t>(trbPa >> 32),
-	             static_cast<uint32_t>(trbPa & 0xffffffffu), 0u);
+	uint32_t out = 0u;
+	if (depCmd(dirIn ? 1u : 0u, kCmdStartTransfer, static_cast<uint32_t>(trbPa >> 32),
+	           static_cast<uint32_t>(trbPa & 0xffffffffu), 0u, &out)) {
+		if (dirIn) gEp0InRsc = (out >> 16) & 0x7fu;
+		else       gEp0OutRsc = (out >> 16) & 0x7fu;
+	}
 }
 
 static void expectEp0Status(bool dirIn, bool threeStage) {
@@ -517,6 +543,15 @@ static void dumpStatusToUsb() {
 			nuwa_adsp_status_row(arow, sizeof(arow));
 			if (arow[0]) {
 				logRingPush(arow, strlen(arow));
+				logRingPush("\r\n", 2);
+			}
+		}
+		if (&nuwa_speaker_status_row != nullptr) {
+			char srow[160];
+			srow[0] = '\0';
+			nuwa_speaker_status_row(srow, sizeof(srow));
+			if (srow[0]) {
+				logRingPush(srow, strlen(srow));
 				logRingPush("\r\n", 2);
 			}
 		}
@@ -710,7 +745,7 @@ static void processEvents() {
 				gBulkOutArmed = false;
 				gBulkInRsc = 0u;
 				gBulkOutRsc = 0u;
-				gEp0State = kEp0Setup;
+				stopEp0();
 				uint32_t dcfg = rd32(gDwc3, kDcfg);
 				wr32(gDwc3, kDcfg, dcfg & ~(0x7fu << 3));
 				wr32(gDwc3, kDalepena, 0x3u);
@@ -718,10 +753,19 @@ static void processEvents() {
 				configureEp0(gEp0Configured);
 				queueEp0Setup();
 			} else if (etype == 0u) { /* DISCONNEVT */
+				if (gBulkOutArmed && gBulkOutRsc) {
+					(void)depCmd(2u, kCmdEndTransfer | (1u << 11) | (gBulkOutRsc << 16), 0u, 0u, 0u);
+				}
+				if (gBulkInBusy && gBulkInRsc) {
+					(void)depCmd(3u, kCmdEndTransfer | (1u << 11) | (gBulkInRsc << 16), 0u, 0u, 0u);
+				}
 				gConfigVal = 0u;
 				gDtr = false;
 				gBulkInBusy = false;
 				gBulkOutArmed = false;
+				gBulkInRsc = 0u;
+				gBulkOutRsc = 0u;
+				stopEp0();
 			}
 		} else {
 			/* Endpoint-specific event. */
@@ -740,6 +784,7 @@ static void processEvents() {
 				}
 			} else if (etype == 1u) { /* XFERCOMPLETE */
 				if (pep == 0u) {
+					gEp0OutRsc = 0u;
 					Dwc3Trb *trb = reinterpret_cast<Dwc3Trb *>(gDmaVa + kEp0OutTrbOff);
 					dmaInv(trb, sizeof(*trb));
 					const uint32_t ctl = trb->ctrl & (0x3fu << 4);
@@ -759,6 +804,7 @@ static void processEvents() {
 						queueEp0Setup();
 					}
 				} else if (pep == 1u) {
+					gEp0InRsc = 0u;
 					Dwc3Trb *trb = reinterpret_cast<Dwc3Trb *>(gDmaVa + kEp0InTrbOff);
 					dmaInv(trb, sizeof(*trb));
 					const uint32_t ctl = trb->ctrl & (0x3fu << 4);
@@ -890,6 +936,8 @@ static void usbDebugThread(void *, wait_result_t) {
 	absolutetime_to_nanoseconds(mach_absolute_time(), &fpsWinStartNs);
 	uint32_t fpsWinFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
 	uint32_t fpsWinDir = native_legacy_direct[0];
+	uint32_t uncfgTicks = 0;
+	uint32_t reenumCount = 0;
 	for (;;) {
 		const uint32_t act = __atomic_load_n(&gRebootAction, __ATOMIC_ACQUIRE);
 		if (act != 0u) {
@@ -898,8 +946,22 @@ static void usbDebugThread(void *, wait_result_t) {
 		}
 		processEvents();
 		if (gConfigVal) {
+			uncfgTicks = 0;
 			armBulkOut();
 			kickBulkIn();
+		} else if (gDwc3 && reenumCount < 3u && ++uncfgTicks >= 500u) {
+			/* Soft-reconnect once every ~10s (up to 3x) if host missed initial RunStop. */
+			uncfgTicks = 0;
+			++reenumCount;
+			wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) & ~(1u << 31));
+			for (unsigned i = 0; i < 50u; ++i) {
+				if (rd32(gDwc3, kDsts) & (1u << 22)) break;
+				IOSleep(1);
+			}
+			stopEp0();
+			IOSleep(100);
+			queueEp0Setup();
+			wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) | (1u << 31));
 		}
 		if ((++tick & 0x3fu) == 0u) {
 			uint64_t nowNs = 0;
@@ -927,7 +989,7 @@ static void usbDebugThread(void *, wait_result_t) {
 			         "USB cfg=%u dtr=%u ev=%u tx=%u rx=%u ds=%x",
 			         gConfigVal, gDtr ? 1u : 0u, gEvtTotal, gTxBytes, gRxBytes, dsts & 0xffffffu);
 		}
-		IOSleep(4);
+		IOSleep((gConfigVal && gDtr) ? 4 : 20);
 	}
 }
 

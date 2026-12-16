@@ -172,18 +172,12 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     digest = chmh_digest(kernel_bytes, loader_bytes, trust_bytes, args_str.encode("ascii"), parent_adt_bytes)
     final_adt_bytes = embed_chmh(parent_adt_bytes, digest)
 
+    # Zero-menu auto-reset persistence: RetainedPersist.inc + NativeRamBlock.cpp
+    # automatically detect blank/foreign/seed-mismatched/interrupted overlays and
+    # initialize them on first boot, then resume on subsequent boots.
+    # Keep timeout=1 (instead of 0) so UEFI USB30_PRIM/DWC3 clocks settle cleanly.
+    timeout = 1
     install_entry = ""
-    if variant.get("data_persist") and not variant.get("data_reset"):
-        reset_args_str = build_boot_args({**variant, "data_reset": True})
-        install_entry = (
-            "[[entry]]\n"
-            'id = "install"\n'
-            f'title = "{title} (Reset Data)"\n'
-            'type = "xnu"\n'
-            'path = "Payloads/kernel.macho"\n'
-            'initrd = "Payloads/scratch-data.img"\n'
-            f'args = "{reset_args_str}"\n'
-        )
 
     toml_text = (
         "version = 1\n"
