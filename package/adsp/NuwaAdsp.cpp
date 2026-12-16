@@ -556,6 +556,7 @@ struct GlinkRing {
 	uint32_t gprRemoteCid = 0, gprRemoteIid = 0;
 	uint32_t gprIids[32] = {};
 	uint32_t gprIidHead = 0, gprIidTail = 0;
+	uint32_t nextLocalIid = 10u;
 	bool versionDone = false;
 	bool openSent = false;
 	bool openDone = false;
@@ -672,7 +673,13 @@ struct GlinkRing {
 				gprRemoteCid = p1;
 				__atomic_store_n(&gGprRemoteCid, p1, __ATOMIC_RELEASE);
 				sendCmd(kGlinkCmdOpenAck, p1, 0u);
-				// Queue 2 RX intents (1024 B each) for AudioReach GPR responses on local cid=2
+			}
+		} else if (cmd == kGlinkCmdOpenAck) {
+			rxAdvance(8u);
+			if (p1 == 1u) openDone = true;
+			else if (p1 == 2u) {
+				gprOpenDone = true;
+				// Queue 2 RX intents (1024 B each) AFTER lcid=2 is officially open
 				uint8_t intent[8] = {};
 				intent[0] = 0x00; intent[1] = 0x04;  // size = 1024
 				intent[4] = 1u;                      // iid = 1
@@ -680,10 +687,6 @@ struct GlinkRing {
 				intent[4] = 2u;                      // iid = 2
 				sendCmd(kGlinkCmdIntent, 2u, 1u, intent, 8u);
 			}
-		} else if (cmd == kGlinkCmdOpenAck) {
-			rxAdvance(8u);
-			if (p1 == 1u) openDone = true;
-			else if (p1 == 2u) gprOpenDone = true;
 		} else if (cmd == kGlinkCmdIntent) {
 			const uint32_t cnt = p2;
 			if (cnt > (rxSize - 8u) / 8u) { rxAdvance(8u); return false; }
@@ -705,6 +708,16 @@ struct GlinkRing {
 			rxAdvance(8u + cnt * 8u);
 		} else if (cmd == kGlinkCmdRxIntentReq) {
 			rxAdvance(8u);
+			// Advertise a fresh local RX intent BEFORE granting RxIntentAck (per qcom_glink_native.c)
+			const uint16_t lcid = (gprRemoteCid != 0u && p1 == gprRemoteCid) ? 2u : 1u;
+			const uint32_t sz = (p2 > 1024u && p2 <= 4096u) ? p2 : 1024u;
+			const uint32_t iid = nextLocalIid++;
+			uint8_t intent[8] = {};
+			intent[0] = uint8_t(sz); intent[1] = uint8_t(sz >> 8);
+			intent[2] = uint8_t(sz >> 16); intent[3] = uint8_t(sz >> 24);
+			intent[4] = uint8_t(iid); intent[5] = uint8_t(iid >> 8);
+			intent[6] = uint8_t(iid >> 16); intent[7] = uint8_t(iid >> 24);
+			sendCmd(kGlinkCmdIntent, lcid, 1u, intent, 8u);
 			sendCmd(kGlinkCmdRxIntentAck, p1, 1u);
 		} else if (cmd == kGlinkCmdRxDone || cmd == kGlinkCmdRxDoneReuse) {
 			rxAdvance(8u);
