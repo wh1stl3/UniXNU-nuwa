@@ -18,9 +18,9 @@ BOARD_TOML = DEVICE / "board.toml"
 VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
 TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
 GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
-GPU_TRUSTCACHE_SHA256 = "cd5e9b9e367c9f3f5109c907614e408b2152e6e623931d6d71f1a222bf79fe5d"
+GPU_TRUSTCACHE_SHA256 = "4078f4356b752cd42155518066414d5bcd14bbef53ae05a3fddd40ec2044766e"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
-GPU_ADDON_SHA256 = "df7f223942aa8dd1534db92b9108346a0da4a45b41e60cc24f4ddeda3d673828"
+GPU_ADDON_SHA256 = "26b0e587481887d4ca46325845acbe66833b231ff360d1d39a9e420689d89354"
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",
@@ -74,7 +74,7 @@ def build_boot_args(variant):
         "offline-legacy-gop=1", "offline-legacy-pm=1",
         "offline-legacy-phase=4", "offline-legacy-validate=1",
         "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
-        "nuwa-lite=2",
+        "nuwa-lite=1" if variant.get("gpu") else "nuwa-lite=2",
     ])
     if variant["battery"]:
         tokens.append("nuwa-battery=1")

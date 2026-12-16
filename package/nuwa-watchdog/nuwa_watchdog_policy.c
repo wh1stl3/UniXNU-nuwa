@@ -176,30 +176,32 @@ nuwa_ensure_ls_dirs(proc_t p, user_addr_t scratch)
 		const char *path;
 		uid_t uid;
 		gid_t gid;
+		mode_t mode;
 	} dirs[] = {
-		{ "/private/var/containers", 0, 0 },
-		{ "/private/var/containers/Bundle", 0, 0 },
-		{ "/private/var/containers/Bundle/Application", 0, 0 },
-		{ "/private/var/containers/Data", 0, 0 },
-		{ "/private/var/containers/Data/Application", 0, 0 },
-		{ "/private/var/containers/Data/PluginKitPlugin", 0, 0 },
-		{ "/private/var/containers/Data/InternalDaemon", 0, 0 },
-		{ "/private/var/containers/Data/Temp", 0, 0 },
-		{ "/private/var/containers/Shared", 0, 0 },
-		{ "/private/var/containers/Shared/SystemGroup", 0, 0 },
-		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache", 0, 0 },
-		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library", 0, 0 },
-		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches", 0, 0 },
-		{ "/private/var/mobile/Containers", 501, 501 },
-		{ "/private/var/mobile/Containers/Data", 501, 501 },
-		{ "/private/var/mobile/Containers/Data/Application", 501, 501 },
-		{ "/private/var/mobile/Containers/Data/PluginKitPlugin", 501, 501 },
-		{ "/private/var/mobile/Containers/Data/InternalDaemon", 501, 501 },
-		{ "/private/var/mobile/Containers/Shared", 501, 501 },
-		{ "/private/var/mobile/Containers/Shared/AppGroup", 501, 501 },
-		{ "/private/var/mobile/Library/Caches", 501, 501 },
-		{ "/private/var/mobile/Library/Caches/com.apple.LaunchServices", 501, 501 },
-		{ "/private/var/mobile/Library/Caches/com.apple.IconsCache", 501, 501 },
+		{ "/private/var/containers", 0, 0, 0755 },
+		{ "/private/var/containers/Bundle", 0, 0, 0755 },
+		{ "/private/var/containers/Bundle/Application", 0, 0, 0755 },
+		{ "/private/var/containers/Data", 0, 0, 0755 },
+		{ "/private/var/containers/Data/Application", 0, 0, 0755 },
+		{ "/private/var/containers/Data/PluginKitPlugin", 0, 0, 0755 },
+		{ "/private/var/containers/Data/InternalDaemon", 0, 0, 0755 },
+		{ "/private/var/containers/Data/Temp", 0, 0, 0755 },
+		{ "/private/var/containers/Shared", 0, 0, 0755 },
+		{ "/private/var/containers/Shared/SystemGroup", 0, 0, 0755 },
+		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache", 0, 0, 0777 },
+		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library", 0, 0, 0777 },
+		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches", 0, 0, 0777 },
+		{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache", 0, 0, 0777 },
+		{ "/private/var/mobile/Containers", 501, 501, 0755 },
+		{ "/private/var/mobile/Containers/Data", 501, 501, 0755 },
+		{ "/private/var/mobile/Containers/Data/Application", 501, 501, 0755 },
+		{ "/private/var/mobile/Containers/Data/PluginKitPlugin", 501, 501, 0755 },
+		{ "/private/var/mobile/Containers/Data/InternalDaemon", 501, 501, 0755 },
+		{ "/private/var/mobile/Containers/Shared", 501, 501, 0755 },
+		{ "/private/var/mobile/Containers/Shared/AppGroup", 501, 501, 0755 },
+		{ "/private/var/mobile/Library/Caches", 501, 501, 0755 },
+		{ "/private/var/mobile/Library/Caches/com.apple.LaunchServices", 501, 501, 0755 },
+		{ "/private/var/mobile/Library/Caches/com.apple.IconsCache", 501, 501, 0777 },
 	};
 	unsigned created = 0, errs = 0;
 
@@ -211,16 +213,20 @@ nuwa_ensure_ls_dirs(proc_t p, user_addr_t scratch)
 			errs++;
 			continue;
 		}
-		struct mkdir_args md = { .path = scratch, .mode = 0755 };
+		struct mkdir_args md = { .path = scratch, .mode = dirs[i].mode };
+		int existed = 0;
 		error = mkdir(p, &md, &result);
 		if (error == EEXIST) {
-			continue;
-		}
-		if (error) {
+			if (dirs[i].mode != 0777) {
+				continue;
+			}
+			existed = 1;
+		} else if (error) {
 			errs++;
 			continue;
+		} else {
+			created++;
 		}
-		created++;
 		struct open_args op = {
 			.path = scratch,
 			.flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW,
@@ -228,10 +234,12 @@ nuwa_ensure_ls_dirs(proc_t p, user_addr_t scratch)
 		};
 		if (open(p, &op, &result) == 0) {
 			int dfd = result;
-			struct fchown_args owner = { .fd = dfd, .uid = dirs[i].uid, .gid = dirs[i].gid };
-			struct fchmod_args mode = { .fd = dfd, .mode = 0755 };
+			struct fchmod_args mode = { .fd = dfd, .mode = dirs[i].mode };
 			struct close_args cl = { .fd = dfd };
-			(void)fchown(p, &owner, &result);
+			if (!existed) {
+				struct fchown_args owner = { .fd = dfd, .uid = dirs[i].uid, .gid = dirs[i].gid };
+				(void)fchown(p, &owner, &result);
+			}
 			(void)fchmod(p, &mode, &result);
 			(void)sys_close(p, &cl, &result);
 		}
