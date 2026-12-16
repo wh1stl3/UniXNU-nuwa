@@ -74,6 +74,7 @@ void nuwa_adsp_get_glink_ring(uint32_t out[4]) __attribute__((weak_import));
 void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_camera_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char *r47, size_t n47) __attribute__((weak_import));
 extern volatile uint32_t nuwa_therm_cpu_cap_pct __attribute__((weak_import));
 extern volatile uint32_t nuwa_therm_gpu_max_lvl __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
@@ -1061,6 +1062,15 @@ static void dumpStatusToUsb() {
 			nuwa_camera_status_row(crow, sizeof(crow));
 			if (crow[0]) {
 				logRingPush(crow, strlen(crow));
+				logRingPush("\r\n", 2);
+			}
+		}
+		if (&nuwa_gpu_boot_diag_rows != nullptr) {
+			char mrow[128];
+			mrow[0] = '\0';
+			nuwa_gpu_boot_diag_rows(nullptr, 0, nullptr, 0, mrow, sizeof(mrow));
+			if (mrow[0]) {
+				logRingPush(mrow, strlen(mrow));
 				logRingPush("\r\n", 2);
 			}
 		}
