@@ -93,6 +93,7 @@ volatile int32_t  gAdspRc = -1;
 volatile int32_t  gQmpRc = -1;
 volatile int32_t  gGlinkRc = -1;
 volatile uint32_t gStarted = 0;
+volatile uint32_t gAdspLun4Done = 0;
 volatile uint32_t gAdspMode = 0;  // 0=off, 1=dtb+qmp, 2=full adsp+glink+battmgr
 volatile uint32_t gGlinkRingSnap[4] = {0u, 0u, 0u, 0u};  // txTail, txHead, rxTail, rxHead
 NuwaBattmgrTelemetry gTelem = {};
@@ -591,6 +592,9 @@ struct GlinkRing {
 };
 
 static void adspThreadEntry(void *, wait_result_t) {
+	struct Lun4DoneGuard {
+		~Lun4DoneGuard() { __atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE); }
+	} lun4DoneGuard;
 	// Wait until UI is up (flips > 3) + 2s settle so 70.5 MiB UFS LUN 4 read and
 	// TZ PAS_AUTH_AND_RESET never collide with cold-boot BootProgress peak power.
 	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
@@ -676,6 +680,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 	IOLog("nuwa-adsp: adsp PAS rc=%d\n", adspRc);
 	if (adspRc != 0) return;
 	__atomic_store_n(&gStage, 3u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);
 
 	// Initiate GLINK VERSION first; wait for VERSION negotiation before sending OPEN "PMIC_RTR_ADSP_APPS".
 	static const char kChanName[] = "PMIC_RTR_ADSP_APPS";
@@ -763,13 +768,22 @@ static void adspThreadEntry(void *, wait_result_t) {
 extern "C" void nuwa_adsp_start(void) {
 	unsigned en = 2u;
 	(void)PE_parse_boot_argn("nuwa-adsp", &en, sizeof(en));
-	if (en == 0u) return;
+	if (en == 0u) {
+		__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);
+		return;
+	}
 	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
 	__atomic_store_n(&gAdspMode, en, __ATOMIC_RELEASE);
 	thread_t th = THREAD_NULL;
 	if (kernel_thread_start(adspThreadEntry, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
 		thread_deallocate(th);
+	} else {
+		__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);
 	}
+}
+
+extern "C" bool nuwa_adsp_lun4_done(void) {
+	return __atomic_load_n(&gAdspLun4Done, __ATOMIC_ACQUIRE) != 0u;
 }
 
 extern "C" bool nuwa_adsp_get_telemetry(struct NuwaBattmgrTelemetry *out) {

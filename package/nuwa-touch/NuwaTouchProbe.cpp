@@ -497,7 +497,30 @@ void stage4PollLoop(Session &s) {
         }
         if (changed) {
             unsigned n = fts_touch_contacts(&s.core, pts, FTS_SLOTS);
+            static bool palmSuppressed = false;
+            static int palmStartX = 0;
             if (n > 0) {
+                /* Curved-screen edge palm rejection (outer 28px on left/right curved edges,
+                 * excluding bottom 200px Home bar): suppress static palm touches until inward swipe >= 24px. */
+                const int rx = pts[0].x;
+                const int ry = pts[0].y;
+                const bool inCurvedEdge = (ry < 30000) && (rx < 280 || rx > 14120);
+                if (!s.hidDown) {
+                    if (inCurvedEdge && !palmSuppressed) {
+                        palmSuppressed = true;
+                        palmStartX = rx;
+                    }
+                    if (palmSuppressed) {
+                        int dx = rx - palmStartX;
+                        if (dx < 0) dx = -dx;
+                        if (dx < 240 && inCurvedEdge) {
+                            publishRow(s);
+                            IOSleep(8);
+                            continue;
+                        }
+                        palmSuppressed = false;
+                    }
+                }
                 int hx = 0, hy = 0;
                 fts_map_point(&s.map, pts[0].x, pts[0].y, &hx, &hy);
                 s.lastX = pts[0].x;
@@ -513,15 +536,18 @@ void stage4PollLoop(Session &s) {
                                                 static_cast<uint16_t>(hy),
                                                 s.lastId, 1);
                 }
-            } else if (s.hidDown) {
-                s.hidDown = false;
-                if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&
-                    __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {
-                    nuwa_trace_event(NUWA_TR_TOUCH, 0u, static_cast<uint32_t>((s.lastHx << 16) | (s.lastHy & 0xFFFFu)), s.lastId);
-                    (void)nuwa_hid_send_1finger(false,
-                                                static_cast<uint16_t>(s.lastHx),
-                                                static_cast<uint16_t>(s.lastHy),
-                                                s.lastId, 1);
+            } else {
+                palmSuppressed = false;
+                if (s.hidDown) {
+                    s.hidDown = false;
+                    if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&
+                        __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {
+                        nuwa_trace_event(NUWA_TR_TOUCH, 0u, static_cast<uint32_t>((s.lastHx << 16) | (s.lastHy & 0xFFFFu)), s.lastId);
+                        (void)nuwa_hid_send_1finger(false,
+                                                    static_cast<uint16_t>(s.lastHx),
+                                                    static_cast<uint16_t>(s.lastHy),
+                                                    s.lastId, 1);
+                    }
                 }
             }
             publishRow(s);
