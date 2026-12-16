@@ -114,6 +114,8 @@ volatile uint32_t gGprRemoteCid = 0;
 volatile uint32_t gGprRemoteIid = 0;
 volatile uint32_t gSpfState = 0;
 volatile uint32_t gSpfRspOp = 0;
+volatile uint32_t gPrmAckMask = 0;
+volatile uint32_t gSwrHwVer = 0;
 volatile uint32_t gChgBoostApplied = 0;
 volatile uint32_t gUsbSdpLimitMa = 900u;
 char gGlinkLastChan[24] = "";
@@ -742,10 +744,16 @@ struct GlinkRing {
 				const uint32_t clen = (chunkSize < sizeof(gbuf)) ? chunkSize : static_cast<uint32_t>(sizeof(gbuf));
 				rxCopy(gbuf, 16u, clen);
 				const uint32_t op = NuwaModemFat::rdLe32(gbuf + 20u);
-				__atomic_store_n(&gSpfRspOp, op, __ATOMIC_RELEASE);
 				if (op == 0x02001007u && clen >= 28u) {
+					__atomic_store_n(&gSpfRspOp, op, __ATOMIC_RELEASE);
 					__atomic_store_n(&gSpfState, NuwaModemFat::rdLe32(gbuf + 24u), __ATOMIC_RELEASE);
+				} else if (op == 0x02001002u) { // PRM_CMD_RSP_REQUEST_HW_RSC
+					const uint32_t tok = NuwaModemFat::rdLe32(gbuf + 16u);
+					if (tok >= 1u && tok <= 8u) {
+						__atomic_fetch_or(&gPrmAckMask, 1u << (tok - 1u), __ATOMIC_RELEASE);
+					}
 				} else if (op == 0x02001005u && clen >= 32u) {
+					__atomic_store_n(&gSpfRspOp, op, __ATOMIC_RELEASE);
 					__atomic_store_n(&gSpfState, NuwaModemFat::rdLe32(gbuf + 28u) | 0x80000000u, __ATOMIC_RELEASE);
 				}
 			}
@@ -854,6 +862,49 @@ struct GlinkRing {
 					if (outState) *outState = NuwaModemFat::rdLe32(rxBuf + 28) | 0x80000000u;
 					return false;
 				}
+			}
+			IODelay(1000);
+		}
+		return false;
+	}
+
+	bool sendPrmVote(uint32_t token, uint32_t paramId, const uint32_t *payloadWords, uint32_t nWords) {
+		if (!gprOpenDone || nWords > 6u) return false;
+		const uint32_t iid = gprPopIid();
+		if (!iid) return false;
+		// GPR header (24B) + apm_cmd_header (16B) + apm_module_param_data (16B) + payload
+		const uint32_t paramBytes = nWords * 4u;
+		const uint32_t apmPayloadBytes = 16u + paramBytes;
+		const uint32_t pktBytes = 24u + 16u + apmPayloadBytes;
+		uint32_t pkt[20] = {};
+		// struct gpr_hdr
+		pkt[0] = (pktBytes << 8) | (6u << 4) | 0u;
+		pkt[1] = (3u << 8) | 2u;       // APPS(3) -> ADSP(2)
+		pkt[2] = 2u;                   // src_port = PRM client (2)
+		pkt[3] = 2u;                   // dest_port = PRM_MODULE_INSTANCE_ID (2)
+		pkt[4] = token;
+		pkt[5] = 0x0100100Fu;          // PRM_CMD_REQUEST_HW_RSC
+		// struct apm_cmd_header (4 words)
+		pkt[6] = 0u; pkt[7] = 0u; pkt[8] = 0u; pkt[9] = apmPayloadBytes;
+		// struct apm_module_param_data (4 words)
+		pkt[10] = 2u;                  // PRM_MODULE_INSTANCE_ID
+		pkt[11] = paramId;
+		pkt[12] = paramBytes;
+		pkt[13] = 0u;
+		for (uint32_t i = 0; i < nWords; ++i) pkt[14u + i] = payloadWords[i];
+		uint32_t txHdr[4] = {
+			(static_cast<uint32_t>(2u) << 16) | kGlinkCmdTxData,
+			iid,
+			pktBytes,
+			0u
+		};
+		txWrite(txHdr, sizeof(txHdr), pkt, pktBytes);
+		uint8_t rxBuf[128];
+		for (unsigned t = 0; t < 300u; ++t) {
+			uint32_t rxLen = 0;
+			(void)pollOnce(rxBuf, sizeof(rxBuf), &rxLen);
+			if (__atomic_load_n(&gPrmAckMask, __ATOMIC_ACQUIRE) & (1u << (token - 1u))) {
+				return true;
 			}
 			IODelay(1000);
 		}
@@ -1020,6 +1071,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 	// 7. Continuous qcom_battmgr polling loop (every 2s) + USB SDP limit & screen-off fast charging
 	bool lastScreenOff = false;
 	uint32_t spfAttempts = 0u;
+	bool prmVoted = false;
 	uint32_t lastAppliedLimitMa = 0u;
 	for (;;) {
 		// Always drain incoming GLINK control frames (late remote OPEN / INTENT) so st=4 never wedges.
@@ -1041,6 +1093,28 @@ static void adspThreadEntry(void *, wait_result_t) {
 			}
 			if (op != 0u) {
 				__atomic_store_n(&gSpfRspOp, op, __ATOMIC_RELEASE);
+			}
+		}
+		// Once AudioReach SPF is READY (spf==1), issue PRM LPASS/HW_CORE/TX_CORE_CLK(0x30c) votes
+		// and safely probe va_swr_master@0x06D30000 HW version for WCD938x microphone bring-up.
+		if (!prmVoted && __atomic_load_n(&gSpfState, __ATOMIC_ACQUIRE) == 1u) {
+			prmVoted = true;
+			const uint32_t coreMacro = 1u;  // LPASS HW_CORE_ID_LPASS / MACRO
+			const uint32_t coreDcodec = 2u; // HW_CORE_ID_DCODEC
+			const uint32_t txClk[5] = { 1u, 0x30cu, 19200000u, 5u, 0u }; // num=1, TX_CORE_CLK 0x30c, 19.2MHz
+			(void)glink.sendPrmVote(1u, 0x0800102Bu, &coreMacro, 1u);    // PARAM_ID_RSC_LPASS_CORE
+			(void)glink.sendPrmVote(2u, 0x08001032u, &coreMacro, 1u);    // PARAM_ID_RSC_HW_CORE (1)
+			(void)glink.sendPrmVote(3u, 0x08001032u, &coreDcodec, 1u);   // PARAM_ID_RSC_HW_CORE (2)
+			(void)glink.sendPrmVote(4u, 0x0800102Cu, txClk, 5u);         // PARAM_ID_RSC_AUDIO_HW_CLK (0x30c)
+			if (__atomic_load_n(&gPrmAckMask, __ATOMIC_ACQUIRE) != 0u) {
+				IODeviceMemory *swrMem = IODeviceMemory::withRange(0x06D30000ULL, 0x2000ULL);
+				IOMemoryMap *swrMap = swrMem ? swrMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+				if (swrMem) swrMem->release();
+				if (swrMap) {
+					const uint32_t ver = *reinterpret_cast<const volatile uint32_t *>(swrMap->getVirtualAddress());
+					__atomic_store_n(&gSwrHwVer, ver, __ATOMIC_RELEASE);
+					swrMap->release();
+				}
 			}
 		}
 		glink.saveRingSnap();
@@ -1157,7 +1231,7 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 	const uint32_t st = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
 	if (__atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE)) {
 		snprintf(buf, cap,
-		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u/lim%u) gpr=%u/%u spf=%u/%x n=%u",
+		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u/lim%u) gpr=%u/%u spf=%u prm=%x swr=%x n=%u",
 		         st, gTelem.capacityPct, gTelem.voltageMv, gTelem.currentMa,
 		         gTelem.tempDeciC / 10, (gTelem.tempDeciC >= 0 ? gTelem.tempDeciC : -gTelem.tempDeciC) % 10,
 		         gTelem.battStatus, gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
@@ -1165,7 +1239,8 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 		         __atomic_load_n(&gGprRemoteCid, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gGprRemoteIid, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gSpfState, __ATOMIC_RELAXED),
-		         __atomic_load_n(&gSpfRspOp, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gPrmAckMask, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gSwrHwVer, __ATOMIC_RELAXED),
 		         gTelem.pollCount);
 	} else {
 		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d arc=%u smp2p=%x rc=%u/%u/%u(%s)",
