@@ -44,6 +44,8 @@ extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_legacy_direct[14];
 extern volatile uint32_t native_ufs_dpu_state;
 extern volatile uint32_t nuwa_dsp_vy;
+extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
+extern volatile int nuwa_wallpaper_status __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern void nuwa_backlight_force(uint32_t level);
@@ -502,9 +504,11 @@ static void dumpStatusToUsb() {
 		if (gMdpVa) {
 			char geom[128];
 			snprintf(geom, sizeof(geom),
-			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x\r\n",
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x wp=%d/%d\r\n",
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
-			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4]);
+			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4],
+			         (&nuwa_wallpaper_stage != nullptr ? __atomic_load_n(&nuwa_wallpaper_stage, __ATOMIC_RELAXED) : 0),
+			         (&nuwa_wallpaper_status != nullptr ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1));
 			logRingPush(geom, strlen(geom));
 		}
 		if (&nuwa_adsp_status_row != nullptr) {

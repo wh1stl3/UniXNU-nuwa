@@ -616,18 +616,24 @@ static void adspThreadEntry(void *, wait_result_t) {
 		return;
 	}
 	volatile uint32_t *d32 = reinterpret_cast<volatile uint32_t *>(desc);
+	// Fresh ADSP boot: reset ring pointers before VERSION/OPEN handshake so warm reboots never stall.
+	d32[0] = 0u; d32[1] = 0u; d32[2] = 0u; d32[3] = 0u;
+	__asm__ volatile("dsb sy" ::: "memory");
 	glink.txTail = &d32[0]; glink.txHead = &d32[1];
 	glink.rxTail = &d32[2]; glink.rxHead = &d32[3];
 	glink.txFifo = tx; glink.txSize = txSz;
 	glink.rxFifo = rx; glink.rxSize = rxSz;
 
-	// Initiate GLINK VERSION + OPEN "PMIC_RTR_ADSP_APPS"
-	glink.sendCmd(kGlinkCmdVersion, 1u, 0u);
+	// Initiate GLINK VERSION + OPEN "PMIC_RTR_ADSP_APPS" (retry OPEN up to 15s for slow UFS boots)
 	static const char kChanName[] = "PMIC_RTR_ADSP_APPS";
+	glink.sendCmd(kGlinkCmdVersion, 1u, 0u);
 	glink.sendCmd(kGlinkCmdOpen, 1u, static_cast<uint32_t>(sizeof(kChanName)), kChanName, sizeof(kChanName));
 
-	for (unsigned w = 0; w < 500u && (!glink.openDone || !glink.remoteIid); ++w) {
+	for (unsigned w = 0; w < 1500u && (!glink.openDone || !glink.remoteIid); ++w) {
 		glink.pollOnce(nullptr, 0, nullptr);
+		if (w > 0u && (w % 200u) == 0u && !glink.openDone) {
+			glink.ringDoorbell();
+		}
 		IOSleep(10);
 	}
 	if (!glink.openDone) {
@@ -658,7 +664,10 @@ static void adspThreadEntry(void *, wait_result_t) {
 			gTelem.capacityPct  = (cap > 100u) ? (cap / 100u) : cap;
 			gTelem.voltageMv    = (mv > 100000u) ? (mv / 1000u) : mv;
 			gTelem.currentMa    = static_cast<int32_t>(ma) / 1000;
-			gTelem.tempDeciC    = static_cast<int32_t>(temp);
+			int32_t rawT = static_cast<int32_t>(temp);
+			if (rawT > 100000) rawT /= 10000;
+			else if (rawT > 1000) rawT /= 10;
+			gTelem.tempDeciC    = rawT;
 			gTelem.battStatus   = st;
 			gTelem.usbOnline    = uOn;
 			gTelem.usbVoltMv    = (uMv > 100000u) ? (uMv / 1000u) : uMv;
