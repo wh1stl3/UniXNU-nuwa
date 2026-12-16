@@ -413,26 +413,27 @@ void speakerBringupThread(void *, wait_result_t) {
 	IODelay(200);
 	gSpkCbcr = rd32(gcc.va, 0x1E004u);
 
-	// 1. Vote 1.8V peripheral LDOs (ldob15 + ldob10, HPM/NPM mode=7 per sm8550-xiaomi-nuwa.dts)
-	// ON FIRST so CS35L41 VA/I2C ESD diodes never clamp SDA/SCL low before configuring gpio0/1.
+	// 1. Vote all candidate always-on 1.8V peripheral LDOs (HPM mode=7 per sm8550-xiaomi-nuwa.dts)
+	// ON FIRST so CS35L41 VA/VDD_IO & I2C pull-ups are powered before probing gpio0/1.
 	{
 		Region cmddb, rsc;
 		if (mapRegion(nuwa_rpmh::kCmdDbPhys, nuwa_rpmh::kCmdDbSize, cmddb) &&
 		    mapRegion(nuwa_rpmh::kRscDrv2Phys, nuwa_rpmh::kRscDrv2Size, rsc)) {
 			const auto *cdb = reinterpret_cast<const volatile uint8_t *>(cmddb.va);
-			uint32_t addr = 0;
-			if (nuwa_rpmh::cmdDbFind(cdb, "ldob15", addr)) {
-				(void)nuwa_rpmh::enableVrm(rsc.va, addr, 1800u, 7u);
-			}
-			if (nuwa_rpmh::cmdDbFind(cdb, "ldob10", addr)) {
-				(void)nuwa_rpmh::enableVrm(rsc.va, addr, 1800u, 7u);
+			/* Only vote fixed 1.8V rails (never touch ldom6=touch AVDD 3.2V or variable ldob8). */
+			static const char *const kRails[] = { "ldob15", "ldob10", "ldob12" };
+			for (size_t i = 0; i < sizeof(kRails) / sizeof(kRails[0]); ++i) {
+				uint32_t addr = 0;
+				if (nuwa_rpmh::cmdDbFind(cdb, kRails[i], addr)) {
+					(void)nuwa_rpmh::enableVrm(rsc.va, addr, 1800u, 7u);
+				}
 			}
 			IOSleep(5);
 		}
 	}
 
 	// 2. Ensure gpio56/57 (qup2_se0_l0/l1_mira) are not muxed to Mirror A, then configure
-	// gpio0/1 to func=2 (qup2_se0_l0_mirb / qup2_se0_l1_mirb per Linux pinctrl-sm8550.c; func=1 is cci_i2c_5).
+	// gpio0/1 and pulse hardware reset on both CS35L41 amps (GPIO 182 & 183, active-high).
 	if (((rd32(tlmm.va, 56u * kTlmmGpioStride + kTlmmGpioCfgOff) >> 2) & 0xFu) != 0u) {
 		tlmmConfigPin(tlmm.va, 56u, 0u, 1u, 0u, false, false);
 	}
@@ -440,14 +441,8 @@ void speakerBringupThread(void *, wait_result_t) {
 		tlmmConfigPin(tlmm.va, 57u, 0u, 1u, 0u, false, false);
 	}
 	gSpkOrigG0 = rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioCfgOff);
-	gSpkFunc = 2u;
-	tlmmConfigPin(tlmm.va, kGpioI2cSda, 2u, 3u, 0u, false, false);
-	tlmmConfigPin(tlmm.va, kGpioI2cScl, 2u, 3u, 0u, false, false);
-	IODelay(50);
-	gSpkPin = (rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) |
-	          ((rd32(tlmm.va, kGpioI2cScl * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 1);
 
-	// Hardware reset pulse on both CS35L41 amps (GPIO 182 & 183, 16mA drive per live.dts).
+	// Hardware reset pulse on both CS35L41 amps (GPIO 182 & 183, 16mA drive per dtbo_44.dts).
 	tlmmConfigPin(tlmm.va, kGpioResetRight, 0u, 0u, 7u, true, false);
 	tlmmConfigPin(tlmm.va, kGpioResetLeft,  0u, 0u, 7u, true, false);
 	IOSleep(5);
@@ -460,13 +455,31 @@ void speakerBringupThread(void *, wait_result_t) {
 		gSpkStage = 5;
 		return;
 	}
+	// Clear SE_GENI_DFS_IF_CFG (0x080) bit 0 if set so manual M_CLK_CFG takes effect.
+	if (rd32(se.va, 0x080u) & 1u) {
+		wr32(se.va, 0x080u, 0u);
+		wr32(se.va, kGeniSerMClkCfg, (31u << 4) | 1u);
+	}
 	gSpkStage = 2;
 	gSpkHw0 = rd32(se.va, 0xE24u);
-	gSpkIos = rd32(se.va, 0x908u);
 
-	int rc0 = probeAndConfigAmp(se.va, gAmps[0]);
-	int rc1 = probeAndConfigAmp(se.va, gAmps[1]);
-	if (rc0 != 0 || rc1 != 0) {
+	// Sweep gpio0/1 TLMM func = 2, 3, 1 (qup2_se0_l0/l1_mirb vs ibi_i3c vs cci) until an amp ACKs.
+	static const uint32_t kTryFuncs[3] = { 2u, 3u, 1u };
+	int rc0 = -6, rc1 = -6;
+	for (unsigned fi = 0; fi < 3u; ++fi) {
+		const uint32_t fn = kTryFuncs[fi];
+		gSpkFunc = fn;
+		tlmmConfigPin(tlmm.va, kGpioI2cSda, fn, 3u, 0u, false, false);
+		tlmmConfigPin(tlmm.va, kGpioI2cScl, fn, 3u, 0u, false, false);
+		IODelay(100);
+		gSpkIos = rd32(se.va, 0x908u);
+		gSpkPin = (rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) |
+		          ((rd32(tlmm.va, kGpioI2cScl * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 1) |
+		          ((rd32(tlmm.va, kGpioResetRight * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 2) |
+		          ((rd32(tlmm.va, kGpioResetLeft  * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 3);
+		rc0 = probeAndConfigAmp(se.va, gAmps[0]);
+		rc1 = probeAndConfigAmp(se.va, gAmps[1]);
+		if (rc0 == 0 || rc1 == 0) break;
 		uint32_t acks = 0, first = 0;
 		uint8_t dummy = 0;
 		for (uint8_t addr = 0x08u; addr <= 0x77u; ++addr) {
@@ -477,6 +490,7 @@ void speakerBringupThread(void *, wait_result_t) {
 		}
 		gSpkAckCount = acks;
 		gSpkFirstAck = first;
+		if (acks > 0u) break;
 	}
 	gSpkSeSts = rd32(se.va, kGeniSeStatus);
 	gSpkStage = (rc0 == 0 && rc1 == 0) ? 3u : 6u;
@@ -496,7 +510,7 @@ extern "C" void nuwa_speaker_start(void) {
 extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d irq=%x ios=%x ack=%u/%02x pin=%x",
+	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d irq=%x ios=%x ack=%u/%02x pin=%x fn=%u",
 	         static_cast<unsigned>(gSpkStage),
 	         static_cast<unsigned>(gSpkFwRev),
 	         static_cast<unsigned>(gAmps[0].devId),
@@ -509,5 +523,6 @@ extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(gSpkIos),
 	         static_cast<unsigned>(gSpkAckCount),
 	         static_cast<unsigned>(gSpkFirstAck),
-	         static_cast<unsigned>(gSpkPin));
+	         static_cast<unsigned>(gSpkPin),
+	         static_cast<unsigned>(gSpkFunc));
 }
