@@ -130,6 +130,8 @@ def build(xnu_dir, archives_dir, output):
         "libNuwaSupport.a",
         "libNuwaBattery.a",
         "libNuwaAdsp.a",
+        "libNuwaSpeaker.a",
+        "libNuwaWifi.a",
         "libNuwaBacklight.a",
         "libNuwaTouch.a",
     ]

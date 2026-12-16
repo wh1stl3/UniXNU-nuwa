@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Dual Cirrus Logic CS35L41 smart speaker amplifier Stage 1 bring-up for nuwa (SM8550).
+// Performs polled-FIFO GENI I2C init on QUPv3_2 SE0 (0x00880000), TLMM reset release
+// (GPIO 182/183), DEVID/REVID probe (0x40 & 0x42), soft reset + OTP_BOOT_DONE check,
+// and stereo TDM/boost/thermal baseline configuration (kept muted until ADSP TDM is live).
+#include "NuwaSpeaker.h"
+
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/thread.h>
+#include <libkern/c++/OSSharedPtr.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+
+namespace {
+
+// ---- SM8550 Hardware Addresses (from nuwa live.dts & gcc-sm8550.c) ----
+constexpr uint64_t kGccBasePhys        = 0x00100000ULL;
+constexpr uint64_t kGccSize            = 0x00060000ULL;
+constexpr uint32_t kGccVote2Reg        = 0x52010u; // GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2
+// wrap2: core_2x(0), core(1), m_ahb(2), s_ahb(3), s0(4)
+constexpr uint32_t kGccVoteWrap2S0Mask = 0x1Fu;
+
+constexpr uint64_t kTlmmBasePhys       = 0x0F100000ULL;
+constexpr uint64_t kTlmmSize           = 0x00100000ULL; // covers GPIO 0..255 (stride 0x1000)
+constexpr uint32_t kTlmmGpioStride     = 0x1000u;
+constexpr uint32_t kTlmmGpioCfgOff     = 0x0u;
+constexpr uint32_t kTlmmGpioInOutOff   = 0x4u;
+
+constexpr uint32_t kGpioI2cSda         = 0u;   // qup2_se0_l0 (func 1)
+constexpr uint32_t kGpioI2cScl         = 1u;   // qup2_se0_l1 (func 1)
+constexpr uint32_t kGpioResetRight     = 183u; // cs35l41@40 ("B")
+constexpr uint32_t kGpioResetLeft      = 182u; // cs35l41@42 ("T")
+
+constexpr uint64_t kQup2Se0BasePhys    = 0x00880000ULL;
+constexpr uint64_t kQup2Se0Size        = 0x00004000ULL;
+
+// ---- QUPv3 GENI I2C Register Offsets ----
+constexpr uint32_t kGeniSeStatus         = 0x040u;
+constexpr uint32_t kGeniSerMClkCfg       = 0x048u;
+constexpr uint32_t kGeniFwRevisionRo     = 0x068u;
+constexpr uint32_t kGeniSeDmaModeEn      = 0x258u;
+constexpr uint32_t kGeniSeTxPackCfg0     = 0x260u;
+constexpr uint32_t kGeniSeTxPackCfg1     = 0x264u;
+constexpr uint32_t kGeniSeTxTransLen     = 0x26Cu;
+constexpr uint32_t kGeniSeRxTransLen     = 0x270u;
+constexpr uint32_t kGeniSclCounters      = 0x278u;
+constexpr uint32_t kGeniSeRxPackCfg0     = 0x284u;
+constexpr uint32_t kGeniSeRxPackCfg1     = 0x288u;
+constexpr uint32_t kGeniSeMCmd0          = 0x600u;
+constexpr uint32_t kGeniSeMCmdCtrl       = 0x604u;
+constexpr uint32_t kGeniSeMIrqStatus     = 0x610u;
+constexpr uint32_t kGeniSeMIrqEn         = 0x614u;
+constexpr uint32_t kGeniSeMIrqClear      = 0x618u;
+constexpr uint32_t kGeniSeTxFifo         = 0x700u;
+constexpr uint32_t kGeniSeRxFifo         = 0x780u;
+constexpr uint32_t kGeniSeRxFifoStatus   = 0x804u;
+constexpr uint32_t kGeniSeTxWatermark    = 0x80Cu;
+constexpr uint32_t kGeniSeRxWatermark    = 0x810u;
+constexpr uint32_t kGeniSeIrqEn          = 0xE1Cu;
+
+constexpr uint32_t kGeniStatusMActive    = (1u << 0);
+constexpr uint32_t kGeniMOpcShift        = 27u;
+constexpr uint32_t kGeniI2cOpWrite       = 1u;
+constexpr uint32_t kGeniI2cOpRead        = 2u;
+constexpr uint32_t kGeniI2cSlvAddrShift  = 9u;
+constexpr uint32_t kGeniI2cStopStretch   = (1u << 2);
+constexpr uint32_t kGeniMCmdCancel       = (1u << 2);
+constexpr uint32_t kGeniMCmdAbort        = (1u << 1);
+constexpr uint32_t kGeniMCmdDone         = (1u << 0);
+constexpr uint32_t kGeniMCmdCancelDone   = (1u << 4);
+constexpr uint32_t kGeniMCmdAbortDone    = (1u << 5);
+constexpr uint32_t kGeniMGpIrqNack       = (1u << 10);
+constexpr uint32_t kGeniMErrMask         = (1u << 1) | (1u << 2) | (1u << 3) |
+                                           (1u << 10) | (1u << 12) | (1u << 13) |
+                                           (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
+constexpr uint32_t kGeniPack8BitCfg0     = 0x0007F8FEu;
+constexpr uint32_t kGeniPack8BitCfg1     = 0x000FFEFEu;
+constexpr uint32_t kGeniRxFifoWcMask     = 0x01FFFFFFu;
+
+// ---- CS35L41 Registers (32-bit Big-Endian on I2C wire) ----
+constexpr uint8_t  kAmpAddrRight         = 0x40u;
+constexpr uint8_t  kAmpAddrLeft          = 0x42u;
+constexpr uint32_t kCsRegDevId           = 0x00000000u;
+constexpr uint32_t kCsRegRevId           = 0x00000004u;
+constexpr uint32_t kCsRegSftReset        = 0x00000020u;
+constexpr uint32_t kCsRegPwrCtrl1        = 0x00002014u;
+constexpr uint32_t kCsRegPwrCtrl2        = 0x00002018u;
+constexpr uint32_t kCsRegDtempWarnThld   = 0x00003018u;
+constexpr uint32_t kCsRegBstVctrl1       = 0x00003800u;
+constexpr uint32_t kCsRegBstPeakCur      = 0x0000380Cu;
+constexpr uint32_t kCsRegAspEnables1     = 0x00004800u;
+constexpr uint32_t kCsRegAspCtrl1        = 0x00004804u;
+constexpr uint32_t kCsRegAspCtrl2        = 0x00004808u;
+constexpr uint32_t kCsRegAspCtrl3        = 0x0000480Cu;
+constexpr uint32_t kCsRegAspFrameCtrl1   = 0x00004810u;
+constexpr uint32_t kCsRegAspFrameCtrl5   = 0x00004820u;
+constexpr uint32_t kCsRegAspDataCtrl1    = 0x00004830u;
+constexpr uint32_t kCsRegAspDataCtrl5    = 0x00004840u;
+constexpr uint32_t kCsRegDacPcm1Src      = 0x00004C00u;
+constexpr uint32_t kCsRegAmpDigVolCtrl   = 0x00006000u;
+constexpr uint32_t kCsRegAmpGainCtrl     = 0x0000600Cu;
+constexpr uint32_t kCsRegGpioPadCtrl     = 0x0000C004u;
+constexpr uint32_t kCsRegGpio2Ctrl1      = 0x0000C018u;
+constexpr uint32_t kCsRegIrq1Status1     = 0x00010008u;
+constexpr uint32_t kCsRegIrq1Status4     = 0x00010014u;
+constexpr uint32_t kCsRegIrq1Mask1       = 0x00010020u;
+
+constexpr uint32_t kCsChipIdMask         = 0x00FFFFFFu;
+constexpr uint32_t kCsChipIdExpected     = 0x00035A40u;
+constexpr uint32_t kCsSftResetVal        = 0x5A000000u;
+constexpr uint32_t kCsOtpBootDoneBit     = (1u << 1);
+constexpr uint32_t kCsVolMuteRaw         = (0x400u << 3);
+
+struct Region {
+	OSSharedPtr<IOMemoryMap> keep;
+	uintptr_t va = 0;
+};
+
+struct AmpState {
+	uint8_t  addr7;
+	uint8_t  rxSlot;
+	uint32_t devId;
+	uint32_t revId;
+	uint32_t otpOk;
+	uint32_t cfgOk;
+	int32_t  rc;
+};
+
+// State machine:
+// 0=idle, 1=mapped, 2=i2c_ready, 3=probed_ok, 4=err_map, 5=err_proto, 6=err_probe
+static volatile uint32_t gSpkStage = 0;
+static volatile uint32_t gSpkFwRev = 0;
+static volatile uint32_t gSpkLastIrq = 0;
+static volatile uint32_t gSpkIos = 0;
+static volatile uint32_t gSpkSeSts = 0;
+static volatile uint32_t gSpkHw0 = 0;
+static volatile uint32_t gSpkOrigG0 = 0;
+static volatile uint32_t gSpkCbcr = 0;
+static volatile uint32_t gSpkPin = 0;
+static volatile uint32_t gSpkFunc = 0;
+static volatile uint32_t gSpkAckCount = 0;
+static volatile uint32_t gSpkFirstAck = 0;
+static AmpState gAmps[2] = {
+	{ kAmpAddrRight, 1u, 0u, 0u, 0u, 0u, 0 },
+	{ kAmpAddrLeft,  0u, 0u, 0u, 0u, 0u, 0 },
+};
+static bool gStarted = false;
+
+bool mapRegion(uint64_t phys, uint64_t len, Region &r) {
+	if (r.va) return true;
+	IODeviceMemory *mem = IODeviceMemory::withRange(phys, len);
+	if (!mem) return false;
+	r.keep = OSSharedPtr<IOMemoryMap>(mem->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+	mem->release();
+	r.va = r.keep ? static_cast<uintptr_t>(r.keep->getVirtualAddress()) : 0;
+	return r.va != 0;
+}
+
+inline uint32_t rd32(uintptr_t base, uint32_t off) {
+	uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
+	__asm__ volatile("dmb ld" ::: "memory");
+	return v;
+}
+
+inline void wr32(uintptr_t base, uint32_t off, uint32_t v) {
+	__asm__ volatile("dmb st" ::: "memory");
+	*reinterpret_cast<volatile uint32_t *>(base + off) = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+void tlmmConfigPin(uintptr_t tlmm, uint32_t gpio, uint32_t func, uint32_t pull,
+                   uint32_t drive, bool output, bool level) {
+	const uint32_t off = gpio * kTlmmGpioStride;
+	if (output) {
+		wr32(tlmm, off + kTlmmGpioInOutOff, level ? (1u << 1) : 0u);
+	}
+	uint32_t cfg = (pull & 0x3u) | ((func & 0xFu) << 2) | ((drive & 0x7u) << 6) |
+	               (output ? (1u << 9) : 0u);
+	wr32(tlmm, off + kTlmmGpioCfgOff, cfg);
+}
+
+int geniRecover(uintptr_t se) {
+	wr32(se, kGeniSeMCmdCtrl, kGeniMCmdCancel);
+	for (unsigned i = 0; i < 1000u; ++i) {
+		if (rd32(se, kGeniSeMIrqStatus) & kGeniMCmdCancelDone) break;
+		IODelay(10);
+	}
+	if (rd32(se, kGeniSeStatus) & kGeniStatusMActive) {
+		wr32(se, kGeniSeMCmdCtrl, kGeniMCmdAbort);
+		for (unsigned i = 0; i < 1000u; ++i) {
+			if (rd32(se, kGeniSeMIrqStatus) & kGeniMCmdAbortDone) break;
+			IODelay(10);
+		}
+	}
+	wr32(se, kGeniSeMIrqClear, 0xFFFFFFFFu);
+	return (rd32(se, kGeniSeStatus) & kGeniStatusMActive) ? -110 : 0;
+}
+
+int geniInitI2c(uintptr_t se) {
+	uint32_t fw = rd32(se, kGeniFwRevisionRo);
+	gSpkFwRev = fw;
+	if (fw == 0u || fw == 0xFFFFFFFFu || ((fw >> 8) & 0xFFu) != 3u) {
+		return -71;
+	}
+	if (rd32(se, kGeniSeStatus) & kGeniStatusMActive) {
+		int rc = geniRecover(se);
+		if (rc != 0) return rc;
+	}
+	wr32(se, kGeniSeDmaModeEn, 0u);
+	wr32(se, kGeniSeTxPackCfg0, kGeniPack8BitCfg0);
+	wr32(se, kGeniSeTxPackCfg1, kGeniPack8BitCfg1);
+	wr32(se, kGeniSeRxPackCfg0, kGeniPack8BitCfg0);
+	wr32(se, kGeniSeRxPackCfg1, kGeniPack8BitCfg1);
+	wr32(se, kGeniSeTxWatermark, 0u);
+	wr32(se, kGeniSeRxWatermark, 0u);
+	wr32(se, kGeniSeMIrqEn, kGeniMCmdDone | kGeniMErrMask);
+	wr32(se, kGeniSeIrqEn, 0u);
+	wr32(se, kGeniSeMIrqClear, 0xFFFFFFFFu);
+
+	// Select DFS entry 0 (19.2 MHz XO) if DFS is enabled, then 100 kHz Standard-Mode
+	// (clk_div=7, t_high=10, t_low=11, t_cycle=26) for safe margin regardless of RCG rate.
+	wr32(se, 0x07Cu, 0u);
+	wr32(se, kGeniSerMClkCfg, (7u << 4) | 1u);
+	wr32(se, kGeniSclCounters, (10u << 20) | (11u << 10) | 26u);
+	return 0;
+}
+
+int geniWaitDone(uintptr_t se) {
+	uint32_t irq = 0u;
+	for (unsigned i = 0; i < 5000u; ++i) {
+		irq = rd32(se, kGeniSeMIrqStatus);
+		if (irq & (kGeniMCmdDone | kGeniMErrMask)) break;
+		IODelay(10);
+	}
+	gSpkLastIrq = irq;
+	wr32(se, kGeniSeMIrqClear, irq ? irq : 0xFFFFFFFFu);
+	if (!(irq & (kGeniMCmdDone | kGeniMErrMask))) {
+		(void)geniRecover(se);
+		return -110;
+	}
+	if (irq & kGeniMGpIrqNack) {
+		if (rd32(se, kGeniSeStatus) & kGeniStatusMActive) (void)geniRecover(se);
+		return -6;
+	}
+	if (irq & kGeniMErrMask) {
+		if (rd32(se, kGeniSeStatus) & kGeniStatusMActive) (void)geniRecover(se);
+		return -5;
+	}
+	return 0;
+}
+
+int geniI2cWrite(uintptr_t se, uint8_t addr7, const uint8_t *buf, size_t len, bool stopStretch) {
+	wr32(se, kGeniSeMIrqClear, 0xFFFFFFFFu);
+	wr32(se, kGeniSeTxTransLen, static_cast<uint32_t>(len));
+	uint32_t params = (static_cast<uint32_t>(addr7 & 0x7Fu) << kGeniI2cSlvAddrShift);
+	if (stopStretch) params |= kGeniI2cStopStretch;
+	wr32(se, kGeniSeMCmd0, (kGeniI2cOpWrite << kGeniMOpcShift) | params);
+	for (size_t i = 0; i < len; i += 4u) {
+		uint32_t word = 0u;
+		for (size_t b = 0; b < 4u && (i + b) < len; ++b) {
+			word |= static_cast<uint32_t>(buf[i + b]) << (b * 8u);
+		}
+		wr32(se, kGeniSeTxFifo, word);
+	}
+	return geniWaitDone(se);
+}
+
+int geniI2cRead(uintptr_t se, uint8_t addr7, uint8_t *buf, size_t len) {
+	wr32(se, kGeniSeMIrqClear, 0xFFFFFFFFu);
+	wr32(se, kGeniSeRxTransLen, static_cast<uint32_t>(len));
+	uint32_t params = (static_cast<uint32_t>(addr7 & 0x7Fu) << kGeniI2cSlvAddrShift);
+	wr32(se, kGeniSeMCmd0, (kGeniI2cOpRead << kGeniMOpcShift) | params);
+	int rc = geniWaitDone(se);
+	if (rc != 0) return rc;
+	size_t got = 0u;
+	size_t words = (len + 3u) / 4u;
+	for (size_t w = 0; w < words; ++w) {
+		if ((rd32(se, kGeniSeRxFifoStatus) & kGeniRxFifoWcMask) == 0u) break;
+		uint32_t word = rd32(se, kGeniSeRxFifo);
+		for (size_t b = 0; b < 4u && got < len; ++b) {
+			buf[got++] = static_cast<uint8_t>((word >> (b * 8u)) & 0xFFu);
+		}
+	}
+	return (got == len) ? 0 : -5;
+}
+
+void putBe32(uint8_t *dst, uint32_t v) {
+	dst[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+	dst[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+	dst[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+	dst[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+uint32_t getBe32(const uint8_t *src) {
+	return (static_cast<uint32_t>(src[0]) << 24) |
+	       (static_cast<uint32_t>(src[1]) << 16) |
+	       (static_cast<uint32_t>(src[2]) << 8) |
+	       static_cast<uint32_t>(src[3]);
+}
+
+int csRead32(uintptr_t se, uint8_t addr7, uint32_t reg, uint32_t &out) {
+	uint8_t abuf[4], vbuf[4];
+	putBe32(abuf, reg);
+	int rc = geniI2cWrite(se, addr7, abuf, 4u, true);
+	if (rc != 0) return rc;
+	rc = geniI2cRead(se, addr7, vbuf, 4u);
+	if (rc != 0) return rc;
+	out = getBe32(vbuf);
+	return 0;
+}
+
+int csWrite32(uintptr_t se, uint8_t addr7, uint32_t reg, uint32_t val) {
+	uint8_t pkt[8];
+	putBe32(&pkt[0], reg);
+	putBe32(&pkt[4], val);
+	return geniI2cWrite(se, addr7, pkt, 8u, false);
+}
+
+int csUpdateBits(uintptr_t se, uint8_t addr7, uint32_t reg, uint32_t mask, uint32_t val) {
+	uint32_t cur = 0u;
+	int rc = csRead32(se, addr7, reg, cur);
+	if (rc != 0) return rc;
+	uint32_t next = (cur & ~mask) | (val & mask);
+	if (next == cur) return 0;
+	return csWrite32(se, addr7, reg, next);
+}
+
+int probeAndConfigAmp(uintptr_t se, AmpState &a) {
+	uint32_t devid = 0u, revid = 0u;
+	int rc = csRead32(se, a.addr7, kCsRegDevId, devid);
+	if (rc != 0) { a.rc = rc; return rc; }
+	a.devId = devid;
+	if ((devid & kCsChipIdMask) != kCsChipIdExpected) {
+		a.rc = -19;
+		return -19;
+	}
+	rc = csRead32(se, a.addr7, kCsRegRevId, revid);
+	if (rc != 0) { a.rc = rc; return rc; }
+	a.revId = revid;
+
+	// Soft reset and wait for OTP_BOOT_DONE.
+	rc = csWrite32(se, a.addr7, kCsRegSftReset, kCsSftResetVal);
+	if (rc != 0) { a.rc = rc; return rc; }
+	IOSleep(3);
+	bool otpOk = false;
+	for (unsigned i = 0; i < 20u; ++i) {
+		uint32_t sts4 = 0u;
+		if (csRead32(se, a.addr7, kCsRegIrq1Status4, sts4) == 0 && (sts4 & kCsOtpBootDoneBit)) {
+			otpOk = true;
+			break;
+		}
+		IOSleep(1);
+	}
+	if (!otpOk) { a.rc = -110; return -110; }
+	a.otpOk = 1u;
+
+	// Baseline board config (live.dts): boost 4000mA ((4000-1600)/50 = 48 = 0x30),
+	// 5.0V headroom (0x28), GPIO2 output src=4, ASP SDOUT Hi-Z=3, temp-warn=3.
+	rc = csUpdateBits(se, a.addr7, kCsRegBstPeakCur, 0x3Fu, 0x30u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegBstVctrl1, 0xFFu, 0x28u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegGpioPadCtrl, (1u << 1), (1u << 1));
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegGpio2Ctrl1, 0x1Fu, 0x04u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspCtrl3, 0x3u, 0x3u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegDtempWarnThld, 0x7u, 0x3u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, kCsRegIrq1Status1, 0x800000C6u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegIrq1Mask1, 0x800000C6u, 0u);
+
+	// Stereo TDM baseline (48kHz, 32-bit slot/word, slot 0 left / slot 1 right), kept muted & off.
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspCtrl2, 0xFFFF0700u | (1u << 13),
+	                               (32u << 24) | (32u << 16) | (0u << 8) | (1u << 13));
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspDataCtrl1, 0x3Fu, 31u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspDataCtrl5, 0x3Fu, 31u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspFrameCtrl5, 0x3Fu, a.rxSlot);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspFrameCtrl1, 0x3Fu, a.rxSlot);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegDacPcm1Src, 0x3Fu, 0x08u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAmpGainCtrl, 0x3FFu, (0x0Eu << 5) | 1u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolMuteRaw);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl1, 1u, 0u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl2, 0x31u, 0u);
+
+	a.rc = rc;
+	if (rc == 0) a.cfgOk = 1u;
+	return rc;
+}
+
+void speakerBringupThread(void *, wait_result_t) {
+	IOSleep(500);
+
+	Region gcc, tlmm, se;
+	if (!mapRegion(kGccBasePhys, kGccSize, gcc) ||
+	    !mapRegion(kTlmmBasePhys, kTlmmSize, tlmm) ||
+	    !mapRegion(kQup2Se0BasePhys, kQup2Se0Size, se)) {
+		gSpkStage = 4;
+		return;
+	}
+	gSpkStage = 1;
+
+	// Vote QUPv3_2 SE0 clocks ON (read-modify-write only wrap2 SE0 bits).
+	uint32_t vote = rd32(gcc.va, kGccVote2Reg);
+	wr32(gcc.va, kGccVote2Reg, vote | kGccVoteWrap2S0Mask);
+	IODelay(200);
+	gSpkCbcr = rd32(gcc.va, 0x1E004u);
+
+	// Configure I2C0 pins (gpio0/1 = func 2 where SE_GENI_IOS == 7 on SM8550, pull-up, 2mA).
+	gSpkOrigG0 = rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioCfgOff);
+	gSpkFunc = 2u;
+	tlmmConfigPin(tlmm.va, kGpioI2cSda, 2u, 3u, 0u, false, false);
+	tlmmConfigPin(tlmm.va, kGpioI2cScl, 2u, 3u, 0u, false, false);
+	IODelay(50);
+	gSpkPin = (rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) |
+	          ((rd32(tlmm.va, kGpioI2cScl * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 1);
+
+	// Hardware reset pulse on both CS35L41 amps (GPIO 182 & 183, 16mA drive per live.dts).
+	tlmmConfigPin(tlmm.va, kGpioResetRight, 0u, 0u, 7u, true, false);
+	tlmmConfigPin(tlmm.va, kGpioResetLeft,  0u, 0u, 7u, true, false);
+	IOSleep(5);
+	tlmmConfigPin(tlmm.va, kGpioResetRight, 0u, 0u, 7u, true, true);
+	tlmmConfigPin(tlmm.va, kGpioResetLeft,  0u, 0u, 7u, true, true);
+	IOSleep(10);
+
+	int rc = geniInitI2c(se.va);
+	if (rc != 0) {
+		gSpkStage = 5;
+		return;
+	}
+	gSpkStage = 2;
+	gSpkHw0 = rd32(se.va, 0xE24u);
+	gSpkIos = rd32(se.va, 0x908u);
+
+	int rc0 = probeAndConfigAmp(se.va, gAmps[0]);
+	int rc1 = probeAndConfigAmp(se.va, gAmps[1]);
+	gSpkSeSts = rd32(se.va, kGeniSeStatus);
+	gSpkStage = (rc0 == 0 && rc1 == 0) ? 3u : 6u;
+}
+
+}  // namespace
+
+extern "C" void nuwa_speaker_start(void) {
+	if (gStarted) return;
+	gStarted = true;
+	thread_t th = nullptr;
+	if (kernel_thread_start(speakerBringupThread, nullptr, &th) == KERN_SUCCESS && th) {
+		thread_deallocate(th);
+	}
+}
+
+extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
+	if (!buf || cap == 0u) return;
+	snprintf(buf, cap,
+	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d irq=%x ios=%x ack=%u/%02x",
+	         static_cast<unsigned>(gSpkStage),
+	         static_cast<unsigned>(gSpkFwRev),
+	         static_cast<unsigned>(gAmps[0].devId),
+	         static_cast<unsigned>(gAmps[0].revId & 0xFFu),
+	         static_cast<unsigned>(gAmps[1].devId),
+	         static_cast<unsigned>(gAmps[1].revId & 0xFFu),
+	         static_cast<int>(gAmps[0].rc),
+	         static_cast<int>(gAmps[1].rc),
+	         static_cast<unsigned>(gSpkLastIrq),
+	         static_cast<unsigned>(gSpkIos),
+	         static_cast<unsigned>(gSpkAckCount),
+	         static_cast<unsigned>(gSpkFirstAck));
+}

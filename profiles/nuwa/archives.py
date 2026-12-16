@@ -1956,6 +1956,24 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libNuwaAdsp.a", [adsp_o])
 
+    # 10b1b. NuwaSpeaker (SM8550 QUPv3_2 SE0 I2C Dual CS35L41 Stage 1 probe/OTP/TDM)
+    audio_dir = DEVICE / "package/audio"
+    spk_o = replay_xnu_cpp(
+        audio_dir / "NuwaSpeaker.cpp",
+        work / "obj/NuwaSpeaker.o",
+        ["-I", str(audio_dir)],
+    )
+    make_archive("libNuwaSpeaker.a", [spk_o])
+
+    # 10b1c. NuwaWifi (SM8550 PCIe0 + WCN7850 17cb:1107 Stage 1 link-up & ECAM probe)
+    wifi_dir = DEVICE / "package/wifi"
+    wifi_o = replay_xnu_cpp(
+        wifi_dir / "NuwaWifi.cpp",
+        work / "obj/NuwaWifi.o",
+        ["-I", str(wifi_dir)],
+    )
+    make_archive("libNuwaWifi.a", [wifi_o])
+
     # 10b2. NuwaBacklight (SM8550 MIPI DSI0 AMOLED DCS 0x51, independent of GPU/Battery, gated by nuwa-backlight=1)
     bl_o = replay_xnu_cpp(
         bat_dir / "NuwaBacklight.cpp",
