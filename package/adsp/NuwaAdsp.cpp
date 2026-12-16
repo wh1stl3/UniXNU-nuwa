@@ -685,18 +685,18 @@ static void adspThreadEntry(void *, wait_result_t) {
 	__atomic_store_n(&gStage, 3u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);
 
-	// Initiate GLINK VERSION first; wait for VERSION negotiation before sending OPEN "PMIC_RTR_ADSP_APPS".
+	// Let Hexagon ADSP RTOS finish early SMEM/GLINK init, then send VERSION + OPEN
+	// (matching verified dfeebb9) and poll up to 30s with 1s doorbell retries.
+	IOSleep(1000);
 	static const char kChanName[] = "PMIC_RTR_ADSP_APPS";
 	glink.sendCmd(kGlinkCmdVersion, 1u, 0u);
+	glink.sendCmd(kGlinkCmdOpen, 1u, static_cast<uint32_t>(sizeof(kChanName)), kChanName, sizeof(kChanName));
+	glink.openSent = true;
 	glink.saveRingSnap();
 
-	for (unsigned w = 0; w < 2000u && (!glink.openDone || !glink.remoteIid); ++w) {
+	for (unsigned w = 0; w < 3000u && (!glink.openDone || !glink.remoteIid); ++w) {
 		glink.pollOnce(nullptr, 0, nullptr);
-		if (glink.versionDone && !glink.openSent) {
-			glink.sendCmd(kGlinkCmdOpen, 1u, static_cast<uint32_t>(sizeof(kChanName)), kChanName, sizeof(kChanName));
-			glink.openSent = true;
-		}
-		if (w > 0u && (w % 200u) == 0u && !glink.openDone) {
+		if (w > 0u && (w % 100u) == 0u && (!glink.openDone || !glink.remoteIid)) {
 			glink.ringDoorbell();
 		}
 		if ((w & 0xfu) == 0u) {

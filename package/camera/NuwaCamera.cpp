@@ -74,6 +74,8 @@ static volatile uint32_t gCamFrontId = 0;
 static volatile uint32_t gCamWideId  = 0;
 static volatile uint32_t gCamTeleId  = 0;
 static volatile uint32_t gCamUltraId = 0;
+static volatile uint32_t gCamRailsOk = 0;
+static volatile uint32_t gCamLastIrq = 0;
 static volatile uint32_t gCamErrMask = 0;
 static bool gCamStarted = false;
 
@@ -247,6 +249,7 @@ bool cciReadReg16(uintptr_t cci, uint32_t master, uint8_t addr7, uint16_t reg, u
 	for (unsigned i = 0; i < 4000u; ++i) {
 		const uint32_t st = rd32(cci, 0x0C0Cu);
 		if (st & errBit) {
+			gCamLastIrq = st;
 			wr32(cci, 0x0C08u, errBit);
 			wr32(cci, 0x0C00u, 1u);
 			return false;
@@ -260,6 +263,7 @@ bool cciReadReg16(uintptr_t cci, uint32_t master, uint8_t addr7, uint16_t reg, u
 		}
 		IODelay(10);
 	}
+	gCamLastIrq = rd32(cci, 0x0C0Cu) | 0x80000000u;
 	return false;
 }
 
@@ -339,14 +343,18 @@ void cameraProbeThread(void *, wait_result_t) {
 	tlmmConfigPin(tlmm.va, 209u, 1u, 3u, 0u, false, false, true);  // CCI1 M1 SCL (Front, AON EGPIO)
 
 	const volatile uint8_t *cdb = reinterpret_cast<const volatile uint8_t *>(cmddb.va);
-	auto railOn = [&](const char *name, uint32_t mv, uint32_t mode) {
+	auto railOn = [&](const char *name, uint32_t mv, uint32_t mode) -> bool {
 		uint32_t addr = 0;
-		if (cmdDbFind(cdb, name, addr)) (void)rpmhSetVrm(rsc.va, addr, mv, mode, 1u);
+		if (cmdDbFind(cdb, name, addr) && rpmhSetVrm(rsc.va, addr, mv, mode, 1u)) {
+			gCamRailsOk = gCamRailsOk + 1u;
+			return true;
+		}
+		return false;
 	};
 
 	// Enable shared cam_vio (L5M 1.8V) + BOB2 (3.104V)
-	railOn("ldom5", 1800u, 4u);
-	railOn("bobb2", 3104u, 0u);
+	(void)railOn("ldom5", 1800u, 4u);
+	if (!railOn("bobb2", 3104u, 0u)) (void)railOn("bob2", 3104u, 0u);
 	IOSleep(5);
 
 	// 4a. Probe Front OV32C (CCI1 M1, MCLK4 gpio104, reset gpio120 EGPIO, L1M 1104mV + L3M 2800mV)
@@ -440,10 +448,12 @@ extern "C" void nuwa_camera_start(void) {
 extern "C" void nuwa_camera_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "CAM  st=%u cci=%08x/%08x front=%04x wide=%04x tele=%04x ultra=%04x err=%x",
+	         "CAM  st=%u cci=%08x/%08x r=%u irq=%08x front=%04x wide=%04x tele=%04x ultra=%04x err=%x",
 	         static_cast<unsigned>(gCamStage),
 	         static_cast<unsigned>(gCamCci0Ver),
 	         static_cast<unsigned>(gCamCci1Ver),
+	         static_cast<unsigned>(gCamRailsOk),
+	         static_cast<unsigned>(gCamLastIrq),
 	         static_cast<unsigned>(gCamFrontId),
 	         static_cast<unsigned>(gCamWideId),
 	         static_cast<unsigned>(gCamTeleId),
