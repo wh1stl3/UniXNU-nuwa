@@ -11,6 +11,7 @@
 #include "../audio/NuwaSpeaker.h"
 #include "../wifi/NuwaWifi.h"
 #include "../camera/NuwaCamera.h"
+#include "../baseband/NuwaBaseband.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -680,6 +681,7 @@ bool nuwa_battery_install_with_transport(const NuwaSpmiTransport *transport) {
   nuwa_speaker_start();
   nuwa_wifi_start();
   nuwa_camera_start();
+  nuwa_baseband_start();
 #endif
 
   gNuwaBattery = battery;
