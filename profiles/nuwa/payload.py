@@ -20,7 +20,7 @@ TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.tr
 GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
 GPU_TRUSTCACHE_SHA256 = "209b4ed3d7221c31915077b6c57c985dd4cae12546253f79bebb4f63eb672f6b"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
-GPU_ADDON_SHA256 = "8d2299f971d7f502edbae9f19af2510e9c947611a0295d45ba62eb64ad43bb30"
+GPU_ADDON_SHA256 = "b993dac2251db6505fa51af924e3758b2b2df4e41af2a6db04ffb565fa27f89b"
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",
