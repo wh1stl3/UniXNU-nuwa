@@ -44,19 +44,19 @@ constexpr uint32_t kDsiIntError = 1u << 24;
 constexpr uint32_t kDsiIntDmaDone = 1u << 0;
 
 constexpr uint32_t kMaxLevel = 2047u;   // mi,mdss-dsi-fac-bl-max-level = 0x7ff
-constexpr uint32_t kMinLevel = 170u;    // indoor-visible minimum DBV on Samsung E6 OLED (between 128 too dark & 220 too bright)
+constexpr uint32_t kMinLevel = 200u;    // indoor-visible minimum DBV on Samsung E6 OLED (between 170 too dark & 220 too bright)
 constexpr uint32_t kBootDimLevel = 320u;  // pre-UI (!uiReady) low-power boot DBV (320/1024 scale)
 constexpr uint32_t kBootMinLevel = 320u;  // pre-UI boot floor until UI flips > 3
 constexpr uint32_t kInitLevel = 1024u;  // 50% initial level
-constexpr uint32_t kBootDimUi = 482u;   // uiToDbv(482) = 280 + ((52 * 98) >> 7) = 319 DBV
+constexpr uint32_t kBootDimUi = 435u;   // uiToDbv(435) = 300 + ((50 * 51) >> 7) = 319 DBV
 constexpr uint32_t kStepMs = 16u;
 
-// 17-point CIE 1976 L* perceptual OLED LUT starting at 170 DBV (balanced dim minimum),
+// 17-point CIE 1976 L* perceptual OLED LUT starting at 200 DBV (balanced dim minimum),
 // ramping smoothly to 2047 DBV without bottom-end jumpiness.
 uint32_t uiToDbv(uint32_t ui) {
 	static constexpr uint16_t kLut[17] = {
-		170, 200, 236, 280, 332, 392, 462, 544,
-		638, 746, 870, 1010, 1168, 1346, 1546, 1776, 2047
+		200, 226, 260, 300, 350, 410, 478, 558,
+		650, 756, 878, 1016, 1172, 1348, 1548, 1776, 2047
 	};
 	if (ui >= kMaxLevel) return kMaxLevel;
 	const uint32_t idx = ui >> 7;
