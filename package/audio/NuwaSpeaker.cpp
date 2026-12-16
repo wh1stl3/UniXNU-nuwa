@@ -17,6 +17,7 @@
 
 extern "C" {
 extern volatile uint32_t native_legacy_swapstat[16];
+bool nuwa_adsp_lun4_done(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -397,11 +398,17 @@ int probeAndConfigAmp(uintptr_t se, AmpState &a) {
 }
 
 void speakerBringupThread(void *, wait_result_t) {
-	// Wait until UI is up (dispFlips > 3) + 5s settle (staggered behind ADSP) to avoid boot current overlap.
-	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+	// Wait until lock screen is settled (dispFlips >= 15) and NuwaAdsp has finished booting
+	// (+ 2s settle) so claiming LPASS EGPIO 182/183 & QUPv3_2 SE0 never interferes with ADSP boot.
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
 		IOSleep(500);
 	}
-	IOSleep(5000);
+	if (&nuwa_adsp_lun4_done != nullptr) {
+		for (unsigned w = 0; w < 200u && !nuwa_adsp_lun4_done(); ++w) {
+			IOSleep(200);
+		}
+	}
+	IOSleep(2000);
 
 	Region gcc, tlmm, se;
 	if (!mapRegion(kGccBasePhys, kGccSize, gcc) ||
