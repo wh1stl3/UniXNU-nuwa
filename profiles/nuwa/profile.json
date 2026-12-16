@@ -437,6 +437,10 @@
           "kind": "source"
         },
         {
+          "path": "package/baseband",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaBootPrefs.h",
           "kind": "source"
         },

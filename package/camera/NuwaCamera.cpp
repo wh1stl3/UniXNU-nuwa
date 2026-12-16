@@ -254,8 +254,7 @@ bool cciReadReg16(uintptr_t cci, uint32_t master, uint8_t addr7, uint16_t reg, u
 		const uint32_t st = rd32(cci, 0x0C0Cu);
 		if (st & errBit) {
 			gCamLastIrq = st;
-			wr32(cci, 0x0C08u, errBit);
-			wr32(cci, 0x0C00u, 1u);
+			(void)cciResetAndInit(cci);
 			return false;
 		}
 		if (st & rdDone) {
@@ -268,6 +267,23 @@ bool cciReadReg16(uintptr_t cci, uint32_t master, uint8_t addr7, uint16_t reg, u
 		IODelay(10);
 	}
 	gCamLastIrq = 0x80000000u | (rd32(cci, qCur) & 0xFFFFu);
+	(void)cciResetAndInit(cci);
+	return false;
+}
+
+bool cciScanReg16(uintptr_t cci, uint32_t master, uint16_t reg, uint8_t *outAddr, uint16_t *outId) {
+	// Fast 7-bit I2C scan over common camera sensor addresses (0x08..0x77)
+	static constexpr uint8_t kCommon[] = {
+		0x10u, 0x1Au, 0x20u, 0x2Du, 0x30u, 0x34u, 0x36u, 0x3Cu, 0x3Du, 0x56u, 0x6Cu, 0x6Eu
+	};
+	uint16_t v = 0;
+	for (unsigned i = 0; i < sizeof(kCommon); ++i) {
+		if (cciReadReg16(cci, master, kCommon[i], reg, &v) && v != 0u && v != 0xFFFFu) {
+			if (outAddr) *outAddr = kCommon[i];
+			if (outId) *outId = v;
+			return true;
+		}
+	}
 	return false;
 }
 
@@ -372,14 +388,17 @@ void cameraProbeThread(void *, wait_result_t) {
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, true, true);
 	IOSleep(10);
 	uint16_t id = 0;
-	if (cciReadReg16(cci1.va, 1u, 0x36u, 0x300Au, &id) || cciReadReg16(cci1.va, 1u, 0x10u, 0x300Au, &id)) {
-		gCamFrontId = id;
+	uint8_t hitAddr = 0;
+	if (cciScanReg16(cci1.va, 1u, 0x300Au, &hitAddr, &id) ||
+	    cciScanReg16(cci1.va, 1u, 0x0000u, &hitAddr, &id)) {
+		gCamFrontId = (static_cast<uint32_t>(hitAddr) << 16) | id;
 	}
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, false, true);
 
-	// 4b. Probe Rear Wide IMX989 (CCI0 M1, MCLK2 gpio102, reset gpio118, L2M 1056mV + gpio69 + gpio66)
+	// 4b. Probe Rear Wide IMX989 (CCI0 M1, MCLK2 gpio102, reset gpio118, L2M 1056mV + L14B + gpio69 + gpio66)
 	tlmmConfigPin(tlmm.va, 118u, 0u, 0u, 0u, true, false, false);
 	railOn("ldom2", 1056u, 4u);
+	railOn("ldob14", 3104u, 4u);
 	tlmmConfigPin(tlmm.va, 69u, 0u, 0u, 0u, true, true, false);
 	tlmmConfigPin(tlmm.va, 66u, 0u, 0u, 0u, true, true, false);
 	tlmmConfigPin(tlmm.va, 102u, 1u, 0u, 0u, false, false, false);
@@ -388,9 +407,10 @@ void cameraProbeThread(void *, wait_result_t) {
 	IOSleep(5);
 	tlmmConfigPin(tlmm.va, 118u, 0u, 0u, 0u, true, true, false);
 	IOSleep(10);
-	id = 0;
-	if (cciReadReg16(cci0.va, 1u, 0x1Au, 0x0016u, &id) || cciReadReg16(cci0.va, 1u, 0x10u, 0x0016u, &id)) {
-		gCamWideId = id;
+	id = 0; hitAddr = 0;
+	if (cciScanReg16(cci0.va, 1u, 0x0016u, &hitAddr, &id) ||
+	    cciScanReg16(cci0.va, 1u, 0x0000u, &hitAddr, &id)) {
+		gCamWideId = (static_cast<uint32_t>(hitAddr) << 16) | id;
 	}
 	tlmmConfigPin(tlmm.va, 118u, 0u, 0u, 0u, true, false, false);
 	tlmmConfigPin(tlmm.va, 69u, 0u, 0u, 0u, true, false, false);
@@ -424,10 +444,10 @@ void cameraProbeThread(void *, wait_result_t) {
 	IOSleep(5);
 	tlmmConfigPin(tlmm.va, 117u, 0u, 0u, 0u, true, true, false);
 	IOSleep(10);
-	id = 0;
-	if (cciReadReg16(cci1.va, 0u, 0x2Du, 0x0000u, &id) || cciReadReg16(cci1.va, 0u, 0x56u, 0x0000u, &id) ||
-	    cciReadReg16(cci1.va, 0u, 0x10u, 0x0000u, &id)) {
-		gCamUltraId = id;
+	id = 0; hitAddr = 0;
+	if (cciScanReg16(cci1.va, 0u, 0x0000u, &hitAddr, &id) ||
+	    cciScanReg16(cci1.va, 0u, 0x0016u, &hitAddr, &id)) {
+		gCamUltraId = (static_cast<uint32_t>(hitAddr) << 16) | id;
 	}
 	tlmmConfigPin(tlmm.va, 117u, 0u, 0u, 0u, true, false, false);
 	tlmmConfigPin(tlmm.va, 91u, 0u, 0u, 0u, true, false, false);

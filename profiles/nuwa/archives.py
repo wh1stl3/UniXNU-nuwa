@@ -2019,6 +2019,15 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libNuwaCamera.a", [cam_o])
 
+    # 10b1e. NuwaBaseband (SM8550 MPSS Stage 1 read-only firmware & SMEM 0<->1 probe)
+    bb_dir = DEVICE / "package/baseband"
+    bb_o = replay_xnu_cpp(
+        bb_dir / "NuwaBaseband.cpp",
+        work / "obj/NuwaBaseband.o",
+        ["-I", str(bb_dir)],
+    )
+    make_archive("libNuwaBaseband.a", [bb_o])
+
     # 10b2. NuwaBacklight (SM8550 MIPI DSI0 AMOLED DCS 0x51, independent of GPU/Battery, gated by nuwa-backlight=1)
     bl_o = replay_xnu_cpp(
         bat_dir / "NuwaBacklight.cpp",
