@@ -29,9 +29,14 @@ namespace {
 constexpr uint64_t kAdspDtbPhys   = 0x9E980000ULL;
 constexpr uint64_t kAdspDtbSize   = 0x00080000ULL;  // 512 KiB
 constexpr uint64_t kAdspPhys      = 0x9EA00000ULL;
-constexpr uint64_t kAdspSize      = 0x04680000ULL;  // 70.5 MiB
+constexpr uint64_t kAdspSize      = 0x04880000ULL;  // 72.5 MiB (matches sm8550-xiaomi-nuwa.dts adspslpi-region)
 constexpr uint32_t kPasIdAdspDtb  = 36u;
 constexpr uint32_t kPasIdAdsp     = 1u;
+
+constexpr uint64_t kCmdDbPhys     = 0x81C60000ULL;
+constexpr uint64_t kCmdDbSize     = 0x00020000ULL;
+constexpr uint64_t kRscDrv2Phys   = 0x17A20000ULL;
+constexpr uint64_t kRscDrv2Size   = 0x00010000ULL;
 
 constexpr uint64_t kSmemPhys      = 0x81D00000ULL;
 constexpr uint64_t kSmemSize      = 0x00200000ULL;  // 2 MiB
@@ -48,6 +53,7 @@ constexpr uint32_t kIpccSigGlink     = 0u;
 // SMEM host / item IDs
 constexpr uint16_t kSmemHostApps      = 0u;
 constexpr uint16_t kSmemHostAdsp      = 2u;
+constexpr uint16_t kSmemItemSmp2pIn   = 429u; // 0x1AD smp2p-adsp slave-kernel (ADSP->APPS)
 constexpr uint16_t kSmemItemGlinkDesc = 478u;
 constexpr uint16_t kSmemItemGlinkTx   = 479u;
 constexpr uint16_t kSmemItemGlinkRx   = 480u;
@@ -99,6 +105,8 @@ volatile uint32_t gGlinkRingSnap[4] = {0u, 0u, 0u, 0u};  // txTail, txHead, rxTa
 volatile uint32_t gGlinkRemoteCid = 0;
 volatile uint32_t gGlinkRemoteIid = 0;
 volatile uint32_t gGlinkOpenCnt = 0;
+volatile uint32_t gSmp2pState = 0;
+volatile uint32_t gArcVotesOk = 0;
 char gGlinkLastChan[24] = "";
 NuwaBattmgrTelemetry gTelem = {};
 
@@ -416,6 +424,116 @@ static uint8_t *smemFindOrAllocItem(uint8_t *part, uint32_t partSize,
 	return part + offFreeUncached + 16u;
 }
 
+static bool adspCmdDbFind(const volatile uint8_t *base, const char *name, uint32_t &addr) {
+	static const uint8_t magic[4] = {0xdb, 0x30, 0x03, 0x0c};
+	for (unsigned i = 0; i < 4u; ++i) if (base[4u + i] != magic[i]) return false;
+	const size_t len = strlen(name);
+	if (!len || len > 8u) return false;
+	const volatile uint8_t *data = base + 144u;
+	for (unsigned h = 0; h < 8u; ++h) {
+		const volatile uint8_t *hdr = base + 8u + h * 16u;
+		const uint16_t rscId = static_cast<uint16_t>(hdr[0] | (hdr[1] << 8));
+		if (!rscId) break;
+		const uint32_t hdrOff = static_cast<uint32_t>(hdr[2] | (hdr[3] << 8));
+		const uint32_t count  = static_cast<uint32_t>(hdr[6] | (hdr[7] << 8));
+		if (144u + hdrOff > kCmdDbSize) break;
+		if (static_cast<uint64_t>(count) * 24ULL > kCmdDbSize - 144u - hdrOff) break;
+		for (unsigned e = 0; e < count; ++e) {
+			const volatile uint8_t *ent = data + hdrOff + e * 24u;
+			bool match = true;
+			for (unsigned k = 0; k < 8u && match; ++k) {
+				if (ent[k] != (k < len ? static_cast<uint8_t>(name[k]) : 0u)) match = false;
+			}
+			if (match) {
+				addr = static_cast<uint32_t>(ent[16]) | (static_cast<uint32_t>(ent[17]) << 8) |
+				       (static_cast<uint32_t>(ent[18]) << 16) | (static_cast<uint32_t>(ent[19]) << 24);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool adspRpmhVoteArc(uintptr_t rsc, uint32_t resAddr, uint32_t level) {
+	if (!resAddr || resAddr == 0xFFFFFFFFu || resAddr >= 0x80000u || (resAddr & 3u)) return false;
+	auto rd = [&](uintptr_t p, uint32_t off) -> uint32_t {
+		uint32_t v = *reinterpret_cast<volatile uint32_t *>(p + off);
+		__asm__ volatile("dmb ld" ::: "memory");
+		return v;
+	};
+	auto wr = [&](uintptr_t p, uint32_t off, uint32_t v) {
+		__asm__ volatile("dmb st" ::: "memory");
+		*reinterpret_cast<volatile uint32_t *>(p + off) = v;
+		__asm__ volatile("dsb sy" ::: "memory");
+	};
+	const uintptr_t tb = rsc + 0x0D00u;
+	uintptr_t t = 0;
+	unsigned tcs = 3u;
+	for (unsigned i = 0; i < 3u; ++i) {
+		uintptr_t cand = tb + i * 672u;
+		if (rd(cand, 0x28u) & 1u) { tcs = i; t = cand; break; }
+	}
+	if (tcs >= 3u) return false;
+	wr(t, 0x2Cu, 0u);
+	wr(t, 0x20u, 0u);
+	uint32_t ctrl = rd(t, 0x24u);
+	wr(t, 0x24u, ctrl & ~(1u << 24));
+	wr(t, 0x24u, ctrl & ~((1u << 24) | (1u << 16)));
+	wr(t, 0x34u, 8u | (1u << 16) | (1u << 8));
+	wr(t, 0x38u, resAddr);
+	wr(t, 0x3Cu, level);
+	wr(t, 0x20u, 1u);
+	wr(t, 0x2Cu, 1u);
+	wr(tb, 0x00u, rd(tb, 0x00u) | (1u << tcs));
+	wr(tb, 0x08u, 1u << tcs);
+	wr(t, 0x24u, 1u << 16);
+	wr(t, 0x24u, (1u << 16) | (1u << 24));
+	bool ok = false;
+	for (unsigned i = 0; i < 5000u; ++i) {
+		if (rd(tb, 0x04u) & (1u << tcs)) { ok = true; break; }
+		IODelay(100);
+	}
+	wr(tb, 0x08u, 1u << tcs);
+	return ok;
+}
+
+static void adspVotePowerDomains() {
+	IODeviceMemory *cm = IODeviceMemory::withRange(kCmdDbPhys, kCmdDbSize);
+	IOMemoryMap *cmap = cm ? cm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (cm) cm->release();
+	IODeviceMemory *rm = IODeviceMemory::withRange(kRscDrv2Phys, kRscDrv2Size);
+	IOMemoryMap *rmap = rm ? rm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (rm) rm->release();
+	if (cmap && rmap) {
+		const auto *cdb = reinterpret_cast<const volatile uint8_t *>(cmap->getVirtualAddress());
+		const uintptr_t rsc = static_cast<uintptr_t>(rmap->getVirtualAddress());
+		uint32_t addr = 0, ok = 0;
+		// Vote SM8550 ADSP PAS power-domains (lcx, lmx) to active nominal corner (6)
+		if (adspCmdDbFind(cdb, "lcx.lvl", addr) && adspRpmhVoteArc(rsc, addr, 6u)) ok |= 1u;
+		if (adspCmdDbFind(cdb, "lmx.lvl", addr) && adspRpmhVoteArc(rsc, addr, 6u)) ok |= 2u;
+		__atomic_store_n(&gArcVotesOk, ok, __ATOMIC_RELEASE);
+	}
+	if (cmap) cmap->release();
+	if (rmap) rmap->release();
+}
+
+static uint32_t adspReadSmp2pState(uint8_t *part, uint32_t partSz) {
+	uint32_t smpSz = 0;
+	const uint8_t *smp = smemFindOrAllocItem(part, partSz, kSmemItemSmp2pIn, 0u, &smpSz);
+	if (!smp || smpSz < 0x14u) return 0u;
+	if (NuwaModemFat::rdLe32(smp) != 0x504D5324u) return 0u; // "$SMP"
+	const uint16_t valid = NuwaModemFat::rdLe16(smp + 0x0Eu);
+	const uint32_t n = (valid > 8u) ? 8u : valid;
+	for (uint32_t i = 0; i < n; ++i) {
+		const uint32_t off = 0x14u + i * 20u;
+		if (off + 20u > smpSz) break;
+		if (memcmp(smp + off, "slave-kernel", 12u) == 0) {
+			return NuwaModemFat::rdLe32(smp + off + 16u);
+		}
+	}
+	return 0u;
+}
+
 struct GlinkRing {
 	volatile uint32_t *txTail = nullptr;
 	volatile uint32_t *txHead = nullptr;
@@ -606,12 +724,12 @@ static void adspThreadEntry(void *, wait_result_t) {
 	struct Lun4DoneGuard {
 		~Lun4DoneGuard() { __atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE); }
 	} lun4DoneGuard;
-	// Wait until lock screen is actually settled (flips >= 15) + 3s so 70.5 MiB UFS LUN 4 read
+	// Wait until lock screen is actually settled (flips >= 15) + 5s so 70.5 MiB UFS LUN 4 read
 	// and TZ PAS_AUTH_AND_RESET never collide with SpringBoard boot UFS storm or peak power.
 	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
 		IOSleep(500);
 	}
-	IOSleep(3000);
+	IOSleep(5000);
 
 	// 1. Mount modem_b (active slot b — modem_a OS4.0.2.0 ADSP firmware resets on slot b) with fallback to modem_a
 	NuwaModemFat::Fs fs;
@@ -685,33 +803,52 @@ static void adspThreadEntry(void *, wait_result_t) {
 	glink.rxFifo = rx; glink.rxSize = rxSz;
 	glink.saveRingSnap();
 
-	// 6. Boot main ADSP (SubsysID=1) now that SMEM rings are cleanly zeroed.
+	// 5b. Vote SM8550 ADSP power domains (lcx.lvl, lmx.lvl) ON before PAS_AUTH_AND_RESET
+	// (matching Linux qcom_q6v5_pas.c; after flips>=15 UEFI's early lcx/lmx state may have collapsed).
+	adspVotePowerDomains();
+
+	// 6. Boot main ADSP (SubsysID=1) now that SMEM rings are cleanly zeroed and lcx/lmx are voted.
 	const int adspRc = loadAndBootPas(fs, "adsp", kPasIdAdsp, kAdspPhys, kAdspSize);
 	__atomic_store_n(&gAdspRc, adspRc, __ATOMIC_RELEASE);
 	IOLog("nuwa-adsp: adsp PAS rc=%d\n", adspRc);
 	if (adspRc != 0) return;
 	__atomic_store_n(&gStage, 3u, __ATOMIC_RELEASE);
-	__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);
 
-	// Let Hexagon ADSP RTOS finish early SMEM/GLINK init, then send VERSION + OPEN
-	// (matching verified dfeebb9) and poll up to 30s with 1s doorbell retries.
-	IOSleep(1000);
+	// Wait up to 4s for ADSP SMP2P slave-kernel ready (bit 1) before sending GLINK VERSION.
+	for (unsigned s = 0; s < 80u; ++s) {
+		const uint32_t st = adspReadSmp2pState(part, partSz);
+		__atomic_store_n(&gSmp2pState, st, __ATOMIC_RELEASE);
+		if (st & 0x2u) break; // ready
+		IOSleep(50);
+	}
 	static const char kChanName[] = "PMIC_RTR_ADSP_APPS";
 	glink.sendCmd(kGlinkCmdVersion, 1u, 0u);
-	glink.sendCmd(kGlinkCmdOpen, 1u, static_cast<uint32_t>(sizeof(kChanName)), kChanName, sizeof(kChanName));
-	glink.openSent = true;
 	glink.saveRingSnap();
 
 	for (unsigned w = 0; w < 3000u && (!glink.openDone || !glink.remoteIid); ++w) {
 		glink.pollOnce(nullptr, 0, nullptr);
+		if ((w % 25u) == 0u) {
+			__atomic_store_n(&gSmp2pState, adspReadSmp2pState(part, partSz), __ATOMIC_RELEASE);
+		}
+		if (glink.versionDone && !glink.openSent) {
+			glink.sendCmd(kGlinkCmdOpen, 1u, static_cast<uint32_t>(sizeof(kChanName)), kChanName, sizeof(kChanName));
+			glink.openSent = true;
+		}
+		if (glink.openDone && glink.remoteCid && !glink.remoteIid && (w % 50u) == 0u) {
+			glink.sendCmd(kGlinkCmdRxIntentReq, 1u, 128u);
+		}
 		if (w > 0u && (w % 100u) == 0u && (!glink.openDone || !glink.remoteIid)) {
 			glink.ringDoorbell();
+		}
+		if (w == 1200u) {
+			__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);
 		}
 		if ((w & 0xfu) == 0u) {
 			glink.saveRingSnap();
 		}
 		IOSleep(10);
 	}
+	__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);
 	glink.saveRingSnap();
 	if (!glink.openDone) {
 		__atomic_store_n(&gGlinkRc, -2, __ATOMIC_RELEASE);
@@ -822,11 +959,13 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 		         gTelem.battStatus, gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
 		         gTelem.usbCurrMaxMa, gTelem.pollCount);
 	} else {
-		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d rc=%u/%u/%u(%s)",
+		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d arc=%u smp2p=%x rc=%u/%u/%u(%s)",
 		         st, __atomic_load_n(&gDtbRc, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gQmpRc, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gAdspRc, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gGlinkRc, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gArcVotesOk, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gSmp2pState, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gGlinkRemoteCid, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gGlinkRemoteIid, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gGlinkOpenCnt, __ATOMIC_RELAXED),
