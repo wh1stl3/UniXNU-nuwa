@@ -166,7 +166,7 @@ struct ScmRes {
 
 static int ringIdle(void *) {
 	if (ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
-		assert_wait_timeout(event_t(&gRingIdleEvent), THREAD_UNINT, 1000u, NSEC_PER_USEC);
+		assert_wait_timeout(event_t(&gRingIdleEvent), THREAD_UNINT, 50u, NSEC_PER_USEC);
 		(void)thread_block(THREAD_CONTINUE_NULL);
 	} else {
 		IODelay(20);

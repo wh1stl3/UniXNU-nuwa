@@ -42,6 +42,7 @@ extern volatile unsigned boot_progress_banner_rows __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_legacy_direct[14];
+extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state;
 extern volatile uint32_t nuwa_dsp_vy;
 extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
@@ -528,14 +529,31 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (gMdpVa) {
-			char geom[128];
+			char geom[160];
 			snprintf(geom, sizeof(geom),
-			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x wp=%d/%d\r\n",
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x wp=%d/%d map=%u/%u lat_us=%u\r\n",
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
 			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4],
 			         (&nuwa_wallpaper_stage != nullptr ? __atomic_load_n(&nuwa_wallpaper_stage, __ATOMIC_RELAXED) : 0),
-			         (&nuwa_wallpaper_status != nullptr ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1));
+			         (&nuwa_wallpaper_status != nullptr ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1),
+			         static_cast<unsigned>(native_legacy_direct[1]),
+			         static_cast<unsigned>(native_legacy_direct[6]),
+			         static_cast<unsigned>(native_legacy_direct[11]));
 			logRingPush(geom, strlen(geom));
+		}
+		if (&native_adreno_fence_wait[0] != nullptr) {
+			char frow[128];
+			snprintf(frow, sizeof(frow),
+			         "FENCE b=%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+			         static_cast<unsigned>(native_adreno_fence_wait[0]),
+			         static_cast<unsigned>(native_adreno_fence_wait[1]),
+			         static_cast<unsigned>(native_adreno_fence_wait[2]),
+			         static_cast<unsigned>(native_adreno_fence_wait[3]),
+			         static_cast<unsigned>(native_adreno_fence_wait[4]),
+			         static_cast<unsigned>(native_adreno_fence_wait[5]),
+			         static_cast<unsigned>(native_adreno_fence_wait[6]),
+			         static_cast<unsigned>(native_adreno_fence_wait[7]));
+			logRingPush(frow, strlen(frow));
 		}
 		if (&nuwa_adsp_status_row != nullptr) {
 			char arow[160];
