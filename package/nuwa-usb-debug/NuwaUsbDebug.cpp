@@ -231,6 +231,8 @@ static volatile uint32_t gDispFpsX10 = 0;
 static volatile uint32_t gDirFpsX10 = 0;
 static volatile uint32_t gPeakFpsX10 = 0;
 static volatile uint32_t gPeakDirFpsX10 = 0;
+static volatile uint32_t gAvgFpsX10 = 0;
+static volatile uint32_t gLow1FpsX10 = 0;
 static IOMemoryMap *gMdpMap = nullptr;
 static volatile uint32_t *gMdpVa = nullptr;
 static IOMemoryMap *gTsensMap[3] = { nullptr, nullptr, nullptr };
@@ -515,11 +517,14 @@ static void dumpStatusToUsb() {
 		const uint32_t dfps10 = __atomic_load_n(&gDirFpsX10, __ATOMIC_RELAXED);
 		const uint32_t pk10 = __atomic_load_n(&gPeakFpsX10, __ATOMIC_RELAXED);
 		const uint32_t dpk10 = __atomic_load_n(&gPeakDirFpsX10, __ATOMIC_RELAXED);
-		char disp[192];
+		const uint32_t avg10 = __atomic_load_n(&gAvgFpsX10, __ATOMIC_RELAXED);
+		const uint32_t low10 = __atomic_load_n(&gLow1FpsX10, __ATOMIC_RELAXED);
+		char disp[256];
 		snprintf(disp, sizeof(disp),
-		         "DISP fps=%u.%u dir_fps=%u.%u pk=%u.%u/%u.%u flips=%u lat=%u ret=%u dir=%u cpy=%u d2=%u d7=%u w8=%u vy=%u dpu=%08x bl=%u/%u hz120=%d\r\n",
+		         "DISP fps=%u.%u dir_fps=%u.%u pk=%u.%u/%u.%u avg=%u.%u low1=%u.%u flips=%u lat=%u ret=%u dir=%u cpy=%u d2=%u d7=%u w8=%u vy=%u dpu=%08x bl=%u/%u hz120=%d\r\n",
 		         fps10 / 10u, fps10 % 10u, dfps10 / 10u, dfps10 % 10u,
 		         pk10 / 10u, pk10 % 10u, dpk10 / 10u, dpk10 % 10u,
+		         avg10 / 10u, avg10 % 10u, low10 / 10u, low10 % 10u,
 		         native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
 		         native_legacy_direct[0], native_legacy_swapstat[7],
 		         native_legacy_direct[2], native_legacy_direct[7], native_legacy_direct[13],
@@ -1012,6 +1017,10 @@ static void usbDebugThread(void *, wait_result_t) {
 	absolutetime_to_nanoseconds(mach_absolute_time(), &fpsWinStartNs);
 	uint32_t fpsWinFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
 	uint32_t fpsWinDir = native_legacy_direct[0];
+	constexpr uint32_t kFpsHistCap = 64u;
+	uint32_t fpsHist[kFpsHistCap] = {};
+	uint32_t fpsHistWr = 0;
+	uint32_t fpsHistCnt = 0;
 	uint32_t uncfgTicks = 0;
 	uint32_t reenumCount = 0;
 	for (;;) {
@@ -1056,6 +1065,20 @@ static void usbDebugThread(void *, wait_result_t) {
 					__atomic_store_n(&gPeakFpsX10, curFps10, __ATOMIC_RELAXED);
 				if (curDir10 > __atomic_load_n(&gPeakDirFpsX10, __ATOMIC_RELAXED))
 					__atomic_store_n(&gPeakDirFpsX10, curDir10, __ATOMIC_RELAXED);
+				if (dFlips >= 5u) {
+					fpsHist[fpsHistWr] = curFps10;
+					fpsHistWr = (fpsHistWr + 1u) % kFpsHistCap;
+					if (fpsHistCnt < kFpsHistCap) ++fpsHistCnt;
+					uint64_t sum = 0;
+					uint32_t minFps10 = curFps10;
+					for (uint32_t i = 0; i < fpsHistCnt; ++i) {
+						const uint32_t v = fpsHist[i];
+						sum += v;
+						if (v < minFps10) minFps10 = v;
+					}
+					__atomic_store_n(&gAvgFpsX10, static_cast<uint32_t>(sum / fpsHistCnt), __ATOMIC_RELAXED);
+					__atomic_store_n(&gLow1FpsX10, minFps10, __ATOMIC_RELAXED);
+				}
 				fpsWinStartNs = nowNs;
 				fpsWinFlips = curFlips;
 				fpsWinDir = curDir;
