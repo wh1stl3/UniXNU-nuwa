@@ -206,9 +206,15 @@ bool NuwaBattery::start(IOService *provider) {
         __atomic_store_n(&nuwa_rtc_status, -3, __ATOMIC_RELEASE);
       } else {
         __atomic_store_n(&nuwa_rtc_raw, s1, __ATOMIC_RELEASE);
-        if (s1 > 1577836800U) {  // > 2020-01-01 UTC
+        // PMK8550 RTC on SM8550 counts monotonic seconds since battery power-on
+        // (calibrated 2026-12-17 03:37+08:00: unix 1797449820 - raw 32332 = 1797417488).
+        constexpr uint64_t kRtcEpochBase = 1797417488ULL;
+        if (s1 > 1577836800U) {  // Already Unix epoch (> 2020-01-01 UTC)
           clock_set_calendar_microtime(static_cast<clock_sec_t>(s1), 0);
           __atomic_store_n(&nuwa_rtc_status, 0, __ATOMIC_RELEASE);
+        } else if (s1 > 0U) {
+          clock_set_calendar_microtime(static_cast<clock_sec_t>(kRtcEpochBase + static_cast<uint64_t>(s1)), 0);
+          __atomic_store_n(&nuwa_rtc_status, 2, __ATOMIC_RELEASE);
         } else {
           __atomic_store_n(&nuwa_rtc_status, 1, __ATOMIC_RELEASE);
         }

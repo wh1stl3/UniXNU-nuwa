@@ -397,10 +397,12 @@ void wifiBringupThread(void *, wait_result_t) {
 	}
 	gWifiStage = 5u;
 
-	// 6. Stage 2a: Program RC/EP MEM BAR0 (0x60200000, 2 MiB) + iATU Region 1 (MEM)
-	// and read WCN7850 MHI / BHI / BHIe registers.
+	// 6. Stage 2a: Probe EP BAR0 size mask cleanly via ECAM, program RC/EP MEM BAR0 (0x60200000),
+	// iATU Region 1 (MEM), and read BAR0 + 0x0000 MHI/BHI registers safely.
 	constexpr uint64_t kBar0Phys = 0x60200000ULL;
 	constexpr uint64_t kBar0Size = 0x00200000ULL;
+	wr32(ecam.va, 0x10u, 0xFFFFFFFFu);
+	const uint32_t bar0Mask = rd32(ecam.va, 0x10u);
 	wr32(dbi.va, 0x20u, 0x60306020u); // RC Memory Base=0x60200000, Limit=0x603FFFFF
 	wr32(dbi.va, 0x04u, rd32(dbi.va, 0x04u) | 0x0006u); // RC MEM | BUS_MASTER
 	wr32(ecam.va, 0x10u, static_cast<uint32_t>(kBar0Phys));
@@ -416,19 +418,18 @@ void wifiBringupThread(void *, wait_result_t) {
 	wr32(iatu, 0x204u, 0x80000000u); // CTRL2: REGION_EN
 	IODelay(100);
 
+	gWifiMhiSt = bar0Mask;
 	Region bar0;
 	if (mapRegion(kBar0Phys, kBar0Size, bar0)) {
 		const uint32_t mhiVer  = rd32(bar0.va, 0x08u);
 		const uint32_t bhiOff  = rd32(bar0.va, 0x28u);
 		const uint32_t bhieOff = rd32(bar0.va, 0x2Cu);
-		const uint32_t mhiSt   = rd32(bar0.va, 0x48u);
 		uint32_t bhiEe = 0xFFFFFFFFu;
 		if (bhiOff > 0u && (bhiOff & 3u) == 0u &&
 		    static_cast<uint64_t>(bhiOff) + 0x30ULL <= kBar0Size) {
 			bhiEe = rd32(bar0.va, bhiOff + 0x28u);
 		}
 		gWifiMhiVer = mhiVer;
-		gWifiMhiSt  = mhiSt;
 		gWifiBhieOff = bhieOff;
 		gWifiBhiEe  = bhiEe;
 		if (mhiVer != 0u && mhiVer != 0xFFFFFFFFu) {

@@ -50,6 +50,7 @@ extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import)
 extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
 extern volatile uint32_t nuwa_rtc_raw __attribute__((weak_import));
 extern volatile int32_t nuwa_rtc_status __attribute__((weak_import));
+void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
 extern volatile uint32_t native_ufs_dpu_state;
 extern volatile uint32_t nuwa_dsp_vy;
 extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
@@ -561,9 +562,9 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (gMdpVa) {
-			char geom[240];
+			char geom[256];
 			snprintf(geom, sizeof(geom),
-			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u iova=%08x str=%x slen=%u\r\n",
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u iova=%08x str=%x slen=%u sfmt=%08x/%u\r\n",
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
 			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4],
 			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[0], __ATOMIC_RELAXED) : 0u),
@@ -577,7 +578,9 @@ static void dumpStatusToUsb() {
 			         static_cast<unsigned>(native_legacy_direct[6]),
 			         static_cast<unsigned>(native_legacy_direct[11]),
 			         gMdpVa[0x4014 / 4], gMdpVa[0x4024 / 4],
-			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[2]) : 0u));
+			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[2]) : 0u),
+			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[0]) : 0u),
+			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[1]) : 0u));
 			logRingPush(geom, strlen(geom));
 		}
 		if (&native_adreno_fence_wait[0] != nullptr) {
@@ -691,8 +694,100 @@ static void handleBulkCmd(const char *cmd) {
 	if (strcmp(cmd, "ping") == 0) {
 		const char *r = "pong nuwa-usb-debug\r\n";
 		logRingPush(r, strlen(r));
+	} else if (strcmp(cmd, "help") == 0) {
+		const char *r = "cmds: ping|status|dpu|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set <unix>|bl <0..2047>|reboot|fastboot\r\n";
+		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
+	} else if (strcmp(cmd, "dpu") == 0) {
+		char row[256];
+		snprintf(row, sizeof(row),
+		         "DPU  off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u str=%x slen=%u sfmt=%08x/%u\r\n",
+		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[0], __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[1], __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[2], __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_wallpaper_stage != nullptr ? __atomic_load_n(&nuwa_wallpaper_stage, __ATOMIC_RELAXED) : 0),
+		         (&nuwa_wallpaper_status != nullptr ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1),
+		         (&nuwa_audio_stage != nullptr ? __atomic_load_n(&nuwa_audio_stage, __ATOMIC_RELAXED) : 0),
+		         (&nuwa_audio_status != nullptr ? __atomic_load_n(&nuwa_audio_status, __ATOMIC_RELAXED) : -1),
+		         static_cast<unsigned>(native_legacy_direct[1]),
+		         static_cast<unsigned>(native_legacy_direct[6]),
+		         static_cast<unsigned>(native_legacy_direct[11]),
+		         (gMdpVa ? gMdpVa[0x4024 / 4] : 0u),
+		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[2]) : 0u),
+		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[0]) : 0u),
+		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[1]) : 0u));
+		logRingPush(row, strlen(row));
+	} else if (strcmp(cmd, "fps") == 0) {
+		const uint32_t f10 = __atomic_load_n(&gDispFpsX10, __ATOMIC_RELAXED);
+		const uint32_t pk10 = __atomic_load_n(&gPeakFpsX10, __ATOMIC_RELAXED);
+		const uint32_t avg10 = __atomic_load_n(&gAvgFpsX10, __ATOMIC_RELAXED);
+		const uint32_t low10 = __atomic_load_n(&gLow1FpsX10, __ATOMIC_RELAXED);
+		char row[160];
+		snprintf(row, sizeof(row), "FPS cur=%u.%u pk=%u.%u avg=%u.%u low1=%u.%u flips=%u w8=%u\r\n",
+		         f10 / 10u, f10 % 10u, pk10 / 10u, pk10 % 10u,
+		         avg10 / 10u, avg10 % 10u, low10 / 10u, low10 % 10u,
+		         __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED),
+		         static_cast<unsigned>(native_legacy_direct[8]));
+		logRingPush(row, strlen(row));
+	} else if (strcmp(cmd, "fps-reset") == 0) {
+		__atomic_store_n(&gPeakFpsX10, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&gPeakDirFpsX10, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&gAvgFpsX10, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&gLow1FpsX10, 0u, __ATOMIC_RELAXED);
+		const char *r = "OK fps-reset\r\n";
+		logRingPush(r, strlen(r));
+	} else if (strcmp(cmd, "gpu") == 0) {
+		char row[160];
+		snprintf(row, sizeof(row), "GPU cp_ap=%x/%x/%x/%x b=%u,%u,%u,%u\r\n",
+		         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[0]) : 0u),
+		         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[1]) : 0u),
+		         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[2]) : 0u),
+		         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[3]) : 0u),
+		         (&native_adreno_fence_wait[0] != nullptr ? static_cast<unsigned>(native_adreno_fence_wait[0]) : 0u),
+		         (&native_adreno_fence_wait[0] != nullptr ? static_cast<unsigned>(native_adreno_fence_wait[1]) : 0u),
+		         (&native_adreno_fence_wait[0] != nullptr ? static_cast<unsigned>(native_adreno_fence_wait[2]) : 0u),
+		         (&native_adreno_fence_wait[0] != nullptr ? static_cast<unsigned>(native_adreno_fence_wait[3]) : 0u));
+		logRingPush(row, strlen(row));
+	} else if (strcmp(cmd, "wifi") == 0) {
+		char wrow[160] = {};
+		if (&nuwa_wifi_status_row != nullptr) nuwa_wifi_status_row(wrow, sizeof(wrow));
+		logRingPush(wrow[0] ? wrow : "WIFI unavailable", wrow[0] ? strlen(wrow) : 16u);
+		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "adsp") == 0) {
+		char arow[200] = {};
+		if (&nuwa_adsp_status_row != nullptr) nuwa_adsp_status_row(arow, sizeof(arow));
+		logRingPush(arow[0] ? arow : "ADSP unavailable", arow[0] ? strlen(arow) : 16u);
+		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "spk") == 0) {
+		char srow[160] = {};
+		if (&nuwa_speaker_status_row != nullptr) nuwa_speaker_status_row(srow, sizeof(srow));
+		logRingPush(srow[0] ? srow : "SPK unavailable", srow[0] ? strlen(srow) : 15u);
+		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "rtc") == 0) {
+		clock_sec_t curSec = 0;
+		clock_usec_t curUsec = 0;
+		clock_get_calendar_microtime(&curSec, &curUsec);
+		char row[128];
+		snprintf(row, sizeof(row), "RTC wall=%llu raw=%u st=%d\r\n",
+		         static_cast<unsigned long long>(curSec),
+		         (&nuwa_rtc_raw != nullptr ? __atomic_load_n(&nuwa_rtc_raw, __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_rtc_status != nullptr ? __atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) : -9));
+		logRingPush(row, strlen(row));
+	} else if (strncmp(cmd, "rtc-set ", 8) == 0) {
+		uint64_t secs = 0;
+		for (const char *p = cmd + 8; *p >= '0' && *p <= '9'; ++p) {
+			secs = secs * 10ULL + static_cast<uint64_t>(*p - '0');
+		}
+		if (secs > 1577836800ULL && secs < 4102444800ULL) {
+			clock_set_calendar_microtime(static_cast<clock_sec_t>(secs), 0);
+			char row[64];
+			snprintf(row, sizeof(row), "OK rtc-set=%llu\r\n", static_cast<unsigned long long>(secs));
+			logRingPush(row, strlen(row));
+		} else {
+			const char *r = "ERR rtc-set range (1577836801..4102444799)\r\n";
+			logRingPush(r, strlen(r));
+		}
 	} else if (strcmp(cmd, "reboot-fastboot") == 0 || strcmp(cmd, "fastboot") == 0) {
 		const char *r = "OK reboot-fastboot\r\n";
 		logRingPush(r, strlen(r));
@@ -715,7 +810,7 @@ static void handleBulkCmd(const char *cmd) {
 		snprintf(r, sizeof(r), "OK bl=%u\r\n", lvl);
 		logRingPush(r, strlen(r));
 	} else if (cmd[0]) {
-		const char *r = "ERR unknown cmd (ping|status|bl <0..2047>|reboot|reboot-fastboot)\r\n";
+		const char *r = "ERR unknown cmd (type 'help')\r\n";
 		logRingPush(r, strlen(r));
 	}
 }
