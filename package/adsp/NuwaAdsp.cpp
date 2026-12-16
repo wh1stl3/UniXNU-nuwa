@@ -18,6 +18,7 @@
 
 extern "C" {
 int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
+void nuwa_backlight_get_stats(uint32_t *outReq, uint32_t *outWr, int32_t *outHzRc) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16];
 volatile uint32_t nuwa_adsp_ipcc_id = 0;
 volatile uint32_t nuwa_adsp_qmp_st = 0;
@@ -76,7 +77,9 @@ constexpr uint16_t kGlinkCmdRxDoneReuse  = 14u;
 constexpr uint32_t kPmicOwnerBattmgr     = 32778u;
 constexpr uint32_t kPmicTypeReqResp      = 1u;
 constexpr uint32_t kOpBattPropGet        = 0x30u;
+constexpr uint32_t kOpBattPropSet        = 0x31u;
 constexpr uint32_t kOpUsbPropGet         = 0x32u;
+constexpr uint32_t kOpUsbPropSet         = 0x33u;
 
 // Battery property IDs
 constexpr uint32_t kBattPropStatus       = 0u;
@@ -107,6 +110,10 @@ volatile uint32_t gGlinkRemoteIid = 0;
 volatile uint32_t gGlinkOpenCnt = 0;
 volatile uint32_t gSmp2pState = 0;
 volatile uint32_t gArcVotesOk = 0;
+volatile uint32_t gGprRemoteCid = 0;
+volatile uint32_t gGprRemoteIid = 0;
+volatile uint32_t gChgBoostApplied = 0;
+volatile uint32_t gUsbSdpLimitMa = 900u;
 char gGlinkLastChan[24] = "";
 NuwaBattmgrTelemetry gTelem = {};
 
@@ -544,9 +551,12 @@ struct GlinkRing {
 	volatile uint32_t *ipccVa = nullptr;
 	uint32_t txSize = 0, rxSize = 0;
 	uint32_t remoteCid = 0, remoteIid = 0, remoteIidSize = 0;
+	uint32_t gprRemoteCid = 0, gprRemoteIid = 0;
 	bool versionDone = false;
 	bool openSent = false;
 	bool openDone = false;
+	bool gprOpenSent = false;
+	bool gprOpenDone = false;
 
 	void ringDoorbell() {
 		__asm__ volatile("dsb sy" ::: "memory");
@@ -637,10 +647,22 @@ struct GlinkRing {
 				sendCmd(kGlinkCmdIntent, 1u, 1u, intent, 8u);
 				intent[4] = 2u;                      // iid = 2
 				sendCmd(kGlinkCmdIntent, 1u, 1u, intent, 8u);
+			} else if (strcmp(cname, "adsp_apps") == 0) {
+				gprRemoteCid = p1;
+				__atomic_store_n(&gGprRemoteCid, p1, __ATOMIC_RELEASE);
+				sendCmd(kGlinkCmdOpenAck, p1, 0u);
+				// Queue 2 RX intents (1024 B each) for AudioReach GPR responses on local cid=2
+				uint8_t intent[8] = {};
+				intent[0] = 0x00; intent[1] = 0x04;  // size = 1024
+				intent[4] = 1u;                      // iid = 1
+				sendCmd(kGlinkCmdIntent, 2u, 1u, intent, 8u);
+				intent[4] = 2u;                      // iid = 2
+				sendCmd(kGlinkCmdIntent, 2u, 1u, intent, 8u);
 			}
 		} else if (cmd == kGlinkCmdOpenAck) {
 			rxAdvance(8u);
 			if (p1 == 1u) openDone = true;
+			else if (p1 == 2u) gprOpenDone = true;
 		} else if (cmd == kGlinkCmdIntent) {
 			const uint32_t cnt = p2;
 			if (cnt > (rxSize - 8u) / 8u) { rxAdvance(8u); return false; }
@@ -651,6 +673,11 @@ struct GlinkRing {
 				remoteIidSize = NuwaModemFat::rdLe32(rec);
 				remoteIid = NuwaModemFat::rdLe32(rec + 4);
 				__atomic_store_n(&gGlinkRemoteIid, remoteIid, __ATOMIC_RELEASE);
+			} else if (cnt > 0u && gprRemoteCid != 0u && p1 == gprRemoteCid) {
+				uint8_t rec[8];
+				rxCopy(rec, 8u, 8u);
+				gprRemoteIid = NuwaModemFat::rdLe32(rec + 4);
+				__atomic_store_n(&gGprRemoteIid, gprRemoteIid, __ATOMIC_RELEASE);
 			}
 			rxAdvance(8u + cnt * 8u);
 		} else if (cmd == kGlinkCmdRxIntentReq) {
@@ -704,6 +731,31 @@ struct GlinkRing {
 				const uint32_t rRes   = NuwaModemFat::rdLe32(rxBuf + 20);
 				if (rOwner == kPmicOwnerBattmgr && rOp == opcode && rProp == propId && rRes == 0u) {
 					*outVal = rVal;
+					return true;
+				}
+			}
+			IODelay(1000);
+		}
+		return false;
+	}
+
+	bool setBattmgrProp(uint32_t opcode, uint32_t propId, uint32_t val) {
+		if (!openDone || !remoteIid) return false;
+		uint32_t req[6] = {kPmicOwnerBattmgr, kPmicTypeReqResp, opcode, 0u, propId, val};
+		uint32_t txHdr[4] = {
+			(static_cast<uint32_t>(1u) << 16) | kGlinkCmdTxData,
+			remoteIid,
+			sizeof(req),
+			0u
+		};
+		txWrite(txHdr, sizeof(txHdr), req, sizeof(req));
+		uint8_t rxBuf[128];
+		for (unsigned t = 0; t < 150u; ++t) {
+			uint32_t rxLen = 0;
+			if (pollOnce(rxBuf, sizeof(rxBuf), &rxLen) && rxLen >= 16u) {
+				const uint32_t rOwner = NuwaModemFat::rdLe32(rxBuf + 0);
+				const uint32_t rOp    = NuwaModemFat::rdLe32(rxBuf + 8);
+				if (rOwner == kPmicOwnerBattmgr && rOp == opcode) {
 					return true;
 				}
 			}
@@ -860,7 +912,18 @@ static void adspThreadEntry(void *, wait_result_t) {
 	IOLog("nuwa-adsp: GLINK PMIC_RTR_ADSP_APPS open (rcid=%u riid=%u)\n",
 	      glink.remoteCid, glink.remoteIid);
 
-	// 7. Continuous qcom_battmgr polling loop (every 2s)
+	// 6b. Also open AudioReach GPR channel "adsp_apps" (lcid=2) on the same SMEM GLINK ring
+	// for Dual CS35L41 Stage 2 playback & WCD938x PRM/SoundWire mic bring-up.
+	static const char kGprChanName[] = "adsp_apps";
+	if (!glink.gprOpenSent) {
+		glink.sendCmd(kGlinkCmdOpen, 2u, static_cast<uint32_t>(sizeof(kGprChanName)),
+		              kGprChanName, sizeof(kGprChanName));
+		glink.gprOpenSent = true;
+	}
+
+	// 7. Continuous qcom_battmgr polling loop (every 2s) + USB SDP limit & screen-off fast charging
+	bool lastScreenOff = false;
+	uint32_t lastAppliedLimitMa = 0u;
 	for (;;) {
 		// Always drain incoming GLINK control frames (late remote OPEN / INTENT) so st=4 never wedges.
 		for (unsigned d = 0; d < 32u && glink.rxAvail() >= 8u; ++d) {
@@ -868,6 +931,9 @@ static void adspThreadEntry(void *, wait_result_t) {
 		}
 		if (glink.openDone && glink.remoteCid && !glink.remoteIid) {
 			glink.sendCmd(kGlinkCmdRxIntentReq, 1u, 128u);
+		}
+		if (glink.gprOpenDone && glink.gprRemoteCid && !glink.gprRemoteIid) {
+			glink.sendCmd(kGlinkCmdRxIntentReq, 2u, 128u);
 		}
 		glink.saveRingSnap();
 		uint32_t cap = 0, mv = 0, ma = 0, temp = 0, st = 0;
@@ -905,6 +971,33 @@ static void adspThreadEntry(void *, wait_result_t) {
 			gTelem.pollCount++;
 			__atomic_store_n(&gTelem.valid, 1u, __ATOMIC_RELEASE);
 			__atomic_store_n(&gStage, 5u, __ATOMIC_RELEASE);
+
+			// Apply USB SDP input current limit (default 900 mA, matching sheng-usb-sdp-ma)
+			// and screen-off (blWr == 0) accelerated charging boost via pmic_glink.
+			uint32_t blReq = 1u, blWr = 1u;
+			int32_t hzRc = 0;
+			if (&nuwa_backlight_get_stats != nullptr) {
+				nuwa_backlight_get_stats(&blReq, &blWr, &hzRc);
+			}
+			const bool screenOff = (blWr == 0u);
+			const uint32_t sdpMa = __atomic_load_n(&gUsbSdpLimitMa, __ATOMIC_RELAXED);
+			if (uOn != 0u && sdpMa > 0u) {
+				const uint32_t curMaxMa = gTelem.usbCurrMaxMa;
+				uint32_t wantMa = 0u;
+				if (screenOff) {
+					// Screen off: boost SDP to 1500mA or non-SDP to 3000mA if currently lower
+					wantMa = (curMaxMa <= 1000u) ? 1500u : 3000u;
+				} else if (curMaxMa > 0u && curMaxMa < sdpMa) {
+					wantMa = sdpMa;
+				}
+				if (wantMa > 0u && (wantMa != lastAppliedLimitMa || screenOff != lastScreenOff)) {
+					if (glink.setBattmgrProp(kOpUsbPropSet, kUsbPropCurrMax, wantMa * 1000u)) {
+						lastAppliedLimitMa = wantMa;
+						lastScreenOff = screenOff;
+						__atomic_store_n(&gChgBoostApplied, wantMa, __ATOMIC_RELEASE);
+					}
+				}
+			}
 		}
 		glink.saveRingSnap();
 		IOSleep(2000);
@@ -921,6 +1014,9 @@ extern "C" void nuwa_adsp_start(void) {
 		return;
 	}
 	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+	unsigned sdpMa = 900u;
+	(void)PE_parse_boot_argn("nuwa-usb-sdp-ma", &sdpMa, sizeof(sdpMa));
+	__atomic_store_n(&gUsbSdpLimitMa, sdpMa, __ATOMIC_RELEASE);
 	__atomic_store_n(&gAdspMode, en, __ATOMIC_RELEASE);
 	thread_t th = THREAD_NULL;
 	if (kernel_thread_start(adspThreadEntry, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
@@ -953,11 +1049,14 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 	const uint32_t st = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
 	if (__atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE)) {
 		snprintf(buf, cap,
-		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u) n=%u",
+		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u/lim%u) gpr=%u/%u n=%u",
 		         st, gTelem.capacityPct, gTelem.voltageMv, gTelem.currentMa,
 		         gTelem.tempDeciC / 10, (gTelem.tempDeciC >= 0 ? gTelem.tempDeciC : -gTelem.tempDeciC) % 10,
 		         gTelem.battStatus, gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
-		         gTelem.usbCurrMaxMa, gTelem.pollCount);
+		         gTelem.usbCurrMaxMa, __atomic_load_n(&gChgBoostApplied, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gGprRemoteCid, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gGprRemoteIid, __ATOMIC_RELAXED),
+		         gTelem.pollCount);
 	} else {
 		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d arc=%u smp2p=%x rc=%u/%u/%u(%s)",
 		         st, __atomic_load_n(&gDtbRc, __ATOMIC_RELAXED),
