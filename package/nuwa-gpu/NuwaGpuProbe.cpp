@@ -66,6 +66,7 @@ extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_mem[59];
 extern volatile uint32_t native_touch_hid_reports;
 extern volatile uint32_t native_legacy_swapstat[16];
+extern volatile uint32_t nuwa_therm_gpu_max_lvl __attribute__((weak_import));
 volatile uint32_t native_gpu_dcvs[15] = {};
 void nuwa_cpufreq_install(void);
 void nuwa_stage1_usb_dpu_probe(void);
@@ -377,6 +378,10 @@ static void gpuDcvsThread(void *, wait_result_t) {
 		}
 		if (touchEnd && t < touchEnd) {
 			want = kGpuTop;
+		}
+		if (&nuwa_therm_gpu_max_lvl != nullptr) {
+			const unsigned capLvl = __atomic_load_n(&nuwa_therm_gpu_max_lvl, __ATOMIC_RELAXED);
+			if (capLvl >= 1u && want > capLvl) want = capLvl;
 		}
 		if (want < floor) want = floor;
 		if (want != cur) {
