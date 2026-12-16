@@ -308,9 +308,13 @@ bool native_legacy_prepare_scanout(void) {
   return ok;
 }
 // CPU-copy policy: refusing the GPU hand-off is not claiming a completed copy.
+volatile uint32_t nuwa_dsp_offer_geom[3] = {};
 #if !defined(NUWA_DISPLAY_HOST_CPU_ONLY)
 bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                              uint32_t width, uint32_t height, uint32_t format) {
+  __atomic_store_n(&nuwa_dsp_offer_geom[0], width, __ATOMIC_RELAXED);
+  __atomic_store_n(&nuwa_dsp_offer_geom[1], height, __ATOMIC_RELAXED);
+  __atomic_store_n(&nuwa_dsp_offer_geom[2], static_cast<uint32_t>(stride), __ATOMIC_RELAXED);
   return gopPresenter && native_gop_gpu_offer(gopPresenter, display, memory, stride, width, height, format);
 }
 void native_legacy_gpu_fallback_observed(int) {}

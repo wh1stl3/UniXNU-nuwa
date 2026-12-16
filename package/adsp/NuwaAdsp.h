@@ -27,6 +27,7 @@ struct NuwaBattmgrTelemetry {
 void nuwa_adsp_start(void);
 bool nuwa_adsp_get_telemetry(struct NuwaBattmgrTelemetry *out);
 void nuwa_adsp_status_row(char *buf, size_t cap);
+void nuwa_adsp_get_glink_ring(uint32_t out[4]);
 
 #ifdef __cplusplus
 }

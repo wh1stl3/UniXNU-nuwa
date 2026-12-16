@@ -92,6 +92,7 @@ volatile int32_t  gQmpRc = -1;
 volatile int32_t  gGlinkRc = -1;
 volatile uint32_t gStarted = 0;
 volatile uint32_t gAdspMode = 0;  // 0=off, 1=dtb+qmp, 2=full adsp+glink+battmgr
+volatile uint32_t gGlinkRingSnap[4] = {0u, 0u, 0u, 0u};  // txTail, txHead, rxTail, rxHead
 NuwaBattmgrTelemetry gTelem = {};
 
 // ---- Minimal ARM64 Qualcomm SCM SMC (matches NuwaGpuProbe.cpp) ----
@@ -386,6 +387,8 @@ struct GlinkRing {
 	volatile uint32_t *ipccVa = nullptr;
 	uint32_t txSize = 0, rxSize = 0;
 	uint32_t remoteCid = 0, remoteIid = 0, remoteIidSize = 0;
+	bool versionDone = false;
+	bool openSent = false;
 	bool openDone = false;
 
 	void ringDoorbell() {
@@ -453,8 +456,10 @@ struct GlinkRing {
 		if (cmd == kGlinkCmdVersion) {
 			rxAdvance(8u);
 			sendCmd(kGlinkCmdVersionAck, p1, p2 & 0x0u);
+			versionDone = true;
 		} else if (cmd == kGlinkCmdVersionAck) {
 			rxAdvance(8u);
+			versionDone = true;
 		} else if (cmd == kGlinkCmdOpen) {
 			char cname[64] = {};
 			if (p2 > rxSize - 8u) { rxAdvance(8u); return false; }
@@ -545,15 +550,20 @@ struct GlinkRing {
 		}
 		return false;
 	}
+
+	void saveRingSnap() const {
+		if (txTail) __atomic_store_n(&gGlinkRingSnap[0], *txTail, __ATOMIC_RELAXED);
+		if (txHead) __atomic_store_n(&gGlinkRingSnap[1], *txHead, __ATOMIC_RELAXED);
+		if (rxTail) __atomic_store_n(&gGlinkRingSnap[2], *rxTail, __ATOMIC_RELAXED);
+		if (rxHead) __atomic_store_n(&gGlinkRingSnap[3], *rxHead, __ATOMIC_RELAXED);
+	}
 };
 
 static void adspThreadEntry(void *, wait_result_t) {
-	// Wait until UI is actually up (dispFlips > 3) + 3s settle so ADSP's 70.5 MiB UFS read
-	// and PAS_AUTH_AND_RESET never overlap cold-boot/UFS/GPU/UI peak current (eliminates t=13s/26s reset).
-	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
-		IOSleep(500);
-	}
-	IOSleep(3000);
+	// Stagger ADSP bring-up at t=6s (matching verified dfeebb9 where GLINK-SMEM reached st=5;
+	// deferring to uiReady t=70s caused ring=0/120/0/0). Pre-UI 78% CPU cap + 320 DBV dim
+	// protect against low-battery brownout.
+	IOSleep(6000);
 
 	// 1. Mount modem_a FAT16 on UFS LUN 4
 	NuwaModemFat::Fs fs;
@@ -589,7 +599,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 	}
 
 	// 5. Map SMEM & pre-zero GLINK-SMEM ring (items 478/479/480) BEFORE booting ADSP
-	// so ADSP never races with stale warm-reboot ring pointers on PAS_AUTH_AND_RESET.
+	// (matching verified dfeebb9 / 3d4d9be) so warm-reboot stale pointers never desync ADSP xprt_smem.
 	IODeviceMemory *smemMem = IODeviceMemory::withRange(kSmemPhys, kSmemSize);
 	IOMemoryMap *smemMap = smemMem ? smemMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
 	if (smemMem) smemMem->release();
@@ -621,6 +631,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 	glink.rxTail = &d32[2]; glink.rxHead = &d32[3];
 	glink.txFifo = tx; glink.txSize = txSz;
 	glink.rxFifo = rx; glink.rxSize = rxSz;
+	glink.saveRingSnap();
 
 	// 6. Boot main ADSP (SubsysID=1) now that SMEM rings are cleanly zeroed.
 	const int adspRc = loadAndBootPas(fs, "adsp", kPasIdAdsp, kAdspPhys, kAdspSize);
@@ -629,21 +640,24 @@ static void adspThreadEntry(void *, wait_result_t) {
 	if (adspRc != 0) return;
 	__atomic_store_n(&gStage, 3u, __ATOMIC_RELEASE);
 
-	// Give Hexagon ADSP 1.5s to bring up its SMEM GLINK service before sending VERSION + OPEN.
-	IOSleep(1500);
-
-	// Initiate GLINK VERSION + OPEN "PMIC_RTR_ADSP_APPS" (wait up to 30s with periodic doorbell, no duplicate OPEN)
+	// Initiate GLINK VERSION + OPEN "PMIC_RTR_ADSP_APPS" (matching verified dfeebb9).
 	static const char kChanName[] = "PMIC_RTR_ADSP_APPS";
 	glink.sendCmd(kGlinkCmdVersion, 1u, 0u);
 	glink.sendCmd(kGlinkCmdOpen, 1u, static_cast<uint32_t>(sizeof(kChanName)), kChanName, sizeof(kChanName));
+	glink.openSent = true;
+	glink.saveRingSnap();
 
-	for (unsigned w = 0; w < 3000u && (!glink.openDone || !glink.remoteIid); ++w) {
+	for (unsigned w = 0; w < 2000u && (!glink.openDone || !glink.remoteIid); ++w) {
 		glink.pollOnce(nullptr, 0, nullptr);
 		if (w > 0u && (w % 200u) == 0u && !glink.openDone) {
 			glink.ringDoorbell();
 		}
+		if ((w & 0xfu) == 0u) {
+			glink.saveRingSnap();
+		}
 		IOSleep(10);
 	}
+	glink.saveRingSnap();
 	if (!glink.openDone) {
 		__atomic_store_n(&gGlinkRc, -2, __ATOMIC_RELEASE);
 		IOLog("nuwa-adsp: GLINK PMIC_RTR_ADSP_APPS open timeout\n");
@@ -692,6 +706,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 			__atomic_store_n(&gTelem.valid, 1u, __ATOMIC_RELEASE);
 			__atomic_store_n(&gStage, 5u, __ATOMIC_RELEASE);
 		}
+		glink.saveRingSnap();
 		IOSleep(2000);
 	}
 }
@@ -714,6 +729,14 @@ extern "C" bool nuwa_adsp_get_telemetry(struct NuwaBattmgrTelemetry *out) {
 	if (!out || __atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE) == 0u) return false;
 	*out = gTelem;
 	return true;
+}
+
+extern "C" void nuwa_adsp_get_glink_ring(uint32_t out[4]) {
+	if (!out) return;
+	out[0] = __atomic_load_n(&gGlinkRingSnap[0], __ATOMIC_RELAXED);
+	out[1] = __atomic_load_n(&gGlinkRingSnap[1], __ATOMIC_RELAXED);
+	out[2] = __atomic_load_n(&gGlinkRingSnap[2], __ATOMIC_RELAXED);
+	out[3] = __atomic_load_n(&gGlinkRingSnap[3], __ATOMIC_RELAXED);
 }
 
 extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
