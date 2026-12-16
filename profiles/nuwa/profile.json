@@ -425,6 +425,14 @@
           "kind": "source"
         },
         {
+          "path": "package/audio",
+          "kind": "source"
+        },
+        {
+          "path": "package/wifi",
+          "kind": "source"
+        },
+        {
           "path": "package/nuwa-touch",
           "kind": "source"
         },

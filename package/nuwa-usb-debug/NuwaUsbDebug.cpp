@@ -49,6 +49,7 @@ extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
 extern volatile int nuwa_wallpaper_status __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern void nuwa_backlight_force(uint32_t level);
 
@@ -570,6 +571,15 @@ static void dumpStatusToUsb() {
 			nuwa_speaker_status_row(srow, sizeof(srow));
 			if (srow[0]) {
 				logRingPush(srow, strlen(srow));
+				logRingPush("\r\n", 2);
+			}
+		}
+		if (&nuwa_wifi_status_row != nullptr) {
+			char wrow[160];
+			wrow[0] = '\0';
+			nuwa_wifi_status_row(wrow, sizeof(wrow));
+			if (wrow[0]) {
+				logRingPush(wrow, strlen(wrow));
 				logRingPush("\r\n", 2);
 			}
 		}

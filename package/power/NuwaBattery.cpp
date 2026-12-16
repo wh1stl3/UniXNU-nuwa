@@ -7,6 +7,8 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include "../adsp/NuwaAdsp.h"
+#include "../audio/NuwaSpeaker.h"
+#include "../wifi/NuwaWifi.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -591,6 +593,8 @@ bool nuwa_battery_install_with_transport(const NuwaSpmiTransport *transport) {
   }
 #if !defined(NUWA_BATTERY_HOST_TEST)
   nuwa_adsp_start();
+  nuwa_speaker_start();
+  nuwa_wifi_start();
 #endif
 
   gNuwaBattery = battery;

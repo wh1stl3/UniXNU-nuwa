@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// WCN7850 (17cb:1107) Wi-Fi Stage 1 bring-up for nuwa (Xiaomi 13 Pro, SM8550, PCIe0).
+// Performs RPMh VRM rail power-on (6 WCN7850 + 2 PCIe0 PHY), TLMM GPIO setup,
+// GCC PCIe0 GDSC/reset/clock enable, QMP v6.5 PHY init (live.dts:21956),
+// PARF/LTSSM link-up, iATU CFG0 setup, and ECAM VID/DID probe (0x110717CB).
+#include "NuwaWifi.h"
+
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/thread.h>
+#include <libkern/c++/OSSharedPtr.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+
+namespace {
+
+// ---- SM8550 Physical Bases (live.dts) ----
+constexpr uint64_t kGccPhys       = 0x00100000ULL;
+constexpr uint64_t kGccSize       = 0x00090000ULL; // covers 0x52020, 0x6Bxxx, 0x6Cxxx, 0x71158, 0x82014
+constexpr uint64_t kTlmmPhys      = 0x0F100000ULL;
+constexpr uint64_t kTlmmSize      = 0x00070000ULL; // covers GPIO 0..111 (80, 94, 95, 96)
+constexpr uint64_t kCmdDbPhys     = 0x81C60000ULL;
+constexpr uint64_t kCmdDbSize     = 0x00020000ULL;
+constexpr uint64_t kRscDrv2Phys   = 0x17A20000ULL;
+constexpr uint64_t kRscDrv2Size   = 0x00010000ULL;
+
+constexpr uint64_t kParfPhys      = 0x01C00000ULL;
+constexpr uint64_t kParfSize      = 0x00003000ULL;
+constexpr uint64_t kPhyPhys       = 0x01C06000ULL;
+constexpr uint64_t kPhySize       = 0x00002000ULL;
+constexpr uint64_t kDbiPhys       = 0x60000000ULL;
+constexpr uint64_t kDbiSize       = 0x00002000ULL; // DBI (0x0..0xFFF) + iATU (0x1000..0x1FFF)
+constexpr uint64_t kEcamPhys      = 0x60100000ULL;
+constexpr uint64_t kEcamSize      = 0x00004000ULL; // Bus 1 Dev 0 Fn 0 config space
+
+// ---- TLMM GPIOs ----
+constexpr uint32_t kTlmmStride    = 0x1000u;
+constexpr uint32_t kGpioWlanEn    = 80u;
+constexpr uint32_t kGpioPerst     = 94u;
+constexpr uint32_t kGpioClkreq    = 95u;
+constexpr uint32_t kGpioWake      = 96u;
+
+// ---- GCC Offsets ----
+constexpr uint32_t kGccCollapseVote = 0x52020u;
+constexpr uint32_t kGccPcie0Bcr     = 0x6B000u;
+constexpr uint32_t kGccPcie0Gdscr   = 0x6B004u;
+constexpr uint32_t kGccPcie0SlvQ2a  = 0x6B018u;
+constexpr uint32_t kGccPcie0SlvAxi  = 0x6B01Cu;
+constexpr uint32_t kGccPcie0MstrAxi = 0x6B020u;
+constexpr uint32_t kGccPcie0CfgAhb  = 0x6B024u;
+constexpr uint32_t kGccPcie0AuxClk  = 0x6B028u;
+constexpr uint32_t kGccPcie0PhyRch  = 0x6B02Cu;
+constexpr uint32_t kGccPcie0PipeClk = 0x6B04Cu;
+constexpr uint32_t kGccPcie0PipeMux = 0x6B050u;
+constexpr uint32_t kGccPcie0PhyGdsc = 0x6C000u;
+constexpr uint32_t kGccPcie0PhyBcr  = 0x6C01Cu;
+constexpr uint32_t kGccDdrssPcieSf  = 0x71158u;
+constexpr uint32_t kGccAggrePcieAxi = 0x82014u;
+
+// ---- Exact QMP v6.5 PHY init sequence from nuwa live.dts:21956 ----
+struct PhyPair { uint16_t off; uint8_t val; };
+static constexpr PhyPair kPhySeq[] = {
+	{0x0240, 0x03}, {0x00c0, 0x01}, {0x00cc, 0x62}, {0x00d0, 0x02},
+	{0x0060, 0xf8}, {0x0064, 0x01}, {0x0000, 0x93}, {0x0004, 0x01},
+	{0x00e0, 0x90}, {0x00e4, 0x82}, {0x00f4, 0x07}, {0x0070, 0x02},
+	{0x0010, 0x02}, {0x0074, 0x16}, {0x0014, 0x16}, {0x0078, 0x36},
+	{0x0018, 0x36}, {0x0110, 0x08}, {0x00bc, 0x0a}, {0x0120, 0x42},
+	{0x0080, 0x04}, {0x0084, 0x0d}, {0x0020, 0x0a}, {0x0024, 0x1a},
+	{0x0088, 0x41}, {0x0028, 0x34}, {0x0090, 0xab}, {0x0094, 0xaa},
+	{0x0098, 0x01}, {0x0030, 0x55}, {0x0034, 0x55}, {0x0038, 0x01},
+	{0x0140, 0x14}, {0x0164, 0x34}, {0x003c, 0x01}, {0x001c, 0x04},
+	{0x0174, 0x16}, {0x01bc, 0x0f}, {0x0170, 0xa0}, {0x11a4, 0x38},
+	{0x10dc, 0x11}, {0x1160, 0xbf}, {0x1164, 0xbf}, {0x1168, 0xb7},
+	{0x116c, 0xea}, {0x115c, 0x3f}, {0x1174, 0x5c}, {0x1178, 0x9c},
+	{0x117c, 0x1a}, {0x1180, 0x89}, {0x1170, 0xdc}, {0x1188, 0x94},
+	{0x118c, 0x5b}, {0x1190, 0x1a}, {0x1194, 0x89}, {0x10cc, 0x00},
+	{0x1008, 0x09}, {0x1014, 0x05}, {0x104c, 0x08}, {0x1050, 0x08},
+	{0x10d8, 0x0f}, {0x1118, 0x1c}, {0x10f8, 0x07}, {0x11f8, 0x08},
+	{0x0e84, 0x15}, {0x0e90, 0x3f}, {0x0ee4, 0x02}, {0x0e40, 0x06},
+	{0x0e3c, 0x18}, {0x19a4, 0x38}, {0x18dc, 0x11}, {0x1960, 0xbf},
+	{0x1964, 0xbf}, {0x1968, 0xb7}, {0x196c, 0xea}, {0x195c, 0x3f},
+	{0x1974, 0x5c}, {0x1978, 0x9c}, {0x197c, 0x1a}, {0x1980, 0x89},
+	{0x1970, 0xdc}, {0x1988, 0x94}, {0x198c, 0x5b}, {0x1990, 0x1a},
+	{0x1994, 0x89}, {0x18cc, 0x00}, {0x1808, 0x09}, {0x1814, 0x05},
+	{0x184c, 0x08}, {0x1850, 0x08}, {0x18d8, 0x0f}, {0x1918, 0x1c},
+	{0x18f8, 0x07}, {0x19f8, 0x08}, {0x1684, 0x15}, {0x1690, 0x3f},
+	{0x16e4, 0x02}, {0x1640, 0x06}, {0x163c, 0x18}, {0x02dc, 0x05},
+	{0x0388, 0x77}, {0x0398, 0x0b}, {0x06a4, 0x1e}, {0x03e0, 0x0f},
+	{0x060c, 0x1d}, {0x0614, 0x07}, {0x0620, 0xc1}, {0x0694, 0x00},
+	{0x03d0, 0x8c}, {0x0200, 0x00}, {0x0244, 0x03},
+};
+
+struct RailSpec { const char *name; uint32_t mv; uint32_t mode; };
+static constexpr RailSpec kRails[] = {
+	{ "ldob15", 1800u, 4u }, // vdd-wlan-io
+	{ "smpe4",   950u, 7u }, // vdd-wlan-dig
+	{ "smpg2",   980u, 7u }, // vdd-wlan-aon
+	{ "smpg5",  1000u, 7u }, // vdd-wlan
+	{ "smpg4",  1350u, 7u }, // vdd-wlan-rfa2
+	{ "smpg6",  1900u, 7u }, // vdd-wlan-rfa1
+	{ "ldoe1",   880u, 4u }, // pcie0 vreg-0p9
+	{ "ldoe3",  1200u, 4u }, // pcie0 vreg-1p2
+};
+
+struct Region {
+	OSSharedPtr<IOMemoryMap> keep;
+	uintptr_t va = 0;
+};
+
+// Stage: 0=idle, 1=rails, 2=gdsc/clks, 3=phy_ok, 4=link_up, 5=id_ok, 6=err_map, 7=err_phy, 8=err_link
+static volatile uint32_t gWifiStage = 0;
+static volatile uint32_t gWifiRailsOk = 0;
+static volatile uint32_t gWifiPhyOk = 0;
+static volatile uint32_t gWifiLtssm = 0;
+static volatile uint32_t gWifiLinkSts = 0;
+static volatile uint32_t gWifiVidDid = 0;
+static bool gStarted = false;
+
+bool mapRegion(uint64_t phys, uint64_t len, Region &r) {
+	if (r.va) return true;
+	IODeviceMemory *mem = IODeviceMemory::withRange(phys, len);
+	if (!mem) return false;
+	r.keep = OSSharedPtr<IOMemoryMap>(mem->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+	mem->release();
+	r.va = r.keep ? static_cast<uintptr_t>(r.keep->getVirtualAddress()) : 0;
+	return r.va != 0;
+}
+
+inline uint32_t rd32(uintptr_t base, uint32_t off) {
+	uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
+	__asm__ volatile("dmb ld" ::: "memory");
+	return v;
+}
+
+inline void wr32(uintptr_t base, uint32_t off, uint32_t v) {
+	__asm__ volatile("dmb st" ::: "memory");
+	*reinterpret_cast<volatile uint32_t *>(base + off) = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+uint16_t rd16le(const volatile uint8_t *p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+uint32_t rd32le(const volatile uint8_t *p) {
+	return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+	       (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool cmdDbFind(const volatile uint8_t *base, const char *name, uint32_t &addr) {
+	static const uint8_t magic[4] = {0xdb, 0x30, 0x03, 0x0c};
+	for (unsigned i = 0; i < 4; ++i) if (base[4 + i] != magic[i]) return false;
+	const size_t len = strlen(name);
+	if (!len || len > 8) return false;
+	const volatile uint8_t *data = base + 144;
+	for (unsigned h = 0; h < 8; ++h) {
+		const volatile uint8_t *hdr = base + 8 + h * 16;
+		if (!rd16le(hdr)) break;
+		const unsigned hdrOff = rd16le(hdr + 2), count = rd16le(hdr + 6);
+		if (144u + hdrOff > kCmdDbSize) break;
+		if (static_cast<uint64_t>(count) * 24ULL > kCmdDbSize - 144u - hdrOff) break;
+		for (unsigned e = 0; e < count; ++e) {
+			const volatile uint8_t *ent = data + hdrOff + e * 24;
+			bool match = true;
+			for (unsigned k = 0; k < 8 && match; ++k) {
+				if (ent[k] != (k < len ? static_cast<uint8_t>(name[k]) : 0)) match = false;
+			}
+			if (match) { addr = rd32le(ent + 16); return true; }
+		}
+	}
+	return false;
+}
+
+bool rpmhEnableVrm(uintptr_t rsc, uint32_t resAddr, uint32_t mv, uint32_t mode) {
+	if (!resAddr || resAddr == 0xFFFFFFFFu || resAddr >= 0x80000u || (resAddr & 3u)) return false;
+	constexpr uint32_t kTcsOff = 0x0D00u;
+	constexpr uint32_t kTcsStride = 672u;
+	const uintptr_t tb = rsc + kTcsOff;
+	// Pick first free active TCS (0..2)
+	unsigned tcs = 3u;
+	uintptr_t t = 0;
+	for (unsigned i = 0; i < 3u; ++i) {
+		uintptr_t cand = tb + i * kTcsStride;
+		if (rd32(cand, 0x28u) & 1u) { tcs = i; t = cand; break; }
+	}
+	if (tcs >= 3u) return false;
+
+	wr32(t, 0x2Cu, 0u); // CMD_ENABLE
+	wr32(t, 0x20u, 0u); // CMD_WAIT_FOR_CMPL
+	uint32_t control = rd32(t, 0x24u);
+	wr32(t, 0x24u, control & ~(1u << 24));
+	wr32(t, 0x24u, control & ~((1u << 24) | (1u << 16)));
+
+	const uint32_t msgId = 8u | (1u << 16) | (1u << 8);
+	const uint32_t addrs[3] = { resAddr, resAddr + 8u, resAddr + 4u };
+	const uint32_t datas[3] = { mv, mode, 1u };
+	for (unsigned i = 0; i < 3u; ++i) {
+		wr32(t, 0x34u + i * 24u, msgId);
+		wr32(t, 0x38u + i * 24u, addrs[i]);
+		wr32(t, 0x3Cu + i * 24u, datas[i]);
+	}
+	wr32(t, 0x20u, 7u); // CMD_WAIT_FOR_CMPL
+	wr32(t, 0x2Cu, 7u); // CMD_ENABLE
+	wr32(tb, 0x00u, rd32(tb, 0x00u) | (1u << tcs)); // IRQ_ENABLE
+	wr32(tb, 0x08u, 1u << tcs);                     // IRQ_CLEAR
+	wr32(t, 0x24u, 1u << 16);                       // TCS_AMC_MODE_ENABLE
+	wr32(t, 0x24u, (1u << 16) | (1u << 24));        // TCS_AMC_MODE_TRIGGER
+
+	bool ok = false;
+	for (unsigned i = 0; i < 5000u; ++i) {
+		if (rd32(tb, 0x04u) & (1u << tcs)) { ok = true; break; }
+		IODelay(100);
+	}
+	control = rd32(t, 0x24u);
+	wr32(t, 0x24u, control & ~(1u << 24));
+	wr32(t, 0x24u, control & ~((1u << 24) | (1u << 16)));
+	wr32(t, 0x2Cu, 0u);
+	wr32(t, 0x20u, 0u);
+	wr32(tb, 0x08u, 1u << tcs);
+	return ok;
+}
+
+void tlmmConfigPin(uintptr_t tlmm, uint32_t gpio, uint32_t func, uint32_t pull,
+                   uint32_t drive, bool output, bool level) {
+	const uint32_t off = gpio * kTlmmStride;
+	if (output) wr32(tlmm, off + 4u, level ? 2u : 0u);
+	wr32(tlmm, off, (pull & 3u) | ((func & 0xFu) << 2) | ((drive & 7u) << 6) | (output ? (1u << 9) : 0u));
+}
+
+bool enableClk(uintptr_t gcc, uint32_t cbcr) {
+	wr32(gcc, cbcr, rd32(gcc, cbcr) | 1u);
+	for (unsigned i = 0; i < 2000u; ++i) {
+		if ((rd32(gcc, cbcr) & (1u << 31)) == 0u) return true;
+		IODelay(10);
+	}
+	return false;
+}
+
+void wifiBringupThread(void *, wait_result_t) {
+	// Stagger past ADSP (6s) and initial boot burst.
+	IOSleep(9000);
+
+	Region gcc, tlmm, cmddb, rsc, parf, phy, dbi, ecam;
+	if (!mapRegion(kGccPhys, kGccSize, gcc) ||
+	    !mapRegion(kTlmmPhys, kTlmmSize, tlmm) ||
+	    !mapRegion(kCmdDbPhys, kCmdDbSize, cmddb) ||
+	    !mapRegion(kRscDrv2Phys, kRscDrv2Size, rsc) ||
+	    !mapRegion(kParfPhys, kParfSize, parf) ||
+	    !mapRegion(kPhyPhys, kPhySize, phy) ||
+	    !mapRegion(kDbiPhys, kDbiSize, dbi) ||
+	    !mapRegion(kEcamPhys, kEcamSize, ecam)) {
+		gWifiStage = 6;
+		return;
+	}
+
+	// 1. Assert PERST# LOW, configure CLKREQ# & WAKE#, power on 8 RPMh VRM rails.
+	tlmmConfigPin(tlmm.va, kGpioPerst,  0u, 1u, 0u, true,  false);
+	tlmmConfigPin(tlmm.va, kGpioClkreq, 1u, 3u, 0u, false, false);
+	tlmmConfigPin(tlmm.va, kGpioWake,   0u, 3u, 0u, false, false);
+
+	uint32_t okRails = 0;
+	const volatile uint8_t *cdb = reinterpret_cast<const volatile uint8_t *>(cmddb.va);
+	for (unsigned i = 0; i < sizeof(kRails) / sizeof(kRails[0]); ++i) {
+		uint32_t addr = 0;
+		if (cmdDbFind(cdb, kRails[i].name, addr) &&
+		    rpmhEnableVrm(rsc.va, addr, kRails[i].mv, kRails[i].mode)) {
+			++okRails;
+		}
+	}
+	gWifiRailsOk = okRails;
+	gWifiStage = 1;
+	IOSleep(5);
+
+	// Assert WLAN_EN HIGH (16mA drive)
+	tlmmConfigPin(tlmm.va, kGpioWlanEn, 0u, 3u, 7u, true, true);
+	IOSleep(10);
+
+	// 2. Enable PCIe0 core & PHY GDSCs (clear SW_COLLAPSE bit 0 on GDSCR + collapse vote)
+	wr32(gcc.va, kGccCollapseVote, rd32(gcc.va, kGccCollapseVote) & ~((1u << 0) | (1u << 3)));
+	wr32(gcc.va, kGccPcie0Gdscr,   rd32(gcc.va, kGccPcie0Gdscr)   & ~1u);
+	wr32(gcc.va, kGccPcie0PhyGdsc, rd32(gcc.va, kGccPcie0PhyGdsc) & ~1u);
+	bool gdscOk = false;
+	for (unsigned i = 0; i < 2000u; ++i) {
+		if ((rd32(gcc.va, kGccPcie0Gdscr) & (1u << 31)) &&
+		    (rd32(gcc.va, kGccPcie0PhyGdsc) & (1u << 31))) {
+			gdscOk = true;
+			break;
+		}
+		IODelay(10);
+	}
+	if (!gdscOk) { gWifiStage = 9; return; }
+	wr32(gcc.va, kGccPcie0Bcr, 1u);
+	wr32(gcc.va, kGccPcie0PhyBcr, 1u);
+	IODelay(1000);
+	wr32(gcc.va, kGccPcie0Bcr, 0u);
+
+	if (!enableClk(gcc.va, kGccPcie0AuxClk) ||
+	    !enableClk(gcc.va, kGccPcie0CfgAhb) ||
+	    !enableClk(gcc.va, kGccPcie0MstrAxi) ||
+	    !enableClk(gcc.va, kGccPcie0SlvAxi) ||
+	    !enableClk(gcc.va, kGccPcie0SlvQ2a) ||
+	    !enableClk(gcc.va, kGccPcie0PhyRch) ||
+	    !enableClk(gcc.va, kGccAggrePcieAxi) ||
+	    !enableClk(gcc.va, kGccDdrssPcieSf)) {
+		gWifiStage = 10;
+		return;
+	}
+	gWifiStage = 2;
+
+	// 3. QMP v6.5 PHY init (live.dts:21956)
+	wr32(gcc.va, kGccPcie0PhyBcr, 0u);
+	IODelay(200);
+	for (unsigned i = 0; i < sizeof(kPhySeq) / sizeof(kPhySeq[0]); ++i) {
+		wr32(phy.va, kPhySeq[i].off, kPhySeq[i].val);
+	}
+	bool phyOk = false;
+	for (unsigned i = 0; i < 5000u; ++i) {
+		if ((rd32(phy.va, 0x214u) & (1u << 6)) == 0u) {
+			phyOk = true;
+			break;
+		}
+		IODelay(10);
+	}
+	gWifiPhyOk = phyOk ? 1u : 0u;
+	if (!phyOk) { gWifiStage = 7; return; }
+
+	wr32(gcc.va, kGccPcie0PipeMux, 0u);
+	(void)enableClk(gcc.va, kGccPcie0PipeClk);
+	gWifiStage = 3;
+
+	// 4. PARF RC mode, deassert PERST# HIGH, enable LTSSM
+	wr32(parf.va, 0x1000u, 0x4u);         // PARF_DEVICE_TYPE = RC
+	wr32(parf.va, 0x0358u, 0x04000000u);  // PARF_SLV_ADDR_SPACE_SIZE
+	tlmmConfigPin(tlmm.va, kGpioPerst, 0u, 0u, 0u, true, true);
+	IOSleep(50);
+	wr32(parf.va, 0x01B0u, rd32(parf.va, 0x01B0u) | (1u << 8)); // PARF_LTSSM_EN
+
+	bool linkUp = false;
+	for (unsigned i = 0; i < 200u; ++i) {
+		uint32_t ltssm = rd32(parf.va, 0x01B0u) & 0x3Fu;
+		uint32_t lnk   = rd32(dbi.va, 0x80u);
+		gWifiLtssm = ltssm;
+		gWifiLinkSts = lnk;
+		if (ltssm == 0x11u || (lnk & (1u << 29))) {
+			linkUp = true;
+			break;
+		}
+		IOSleep(2);
+	}
+	if (!linkUp) { gWifiStage = 8; return; }
+	gWifiStage = 4;
+
+	// 5. Program iATU Outbound Region 0 (CFG0 -> Bus 1 Dev 0 Fn 0) and read VID/DID
+	const uintptr_t iatu = dbi.va + 0x1000u;
+	wr32(iatu, 0x008u, static_cast<uint32_t>(kEcamPhys & 0xFFFFFFFFu));
+	wr32(iatu, 0x00Cu, 0u);
+	wr32(iatu, 0x010u, static_cast<uint32_t>((kEcamPhys + 0xFFFFFu) & 0xFFFFFFFFu));
+	wr32(iatu, 0x014u, 0x01000000u); // Bus 1, Dev 0, Fn 0
+	wr32(iatu, 0x018u, 0u);
+	wr32(iatu, 0x000u, 0x00000004u); // CTRL1: CFG0
+	wr32(iatu, 0x004u, 0x80000000u); // CTRL2: REGION_EN
+	IODelay(100);
+
+	uint32_t viddid = rd32(ecam.va, 0x0u);
+	gWifiVidDid = viddid;
+	gWifiStage = (viddid == 0x110717CBu) ? 5u : 4u;
+}
+
+}  // namespace
+
+extern "C" void nuwa_wifi_start(void) {
+	if (gStarted) return;
+	gStarted = true;
+	uint32_t en = 0u;
+	if (!PE_parse_boot_argn("nuwa-wifi", &en, sizeof(en)) || en == 0u) {
+		return;
+	}
+	thread_t th = nullptr;
+	if (kernel_thread_start(wifiBringupThread, nullptr, &th) == KERN_SUCCESS && th) {
+		thread_deallocate(th);
+	}
+}
+
+extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
+	if (!buf || cap == 0u) return;
+	snprintf(buf, cap,
+	         "WIFI st=%u rails=%u/8 phy=%u ltssm=%02x lnk=%x id=%08x",
+	         static_cast<unsigned>(gWifiStage),
+	         static_cast<unsigned>(gWifiRailsOk),
+	         static_cast<unsigned>(gWifiPhyOk),
+	         static_cast<unsigned>(gWifiLtssm),
+	         static_cast<unsigned>(gWifiLinkSts),
+	         static_cast<unsigned>(gWifiVidDid));
+}
