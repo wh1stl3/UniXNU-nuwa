@@ -61,6 +61,7 @@ extern volatile int native_gpu_addon_error;
 extern volatile uint32_t nuwa_dsp_cli, nuwa_dsp_vo, nuwa_dsp_vb;
 extern uint32_t nuwa_sc_calls;
 extern volatile uint32_t native_adreno_table_switches[8];
+extern volatile uint32_t native_adreno_cp_aperture[4];
 extern volatile uint32_t native_adreno_wc_enabled;
 extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_mem[59];
@@ -176,7 +177,7 @@ static int ringIdle(void *) {
 	return 0;
 }
 
-static ScmRes qcomScmSmc(uint64_t fnId, uint64_t argInfo, uint64_t a0, uint64_t a1, uint64_t a2) {
+static ScmRes qcomScmSmc(uint64_t fnId, uint64_t argInfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3 = 0ULL) {
 	uint64_t first = fnId;
 	uint64_t a6 = 0;
 	for (unsigned resume = 0, busy = 0; resume < 10000u;) {
@@ -185,7 +186,7 @@ static ScmRes qcomScmSmc(uint64_t fnId, uint64_t argInfo, uint64_t a0, uint64_t 
 		register uint64_t x2 __asm__("x2") = a0;
 		register uint64_t x3 __asm__("x3") = a1;
 		register uint64_t x4 __asm__("x4") = a2;
-		register uint64_t x5 __asm__("x5") = 0;
+		register uint64_t x5 __asm__("x5") = a3;
 		register uint64_t x6 __asm__("x6") = a6;
 		register uint64_t x7 __asm__("x7") = 0;
 		__asm__ volatile("smc #0"
@@ -1143,6 +1144,12 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 	}
 	if (mode >= 5u && cpSt == kIOReturnSuccess && waitRes == NativeAdrenoRingFenceComplete) {
 		(void)loadZapShaderAndUnsecure();
+		/* Open GPU CP SMMU aperture (QCOM_SCM_SVC_MP=0x0c, CMD=0x1b, CB0) so NativeAdrenoPublish
+		 * activates hardware CP ring per-process TTBR0 switching (tableMode = 2, no GPU-idle stalls). */
+		const ScmRes ap = qcomScmSmc(0x42000c1bULL, 0x04ULL,
+		                             0xffff0000ULL, 0xffffffffULL, 0xffffffffULL, 0xffffffffULL);
+		native_adreno_cp_aperture[0] = 1u;
+		native_adreno_cp_aperture[1] = static_cast<uint32_t>(ap.a0 ? ap.a0 : static_cast<int64_t>(ap.a1));
 	}
 	const uint32_t rbbmSt = gpuRead(A740_RBBM_STATUS);
 	const uint32_t cpFault = gpuRead(A740_CP_HW_FAULT);
@@ -1210,7 +1217,7 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 					acc->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 					acc->setProperty("IOClass", "AGXAccelerator");
 					acc->setProperty("NativeSandboxGrantProcess",
-					                 "backboardd,SpringBoard,iconservicesagent,"
+					                 "backboardd,SpringBoard,iconservicesagent,chronod,"
 					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,PhotosPosterProvider,"
 					                 "GradientPosterExtension,EmojiPosterExtension,PridePosterExtension,"
 					                 "UnityPosterExtension,ExtragalacticPoster,WidgetRenderer_Default");

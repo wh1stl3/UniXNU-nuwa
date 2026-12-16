@@ -47,6 +47,7 @@ extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import))
 extern volatile uint32_t nuwa_adsp_ipcc_id __attribute__((weak_import));
 extern volatile uint32_t nuwa_adsp_qmp_st __attribute__((weak_import));
 extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state;
 extern volatile uint32_t nuwa_dsp_vy;
 extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
@@ -578,9 +579,9 @@ static void dumpStatusToUsb() {
 			logRingPush(geom, strlen(geom));
 		}
 		if (&native_adreno_fence_wait[0] != nullptr) {
-			char frow[128];
+			char frow[160];
 			snprintf(frow, sizeof(frow),
-			         "FENCE b=%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+			         "FENCE b=%u,%u,%u,%u,%u,%u,%u,%u cp_ap=%x/%x/%x/%x\r\n",
 			         static_cast<unsigned>(native_adreno_fence_wait[0]),
 			         static_cast<unsigned>(native_adreno_fence_wait[1]),
 			         static_cast<unsigned>(native_adreno_fence_wait[2]),
@@ -588,7 +589,11 @@ static void dumpStatusToUsb() {
 			         static_cast<unsigned>(native_adreno_fence_wait[4]),
 			         static_cast<unsigned>(native_adreno_fence_wait[5]),
 			         static_cast<unsigned>(native_adreno_fence_wait[6]),
-			         static_cast<unsigned>(native_adreno_fence_wait[7]));
+			         static_cast<unsigned>(native_adreno_fence_wait[7]),
+			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[0]) : 0u),
+			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[1]) : 0u),
+			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[2]) : 0u),
+			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[3]) : 0u));
 			logRingPush(frow, strlen(frow));
 		}
 		if (&nuwa_adsp_status_row != nullptr) {
