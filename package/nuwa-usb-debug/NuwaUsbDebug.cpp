@@ -50,7 +50,9 @@ extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
 extern volatile int nuwa_wallpaper_status __attribute__((weak_import));
 extern volatile int nuwa_audio_stage __attribute__((weak_import));
 extern volatile int nuwa_audio_status __attribute__((weak_import));
+extern volatile uint32_t nuwa_dsp_offer_geom[3] __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_adsp_get_glink_ring(uint32_t out[4]) __attribute__((weak_import));
 void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t nuwa_therm_cpu_cap_pct __attribute__((weak_import));
@@ -553,18 +555,22 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (gMdpVa) {
-			char geom[176];
+			char geom[224];
 			snprintf(geom, sizeof(geom),
-			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x wp=%d/%d au=%d/%d map=%u/%u lat_us=%u\r\n",
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u iova=%08x str=%x\r\n",
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
 			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4],
+			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[0], __ATOMIC_RELAXED) : 0u),
+			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[1], __ATOMIC_RELAXED) : 0u),
+			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[2], __ATOMIC_RELAXED) : 0u),
 			         (&nuwa_wallpaper_stage != nullptr ? __atomic_load_n(&nuwa_wallpaper_stage, __ATOMIC_RELAXED) : 0),
 			         (&nuwa_wallpaper_status != nullptr ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1),
 			         (&nuwa_audio_stage != nullptr ? __atomic_load_n(&nuwa_audio_stage, __ATOMIC_RELAXED) : 0),
 			         (&nuwa_audio_status != nullptr ? __atomic_load_n(&nuwa_audio_status, __ATOMIC_RELAXED) : -1),
 			         static_cast<unsigned>(native_legacy_direct[1]),
 			         static_cast<unsigned>(native_legacy_direct[6]),
-			         static_cast<unsigned>(native_legacy_direct[11]));
+			         static_cast<unsigned>(native_legacy_direct[11]),
+			         gMdpVa[0x4014 / 4], gMdpVa[0x4024 / 4]);
 			logRingPush(geom, strlen(geom));
 		}
 		if (&native_adreno_fence_wait[0] != nullptr) {
@@ -582,10 +588,19 @@ static void dumpStatusToUsb() {
 			logRingPush(frow, strlen(frow));
 		}
 		if (&nuwa_adsp_status_row != nullptr) {
-			char arow[160];
+			char arow[200];
 			arow[0] = '\0';
 			nuwa_adsp_status_row(arow, sizeof(arow));
 			if (arow[0]) {
+				if (&nuwa_adsp_get_glink_ring != nullptr) {
+					uint32_t gr[4] = {0u, 0u, 0u, 0u};
+					nuwa_adsp_get_glink_ring(gr);
+					const size_t len = strlen(arow);
+					if (len < sizeof(arow) - 1u) {
+						snprintf(arow + len, sizeof(arow) - len, " ring=%u/%u/%u/%u",
+						         gr[0], gr[1], gr[2], gr[3]);
+					}
+				}
 				logRingPush(arow, strlen(arow));
 				logRingPush("\r\n", 2);
 			}
