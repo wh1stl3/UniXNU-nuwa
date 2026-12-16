@@ -413,16 +413,8 @@ void speakerBringupThread(void *, wait_result_t) {
 	IODelay(200);
 	gSpkCbcr = rd32(gcc.va, 0x1E004u);
 
-	// Configure I2C0 pins (gpio0/1 = func 2 where SE_GENI_IOS == 7 on SM8550, pull-up, 2mA).
-	gSpkOrigG0 = rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioCfgOff);
-	gSpkFunc = 2u;
-	tlmmConfigPin(tlmm.va, kGpioI2cSda, 2u, 3u, 0u, false, false);
-	tlmmConfigPin(tlmm.va, kGpioI2cScl, 2u, 3u, 0u, false, false);
-	IODelay(50);
-	gSpkPin = (rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) |
-	          ((rd32(tlmm.va, kGpioI2cScl * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 1);
-
-	// Vote 1.8V peripheral LDO (ldob15, non-always-on in live.dts) ON for CS35L41 VA/I2C logic.
+	// 1. Vote 1.8V peripheral LDO (ldob15, non-always-on in live.dts) ON FIRST so CS35L41 VA/I2C
+	// ESD diodes never clamp SDA/SCL low before configuring gpio0/1.
 	{
 		Region cmddb, rsc;
 		if (mapRegion(nuwa_rpmh::kCmdDbPhys, nuwa_rpmh::kCmdDbSize, cmddb) &&
@@ -430,10 +422,26 @@ void speakerBringupThread(void *, wait_result_t) {
 			uint32_t addr = 0;
 			if (nuwa_rpmh::cmdDbFind(reinterpret_cast<const volatile uint8_t *>(cmddb.va), "ldob15", addr)) {
 				(void)nuwa_rpmh::enableVrm(rsc.va, addr, 1800u, 4u);
-				IOSleep(2);
+				IOSleep(5);
 			}
 		}
 	}
+
+	// 2. Ensure gpio56/57 (qup2_se0_l0/l1_mira) are not muxed to Mirror A, then configure
+	// gpio0/1 to func=2 (qup2_se0_l0_mirb / qup2_se0_l1_mirb per Linux pinctrl-sm8550.c; func=1 is cci_i2c_5).
+	if (((rd32(tlmm.va, 56u * kTlmmGpioStride + kTlmmGpioCfgOff) >> 2) & 0xFu) != 0u) {
+		tlmmConfigPin(tlmm.va, 56u, 0u, 1u, 0u, false, false);
+	}
+	if (((rd32(tlmm.va, 57u * kTlmmGpioStride + kTlmmGpioCfgOff) >> 2) & 0xFu) != 0u) {
+		tlmmConfigPin(tlmm.va, 57u, 0u, 1u, 0u, false, false);
+	}
+	gSpkOrigG0 = rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioCfgOff);
+	gSpkFunc = 2u;
+	tlmmConfigPin(tlmm.va, kGpioI2cSda, 2u, 3u, 0u, false, false);
+	tlmmConfigPin(tlmm.va, kGpioI2cScl, 2u, 3u, 0u, false, false);
+	IODelay(50);
+	gSpkPin = (rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) |
+	          ((rd32(tlmm.va, kGpioI2cScl * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 1);
 
 	// Hardware reset pulse on both CS35L41 amps (GPIO 182 & 183, 16mA drive per live.dts).
 	tlmmConfigPin(tlmm.va, kGpioResetRight, 0u, 0u, 7u, true, false);

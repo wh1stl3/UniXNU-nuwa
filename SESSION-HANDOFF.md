@@ -40,3 +40,14 @@
 | 后置摄像头（Rear Camera） | **待启动** | SM8550 CCI / CSIPHY / CAMSS 后摄主摄/副摄传感器探测与 `mediaserverd` / `CMCapture` 通路接入。 |
 | 基带与蜂窝网络（Baseband / Cellular） | **待启动** | SM8550 MPSS / QMI / QRTR / IPA 基带适配，目标打通**短信、通话、双卡与 4G/5G 上网**（`CommCenter` 接入）。 |
 | 同步上游代码并验证功能等价 | **最终验收目标** | 所有清单项完成后同步上游 `UniXNU`（含 `NativeLatchSchedule.h` 等）并做全项功能等价验收。 |
+
+## 官方固件参考源（只读核查记录）
+
+- **HyperOS 4 正式版完整包（2026-12-16 核查）**：`D:\AndroidPhoneStuff\nuwa-ota_full-OS4.0.2.0.XMBCNXM-user-17.0-181df98945`
+  - **版本信息**：`Xiaomi/nuwa/nuwa:17/CP2A.260605.016/OS4.0.2.0.XMBCNXM`（Android 17 正式版，安全补丁 `2026-11-01`）；对比 `OS4.0.0.44.WMBCNXM`（Beta），共 37 个分区中有 27 个底层固件分区哈希变化（仅 `multiimgqti` 一致）。
+  - **ADSP / Modem / DSP**：
+    - `modem.img`（`374,517,760 B` → `376,664,064 B`）：562 个文件更新（含大量 `adsp.b*` 段）+ 新增 19 个海外运营商 `mcfg_sw.mbn`。
+    - `dsp.img`（`67,108,864 B`）：79 个文件中 2 个更新（`adsp/aac_enc_etsi_module.so.1`、`adsp/sns_tppe.so`）。
+    - **强约束**：`NuwaAdsp.cpp` 运行时从手机 UFS `modem_a` 分区读取并由 TZ 验签，**严禁单独 `fastboot flash modem` 混刷**；仅当 Android 侧整包 OTA 升级到 `OS4.0.2.0` 同步更新 `tz`/`hyp`/`modem` 后，再同步更新 `.cache/firmware/nuwa-ota/`。
+  - **GPU 微码**：`vendor/firmware/a740_sqe.fw` 更新（`75,380 B` `6d3804665433…` → `76,724 B` `96fee336424b…`），`gmu_gen70200.bin`（`66,844 B`，`1a2a419c3904…`）完全一致；暂不替换现有已校验缓存，留作后续 GPU/SQE 排查备选。
+  - **后续外设适配参考源**：`bluetooth.img`（`1,257,472 B`，WCN7850 蓝牙固件已更新）、`dtbo.img`（`16 MB`）、`vendor.img`（`760 MB`）、`odm.img`（`1.48 GB`）可作为后续排查双 CS35L41 外放（`ios=7 ack=0/00`）、WCN7850 Wi-Fi/BT、麦克风与相机 CCI 的最新原厂设备树与 `/vendor/etc`、`/vendor/firmware` 只读参考源。

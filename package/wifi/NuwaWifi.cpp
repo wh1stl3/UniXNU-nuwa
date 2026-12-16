@@ -14,6 +14,10 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 
+extern "C" {
+extern volatile uint32_t native_legacy_swapstat[16];
+}
+
 namespace {
 
 // ---- SM8550 Physical Bases (live.dts) ----
@@ -30,6 +34,9 @@ constexpr uint64_t kParfPhys      = 0x01C00000ULL;
 constexpr uint64_t kParfSize      = 0x00003000ULL;
 constexpr uint64_t kPhyPhys       = 0x01C06000ULL;
 constexpr uint64_t kPhySize       = 0x00002000ULL;
+constexpr uint64_t kTcsrClkRefPhys = 0x01FD5000ULL;
+constexpr uint64_t kTcsrClkRefSize = 0x00001000ULL;
+constexpr uint32_t kTcsrPcie0ClkRefOff = 0x100u; // TCSR_PCIE_0_CLKREF_EN (0x01FD5100)
 constexpr uint64_t kDbiPhys       = 0x60000000ULL;
 constexpr uint64_t kDbiSize       = 0x00002000ULL; // DBI (0x0..0xFFF) + iATU (0x1000..0x1FFF)
 constexpr uint64_t kEcamPhys      = 0x60100000ULL;
@@ -46,7 +53,7 @@ constexpr uint32_t kGpioWake      = 96u;
 constexpr uint32_t kGccCollapseVote = 0x52020u;
 constexpr uint32_t kGccPcie0Bcr     = 0x6B000u;
 constexpr uint32_t kGccPcie0Gdscr   = 0x6B004u;
-constexpr uint32_t kGccPcie0PipeMux = 0x6B050u;
+constexpr uint32_t kGccPcie0PipeMux = 0x6B070u; // gcc_pcie_0_pipe_clk_src per Linux gcc-sm8550.c
 constexpr uint32_t kGccPcie0PhyGdsc = 0x6C000u;
 constexpr uint32_t kGccPcie0PhyBcr  = 0x6C01Cu;
 
@@ -249,16 +256,21 @@ bool enableVotedClk(uintptr_t gcc, const VotedClkSpec &c) {
 }
 
 void wifiBringupThread(void *, wait_result_t) {
-	// Stagger past ADSP (6s) and initial boot burst.
-	IOSleep(9000);
+	// Wait until UI is actually up (dispFlips > 3) + 8s settle so WCN7850 8-rail VRM power-on
+	// and PCIe0 link training never overlap cold-boot, ADSP, or Speaker init.
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+		IOSleep(500);
+	}
+	IOSleep(8000);
 
-	Region gcc, tlmm, cmddb, rsc, parf, phy, dbi, ecam;
+	Region gcc, tlmm, cmddb, rsc, parf, phy, tcsr, dbi, ecam;
 	if (!mapRegion(kGccPhys, kGccSize, gcc) ||
 	    !mapRegion(kTlmmPhys, kTlmmSize, tlmm) ||
 	    !mapRegion(kCmdDbPhys, kCmdDbSize, cmddb) ||
 	    !mapRegion(kRscDrv2Phys, kRscDrv2Size, rsc) ||
 	    !mapRegion(kParfPhys, kParfSize, parf) ||
 	    !mapRegion(kPhyPhys, kPhySize, phy) ||
+	    !mapRegion(kTcsrClkRefPhys, kTcsrClkRefSize, tcsr) ||
 	    !mapRegion(kDbiPhys, kDbiSize, dbi) ||
 	    !mapRegion(kEcamPhys, kEcamSize, ecam)) {
 		gWifiStage = 6;
@@ -314,25 +326,30 @@ void wifiBringupThread(void *, wait_result_t) {
 	}
 	gWifiStage = 2;
 
-	// 3. QMP v6.5 PHY init (live.dts:21956)
+	// 3. Enable TCSR PCIe0 refclk (0x01FD5100) and run QMP v6.5 PHY init (live.dts:21956)
+	wr32(tcsr.va, kTcsrPcie0ClkRefOff, rd32(tcsr.va, kTcsrPcie0ClkRefOff) | 1u);
+	IODelay(100);
 	wr32(gcc.va, kGccPcie0PhyBcr, 0u);
 	IODelay(200);
 	for (unsigned i = 0; i < sizeof(kPhySeq) / sizeof(kPhySeq[0]); ++i) {
 		wr32(phy.va, kPhySeq[i].off, kPhySeq[i].val);
 	}
+	// Enable pipe_clk_src -> PHY and gcc_pcie_0_pipe_clk BEFORE polling PCS_STATUS (0x214)
+	// per Linux phy-qcom-qmp-pcie.c qmp_pcie_power_on().
+	wr32(gcc.va, kGccPcie0PipeMux, 0u);
+	(void)enableVotedClk(gcc.va, kPcie0PipeClk);
 	bool phyOk = false;
+	uint32_t lastPcs = 0;
 	for (unsigned i = 0; i < 5000u; ++i) {
-		if ((rd32(phy.va, 0x214u) & (1u << 6)) == 0u) {
+		lastPcs = rd32(phy.va, 0x214u);
+		if ((lastPcs & (1u << 6)) == 0u) {
 			phyOk = true;
 			break;
 		}
 		IODelay(10);
 	}
 	gWifiPhyOk = phyOk ? 1u : 0u;
-	if (!phyOk) { gWifiStage = 7; return; }
-
-	wr32(gcc.va, kGccPcie0PipeMux, 0u);
-	(void)enableVotedClk(gcc.va, kPcie0PipeClk);
+	if (!phyOk) { gWifiLinkSts = lastPcs; gWifiStage = 7; return; }
 	gWifiStage = 3;
 
 	// 4. PARF RC mode, deassert PERST# HIGH, enable LTSSM
@@ -378,8 +395,9 @@ void wifiBringupThread(void *, wait_result_t) {
 extern "C" void nuwa_wifi_start(void) {
 	if (gStarted) return;
 	gStarted = true;
-	uint32_t en = 0u;
-	if (!PE_parse_boot_argn("nuwa-wifi", &en, sizeof(en)) || en == 0u) {
+	uint32_t en = 1u;
+	(void)PE_parse_boot_argn("nuwa-wifi", &en, sizeof(en));
+	if (en == 0u) {
 		return;
 	}
 	thread_t th = nullptr;
