@@ -293,15 +293,17 @@ static void cpuFreqThread(void *, wait_result_t) {
 			__atomic_store_n(&nuwa_therm_cpu_cap_pct, cpuCap, __ATOMIC_RELAXED);
 			__atomic_store_n(&nuwa_therm_gpu_max_lvl, gpuCap, __ATOMIC_RELAXED);
 		}
-		const uint32_t thermCapPct = __atomic_load_n(&nuwa_therm_cpu_cap_pct, __ATOMIC_RELAXED);
+		const uint32_t rawThermCapPct = __atomic_load_n(&nuwa_therm_cpu_cap_pct, __ATOMIC_RELAXED);
 		IOSleep(16);
 		uint64_t nowNs = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
 
-		/* Boot boost & UI-ready guard: backend-agnostic display flip count (native_legacy_swapstat[9],
-		 * works identically for CPU, GOP, and DPU direct scanout). */
+		/* Boot boost & UI-ready guard: backend-agnostic display flip count (native_legacy_swapstat[11],
+		 * works identically for CPU, GOP, and DPU direct scanout). Cap pre-UI CPU to 78% so peak
+		 * boot + UFS + ADSP current never triggers low-battery PM8550B UVLO (t=13s reset). */
 		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
 		const bool uiReady = (dispFlips > 3u);
+		const uint32_t thermCapPct = (!uiReady && rawThermCapPct > 78u) ? 78u : rawThermCapPct;
 		const bool bootBoost = (gBootBoostMs > 0u) && !uiReady &&
 		                       (nowNs >= bootStartNs) &&
 		                       ((nowNs - bootStartNs) < uint64_t(gBootBoostMs) * 1000000ULL);

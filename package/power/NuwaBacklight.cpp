@@ -45,16 +45,19 @@ constexpr uint32_t kDsiIntDmaDone = 1u << 0;
 
 constexpr uint32_t kMaxLevel = 2047u;   // mi,mdss-dsi-fac-bl-max-level = 0x7ff
 constexpr uint32_t kMinLevel = 48u;     // indoor-visible minimum DBV above AOD LBM (0x14)
-constexpr uint32_t kBootMinLevel = 1024u; // 50% boot floor until UI flips > 3
+constexpr uint32_t kBootDimLevel = 320u;  // pre-UI (!uiReady) low-power boot DBV (320/1024 scale)
+constexpr uint32_t kBootMinLevel = 320u;  // pre-UI boot floor until UI flips > 3
 constexpr uint32_t kInitLevel = 1024u;  // 50% initial level
+constexpr uint32_t kBootDimUi = 860u;   // uiToDbv(860) ~= 318 DBV for smooth fade on restore/takeover
 constexpr uint32_t kStepMs = 16u;
 
-// 17-point concave integer LUT (u^0.55 knee) compensating iOS double-gamma on Samsung E6 OLED:
-// maps UI brightness 0..2047 (in 128-step buckets) -> DBV 48..2047 smoothly without premature blackout.
+// 17-point convex perceptual OLED LUT (~u^2.0): Samsung E6 DBV is linear in luminance while
+// human perception is logarithmic; bottom 25% spans 48..136 DBV for silky low-end control,
+// 50% = 448 DBV (comfortable indoor), 75% = 1104 DBV, 100% = 2047 DBV.
 uint32_t uiToDbv(uint32_t ui) {
 	static constexpr uint16_t kLut[17] = {
-		48, 360, 520, 660, 790, 910, 1024, 1132,
-		1236, 1338, 1438, 1538, 1638, 1738, 1840, 1942, 2047
+		48, 56, 72, 98, 136, 188, 256, 342,
+		448, 576, 728, 904, 1104, 1324, 1558, 1802, 2047
 	};
 	if (ui >= kMaxLevel) return kMaxLevel;
 	const uint32_t idx = ui >> 7;
@@ -210,6 +213,7 @@ class NuwaBacklight : public IOService {
 	IOWorkLoop *loop_ = nullptr;
 	IOTimerEventSource *fade_ = nullptr;
 	IOTimerEventSource *request_ = nullptr;
+	IOTimerEventSource *bootRestore_ = nullptr;
 	uint32_t level_ = kInitLevel;
 	uint32_t from_ = kInitLevel;
 	uint32_t to_ = kInitLevel;
@@ -217,6 +221,7 @@ class NuwaBacklight : public IOService {
 	uint64_t start_ = 0;
 	uint64_t period_ = 0;
 	bool published_ = false;
+	bool bootDimmed_ = false;
 
 	static inline const OSMetaClass *gAppleClass = nullptr;
 
@@ -275,9 +280,28 @@ class NuwaBacklight : public IOService {
 		if (!self) return;
 		const uint64_t req = __atomic_exchange_n(&gRequest, 0ULL, __ATOMIC_ACQUIRE);
 		if (req >> 63) {
+			if (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) > 3u) {
+				self->bootDimmed_ = false;
+				if (self->bootRestore_) self->bootRestore_->cancelTimeout();
+			}
 			self->beginFade(static_cast<uint32_t>((req >> 16) & 0xffffu),
 			                static_cast<uint32_t>(req & 0xffffu));
 		}
+	}
+
+	static void bootRestoreFired(OSObject *owner, IOTimerEventSource *sender) {
+		NuwaBacklight *self = static_cast<NuwaBacklight *>(owner);
+		if (!self || !self->bootDimmed_) return;
+		if (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) > 3u) {
+			self->bootDimmed_ = false;
+			if (self->written_ == static_cast<int32_t>(kBootDimLevel)) {
+				self->level_ = kBootDimUi;
+			}
+			const uint32_t target = __atomic_load_n(&gLastReq, __ATOMIC_RELAXED);
+			self->beginFade(target <= kMaxLevel ? target : kInitLevel, 400u);
+			return;
+		}
+		sender->setTimeoutMS(500);
 	}
 
 	void publishParams(uint32_t value) {
@@ -315,17 +339,17 @@ public:
 		loop_ = IOWorkLoop::workLoop();
 		fade_ = IOTimerEventSource::timerEventSource(this, &NuwaBacklight::fadeStep);
 		request_ = IOTimerEventSource::timerEventSource(this, &NuwaBacklight::requestFired);
-		if (!loop_ || !fade_ || !request_) return false;
+		bootRestore_ = IOTimerEventSource::timerEventSource(this, &NuwaBacklight::bootRestoreFired);
+		if (!loop_ || !fade_ || !request_ || !bootRestore_) return false;
 		if (loop_->addEventSource(fade_) != kIOReturnSuccess ||
-		    loop_->addEventSource(request_) != kIOReturnSuccess) {
+		    loop_->addEventSource(request_) != kIOReturnSuccess ||
+		    loop_->addEventSource(bootRestore_) != kIOReturnSuccess) {
 			return false;
 		}
 		if (impersonate()) {
 			setProperty("NativeSandboxGrantProcess", "backboardd");
 			setProperty("backlight-control", true);
 		}
-		published_ = true;
-		__atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
 		unsigned vsyncHz = 0u;
 		(void)PE_parse_boot_argn("sheng-vsync", &vsyncHz, sizeof(vsyncHz));
 		unsigned hz120 = (vsyncHz >= 120u) ? 1u : 0u;
@@ -335,7 +359,24 @@ public:
 			__atomic_store_n(&gHz120Rc, rc120, __ATOMIC_RELAXED);
 			IOLog("nuwa-backlight: 120Hz DCS switch rc=%d\n", rc120);
 		}
-		publishParams(level_);
+		if (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+			const int rcDim = dsiSetBrightness(kBootDimLevel);
+			if (rcDim == 0) {
+				written_ = static_cast<int32_t>(kBootDimLevel);
+				level_ = kBootDimUi;
+				from_ = kBootDimUi;
+				to_ = kBootDimUi;
+				bootDimmed_ = true;
+				__atomic_store_n(&gLastWr, kBootDimLevel, __ATOMIC_RELAXED);
+			}
+			IOLog("nuwa-backlight: pre-UI boot dim lvl=%u rc=%d\n", kBootDimLevel, rcDim);
+		}
+		published_ = true;
+		__atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
+		if (bootDimmed_) {
+			bootRestore_->setTimeoutMS(500);
+		}
+		publishParams(kInitLevel);
 		registerService();
 		IOLog("nuwa-backlight: started impersonated=%d ctrl=%08x stat=%08x\n",
 		      gAppleClass != nullptr, rd(kDsiCtrl), rd(kDsiStatus));

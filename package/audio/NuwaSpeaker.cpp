@@ -15,6 +15,10 @@
 #include <string.h>
 #include "../common/NuwaRpmhVrm.h"
 
+extern "C" {
+extern volatile uint32_t native_legacy_swapstat[16];
+}
+
 namespace {
 
 // ---- SM8550 Hardware Addresses (from nuwa live.dts & gcc-sm8550.c) ----
@@ -388,7 +392,11 @@ int probeAndConfigAmp(uintptr_t se, AmpState &a) {
 }
 
 void speakerBringupThread(void *, wait_result_t) {
-	IOSleep(500);
+	// Wait until UI is up (dispFlips > 3) + 5s settle (staggered behind ADSP) to avoid boot current overlap.
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+		IOSleep(500);
+	}
+	IOSleep(5000);
 
 	Region gcc, tlmm, se;
 	if (!mapRegion(kGccBasePhys, kGccSize, gcc) ||
