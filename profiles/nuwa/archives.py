@@ -1802,7 +1802,12 @@ def build(headers_archive, xnu_dir, output):
         DEVICE / "package/nuwa-watchdog/nuwa_mg_reset.c",
         work / "obj/nuwa_mg_reset.o",
     )
-    make_archive("libNativeRamBlock.a", [ram_late_o, data_mount_o, systemos_o, systemos_iokit_o, watchdog_o, mg_reset_o])
+    boot_prefs_o = replay_xnu_bsd(
+        DEVICE / "package/NuwaBootPrefs.c",
+        work / "obj/NuwaBootPrefs.o",
+        ["-I", str(DEVICE / "package")],
+    )
+    make_archive("libNativeRamBlock.a", [ram_late_o, data_mount_o, systemos_o, systemos_iokit_o, watchdog_o, mg_reset_o, boot_prefs_o])
 
     # 7. NuwaPlatformPower (+ 20H392 ApplePMGR donor bindings)
     pmgr_inc = work / "pmgr-inc"

@@ -433,6 +433,14 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaBootPrefs.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaBootPrefs.c",
+          "kind": "source"
+        },
+        {
           "path": "package/nuwa-touch",
           "kind": "source"
         },
