@@ -62,6 +62,7 @@ volatile uint32_t nuwa_watchdog_policy_committed;
 #ifdef XNU_NUWA_MG_RESET
 extern volatile int32_t nuwa_data_readonly;
 extern void nuwa_mg_reset(proc_t, user_addr_t, int);
+extern void nuwa_boot_prefs_apply(proc_t, user_addr_t, int);
 #endif
 
 /* "<label>" for one comma-separated entry; label characters are restricted the way upstream
@@ -259,6 +260,7 @@ nuwa_boot_watchdog_policy(void *process, uint64_t scratch)
 #ifdef XNU_NUWA_MG_RESET
 	/* Independent of all watchdog policy boot arguments and return paths. */
 	nuwa_mg_reset(p, scratch, nuwa_data_readonly);
+	nuwa_boot_prefs_apply(p, scratch, nuwa_data_readonly);
 #endif
 	nuwa_ensure_ls_dirs(p, scratch);
 	/* Unprefixed names first; the sheng- spellings stay accepted so an image built with the
