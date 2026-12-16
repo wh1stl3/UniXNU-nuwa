@@ -18,6 +18,7 @@ extern "C" {
 #include "FtsTouchCore.h"
 #include "GeniSpi.h"
 #include "NuwaTouchBoard.h"
+#include "../nuwa-usb-debug/NuwaAutotestCore.h"
 #include "SmmuBypass.h"
 
 IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y,
@@ -507,6 +508,7 @@ void stage4PollLoop(Session &s) {
                 s.hidDown = true;
                 if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&
                     __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {
+                    nuwa_trace_event(NUWA_TR_TOUCH, 1u, static_cast<uint32_t>((hx << 16) | (hy & 0xFFFFu)), s.lastId);
                     (void)nuwa_hid_send_1finger(true, static_cast<uint16_t>(hx),
                                                 static_cast<uint16_t>(hy),
                                                 s.lastId, 1);
@@ -515,6 +517,7 @@ void stage4PollLoop(Session &s) {
                 s.hidDown = false;
                 if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&
                     __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {
+                    nuwa_trace_event(NUWA_TR_TOUCH, 0u, static_cast<uint32_t>((s.lastHx << 16) | (s.lastHy & 0xFFFFu)), s.lastId);
                     (void)nuwa_hid_send_1finger(false,
                                                 static_cast<uint16_t>(s.lastHx),
                                                 static_cast<uint16_t>(s.lastHy),

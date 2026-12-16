@@ -735,6 +735,39 @@ void boot_progress_process_stage(int pid,const char *name,const char *text) {
   if(!started && !state.frozen)draw(now);
   release();
 }
+#include "../nuwa-usb-debug/NuwaAutotestCore.h"
+
+#define NUWA_CRASH_RING_CAP 16u
+struct nuwa_crash_ring_item {
+  unsigned sec;
+  int pid;
+  unsigned sig;
+  char text[160];
+};
+static struct nuwa_crash_ring_item g_nuwa_crash_ring[NUWA_CRASH_RING_CAP];
+static unsigned g_nuwa_crash_ring_wr = 0;
+
+void nuwa_boot_progress_copy_crashes(char *out, size_t cap) {
+  if (!out || cap < 32u) return;
+  size_t at = 0;
+  if (__atomic_exchange_n(&exit_lock, 1, __ATOMIC_ACQUIRE)) {
+    snprintf(out, cap, "CRASH busy\r\n");
+    return;
+  }
+  unsigned total = g_nuwa_crash_ring_wr;
+  unsigned cnt = total < NUWA_CRASH_RING_CAP ? total : NUWA_CRASH_RING_CAP;
+  unsigned start = total > cnt ? total - cnt : 0u;
+  int w = snprintf(out + at, cap - at, "CRASHES total=%u shown=%u\r\n", total, cnt);
+  if (w > 0) at += (size_t)w < cap - at ? (size_t)w : cap - at - 1u;
+  for (unsigned i = 0; i < cnt && at + 8u < cap; ++i) {
+    const struct nuwa_crash_ring_item *it = &g_nuwa_crash_ring[(start + i) % NUWA_CRASH_RING_CAP];
+    w = snprintf(out + at, cap - at, "  [%u] t=%us pid=%d sig=%u %s\r\n",
+                 i, it->sec, it->pid, it->sig, it->text);
+    if (w > 0) at += (size_t)w < cap - at ? (size_t)w : cap - at - 1u;
+  }
+  __atomic_store_n(&exit_lock, 0, __ATOMIC_RELEASE);
+}
+
 void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t code) {
   if(!enabled)return;
   census_note(name,1);
@@ -746,6 +779,15 @@ void boot_progress_exit(int pid,const char *name,int status,unsigned ns,uint64_t
   unsigned signal=(unsigned)status&127;
   if(signal>=3 && signal<=12 && signal!=9 && boot_progress_exit_fault)
     boot_progress_exit_fault(pid,signal,exit_records.crash[(exit_records.crashes-1)%3],400);
+  if(signal>=3 && signal<=12 && signal!=9) {
+    struct nuwa_crash_ring_item *it = &g_nuwa_crash_ring[g_nuwa_crash_ring_wr % NUWA_CRASH_RING_CAP];
+    it->sec = seconds();
+    it->pid = pid;
+    it->sig = signal;
+    strlcpy(it->text, exit_records.crash[(exit_records.crashes - 1) % 3], sizeof(it->text));
+    g_nuwa_crash_ring_wr++;
+    nuwa_trace_event(NUWA_TR_CRASH, (uint16_t)signal, (uint32_t)pid, code);
+  }
   if(signal==6 && boot_progress_exit_reason) {
     if(&boot_progress_throw_text)boot_progress_throw_text[0]=0;
     boot_progress_exit_reason(pid,signal,exit_records.reason,sizeof(exit_records.reason));
