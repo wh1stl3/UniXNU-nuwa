@@ -58,11 +58,16 @@ extern volatile uint32_t nuwa_rtc_raw __attribute__((weak_import));
 extern volatile int32_t nuwa_rtc_status __attribute__((weak_import));
 void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
 extern volatile uint32_t native_ufs_dpu_state;
+extern uint32_t native_ufs_dpu_live(unsigned reg) __attribute__((weak_import));
 extern volatile uint32_t nuwa_dsp_vy;
 extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
 extern volatile int nuwa_wallpaper_status __attribute__((weak_import));
 extern volatile int nuwa_audio_stage __attribute__((weak_import));
 extern volatile int nuwa_audio_status __attribute__((weak_import));
+extern volatile int native_staged_apps_stage __attribute__((weak_import));
+extern volatile int native_staged_apps_files __attribute__((weak_import));
+extern volatile int native_staged_apps_failed __attribute__((weak_import));
+extern volatile int native_staged_apps_error __attribute__((weak_import));
 extern volatile uint32_t nuwa_dsp_offer_geom[3] __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_adsp_get_glink_ring(uint32_t out[4]) __attribute__((weak_import));
@@ -962,11 +967,14 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (gMdpVa) {
-			char geom[256];
+			char geom[360];
 			snprintf(geom, sizeof(geom),
-			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u iova=%08x str=%x slen=%u sfmt=%08x/%u\r\n",
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x xy=%08x/%08x fmt=%08x/%08x fsr=%08x off=%ux%u/%u wp=%d/%d au=%d/%d sa=%d/%d/%d/%d map=%u/%u lat_us=%u iova=%08x/%08x str=%x/%x slen=%u sfmt=%08x/%u\r\n",
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
 			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4],
+			         gMdpVa[0x4008 / 4], gMdpVa[0x6008 / 4],
+			         gMdpVa[0x4030 / 4], gMdpVa[0x4038 / 4],
+			         (&native_ufs_dpu_live != nullptr ? native_ufs_dpu_live(1u) : 0xffffffffu),
 			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[0], __ATOMIC_RELAXED) : 0u),
 			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[1], __ATOMIC_RELAXED) : 0u),
 			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[2], __ATOMIC_RELAXED) : 0u),
@@ -974,10 +982,15 @@ static void dumpStatusToUsb() {
 			         (&nuwa_wallpaper_status != nullptr ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1),
 			         (&nuwa_audio_stage != nullptr ? __atomic_load_n(&nuwa_audio_stage, __ATOMIC_RELAXED) : 0),
 			         (&nuwa_audio_status != nullptr ? __atomic_load_n(&nuwa_audio_status, __ATOMIC_RELAXED) : -1),
+			         (&native_staged_apps_stage != nullptr ? __atomic_load_n(&native_staged_apps_stage, __ATOMIC_RELAXED) : 0),
+			         (&native_staged_apps_files != nullptr ? __atomic_load_n(&native_staged_apps_files, __ATOMIC_RELAXED) : 0),
+			         (&native_staged_apps_failed != nullptr ? __atomic_load_n(&native_staged_apps_failed, __ATOMIC_RELAXED) : 0),
+			         (&native_staged_apps_error != nullptr ? __atomic_load_n(&native_staged_apps_error, __ATOMIC_RELAXED) : 0),
 			         static_cast<unsigned>(native_legacy_direct[1]),
 			         static_cast<unsigned>(native_legacy_direct[6]),
 			         static_cast<unsigned>(native_legacy_direct[11]),
-			         gMdpVa[0x4014 / 4], gMdpVa[0x4024 / 4],
+			         gMdpVa[0x4014 / 4], gMdpVa[0x6014 / 4],
+			         gMdpVa[0x4024 / 4], gMdpVa[0x6024 / 4],
 			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[2]) : 0u),
 			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[0]) : 0u),
 			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[1]) : 0u));
