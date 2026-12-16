@@ -723,6 +723,19 @@ struct GlinkRing {
 				rxCopy(outPayload, 16u, chunkSize);
 				if (outLen) *outLen = chunkSize;
 			}
+			// Always capture asynchronous AudioReach GPR responses arriving on adsp_apps (p1 == gprRemoteCid)
+			if (gprRemoteCid != 0u && p1 == gprRemoteCid && chunkSize >= 24u) {
+				uint8_t gbuf[32] = {};
+				const uint32_t clen = (chunkSize < sizeof(gbuf)) ? chunkSize : static_cast<uint32_t>(sizeof(gbuf));
+				rxCopy(gbuf, 16u, clen);
+				const uint32_t op = NuwaModemFat::rdLe32(gbuf + 20u);
+				__atomic_store_n(&gSpfRspOp, op, __ATOMIC_RELEASE);
+				if (op == 0x02001007u && clen >= 28u) {
+					__atomic_store_n(&gSpfState, NuwaModemFat::rdLe32(gbuf + 24u), __ATOMIC_RELEASE);
+				} else if (op == 0x02001005u && clen >= 32u) {
+					__atomic_store_n(&gSpfState, NuwaModemFat::rdLe32(gbuf + 28u) | 0x80000000u, __ATOMIC_RELEASE);
+				}
+			}
 			rxAdvance(16u + chunkSize);
 			// Re-arm RX intent with reuse on the matching local channel ID (1=PMIC_RTR, 2=adsp_apps)
 			const uint16_t rxLcid = (gprRemoteCid != 0u && p1 == gprRemoteCid) ? 2u : 1u;
@@ -798,11 +811,11 @@ struct GlinkRing {
 		// Standard 24-byte Qualcomm AudioReach GPR header (include/linux/soc/qcom/apr.h):
 		// w0: version=0 | hdr_size=6 (6*4=24B) << 4 | pkt_size=24 << 8
 		// w1: dest_domain=2 (GPR_DOMAIN_ID_ADSP) | src_domain=3 (GPR_DOMAIN_ID_APPS) << 8
-		// w2: src_port=0x2000 (APPS client), w3: dest_port=1 (APM_MODULE_INSTANCE_ID), w4: token=1, w5: APM_CMD_GET_SPF_STATE
+		// w2: src_port=1 (APM client), w3: dest_port=1 (APM_MODULE_INSTANCE_ID), w4: token=1, w5: APM_CMD_GET_SPF_STATE
 		uint32_t pkt[6] = {
 			(24u << 8) | (6u << 4) | 0u,
 			(3u << 8) | 2u,
-			0x2000u,
+			1u,
 			1u,
 			1u,
 			0x01001021u
@@ -815,7 +828,7 @@ struct GlinkRing {
 		};
 		txWrite(txHdr, sizeof(txHdr), pkt, sizeof(pkt));
 		uint8_t rxBuf[128];
-		for (unsigned t = 0; t < 200u; ++t) {
+		for (unsigned t = 0; t < 400u; ++t) {
 			uint32_t rxLen = 0;
 			if (pollOnce(rxBuf, sizeof(rxBuf), &rxLen) && rxLen >= 24u) {
 				const uint32_t rOp = NuwaModemFat::rdLe32(rxBuf + 20);
@@ -823,6 +836,10 @@ struct GlinkRing {
 				if (rOp == 0x02001007u && rxLen >= 28u) { // APM_CMD_RSP_GET_SPF_STATE
 					if (outState) *outState = NuwaModemFat::rdLe32(rxBuf + 24);
 					return true;
+				}
+				if (rOp == 0x02001005u && rxLen >= 32u) { // GPR_IBASIC_RSP_RESULT
+					if (outState) *outState = NuwaModemFat::rdLe32(rxBuf + 28) | 0x80000000u;
+					return false;
 				}
 			}
 			IODelay(1000);
@@ -989,7 +1006,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 
 	// 7. Continuous qcom_battmgr polling loop (every 2s) + USB SDP limit & screen-off fast charging
 	bool lastScreenOff = false;
-	bool spfQueried = false;
+	uint32_t spfAttempts = 0u;
 	uint32_t lastAppliedLimitMa = 0u;
 	for (;;) {
 		// Always drain incoming GLINK control frames (late remote OPEN / INTENT) so st=4 never wedges.
@@ -1002,8 +1019,9 @@ static void adspThreadEntry(void *, wait_result_t) {
 		if (glink.gprOpenDone && glink.gprRemoteCid && !glink.gprRemoteIid) {
 			glink.sendCmd(kGlinkCmdRxIntentReq, 2u, 128u);
 		}
-		if (!spfQueried && glink.gprOpenDone && glink.gprIidTail != glink.gprIidHead) {
-			spfQueried = true;
+		if (spfAttempts < 3u && __atomic_load_n(&gSpfRspOp, __ATOMIC_RELAXED) == 0u &&
+		    glink.gprOpenDone && glink.gprIidTail != glink.gprIidHead) {
+			spfAttempts++;
 			uint32_t spf = 0, op = 0;
 			if (glink.querySpfState(&spf, &op)) {
 				__atomic_store_n(&gSpfState, spf, __ATOMIC_RELEASE);
