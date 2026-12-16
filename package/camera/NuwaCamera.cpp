@@ -392,6 +392,15 @@ void cameraProbeThread(void *, wait_result_t) {
 	if (cciScanReg16(cci1.va, 1u, 0x300Au, &hitAddr, &id) ||
 	    cciScanReg16(cci1.va, 1u, 0x0000u, &hitAddr, &id)) {
 		gCamFrontId = (static_cast<uint32_t>(hitAddr) << 16) | id;
+	} else {
+		// Try alt func=2 on gpio208/209 (aon_cci) in case pinmux index differs
+		tlmmConfigPin(tlmm.va, 208u, 2u, 3u, 0u, false, false, true);
+		tlmmConfigPin(tlmm.va, 209u, 2u, 3u, 0u, false, false, true);
+		IOSleep(2);
+		if (cciScanReg16(cci1.va, 1u, 0x300Au, &hitAddr, &id) ||
+		    cciScanReg16(cci1.va, 1u, 0x0000u, &hitAddr, &id)) {
+			gCamFrontId = (static_cast<uint32_t>(hitAddr) << 16) | id;
+		}
 	}
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, false, true);
 

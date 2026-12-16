@@ -148,6 +148,8 @@ static volatile uint32_t gWifiSmmuGfsr = 0;
 static volatile uint32_t gWifiBhiOff = 0;
 static volatile uint32_t gWifiSblMagic = 0;
 static volatile uint32_t gWifiBhiDbg1 = 0;
+static volatile uint32_t gWifiBhiDbg2 = 0;
+static volatile uint32_t gWifiBhiDbg3 = 0;
 static volatile uint32_t gWifiSn7Ok = 0;
 static volatile uint32_t gWifiSmmuGlobal = 0;
 static volatile uint32_t gWifiFwSz = 0;
@@ -227,10 +229,10 @@ static bool wifiSmmuMapSbl32(uintptr_t smmuVa, uint64_t sblPa, uint32_t sblBytes
 	// Configure GR1 CBA2R / CBAR for AArch64 Stage-1
 	wr(cbOff, 0u);
 	wr(0x1800u + 4u * cb, 1u);                // CBA2R: VA64=1
-	wr(0x1000u + 4u * cb, 0x000100FBu);       // CBAR: S1_TRANS_S2_BYPASS | VMID=0xFB
+	wr(0x1000u + 4u * cb, 0x0001F300u);       // CBAR: S1_TRANS_S2_BYPASS (matches ArmSmmu4KContext.c)
 	const uint32_t oas = (idr2 >> 4) & 7u;
 	const uint32_t tcr2 = (7u << 15) | (1u << 4) | oas;
-	const uint32_t tcr  = (2u << 30) | 0x2000u | 32u | (1u << 23);
+	const uint32_t tcr  = (2u << 30) | 0x3500u | 32u | (1u << 23);
 	const uint64_t asidHi = 0xFBULL << 48;
 	wr(cbOff + 0x10u, tcr2);
 	wr(cbOff + 0x30u, tcr);
@@ -551,7 +553,7 @@ void wifiBringupThread(void *, wait_result_t) {
 
 	// 4. PARF V2 + RC mode + BDF-to-SID (01:00.0 -> SID 0x1401) + DBI RC setup + PERST# + LTSSM
 	// Matches Linux pcie-qcom.c (qcom_pcie_init_2_7_0 / qcom_pcie_config_sid_1_9_0) and SM8550 live.dts.
-	wr32(parf.va, 0x0000u, (rd32(parf.va, 0x0000u) & ~(1u << 29)) | (1u << 6)); // SYS_CTRL
+	wr32(parf.va, 0x0000u, (rd32(parf.va, 0x0000u) & ~(1u << 29)) | (1u << 6) | (1u << 10) | (1u << 12) | (1u << 13)); // SYS_CTRL: +MSTR_ACLK_CGC_DIS | SLV_WAKEUP_EN | MST_WAKEUP_EN
 	wr32(parf.va, 0x0174u, rd32(parf.va, 0x0174u) | (1u << 4));                 // MHI_CLK_RST BYPASS
 	wr32(parf.va, 0x1000u, 0x4u);                                               // PARF_DEVICE_TYPE = RC
 	wr32(parf.va, 0x0168u, static_cast<uint32_t>(kDbiPhys));                    // PARF_DBI_BASE_ADDR
@@ -563,23 +565,19 @@ void wifiBringupThread(void *, wait_result_t) {
 	wr32(parf.va, 0x0358u, 0u);                                                 // PARF_SLV_ADDR_SPACE_SIZE_V2
 	wr32(parf.va, 0x035Cu, 0x80000000u);                                        // PARF_SLV_ADDR_SPACE_SIZE_V2_HI
 	wr32(parf.va, 0x0020u, rd32(parf.va, 0x0020u) & ~(1u << 5));                // PM_CTRL: clr REQ_EXIT_L1
-	wr32(parf.va, 0x01A8u, rd32(parf.va, 0x01A8u) | (1u << 31));                // AXI_MSTR_WR_ADDR_HALT_V2
+	wr32(parf.va, 0x01A8u, 0x1Fu);                                              // PARF_AXI_MSTR_WR_ADDR_HALT_V2
+	wr32(parf.va, 0x01ACu, 0u);                                                 // PARF_Q2A_FLUSH = 0
 	wr32(parf.va, 0x03D4u, (1u << 1) | (1u << 3));                              // NO_SNOOP_OVERRIDE (dma-coherent)
-	// Program BDF-to-SID table: base SID is hardwired 0x1400 on SM8550, offset=0.
-	// CRC-8 (poly 0x07, MSB-first, init 0) over big-endian BDF {0x01, 0x00} = 0x15 -> maps EP 01:00.0 to SID 0x1401.
+	// Bypass BDF-to-SID hash table so all PCIE0 EP DMA unconditionally uses base SID 0x1400
+	// (which wifiSmmuMapSbl32 binds to our Stage-1 SMMU CB) without CRC-8 table format ambiguity.
 	wr32(parf.va, 0x0234u, 0u);                                                 // PARF_SID_OFFSET = 0
-	for (uint32_t i = 0; i < 256u; ++i) {
-		wr32(parf.va, 0x2000u + i * 4u, 0u);
-	}
-	wr32(parf.va, 0x2C00u, rd32(parf.va, 0x2C00u) & ~1u);                       // BDF_TO_SID_CFG: BYPASS=0
-	wr32(parf.va, 0x2000u + (0x15u * 4u), (0x0100u << 16) | (1u << 8));         // BDF 01:00.0 -> SID +1 (0x1401)
-	wr32(parf.va, 0x024Cu, (0x1401u << 16) | 0x0100u);                          // PARF_BDF_TRANSLATE_CFG
+	wr32(parf.va, 0x2C00u, rd32(parf.va, 0x2C00u) | 1u);                        // BDF_TO_SID_CFG: BYPASS=1 -> SID 0x1400
 
 	// Configure DBI RC bridge & clear RC BAR0/BAR1/PREF/IO windows so inbound EP DMA never collides.
 	wr32(dbi.va, 0x08BCu, rd32(dbi.va, 0x08BCu) | 1u);                          // DBI_RO_WR_EN
 	wr32(dbi.va, 0x0008u, 0x06040000u);                                         // Class = PCI-to-PCI bridge
-	wr32(dbi.va, 0x0010u, 0x00000004u);                                         // RC BAR0 clear (64-bit)
-	wr32(dbi.va, 0x0014u, 0x00000000u);                                         // RC BAR1 clear
+	wr32(dbi.va, 0x0010u, 0x00000004u);                                         // RC BAR0 (64-bit)
+	wr32(dbi.va, 0x0014u, 0x00000001u);                                         // RC BAR1 = 4 GiB so RC BAR0 never shadows 32-bit 0xA0000000 DMA
 	wr32(dbi.va, 0x0018u, 0x00010100u);                                         // Primary=0, Sec=1, Sub=1
 	wr32(dbi.va, 0x001Cu, 0x000000F0u);                                         // Disable IO window
 	wr32(dbi.va, 0x0024u, 0x0000FFF0u);                                         // Disable Prefetchable MEM window
@@ -737,6 +735,8 @@ void wifiBringupThread(void *, wait_result_t) {
 							gWifiBhiEe = ee;
 							gWifiBhiErr = rd32(bar0.va, bhiOff + 0x30u);
 							gWifiBhiDbg1 = rd32(bar0.va, bhiOff + 0x34u);
+							gWifiBhiDbg2 = rd32(bar0.va, bhiOff + 0x38u);
+							gWifiBhiDbg3 = rd32(bar0.va, bhiOff + 0x3Cu);
 							gWifiSmmuGfsr = rd32(smmu.va, cbOff + 0x58u); // CB_FSR
 							gWifiSmmuGlobal = (rd32(smmu.va, 0x48u) & 0xFFFFu) | ((rd32(smmu.va, 0x54u) & 0xFFFFu) << 16);
 							if (ee == 1u) {
@@ -775,7 +775,7 @@ extern "C" void nuwa_wifi_start(void) {
 extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "WIFI st=%u rails=%u/8 sn7=%u phy=%u ltssm=%02x lnk=%x id=%08x mhi=%x/%x bhi=%x/%x ee=%x bhist=%x err=%x/%x/%x/%x mag=%08x",
+	         "WIFI st=%u rails=%u/8 sn7=%u phy=%u ltssm=%02x lnk=%x id=%08x mhi=%x/%x bhi=%x/%x ee=%x bhist=%x err=%x/%x/%x/%x dbg=%x/%x mag=%08x",
 	         static_cast<unsigned>(gWifiStage),
 	         static_cast<unsigned>(gWifiRailsOk),
 	         static_cast<unsigned>(gWifiSn7Ok),
@@ -793,5 +793,7 @@ extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(gWifiBhiDbg1),
 	         static_cast<unsigned>(gWifiSmmuGfsr),
 	         static_cast<unsigned>(gWifiSmmuGlobal),
+	         static_cast<unsigned>(gWifiBhiDbg2),
+	         static_cast<unsigned>(gWifiBhiDbg3),
 	         static_cast<unsigned>(gWifiSblMagic));
 }
