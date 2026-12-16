@@ -654,7 +654,13 @@ static void adspThreadEntry(void *, wait_result_t) {
 		const bool okCap = glink.queryBattmgrProp(kOpBattPropGet, kBattPropCapacity, &cap);
 		const bool okMv  = glink.queryBattmgrProp(kOpBattPropGet, kBattPropVoltNow, &mv);
 		(void)glink.queryBattmgrProp(kOpBattPropGet, kBattPropCurrNow, &ma);
-		(void)glink.queryBattmgrProp(kOpBattPropGet, kBattPropTemp, &temp);
+		// SM8550 qcom_battmgr: BATT_TEMP sits at prop 13 or 14 (centi-C or deci-C, ~10..80C);
+		// prop 12 was returning 2000000 (2.0A charge current limit).
+		uint32_t t13 = 0, t14 = 0;
+		(void)glink.queryBattmgrProp(kOpBattPropGet, 13u, &t13);
+		(void)glink.queryBattmgrProp(kOpBattPropGet, 14u, &t14);
+		temp = (t14 >= 100u && t14 <= 8000u) ? t14 :
+		       (t13 >= 100u && t13 <= 8000u) ? t13 : t14;
 		(void)glink.queryBattmgrProp(kOpBattPropGet, kBattPropStatus, &st);
 		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropOnline, &uOn);
 		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropVoltNow, &uMv);
