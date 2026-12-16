@@ -1,6 +1,6 @@
-# nuwa 会话交接与阶段进度 — 2026-12-16
+# nuwa 会话交接与阶段进度 — 2026-12-17
 
-- **设备**：`fe5ed56e`（Xiaomi 13 Pro / `nuwa` / SM8550，iOS 16.7.16 `20H392`，XNU `8796.141.3`，`slot a`）。**强制刷机/重启规则**：每次 `fastboot -s fe5ed56e reboot` 前必须先执行 `fastboot -s fe5ed56e set_active a`（防止 `slot-retry-count:a` 归零触发 `slot-unbootable:a`；已同步至 `scripts/nuwa-boot-payload-flash.py`）。
+- **设备与槽位**：`fe5ed56e`（Xiaomi 13 Pro / `nuwa` / SM8550，iOS 16.7.16 `20H392`，XNU `8796.141.3`）。**双槽隔离**：`slot a` 永久保留原厂 HyperOS（`OS4.0.0.44`），**`slot b` 运行 UniXNU iOS**（`boot_b = firmware-2.bin`、`vendor_boot_b = vendor-boot-0.bin`、`userdata = userdata-root.simg`）。**强制刷机/重启规则**：每次 `fastboot -s fe5ed56e reboot` 前必须先执行 `fastboot -s fe5ed56e set_active b`；每轮上机先核查确认越过 Apple Logo 且 `flips > 3`，采齐 `COM3` 日志后第一时间 `reboot-fastboot` 退回 `fastboot` 待机；每次刷机前必须先通过独立 Scheme B 静态复核（`PASS`）。
 - **最新实机里程碑（`main`）**：
   - `3089fc1`（`107612c7…`）：Adreno 740 硬件 Metal 锁屏与桌面实机通过（`z=0/0`、`rbbm=1`、`flt=0`）。
   - `2d99b76`（`4D339BE9…`）：SM8550 3+4+1+L3 EPSS 逐核动态 DVFS + 开机 Boost + Adreno 740 GMU HFI DCVS 实机通过。
@@ -11,7 +11,12 @@
   - `fdd6b89` / `7658099` / `723387f`：**零菜单自动持久化（`timeout=1`）+ `NuwaUsbDebug` `stopEp0()` 拔插/软重连修复 + 独立 `package/NuwaBootPrefs.c`**（一次性清理壁纸黑缓存 + 写入 `com.apple.purplebuddy.plist` 跳过引导）。
   - `ef88000` / `80ed778` / `fea0f99` / `5c62308` / `d4f7ef1`（`19555E23…`）：**峰值帧率翻倍至 `86.5 FPS`（`w8` 腰斩至 5.1%）**、`madgate_fixup` 移除、**SM8550 `tsens-v2` 测温 + 主动迟滞温控护栏实机通过**（CPU 从 `86.4°C` 稳压至 `54.2°C`，`cap=100%/L8`）。
   - `1d3e644`（`D686F47B…`）：**满血 120Hz 实机突破（`pk=119.7 FPS`、`avg=65.0 FPS`、`w8=0/3781`、`t=307s crashes=0`）** — AMP 2-cluster 大小核调度 + `adt.py` 8 核 `cluster-type` 构建后硬断言、`DEVELOPMENT` 热点裁剪、`NuwaAudio.driver` 第四路 `bindfs` 挂载实机通过（`au=5/0`）、平滑 PI 温控（稳态 `44.7°C`）、默认开启 36 KiB 预映射零分配 `nuwa-panic-fastboot`、WCN7850 8 路投票时钟、`NuwaSpeaker` `ldob15` 上电 + I2C 总线扫描、`timeout=3`、酷态科 10 号实测 9–13W。`display-scale=2` 已实测否决并撤回 `3`。
-  - **2026-12-16 晚（`b8012b06…` / `fb7f7233…` / `e38bbbdd…`，Scheme B 复核 PASS，18/18 单测通过）**：**`udid-version = 2` 根治 `data_reset` 后 20 分钟 `lsd` 建库卡死（缩至 ~25s 直进锁屏，0 崩溃）** — 反汇编 20H392 dyld cache 定位 `UniqueDeviceIDData` 缺 `/product/udid-version` 退化查 `WifiAddressData` → `IONetworkController` 每 App 硬等 5s，补 `board.toml` `udid-version = 2` 即彻底消除；落地 `uiReady` 防欠压门控（CPU `!uiReady` 78% 封顶、ADSP/Speaker 门控在 `uiReady` 后错峰、背光 `!uiReady` 压 320 DBV 并在 `uiReady` 后平滑恢复 `backboardd` 记忆亮度 `bl=350/91` + 凸曲线 `u^2.0` OLED LUT）；`NuwaAdsp.cpp` 补 `PAS` 后 1.5s 稳态等待（待充电后复测 `ADSP st=5` 与凸曲线手感）；`scripts/nuwa-boot-payload-flash.py` 强制 `set_active a` 后再 `reboot`。
+  - **2026-12-16 晚（`fc74dc6` / `2b1e128` / `79a9e11`）**：`udid-version = 2` 根治 `data_reset` 后 20 分钟 `lsd` 建库卡死（缩至 ~25s 直进锁屏，0 崩溃）；落地 `uiReady` 防欠压门控、开机 320 DBV 压暗与 `backboardd` 记忆亮度自动恢复。
+  - **2026-12-17 凌晨无人值守迭代（`5b171b4` / `14e890e` / `2b081aa` / `e6da6b3` / `0e7f4ef`，最新镜像 `36a7b07b…`，Scheme B `PASS`，18/18 单测通过，`fe5ed56e slot b` 实机 `flips=18, crashes=0`，安全停在 `fastboot 4392 mV`）**：
+    - **WCN7850 Wi-Fi PCIe0 Stage 1 全通**：`NuwaWifi.cpp` 加 `uiReady + 8s` 门控、补 `TCSR_PCIE_0_CLKREF_EN (0x01FD5100)`、修 `kGccPcie0PipeMux = 0x6B070u` 并前置 `pipe_clk` 至 `PCS_STATUS` 轮询前 → 实机 `WIFI st=5 rails=8/8 phy=1 ltssm=11 lnk=30220008 id=110717cb`（Gen3 x2 建链 + `17cb:1107` 枚举，0 欠压重启；Stage 2 BHI/AMSS/`IO80211Family` 待推进）。
+    - **桌面图标双层修复安全过锁屏**：`payload.py` 切 `nuwa-lite=1`（GPU 模式下放行 `iconservicesagent`）、`nuwa_watchdog_policy.c` 放开 `iconscache` 5 级目录 `0777`（含 `EEXIST` `fchmod`）、`NuwaBootPrefs.c` 一次性 `rename()` 挪走旧坏 `com.apple.IconsCache` → 实机不卡苹果 Logo、`flips=19, crashes=0`（待人工目视验收图标显示）。
+    - **`NuwaAudio.driver` CoreAudio 全面修复**：修正 8 个 FourCC 拼写、补齐 10 个路由属性 + `Info.plist` (`iPhoneOS`/`16.0`)、修复 6 处 `EnumaAudioPlugIn.c` 差异（拆分各对象 `HasProperty`、移除假 `'slay'`、补 `kScopeInput` 过滤、`'sact'` 可写、短缓冲 `*outSz`、`-64..0 dB`、`mach_timebase_info` ZTS、`pthread_mutex_t`），已重编签名并更新 `gpuaddon`/`trustcache`（`au=5/0`，待人工实测控制中心音量条拖动）。
+    - **GPU DCVS + 背光 `170` DBV + DPU/ADSP/CS35L41 诊断**：修 GMU 计数索引 `(1u<<5)->5u` + 缓降 + L3 温控封顶（活跃滑动实测 `109.3 FPS, low1=10.4, w8=0`）；CIE $L^*$ OLED 背光底限微调至 `170` DBV（`kBootDimUi=482`）；DPU 实测 `iova=14000000 str=1700 slen=18841600`（证实 IOSurface 为满高 `5888×3200`，排除 DPU/SMMU 截断）；ADSP 实测 `ipcc=10700 qmpst=c0ffff ring=0/48/8/8`（IPCC v1.7.0 可访问、ADSP 活并写 `rxHead=8`，待查 `slot b` 下 `txTail=0`）；CS35L41 实测 `func=2u`（`pinctrl-sm8550.c` 确认为 `qup2_se0_l0/l1_mirb`）+ `ldob15`/`ldob10` HPM `mode=7` + `clk_div=31` 下 `ios=7 pin=3 ack=0/00`。
 
 ## 接入/适配清单进度
 
@@ -24,21 +29,15 @@
 | DPU 零拷贝 | **已实机通过** | `be5f500`：`1514/1514` 帧 100% 硬件直出（`cpy=0 map=3/0`）。 |
 | 120Hz / 120fps | **峰值已达 `86.5 FPS`，待补 avg/1% low 与 P0 收尾** | `ef88000`（`ringIdle 50µs`）将峰值从 `47.7` 提至 `86.5 FPS`、`w8` 降至 5.1%；待补 `avg`/`low1` 统计、裁剪 `DEVELOPMENT` 调度/UPL 调试热点（+ 待用户目视验收 `display-scale=2` 底部黑带）。 |
 | 零菜单自动持久化 | **已实机通过** | `fdd6b89`：`timeout=1` 单默认项，`RetainedPersist.inc` + `NativeRamBlock.cpp` 自动区分新建/续用，18/18 单测通过。 |
-| 真实电量与温度 | **已实机通过** | `c911cf0` + `3d4d9be` + `dfeebb9`：实测 `ADSP st=5 bat=6% 3350mV 29.6C`，`IOSleep(6000)` 错峰消除 `t=7s` 低电复位。 |
-| 快充 | **ADSP `pmic_glink` 已活，待插 PD 头实测** | 待用户值守时外接 PD/QC 墙插实测 18–33W 功率。 |
-| 壁纸 | **待用户目视验收** | `wp=5/0` + `NuwaBootPrefs.c` 清理旧 `.cpbitmap` 黑缓存 + `com.apple.purplebuddy.plist` 跳过引导已刷入 `19555E23…`。 |
-| 音量键 UI HUD | **`au=5/0` 已挂载，音量条已亮，待补 `PropertiesChanged` 回调** | 控制中心音量条已不再灰显；查明 `NuwaAudioDriver.c` `drvInitialize` 未保存 `inHost`、`drvSetData` 未回调 `PropertiesChanged`，待在 macOS VM 重编 `NuwaAudio.driver` 并刷新 overlay/trustcache。 |
-| 外放（双 CS35L41） | **Stage 1 骨架已入库（`7c49c22`）** | `QUPv3_2 SE0` `fw=303`、`pin=3` 已确认，排除 `fn=2`（`ibi_i3c`）；待查 `fn=1` `ios=0` 读出 `0x00035A40` 后接 ADSP AudioReach GPR。 |
-| Wi-Fi（WCN7850 `17cb:1107`） | **Stage 1 骨架已入库（`7c49c22`，默认关闭）** | 8 路 RPMh VRM + 111 项 QMP v6.5 PHY 已写完；待补全 `gcc-sm8550.c` PCIe0/NoC 投票时钟后开启 `nuwa-wifi=1` 枚举 `17cb:1107` 并接 `Ath12kWifi`。 |
-| 图标 | **待抓 `iconservicesagent` 收尾** | `CoreUI` `09,375dc00` 已移除；待放开 `nuwa-lite` 观察。 |
-| `text-fixup` 收敛为 plist | **已移除 `CoreUI` + `madgate_fixup`** | `80ed778` 移除 2 条 `madgate_fixup`（`crashes=0`）；独立 `package/NuwaBootPrefs.c` 已承接启动期 plist。 |
-| 厂商级调频 + AMP 大小核 + `DEVELOPMENT` 热点裁剪 | **排期靠后（已审计）** | `MAX_CPU_CLUSTERS=2` + `__ARM_AMP__` + `DEVELOPMENT` 调试热点裁剪将在一次 XNU 重编中打包落地；完整 OEM DVFS/IFPC 排在功能收齐后。 |
-| 桌面图标只有底板（双层修复） | **方案已锁定，待当前包验收后做** | 1) `profiles/nuwa/payload.py:77` 改为 `"nuwa-lite=1" if variant.get("gpu") else "nuwa-lite=2"`（不再禁用 `iconservicesagent`）；2) `nuwa_watchdog_policy.c:190-192` 将 `systemgroup.com.apple.lsd.iconscache/Library/Caches` 从 `0:0 0755` 放开为 `0777`（`iconservicesagent` 以 `_iconservices` 运行防 `EACCES`），并在 `NuwaBootPrefs.c` 补一次性旧 `com.apple.IconsCache` 清理。 |
-| 熄屏加速充电（亮/熄屏温控联动） | **排在图标修复之后** | 监听 `bl == 0`（熄屏）压低 CPU/GPU 上限降底噪，并结合 `pmic_glink` 区分亮/熄屏 `BATT_CHG_CTRL_LIM` 温控档位（亮屏保守、熄屏放宽、45°C 红线兜底）。 |
-| 麦克风（Microphone） | **待启动** | SM8550 ADSP / AudioHAL 录音通路与 `NuwaAudio.driver` 输入设备接入。 |
-| 前置摄像头（Front Camera） | **待启动** | SM8550 CCI / CSIPHY / CAMSS 前摄传感器探测与 `mediaserverd` / `CMCapture` 通路接入。 |
-| 后置摄像头（Rear Camera） | **待启动** | SM8550 CCI / CSIPHY / CAMSS 后摄主摄/副摄传感器探测与 `mediaserverd` / `CMCapture` 通路接入。 |
-| 基带与蜂窝网络（Baseband / Cellular） | **待启动** | SM8550 MPSS / QMI / QRTR / IPA 基带适配，目标打通**短信、通话、双卡与 4G/5G 上网**（`CommCenter` 接入）。 |
+| 真实电量与温度 | **`slot a` 曾通，当前 `slot b` `glink=-2` 排查中** | `c911cf0`/`dfeebb9` 在 `slot a` 实测 `ADSP st=5 bat=6% 3350mV 29.6C`；当前 `slot b` 实测 `ipcc=10700 qmpst=c0ffff ring=0/48/8/8`（ADSP 活并写 `rxHead=8` 但 `txTail=0`），待查 `slot b` 跨槽 `modem_b`/AOP/IPCC 差异。 |
+| 快充 | **待 `slot b` ADSP `st=5` 恢复后实测** | 接酷态科充电宝目前默认 5V 档约 7W；待 ADSP `st=5` 恢复后验证 PD/PPS 协商与熄屏提速。 |
+| 壁纸 | **已补齐原版 `430w-932h` PNG 覆盖，待查 `PosterBoard sig=6`** | `wp=5/0` 已覆盖 20H392 原版真实目录 `7400.WWDC_2022-430w-932h@3x~iphone.wallpaper`；有值守抓到 `CRASH PosterBoard sig=6`（与 `backboardd sig=10`），待结合 `nuwa-lite=1` 复测并抓崩溃日志。 |
+| 音量键 UI HUD | **6 处路由/控件缺陷已修并入包，待人工实测拖动** | `2b081aa` 修复 8 个 FourCC、10 个路由属性与 6 处 `EnumaAudioPlugIn.c` 差异，`au=5/0` 挂载正常；`NuwaButtons.cpp` 已就位，待人工实测控制中心音量条拖动与实体键联动。 |
+| 外放（双 CS35L41） | **Stage 1 I2C 排查中（未出声）** | `0e7f4ef` 已确认 `gpio0/1 func=2u` 为 `qup2_se0_l0/l1_mirb`、`ldob15`/`ldob10` HPM `mode=7`、`clk_div=31`，实测 `fw=303 ios=7 pin=3 ack=0/00`；待查原厂 `dtbo` 核对功放其余供电/复位电平回读，读出 `0x40`/`0x42` 后接 ADSP AudioReach 出声。 |
+| Wi-Fi（WCN7850 `17cb:1107`） | **Stage 1 PCIe0 枚举已实机通过，Stage 2 上网待推进** | `e6da6b3` 实测 `WIFI st=5 rails=8/8 phy=1 ltssm=11 lnk=30220008 id=110717cb`（Gen3 x2，`uiReady+8s` 门控）；需继续推进 BHI/BHIE 固件加载、QMI 与 `IO80211Family` 直到可连接可上网。 |
+| 桌面图标双层修复 | **已入包且安全过锁屏，待人工目视验收** | `2b081aa` 落地 `nuwa-lite=1` + `iconscache 0777`（含 `EEXIST` `fchmod`）+ 一次性 `rename()` 清理旧缓存，实测 `flips=19 crashes=0` 不卡苹果 Logo，待人工目视确认图标恢复与翻页流畅度。 |
+| 底部黑条/花条 & 状态栏右缘 | **已排除 DPU/SMMU 截断，待查渲染内容** | `0e7f4ef` 实测 `DPU str=1700 slen=18841600`（满高 `5888×3200`）；下步做 `sheng-dpu-scanout=0` A/B 对比定位 `'&BGA'`/Metal 渲染尾部；状态栏右缘已定位为 `artwork-device-subtype=2436`（`375pt` vs `480pt`），切 `2688`/`2778` 需先查 20H392 dyld cache 避免崩溃（禁直接切 `2796` 灵动岛）。 |
+| 麦克风 / 相机 CCI / 基带 | **只读前置评估已完成** | 麦克风需 ADSP PRM + `tx/va-macro` SoundWire/WCD938x；相机需从 `OS4.0.2.0` `dtbo` 提 CCI 节点做只读 Chip ID 探测；基带需 SM8550 MPSS/rmtfs/新版 IPA（上游 `QcomBaseband` 仅含 SC7180 IPA v4.2）。 |
 | 同步上游代码并验证功能等价 | **最终验收目标** | 所有清单项完成后同步上游 `UniXNU`（含 `NativeLatchSchedule.h` 等）并做全项功能等价验收。 |
 
 ## 官方固件参考源（只读核查记录）
