@@ -225,10 +225,10 @@ int geniInitI2c(uintptr_t se) {
 	wr32(se, kGeniSeIrqEn, 0u);
 	wr32(se, kGeniSeMIrqClear, 0xFFFFFFFFu);
 
-	// Select DFS entry 0 (19.2 MHz XO) if DFS is enabled, then 100 kHz Standard-Mode
-	// (clk_div=7, t_high=10, t_low=11, t_cycle=26) for safe margin regardless of RCG rate.
+	// Select DFS entry 0 (19.2 MHz XO) if DFS is enabled, then use conservative clk_div=31
+	// so SCL stays safely under 150 kHz even if GCC_QUPV3_WRAP2_S0_CLK_SRC runs at 75..120 MHz.
 	wr32(se, 0x07Cu, 0u);
-	wr32(se, kGeniSerMClkCfg, (7u << 4) | 1u);
+	wr32(se, kGeniSerMClkCfg, (31u << 4) | 1u);
 	wr32(se, kGeniSclCounters, (10u << 20) | (11u << 10) | 26u);
 	return 0;
 }
@@ -413,17 +413,21 @@ void speakerBringupThread(void *, wait_result_t) {
 	IODelay(200);
 	gSpkCbcr = rd32(gcc.va, 0x1E004u);
 
-	// 1. Vote 1.8V peripheral LDO (ldob15, non-always-on in live.dts) ON FIRST so CS35L41 VA/I2C
-	// ESD diodes never clamp SDA/SCL low before configuring gpio0/1.
+	// 1. Vote 1.8V peripheral LDOs (ldob15 + ldob10, HPM/NPM mode=7 per sm8550-xiaomi-nuwa.dts)
+	// ON FIRST so CS35L41 VA/I2C ESD diodes never clamp SDA/SCL low before configuring gpio0/1.
 	{
 		Region cmddb, rsc;
 		if (mapRegion(nuwa_rpmh::kCmdDbPhys, nuwa_rpmh::kCmdDbSize, cmddb) &&
 		    mapRegion(nuwa_rpmh::kRscDrv2Phys, nuwa_rpmh::kRscDrv2Size, rsc)) {
+			const auto *cdb = reinterpret_cast<const volatile uint8_t *>(cmddb.va);
 			uint32_t addr = 0;
-			if (nuwa_rpmh::cmdDbFind(reinterpret_cast<const volatile uint8_t *>(cmddb.va), "ldob15", addr)) {
-				(void)nuwa_rpmh::enableVrm(rsc.va, addr, 1800u, 4u);
-				IOSleep(5);
+			if (nuwa_rpmh::cmdDbFind(cdb, "ldob15", addr)) {
+				(void)nuwa_rpmh::enableVrm(rsc.va, addr, 1800u, 7u);
 			}
+			if (nuwa_rpmh::cmdDbFind(cdb, "ldob10", addr)) {
+				(void)nuwa_rpmh::enableVrm(rsc.va, addr, 1800u, 7u);
+			}
+			IOSleep(5);
 		}
 	}
 
@@ -492,7 +496,7 @@ extern "C" void nuwa_speaker_start(void) {
 extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d irq=%x ios=%x ack=%u/%02x",
+	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d irq=%x ios=%x ack=%u/%02x pin=%x",
 	         static_cast<unsigned>(gSpkStage),
 	         static_cast<unsigned>(gSpkFwRev),
 	         static_cast<unsigned>(gAmps[0].devId),
@@ -504,5 +508,6 @@ extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(gSpkLastIrq),
 	         static_cast<unsigned>(gSpkIos),
 	         static_cast<unsigned>(gSpkAckCount),
-	         static_cast<unsigned>(gSpkFirstAck));
+	         static_cast<unsigned>(gSpkFirstAck),
+	         static_cast<unsigned>(gSpkPin));
 }
