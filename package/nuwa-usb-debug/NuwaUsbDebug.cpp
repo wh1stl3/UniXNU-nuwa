@@ -231,6 +231,8 @@ static volatile uint32_t gPeakFpsX10 = 0;
 static volatile uint32_t gPeakDirFpsX10 = 0;
 static IOMemoryMap *gMdpMap = nullptr;
 static volatile uint32_t *gMdpVa = nullptr;
+static IOMemoryMap *gTsensMap[3] = { nullptr, nullptr, nullptr };
+static volatile uint32_t *gTsensVa[3] = { nullptr, nullptr, nullptr };
 static volatile uint32_t gRebootAction = 0; /* 1=normal, 2=fastboot */
 static bool     gStarted = false;
 static char     gCmdLine[128] = "";
@@ -582,6 +584,45 @@ static void dumpStatusToUsb() {
 				logRingPush(wrow, strlen(wrow));
 				logRingPush("\r\n", 2);
 			}
+		}
+		{
+			static constexpr uint64_t kTsensBase[3] = { 0x0c271000ULL, 0x0c272000ULL, 0x0c273000ULL };
+			for (unsigned idx = 0; idx < 3u; ++idx) {
+				if (!gTsensVa[idx]) {
+					if (IODeviceMemory *m = IODeviceMemory::withRange(kTsensBase[idx], 0x1000u)) {
+						gTsensMap[idx] = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+						m->release();
+						if (gTsensMap[idx]) {
+							gTsensVa[idx] = reinterpret_cast<volatile uint32_t *>(gTsensMap[idx]->getVirtualAddress());
+						}
+					}
+				}
+			}
+			auto readMaxDeciC = [](volatile uint32_t *va, unsigned lo, unsigned hi) -> int32_t {
+				if (!va) return -999;
+				int32_t mx = -999;
+				for (unsigned n = lo; n <= hi; ++n) {
+					uint32_t v = va[(0x0a0u + 4u * n) / 4u];
+					if (v & (1u << 21)) {
+						int32_t t = static_cast<int32_t>(v & 0xfffu);
+						if (t & 0x800) t |= ~0xfff;
+						if (t > mx) mx = t;
+					}
+				}
+				return mx;
+			};
+			int32_t cpuBig = readMaxDeciC(gTsensVa[0], 1u, 15u);
+			int32_t cpuLit = readMaxDeciC(gTsensVa[1], 1u, 3u);
+			int32_t cpuMax = (cpuBig > cpuLit) ? cpuBig : cpuLit;
+			int32_t ddrT   = readMaxDeciC(gTsensVa[1], 9u, 9u);
+			int32_t gpuMax = readMaxDeciC(gTsensVa[2], 1u, 8u);
+			char trow[128];
+			snprintf(trow, sizeof(trow),
+			         "THERM cpu=%d.%dC gpu=%d.%dC ddr=%d.%dC\r\n",
+			         cpuMax / 10, (cpuMax >= 0 ? cpuMax : -cpuMax) % 10,
+			         gpuMax / 10, (gpuMax >= 0 ? gpuMax : -gpuMax) % 10,
+			         ddrT / 10, (ddrT >= 0 ? ddrT : -ddrT) % 10);
+			logRingPush(trow, strlen(trow));
 		}
 	}
 	const char *ftr = "=== END STATUS ===\r\n";
