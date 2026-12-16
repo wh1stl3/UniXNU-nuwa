@@ -186,6 +186,45 @@ bp_clear_stale_wallpaper_cache(proc_t p, user_addr_t scratch,
 	}
 }
 
+static void
+bp_write_skip_setup_plist(proc_t p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	static const char pref_dir[] = "/private/var/mobile/Library/Preferences";
+	static const char dst_path[] = "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
+	static const char tmp_path[] = "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist.tmp";
+	static const char xml[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+	    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\"><dict>"
+	    "<key>SetupDone</key><true/>"
+	    "<key>SetupFinishedAllSteps</key><true/>"
+	    "<key>SetupState</key><string>Finished</string>"
+	    "</dict></plist>\n";
+
+	/* Only write if mobile Preferences dir already exists (never create mobile dirs as root). */
+	if (bp_copy_path(scratch, pref_dir, 0x200) != 0) {
+		(*failed)++;
+		return;
+	}
+	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };
+	int32_t dfd = -1;
+	if (open(p, &dir_oa, &dfd) != 0 || dfd < 0) {
+		(*skipped)++;
+		return;
+	}
+	struct close_args dcl = { .fd = dfd };
+	int32_t dres = 0;
+	(void)sys_close(p, &dcl, &dres);
+
+	if (bp_write_atomic_plist(p, scratch, pref_dir, dst_path, tmp_path, xml, 501, 501, 0644) == 0) {
+		(*written)++;
+	} else {
+		(*failed)++;
+	}
+}
+
 void
 nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 {
@@ -201,7 +240,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	 * convergence, SpringBoard/Audio/Display preferences). Keep launchd disabled.plist
 	 * in package/nuwa-watchdog/nuwa_watchdog_policy.c.
 	 */
-	(void)bp_write_atomic_plist;
+	bp_write_skip_setup_plist(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_wallpaper_cache(p, scratch, &written, &skipped, &failed);
 
 	nuwa_boot_prefs_diag = (failed << 16) | (skipped << 8) | written;
