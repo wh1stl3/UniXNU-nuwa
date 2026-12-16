@@ -5,6 +5,7 @@
 // PARF/LTSSM link-up, iATU CFG0 setup, and ECAM VID/DID probe (0x110717CB).
 #include "NuwaWifi.h"
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -13,9 +14,13 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include "../adsp/NuwaModemFat.h"
+#include "../nuwa-touch/SmmuBypass.h"
 
 extern "C" {
 extern volatile uint32_t native_legacy_swapstat[16];
+int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
+bool nuwa_adsp_lun4_done(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -72,6 +77,7 @@ static constexpr VotedClkSpec kPcie0Clks[] = {
 	{ 0x52000u, 1u << 22, 0x6B054u, true  }, // gcc_pcie_0_phy_rchng_clk
 	{ 0x52000u, 1u << 12, 0x1003Cu, false }, // gcc_aggre_noc_pcie_axi_clk (BRANCH_HALT_SKIP)
 	{ 0x52000u, 1u << 19, 0x1004Cu, false }, // gcc_ddrss_pcie_sf_qtb_clk (BRANCH_HALT_SKIP)
+	{ 0x52000u, 1u << 20, 0x10028u, false }, // gcc_cfg_noc_pcie_anoc_ahb_clk (BRANCH_HALT_SKIP)
 };
 static constexpr VotedClkSpec kPcie0PipeClk = { 0x52008u, 1u << 4, 0x6B048u, false };
 
@@ -136,7 +142,146 @@ static volatile uint32_t gWifiMhiVer = 0;
 static volatile uint32_t gWifiMhiSt = 0;
 static volatile uint32_t gWifiBhieOff = 0;
 static volatile uint32_t gWifiBhiEe = 0;
+static volatile uint32_t gWifiBhiSt = 0;
+static volatile uint32_t gWifiBhiErr = 0;
+static volatile uint32_t gWifiSmmuGfsr = 0;
+static volatile uint32_t gWifiBhiOff = 0;
+static volatile uint32_t gWifiSblMagic = 0;
+static volatile uint32_t gWifiBhiDbg1 = 0;
+static volatile uint32_t gWifiSn7Ok = 0;
+static volatile uint32_t gWifiSmmuGlobal = 0;
+static volatile uint32_t gWifiFwSz = 0;
 static bool gStarted = false;
+static NuwaModemFat::Fs gWifiModemFs;
+
+static bool wifiUfsLun4Read(void *, uint64_t lba, uint32_t blocks, void *dst) {
+	return native_ufs_read_lun_blocks(4u, lba, blocks, dst) != 0;
+}
+
+static void wifiDmaClean(const void *addr, size_t len) {
+	uintptr_t p = reinterpret_cast<uintptr_t>(addr) & ~63ULL;
+	uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + len + 63ULL) & ~63ULL;
+	for (; p < end; p += 64u) {
+		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+	}
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+}
+
+// Configure dedicated Stage-1 SMMU context bank (banks - 2) mapping 32-bit IOVA 0xA0000000
+// to the 512 KiB SBL physical buffer, and bind both RC SID 0x1400 and EP SID 0x1401 to it.
+static bool wifiSmmuMapSbl32(uintptr_t smmuVa, uint64_t sblPa, uint32_t sblBytes,
+                             IOBufferMemoryDescriptor **outPtDesc, uint32_t *outCbOff) {
+	if (!smmuVa || !sblPa || (sblPa & 0xFFFull) != 0ULL || sblBytes == 0u || sblBytes > 0x200000u) return false;
+	const uint32_t idr0 = *reinterpret_cast<volatile uint32_t *>(smmuVa + 0x20u);
+	const uint32_t idr1 = *reinterpret_cast<volatile uint32_t *>(smmuVa + 0x24u);
+	const uint32_t idr2 = *reinterpret_cast<volatile uint32_t *>(smmuVa + 0x28u);
+	const uint32_t smrCount = (idr0 & 0xFFu) > 128u ? 128u : (idr0 & 0xFFu);
+	const uint32_t banks = idr1 & 0xFFu;
+	const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+	if ((idr1 >> 31) || smrCount == 0u || banks < 4u || banks > 128u || (pages + banks) * 4096u > 0xD0000u) {
+		return false;
+	}
+	const uint32_t cb = banks - 2u; // Dedicated CB right below shared bypass bank (banks - 1)
+	const uint32_t cbOff = (pages + cb) * 4096u;
+	auto rd = [&](uint32_t off) -> uint32_t {
+		return *reinterpret_cast<volatile uint32_t *>(smmuVa + off);
+	};
+	auto wr = [&](uint32_t off, uint32_t v) {
+		__asm__ volatile("dsb sy" ::: "memory");
+		*reinterpret_cast<volatile uint32_t *>(smmuVa + off) = v;
+		__asm__ volatile("dsb sy" ::: "memory");
+	};
+	if ((rd(cbOff) & 1u) != 0u) return false; // CB already active
+
+	// Allocate 3 contiguous 4 KiB pages: L1 + L2 + 1x L3 (covers 0xA0000000..0xA01FFFFF = 2 MiB)
+	constexpr size_t kPtBytes = 3u * 4096u;
+	IOBufferMemoryDescriptor *ptDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kPtBytes, 0xFFFFFF000ULL);
+	if (!ptDesc || ptDesc->prepare() != kIOReturnSuccess) {
+		if (ptDesc) ptDesc->release();
+		return false;
+	}
+	uint64_t *ptVa = static_cast<uint64_t *>(ptDesc->getBytesNoCopy());
+	const uint64_t ptPa = ptDesc->getPhysicalAddress();
+	if (!ptVa || !ptPa || (ptPa & 0xFFFull) != 0ULL) {
+		ptDesc->complete();
+		ptDesc->release();
+		return false;
+	}
+	memset(ptVa, 0, kPtBytes);
+	constexpr uint64_t kIovaBase  = 0xA0000000ULL;
+	constexpr uint64_t kPaMask    = 0x0000FFFFFFFFF000ULL;
+	constexpr uint64_t kDescTable = 0x3ULL;
+	constexpr uint64_t kDescLeaf  = 0x0060000000000F43ULL; // AF, ISH, nG, RW, UXN/PXN, Page, AttrIndx=0 (WB)
+	uint64_t *l1 = ptVa;
+	uint64_t *l2 = ptVa + 512u;
+	uint64_t *l3 = ptVa + 1024u;
+	l1[(kIovaBase >> 30) & 3u]   = ((ptPa + 4096ULL) & kPaMask) | kDescTable;
+	l2[(kIovaBase >> 21) & 511u] = ((ptPa + 8192ULL) & kPaMask) | kDescTable;
+	const uint32_t nPages = (sblBytes + 4095u) / 4096u;
+	for (uint32_t p = 0u; p < nPages; ++p) {
+		l3[p] = ((sblPa + static_cast<uint64_t>(p) * 4096ULL) & kPaMask) | kDescLeaf;
+	}
+	wifiDmaClean(ptVa, kPtBytes);
+
+	// Configure GR1 CBA2R / CBAR for AArch64 Stage-1
+	wr(cbOff, 0u);
+	wr(0x1800u + 4u * cb, 1u);                // CBA2R: VA64=1
+	wr(0x1000u + 4u * cb, 0x000100FBu);       // CBAR: S1_TRANS_S2_BYPASS | VMID=0xFB
+	const uint32_t oas = (idr2 >> 4) & 7u;
+	const uint32_t tcr2 = (7u << 15) | (1u << 4) | oas;
+	const uint32_t tcr  = (2u << 30) | 0x2000u | 32u | (1u << 23);
+	const uint64_t asidHi = 0xFBULL << 48;
+	wr(cbOff + 0x10u, tcr2);
+	wr(cbOff + 0x30u, tcr);
+	wr(cbOff + 0x20u, static_cast<uint32_t>((ptPa & kPaMask) & 0xFFFFFFFFULL));
+	wr(cbOff + 0x24u, static_cast<uint32_t>(((ptPa & kPaMask) | asidHi) >> 32));
+	wr(cbOff + 0x28u, 0u);
+	wr(cbOff + 0x2Cu, static_cast<uint32_t>(asidHi >> 32));
+	wr(cbOff + 0x38u, 0x000044FFu);           // MAIR0: attr0=0xFF WB, attr1=0x44 NC
+	wr(cbOff + 0x3Cu, 0u);
+	wr(cbOff + 0x58u, 0xFFFFFFFFu);           // Clear stale FSR
+	wr(cbOff + 0x618u, 0u);                   // TLBIALL
+	wr(cbOff + 0x7F0u, 0u);                   // TLBSYNC
+	for (unsigned i = 0; i < 10000u && (rd(cbOff + 0x7F4u) & 1u) != 0u; ++i) IODelay(1);
+	wr(cbOff + 0x00u, 0x1167u);               // SCTLR: M=1, TRE=1, AFE=1, CFRE=1, HUPCF=1, ASIDPNE=1
+	IODelay(50);
+
+	// Bind both RC SID 0x1400 and EP SID 0x1401 to this CB (check SMR mask overlap too)
+	const uint16_t sids[2] = { 0x1400u, 0x1401u };
+	for (unsigned k = 0; k < 2u; ++k) {
+		uint32_t slot = 0xFFFFFFFFu;
+		for (uint32_t i = 0; i < smrCount; ++i) {
+			const uint32_t smr = rd(0x800u + 4u * i);
+			if (smr & 0x80000000u) {
+				const uint32_t mask = (smr >> 16) & 0x7FFFu;
+				if ((((smr ^ sids[k]) & 0xFFFFu) & ~mask) == 0u) {
+					if (mask != 0u) {
+						wr(cbOff, 0u);
+						ptDesc->complete();
+						ptDesc->release();
+						return false;
+					}
+					slot = i;
+					break;
+				}
+			} else if (slot == 0xFFFFFFFFu) {
+				slot = i;
+			}
+		}
+		if (slot == 0xFFFFFFFFu) {
+			wr(cbOff, 0u);
+			ptDesc->complete();
+			ptDesc->release();
+			return false;
+		}
+		wr(0xC00u + 4u * slot, cb);
+		wr(0x800u + 4u * slot, 0x80000000u | sids[k]);
+	}
+	*outPtDesc = ptDesc;
+	*outCbOff = cbOff;
+	return true;
+}
 
 bool mapRegion(uint64_t phys, uint64_t len, Region &r) {
 	if (r.va) return true;
@@ -239,6 +384,42 @@ bool rpmhEnableVrm(uintptr_t rsc, uint32_t resAddr, uint32_t mv, uint32_t mode) 
 	return ok;
 }
 
+bool rpmhVoteBcm(uintptr_t rsc, uint32_t resAddr, uint32_t voteWord) {
+	if (!resAddr || resAddr == 0xFFFFFFFFu || resAddr >= 0x80000u || (resAddr & 3u)) return false;
+	constexpr uint32_t kTcsOff = 0x0D00u;
+	constexpr uint32_t kTcsStride = 672u;
+	const uintptr_t tb = rsc + kTcsOff;
+	unsigned tcs = 3u;
+	uintptr_t t = 0;
+	for (unsigned i = 0; i < 3u; ++i) {
+		uintptr_t cand = tb + i * kTcsStride;
+		if (rd32(cand, 0x28u) & 1u) { tcs = i; t = cand; break; }
+	}
+	if (tcs >= 3u) return false;
+	wr32(t, 0x2Cu, 0u);
+	wr32(t, 0x20u, 0u);
+	uint32_t control = rd32(t, 0x24u);
+	wr32(t, 0x24u, control & ~(1u << 24));
+	wr32(t, 0x24u, control & ~((1u << 24) | (1u << 16)));
+	const uint32_t msgId = 8u | (1u << 16) | (1u << 8);
+	wr32(t, 0x34u, msgId);
+	wr32(t, 0x38u, resAddr);
+	wr32(t, 0x3Cu, voteWord);
+	wr32(t, 0x20u, 1u); // CMD_WAIT_FOR_CMPL (cmd 0)
+	wr32(t, 0x2Cu, 1u); // CMD_ENABLE (cmd 0)
+	wr32(tb, 0x00u, rd32(tb, 0x00u) | (1u << tcs));
+	wr32(tb, 0x08u, 1u << tcs);
+	wr32(t, 0x24u, 1u << 16);
+	wr32(t, 0x24u, (1u << 16) | (1u << 24));
+	bool ok = false;
+	for (unsigned i = 0; i < 5000u; ++i) {
+		if (rd32(tb, 0x04u) & (1u << tcs)) { ok = true; break; }
+		IODelay(100);
+	}
+	wr32(tb, 0x08u, 1u << tcs);
+	return ok;
+}
+
 void tlmmConfigPin(uintptr_t tlmm, uint32_t gpio, uint32_t func, uint32_t pull,
                    uint32_t drive, bool output, bool level) {
 	const uint32_t off = gpio * kTlmmStride;
@@ -260,12 +441,18 @@ bool enableVotedClk(uintptr_t gcc, const VotedClkSpec &c) {
 }
 
 void wifiBringupThread(void *, wait_result_t) {
-	// Wait until UI is actually up (dispFlips > 3) + 8s settle so WCN7850 8-rail VRM power-on
-	// and PCIe0 link training never overlap cold-boot, ADSP, or Speaker init.
-	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+	// Wait until lock screen is settled (dispFlips >= 15), then wait until NuwaAdsp finishes
+	// its LUN 4 read & PAS_AUTH_AND_RESET (+ 3s settle) so WCN7850 8-rail VRM power-on
+	// and PCIe0 link training NEVER overlap ADSP power-on current or LUN 4 UFS reads.
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
 		IOSleep(500);
 	}
-	IOSleep(8000);
+	if (&nuwa_adsp_lun4_done != nullptr) {
+		for (unsigned w = 0; w < 200u && !nuwa_adsp_lun4_done(); ++w) {
+			IOSleep(200);
+		}
+	}
+	IOSleep(3000);
 
 	Region gcc, tlmm, cmddb, rsc, parf, phy, tcsr, dbi, ecam;
 	if (!mapRegion(kGccPhys, kGccSize, gcc) ||
@@ -296,6 +483,12 @@ void wifiBringupThread(void *, wait_result_t) {
 		}
 	}
 	gWifiRailsOk = okRails;
+	// Vote SM8550 pcie_anoc BCM "SN7" (COMMIT | VALID | ab=16 | ib=256) so inbound PCIe0 Master AXI
+	// DMA reaches pcie_qtb -> apps-smmu -> DDR instead of getting gated on pcie_anoc.
+	uint32_t sn7Addr = 0;
+	if (cmdDbFind(cdb, "SN7", sn7Addr) && rpmhVoteBcm(rsc.va, sn7Addr, 0xA0040100u)) {
+		gWifiSn7Ok = 1u;
+	}
 	gWifiStage = 1;
 	IOSleep(5);
 
@@ -356,9 +549,43 @@ void wifiBringupThread(void *, wait_result_t) {
 	if (!phyOk) { gWifiLinkSts = lastPcs; gWifiStage = 7; return; }
 	gWifiStage = 3;
 
-	// 4. PARF RC mode, deassert PERST# HIGH, enable LTSSM
-	wr32(parf.va, 0x1000u, 0x4u);         // PARF_DEVICE_TYPE = RC
-	wr32(parf.va, 0x0358u, 0x04000000u);  // PARF_SLV_ADDR_SPACE_SIZE
+	// 4. PARF V2 + RC mode + BDF-to-SID (01:00.0 -> SID 0x1401) + DBI RC setup + PERST# + LTSSM
+	// Matches Linux pcie-qcom.c (qcom_pcie_init_2_7_0 / qcom_pcie_config_sid_1_9_0) and SM8550 live.dts.
+	wr32(parf.va, 0x0000u, (rd32(parf.va, 0x0000u) & ~(1u << 29)) | (1u << 6)); // SYS_CTRL
+	wr32(parf.va, 0x0174u, rd32(parf.va, 0x0174u) | (1u << 4));                 // MHI_CLK_RST BYPASS
+	wr32(parf.va, 0x1000u, 0x4u);                                               // PARF_DEVICE_TYPE = RC
+	wr32(parf.va, 0x0168u, static_cast<uint32_t>(kDbiPhys));                    // PARF_DBI_BASE_ADDR
+	wr32(parf.va, 0x016Cu, 0x04000000u);                                        // PARF_SLV_ADDR_SPACE_SIZE
+	wr32(parf.va, 0x0350u, static_cast<uint32_t>(kDbiPhys));                    // PARF_DBI_BASE_ADDR_V2
+	wr32(parf.va, 0x0354u, 0u);                                                 // PARF_DBI_BASE_ADDR_V2_HI
+	wr32(parf.va, 0x0634u, static_cast<uint32_t>(kDbiPhys + 0x1000u));          // PARF_ATU_BASE_ADDR
+	wr32(parf.va, 0x0638u, 0u);                                                 // PARF_ATU_BASE_ADDR_HI
+	wr32(parf.va, 0x0358u, 0u);                                                 // PARF_SLV_ADDR_SPACE_SIZE_V2
+	wr32(parf.va, 0x035Cu, 0x80000000u);                                        // PARF_SLV_ADDR_SPACE_SIZE_V2_HI
+	wr32(parf.va, 0x0020u, rd32(parf.va, 0x0020u) & ~(1u << 5));                // PM_CTRL: clr REQ_EXIT_L1
+	wr32(parf.va, 0x01A8u, rd32(parf.va, 0x01A8u) | (1u << 31));                // AXI_MSTR_WR_ADDR_HALT_V2
+	wr32(parf.va, 0x03D4u, (1u << 1) | (1u << 3));                              // NO_SNOOP_OVERRIDE (dma-coherent)
+	// Program BDF-to-SID table: base SID is hardwired 0x1400 on SM8550, offset=0.
+	// CRC-8 (poly 0x07, MSB-first, init 0) over big-endian BDF {0x01, 0x00} = 0x15 -> maps EP 01:00.0 to SID 0x1401.
+	wr32(parf.va, 0x0234u, 0u);                                                 // PARF_SID_OFFSET = 0
+	for (uint32_t i = 0; i < 256u; ++i) {
+		wr32(parf.va, 0x2000u + i * 4u, 0u);
+	}
+	wr32(parf.va, 0x2C00u, rd32(parf.va, 0x2C00u) & ~1u);                       // BDF_TO_SID_CFG: BYPASS=0
+	wr32(parf.va, 0x2000u + (0x15u * 4u), (0x0100u << 16) | (1u << 8));         // BDF 01:00.0 -> SID +1 (0x1401)
+	wr32(parf.va, 0x024Cu, (0x1401u << 16) | 0x0100u);                          // PARF_BDF_TRANSLATE_CFG
+
+	// Configure DBI RC bridge & clear RC BAR0/BAR1/PREF/IO windows so inbound EP DMA never collides.
+	wr32(dbi.va, 0x08BCu, rd32(dbi.va, 0x08BCu) | 1u);                          // DBI_RO_WR_EN
+	wr32(dbi.va, 0x0008u, 0x06040000u);                                         // Class = PCI-to-PCI bridge
+	wr32(dbi.va, 0x0010u, 0x00000004u);                                         // RC BAR0 clear (64-bit)
+	wr32(dbi.va, 0x0014u, 0x00000000u);                                         // RC BAR1 clear
+	wr32(dbi.va, 0x0018u, 0x00010100u);                                         // Primary=0, Sec=1, Sub=1
+	wr32(dbi.va, 0x001Cu, 0x000000F0u);                                         // Disable IO window
+	wr32(dbi.va, 0x0024u, 0x0000FFF0u);                                         // Disable Prefetchable MEM window
+	wr32(dbi.va, 0x00A0u, (rd32(dbi.va, 0x00A0u) & ~0xFu) | 1u);                // LNKCTL2: Gen1 for reliable PBL BHI
+	wr32(dbi.va, 0x08BCu, rd32(dbi.va, 0x08BCu) & ~1u);                         // clear DBI_RO_WR_EN
+
 	tlmmConfigPin(tlmm.va, kGpioPerst, 0u, 0u, 0u, true, true);
 	IOSleep(50);
 	wr32(parf.va, 0x01B0u, rd32(parf.va, 0x01B0u) | (1u << 8)); // PARF_LTSSM_EN
@@ -426,14 +653,105 @@ void wifiBringupThread(void *, wait_result_t) {
 		const uint32_t bhieOff = rd32(bar0.va, 0x2Cu);
 		uint32_t bhiEe = 0xFFFFFFFFu;
 		if (bhiOff > 0u && (bhiOff & 3u) == 0u &&
-		    static_cast<uint64_t>(bhiOff) + 0x30ULL <= kBar0Size) {
+		    static_cast<uint64_t>(bhiOff) + 0x40ULL <= kBar0Size) {
 			bhiEe = rd32(bar0.va, bhiOff + 0x28u);
 		}
 		gWifiMhiVer = mhiVer;
+		gWifiBhiOff = bhiOff;
 		gWifiBhieOff = bhieOff;
 		gWifiBhiEe  = bhiEe;
 		if (mhiVer != 0u && mhiVer != 0xFFFFFFFFu) {
 			gWifiStage = 12u;
+		}
+
+		// 7. Stage 2b: Load first 512 KiB of /image/kiwi/amss.bin from LUN 4 modem_b,
+		// configure apps-smmu SID 0x1401 bypass, and run BHI SBL boot (EE=0 -> EE=1).
+		// Wait until NuwaAdsp finishes its LUN 4 UFS reads so non-reentrant LUN 4 reads never collide.
+		if (bhiEe == 0u && bhiOff > 0u && (bhiOff & 3u) == 0u &&
+		    static_cast<uint64_t>(bhiOff) + 0x40ULL <= kBar0Size) {
+			bool lun4Ready = true;
+			if (&nuwa_adsp_lun4_done != nullptr) {
+				lun4Ready = false;
+				for (unsigned w = 0; w < 200u; ++w) {
+					if (nuwa_adsp_lun4_done()) { lun4Ready = true; break; }
+					IOSleep(200);
+				}
+			}
+			if (lun4Ready) {
+			NuwaModemFat::Fs &fs = gWifiModemFs;
+			bool mounted = fs.mountFromGpt(wifiUfsLun4Read, nullptr, "modem_b");
+			if (!mounted) mounted = fs.mountFromGpt(wifiUfsLun4Read, nullptr, "modem_a");
+			uint16_t clus = 0;
+			uint32_t fwSz = 0;
+			if (mounted && fs.findInSubdir("kiwi", "amss.bin", &clus, &fwSz) && fwSz >= 0x80000u) {
+				gWifiFwSz = fwSz;
+				constexpr uint32_t kSblBytes = 0x80000u; // 512 KiB SBL segment
+				// Physically contiguous 512 KiB SBL buffer (mapped to 32-bit IOVA 0xA0000000 via Stage-1 SMMU)
+				IOBufferMemoryDescriptor *sblDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+				    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+				    kSblBytes, 0xFFFFFF000ULL);
+				if (sblDesc && sblDesc->prepare() == kIOReturnSuccess) {
+					uint8_t *sblVa = static_cast<uint8_t *>(sblDesc->getBytesNoCopy());
+					const uint64_t sblPa = sblDesc->getPhysicalAddress();
+					// Read first 512 KiB of amss.bin cluster-by-cluster directly into sblVa (no 4 KiB stack buf)
+					uint32_t rem = kSblBytes, off = 0;
+					uint16_t cur = clus;
+					bool readOk = (sblVa != nullptr && sblPa != 0ULL && (sblPa & 0xFFFull) == 0ULL);
+					unsigned guard = 0;
+					while (readOk && rem > 0u && cur >= 2u && cur < 0xFFF8u && ++guard < 256u) {
+						const uint32_t baseLba = fs.dataStart + (static_cast<uint32_t>(cur - 2u) * fs.spc);
+						for (uint32_t s = 0; s < fs.spc && rem >= 4096u; ++s) {
+							if (!fs.readPartBlock(baseLba + s, sblVa + off)) { readOk = false; break; }
+							off += 4096u; rem -= 4096u;
+						}
+						if (rem > 0u) cur = fs.nextCluster(cur);
+					}
+					if (readOk && rem == 0u) {
+						uint32_t magic = 0;
+						memcpy(&magic, sblVa, 4u);
+						gWifiSblMagic = magic;
+						wifiDmaClean(sblVa, kSblBytes);
+						Region smmu;
+						IOBufferMemoryDescriptor *ptDesc = nullptr;
+						uint32_t cbOff = 0;
+						if (mapRegion(0x15000000ULL, 0xD0000ULL, smmu) &&
+						    wifiSmmuMapSbl32(smmu.va, sblPa, kSblBytes, &ptDesc, &cbOff)) {
+							gWifiStage = 13u; // Stage-1 SMMU 0xA0000000 (SID 0x1400/0x1401) + SBL ready
+							// Note: NEVER access BAR0 >= 0x1000 in WCN7850 PBL (causes PCIe SError).
+							wr32(bar0.va, bhiOff + 0x20u, 0u);          // BHI_INTVEC = 0 (polled)
+							wr32(bar0.va, bhiOff + 0x2Cu, 0u);          // Clear BHI_STATUS before doorbell
+							wr32(bar0.va, bhiOff + 0x08u, 0xA0000000u); // BHI_IMGADDR_LOW = 32-bit IOVA
+							wr32(bar0.va, bhiOff + 0x0Cu, 0u);          // BHI_IMGADDR_HIGH = 0
+							wr32(bar0.va, bhiOff + 0x10u, kSblBytes);
+							__asm__ volatile("dsb sy" ::: "memory");
+							wr32(bar0.va, bhiOff + 0x18u, 1u);          // BHI_IMGTXDB = seq 1
+							uint32_t st = 0, ee = 0;
+							for (unsigned w = 0; w < 600u; ++w) {
+								st = rd32(bar0.va, bhiOff + 0x2Cu);
+								ee = rd32(bar0.va, bhiOff + 0x28u);
+								if (ee == 1u) break;
+								if (st != 0xFFFFFFFFu && (st >> 30) == 3u) break;
+								IOSleep(5);
+							}
+							gWifiBhiSt = st;
+							gWifiBhiEe = ee;
+							gWifiBhiErr = rd32(bar0.va, bhiOff + 0x30u);
+							gWifiBhiDbg1 = rd32(bar0.va, bhiOff + 0x34u);
+							gWifiSmmuGfsr = rd32(smmu.va, cbOff + 0x58u); // CB_FSR
+							gWifiSmmuGlobal = (rd32(smmu.va, 0x48u) & 0xFFFFu) | ((rd32(smmu.va, 0x54u) & 0xFFFFu) << 16);
+							if (ee == 1u) {
+								gWifiMhiVer = rd32(bar0.va, 0x08u);
+								gWifiStage = 14u; // SBL reached!
+							}
+							// Keep ptDesc + sblDesc pinned while SBL runs (one-shot bringup buffer)
+							sblDesc = nullptr;
+						}
+					}
+					if (sblDesc) sblDesc->complete();
+				}
+				if (sblDesc) sblDesc->release();
+			}
+			}
 		}
 	}
 }
@@ -457,15 +775,23 @@ extern "C" void nuwa_wifi_start(void) {
 extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "WIFI st=%u rails=%u/8 phy=%u ltssm=%02x lnk=%x id=%08x mhi=%x/%x bhie=%x ee=%x",
+	         "WIFI st=%u rails=%u/8 sn7=%u phy=%u ltssm=%02x lnk=%x id=%08x mhi=%x/%x bhi=%x/%x ee=%x bhist=%x err=%x/%x/%x/%x mag=%08x",
 	         static_cast<unsigned>(gWifiStage),
 	         static_cast<unsigned>(gWifiRailsOk),
+	         static_cast<unsigned>(gWifiSn7Ok),
 	         static_cast<unsigned>(gWifiPhyOk),
 	         static_cast<unsigned>(gWifiLtssm),
 	         static_cast<unsigned>(gWifiLinkSts),
 	         static_cast<unsigned>(gWifiVidDid),
 	         static_cast<unsigned>(gWifiMhiVer),
 	         static_cast<unsigned>(gWifiMhiSt),
+	         static_cast<unsigned>(gWifiBhiOff),
 	         static_cast<unsigned>(gWifiBhieOff),
-	         static_cast<unsigned>(gWifiBhiEe));
+	         static_cast<unsigned>(gWifiBhiEe),
+	         static_cast<unsigned>(gWifiBhiSt),
+	         static_cast<unsigned>(gWifiBhiErr),
+	         static_cast<unsigned>(gWifiBhiDbg1),
+	         static_cast<unsigned>(gWifiSmmuGfsr),
+	         static_cast<unsigned>(gWifiSmmuGlobal),
+	         static_cast<unsigned>(gWifiSblMagic));
 }

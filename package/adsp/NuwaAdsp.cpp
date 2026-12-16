@@ -595,14 +595,14 @@ static void adspThreadEntry(void *, wait_result_t) {
 	struct Lun4DoneGuard {
 		~Lun4DoneGuard() { __atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE); }
 	} lun4DoneGuard;
-	// Wait until UI is up (flips > 3) + 2s settle so 70.5 MiB UFS LUN 4 read and
-	// TZ PAS_AUTH_AND_RESET never collide with cold-boot BootProgress peak power.
-	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+	// Wait until lock screen is actually settled (flips >= 15) + 3s so 70.5 MiB UFS LUN 4 read
+	// and TZ PAS_AUTH_AND_RESET never collide with SpringBoard boot UFS storm or peak power.
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
 		IOSleep(500);
 	}
-	IOSleep(2000);
+	IOSleep(3000);
 
-	// 1. Mount modem_b (active slot b) with fallback to modem_a FAT16 on UFS LUN 4
+	// 1. Mount modem_b (active slot b — modem_a OS4.0.2.0 ADSP firmware resets on slot b) with fallback to modem_a
 	NuwaModemFat::Fs fs;
 	const char *modemPart = "modem_b";
 	if (!fs.mountFromGpt(ufsLun4Read, nullptr, "modem_b")) {
@@ -766,7 +766,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 }  // namespace
 
 extern "C" void nuwa_adsp_start(void) {
-	unsigned en = 2u;
+	unsigned en = 0u;
 	(void)PE_parse_boot_argn("nuwa-adsp", &en, sizeof(en));
 	if (en == 0u) {
 		__atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE);
