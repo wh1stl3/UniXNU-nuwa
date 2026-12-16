@@ -39,6 +39,7 @@ void boot_log_tick(unsigned now);
 
 extern char boot_progress_banner_text[49][120] __attribute__((weak_import));
 extern volatile unsigned boot_progress_banner_rows __attribute__((weak_import));
+extern char boot_process_rows[10][120] __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_legacy_direct[14];
@@ -495,12 +496,23 @@ static void configureDataEps() {
 static void dumpStatusToUsb() {
 	const char *hdr = "=== NUWA STATUS ===\r\n";
 	logRingPush(hdr, strlen(hdr));
+	unsigned bannerCnt = 0;
 	if (&boot_progress_banner_rows != nullptr && &boot_progress_banner_text != nullptr) {
-		unsigned cnt = __atomic_load_n(&boot_progress_banner_rows, __ATOMIC_ACQUIRE);
-		if (cnt > 49u) cnt = 49u;
-		for (uint32_t i = 0; i < cnt; ++i) {
+		bannerCnt = __atomic_load_n(&boot_progress_banner_rows, __ATOMIC_ACQUIRE);
+		if (bannerCnt > 49u) bannerCnt = 49u;
+		for (uint32_t i = 0; i < bannerCnt; ++i) {
 			const char *row = boot_progress_banner_text[i];
 			if (row[0]) {
+				logRingPush(row, strnlen(row, 119u));
+				logRingPush("\r\n", 2u);
+			}
+		}
+	}
+	if (bannerCnt == 0u && &boot_process_rows != nullptr) {
+		for (uint32_t i = 0; i < 10u; ++i) {
+			const char *row = boot_process_rows[i];
+			if (row[0]) {
+				logRingPush("PROCE ", 6u);
 				logRingPush(row, strnlen(row, 119u));
 				logRingPush("\r\n", 2u);
 			}

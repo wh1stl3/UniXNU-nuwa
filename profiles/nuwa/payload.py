@@ -78,8 +78,10 @@ def build_boot_args(variant):
     ])
     if variant["battery"]:
         tokens.append("nuwa-battery=1")
-    if variant["diag_sb"] and not variant.get("gpu"):
-        tokens.append("nuwa-waitchain=1")
+    if variant["diag_sb"]:
+        tokens.append("banner-compact=0")
+        if not variant.get("gpu"):
+            tokens.append("nuwa-waitchain=1")
     if variant["hid_kf"]:
         tokens.append("nuwa-hid-kf=1")
     if variant["hid_rpt"]:
