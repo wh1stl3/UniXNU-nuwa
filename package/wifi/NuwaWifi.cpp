@@ -554,10 +554,8 @@ void wifiBringupThread(void *, wait_result_t) {
 	// 4. PARF V2 + RC mode + BDF-to-SID (01:00.0 -> SID 0x1401) + DBI RC setup + PERST# + LTSSM
 	// Matches Linux pcie-qcom.c (qcom_pcie_init_2_7_0 / qcom_pcie_config_sid_1_9_0) and SM8550 live.dts.
 	wr32(parf.va, 0x0000u, (rd32(parf.va, 0x0000u) & ~(1u << 29)) | (1u << 6) | (1u << 10) | (1u << 12) | (1u << 13)); // SYS_CTRL: +MSTR_ACLK_CGC_DIS | SLV_WAKEUP_EN | MST_WAKEUP_EN
-	wr32(parf.va, 0x0174u, rd32(parf.va, 0x0174u) | (1u << 4));                 // MHI_CLK_RST BYPASS
+	wr32(parf.va, 0x0174u, rd32(parf.va, 0x0174u) | 0x13u);                     // MHI_CLK_RST: BYPASS | MSTR_AXI_CLK_EN | AHB_CLK_EN
 	wr32(parf.va, 0x1000u, 0x4u);                                               // PARF_DEVICE_TYPE = RC
-	wr32(parf.va, 0x0168u, static_cast<uint32_t>(kDbiPhys));                    // PARF_DBI_BASE_ADDR
-	wr32(parf.va, 0x016Cu, 0x04000000u);                                        // PARF_SLV_ADDR_SPACE_SIZE
 	wr32(parf.va, 0x0350u, static_cast<uint32_t>(kDbiPhys));                    // PARF_DBI_BASE_ADDR_V2
 	wr32(parf.va, 0x0354u, 0u);                                                 // PARF_DBI_BASE_ADDR_V2_HI
 	wr32(parf.va, 0x0634u, static_cast<uint32_t>(kDbiPhys + 0x1000u));          // PARF_ATU_BASE_ADDR
@@ -565,7 +563,7 @@ void wifiBringupThread(void *, wait_result_t) {
 	wr32(parf.va, 0x0358u, 0u);                                                 // PARF_SLV_ADDR_SPACE_SIZE_V2
 	wr32(parf.va, 0x035Cu, 0x80000000u);                                        // PARF_SLV_ADDR_SPACE_SIZE_V2_HI
 	wr32(parf.va, 0x0020u, rd32(parf.va, 0x0020u) & ~(1u << 5));                // PM_CTRL: clr REQ_EXIT_L1
-	wr32(parf.va, 0x01A8u, 0x1Fu);                                              // PARF_AXI_MSTR_WR_ADDR_HALT_V2
+	wr32(parf.va, 0x01A8u, rd32(parf.va, 0x01A8u) | (1u << 31));                // PARF_AXI_MSTR_WR_ADDR_HALT_V2 EN
 	wr32(parf.va, 0x01ACu, 0u);                                                 // PARF_Q2A_FLUSH = 0
 	wr32(parf.va, 0x03D4u, (1u << 1) | (1u << 3));                              // NO_SNOOP_OVERRIDE (dma-coherent)
 	// Bypass BDF-to-SID hash table so all PCIE0 EP DMA unconditionally uses base SID 0x1400
@@ -581,6 +579,8 @@ void wifiBringupThread(void *, wait_result_t) {
 	wr32(dbi.va, 0x0018u, 0x00010100u);                                         // Primary=0, Sec=1, Sub=1
 	wr32(dbi.va, 0x001Cu, 0x000000F0u);                                         // Disable IO window
 	wr32(dbi.va, 0x0024u, 0x0000FFF0u);                                         // Disable Prefetchable MEM window
+	wr32(dbi.va, 0x0028u, 0u);                                                  // Prefetchable Base Upper 32b = 0
+	wr32(dbi.va, 0x002Cu, 0u);                                                  // Prefetchable Limit Upper 32b = 0
 	wr32(dbi.va, 0x00A0u, (rd32(dbi.va, 0x00A0u) & ~0xFu) | 1u);                // LNKCTL2: Gen1 for reliable PBL BHI
 	wr32(dbi.va, 0x08BCu, rd32(dbi.va, 0x08BCu) & ~1u);                         // clear DBI_RO_WR_EN
 
