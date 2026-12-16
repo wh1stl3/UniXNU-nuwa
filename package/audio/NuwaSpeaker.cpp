@@ -463,23 +463,21 @@ void speakerBringupThread(void *, wait_result_t) {
 	gSpkStage = 2;
 	gSpkHw0 = rd32(se.va, 0xE24u);
 
-	// Sweep gpio0/1 TLMM func = 2, 3, 1 (qup2_se0_l0/l1_mirb vs ibi_i3c vs cci) until an amp ACKs.
-	static const uint32_t kTryFuncs[3] = { 2u, 3u, 1u };
-	int rc0 = -6, rc1 = -6;
-	for (unsigned fi = 0; fi < 3u; ++fi) {
-		const uint32_t fn = kTryFuncs[fi];
-		gSpkFunc = fn;
-		tlmmConfigPin(tlmm.va, kGpioI2cSda, fn, 3u, 0u, false, false);
-		tlmmConfigPin(tlmm.va, kGpioI2cScl, fn, 3u, 0u, false, false);
-		IODelay(100);
-		gSpkIos = rd32(se.va, 0x908u);
-		gSpkPin = (rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) |
-		          ((rd32(tlmm.va, kGpioI2cScl * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 1) |
-		          ((rd32(tlmm.va, kGpioResetRight * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 2) |
-		          ((rd32(tlmm.va, kGpioResetLeft  * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 3);
-		rc0 = probeAndConfigAmp(se.va, gAmps[0]);
-		rc1 = probeAndConfigAmp(se.va, gAmps[1]);
-		if (rc0 == 0 || rc1 == 0) break;
+	// Use gpio0/1 func=2 (qup2_se0_l0/l1_mirb per pinctrl-sm8550.c; confirmed ios=7).
+	gSpkFunc = 2u;
+	tlmmConfigPin(tlmm.va, kGpioI2cSda, 2u, 3u, 0u, false, false);
+	tlmmConfigPin(tlmm.va, kGpioI2cScl, 2u, 3u, 0u, false, false);
+	IODelay(100);
+	gSpkIos = rd32(se.va, 0x908u);
+	// Record raw GPIO183 CFG (upper 16b) and IN_OUT (lower 4b) + SDA/SCL for reset diagnostics.
+	const uint32_t r183Cfg = rd32(tlmm.va, kGpioResetRight * kTlmmGpioStride + kTlmmGpioCfgOff);
+	const uint32_t r183Io  = rd32(tlmm.va, kGpioResetRight * kTlmmGpioStride + kTlmmGpioInOutOff);
+	gSpkPin = ((r183Cfg & 0xFFFFu) << 8) | ((r183Io & 0xFu) << 4) |
+	          (rd32(tlmm.va, kGpioI2cSda * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) |
+	          ((rd32(tlmm.va, kGpioI2cScl * kTlmmGpioStride + kTlmmGpioInOutOff) & 1u) << 1);
+	int rc0 = probeAndConfigAmp(se.va, gAmps[0]);
+	int rc1 = probeAndConfigAmp(se.va, gAmps[1]);
+	if (rc0 != 0 || rc1 != 0) {
 		uint32_t acks = 0, first = 0;
 		uint8_t dummy = 0;
 		for (uint8_t addr = 0x08u; addr <= 0x77u; ++addr) {
@@ -490,7 +488,6 @@ void speakerBringupThread(void *, wait_result_t) {
 		}
 		gSpkAckCount = acks;
 		gSpkFirstAck = first;
-		if (acks > 0u) break;
 	}
 	gSpkSeSts = rd32(se.va, kGeniSeStatus);
 	gSpkStage = (rc0 == 0 && rc1 == 0) ? 3u : 6u;

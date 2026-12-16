@@ -48,6 +48,8 @@ extern volatile uint32_t nuwa_adsp_ipcc_id __attribute__((weak_import));
 extern volatile uint32_t nuwa_adsp_qmp_st __attribute__((weak_import));
 extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
+extern volatile uint32_t nuwa_rtc_raw __attribute__((weak_import));
+extern volatile int32_t nuwa_rtc_status __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state;
 extern volatile uint32_t nuwa_dsp_vy;
 extern volatile int nuwa_wallpaper_stage __attribute__((weak_import));
@@ -581,7 +583,7 @@ static void dumpStatusToUsb() {
 		if (&native_adreno_fence_wait[0] != nullptr) {
 			char frow[160];
 			snprintf(frow, sizeof(frow),
-			         "FENCE b=%u,%u,%u,%u,%u,%u,%u,%u cp_ap=%x/%x/%x/%x\r\n",
+			         "FENCE b=%u,%u,%u,%u,%u,%u,%u,%u cp_ap=%x/%x/%x/%x rtc=%u/%d\r\n",
 			         static_cast<unsigned>(native_adreno_fence_wait[0]),
 			         static_cast<unsigned>(native_adreno_fence_wait[1]),
 			         static_cast<unsigned>(native_adreno_fence_wait[2]),
@@ -593,7 +595,9 @@ static void dumpStatusToUsb() {
 			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[0]) : 0u),
 			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[1]) : 0u),
 			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[2]) : 0u),
-			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[3]) : 0u));
+			         (&native_adreno_cp_aperture[0] != nullptr ? static_cast<unsigned>(native_adreno_cp_aperture[3]) : 0u),
+			         (&nuwa_rtc_raw != nullptr ? __atomic_load_n(&nuwa_rtc_raw, __ATOMIC_RELAXED) : 0u),
+			         (&nuwa_rtc_status != nullptr ? __atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) : -9));
 			logRingPush(frow, strlen(frow));
 		}
 		if (&nuwa_adsp_status_row != nullptr) {
