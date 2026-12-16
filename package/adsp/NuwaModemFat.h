@@ -177,9 +177,9 @@ struct Fs {
 		return imageFirstClus >= 2u;
 	}
 
-	// Find a file inside /image/ (supports both 8.3 and VFAT LFN entries).
-	bool findInImage(const char *filename, uint16_t *outClus, uint32_t *outSize) {
-		uint16_t clus = imageFirstClus;
+	// Find an entry inside a FAT16 directory cluster chain (supports 8.3 and VFAT LFN).
+	bool findInDir(uint16_t startClus, const char *filename, uint16_t *outClus, uint32_t *outSize) {
+		uint16_t clus = startClus;
 		char lfn[260];
 		bool lfnValid = false;
 		unsigned guard = 0;
@@ -231,6 +231,17 @@ struct Fs {
 			clus = nextCluster(clus);
 		}
 		return false;
+	}
+
+	bool findInImage(const char *filename, uint16_t *outClus, uint32_t *outSize) {
+		return findInDir(imageFirstClus, filename, outClus, outSize);
+	}
+
+	bool findInSubdir(const char *subdir, const char *filename, uint16_t *outClus, uint32_t *outSize) {
+		uint16_t subClus = 0;
+		uint32_t subSz = 0;
+		if (!findInDir(imageFirstClus, subdir, &subClus, &subSz) || subClus < 2u) return false;
+		return findInDir(subClus, filename, outClus, outSize);
 	}
 
 	// Read up to `maxBytes` of `/image/<filename>` into `dst`. Returns actual bytes read, or 0 on error.
