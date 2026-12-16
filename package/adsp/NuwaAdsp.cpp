@@ -18,6 +18,7 @@
 
 extern "C" {
 int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
+extern volatile uint32_t native_legacy_swapstat[16];
 }
 
 namespace {
@@ -547,9 +548,12 @@ struct GlinkRing {
 };
 
 static void adspThreadEntry(void *, wait_result_t) {
-	// Stagger ADSP bring-up past the t=4..7s launchd/UFS/GPU cold-boot current spike
-	// so low-battery boots never trip PMIC UVLO brownout.
-	IOSleep(6000);
+	// Wait until UI is actually up (dispFlips > 3) + 3s settle so ADSP's 70.5 MiB UFS read
+	// and PAS_AUTH_AND_RESET never overlap cold-boot/UFS/GPU/UI peak current (eliminates t=13s/26s reset).
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+		IOSleep(500);
+	}
+	IOSleep(3000);
 
 	// 1. Mount modem_a FAT16 on UFS LUN 4
 	NuwaModemFat::Fs fs;
@@ -625,12 +629,15 @@ static void adspThreadEntry(void *, wait_result_t) {
 	if (adspRc != 0) return;
 	__atomic_store_n(&gStage, 3u, __ATOMIC_RELEASE);
 
-	// Initiate GLINK VERSION + OPEN "PMIC_RTR_ADSP_APPS" (retry OPEN up to 15s for slow UFS boots)
+	// Give Hexagon ADSP 1.5s to bring up its SMEM GLINK service before sending VERSION + OPEN.
+	IOSleep(1500);
+
+	// Initiate GLINK VERSION + OPEN "PMIC_RTR_ADSP_APPS" (wait up to 30s with periodic doorbell, no duplicate OPEN)
 	static const char kChanName[] = "PMIC_RTR_ADSP_APPS";
 	glink.sendCmd(kGlinkCmdVersion, 1u, 0u);
 	glink.sendCmd(kGlinkCmdOpen, 1u, static_cast<uint32_t>(sizeof(kChanName)), kChanName, sizeof(kChanName));
 
-	for (unsigned w = 0; w < 1500u && (!glink.openDone || !glink.remoteIid); ++w) {
+	for (unsigned w = 0; w < 3000u && (!glink.openDone || !glink.remoteIid); ++w) {
 		glink.pollOnce(nullptr, 0, nullptr);
 		if (w > 0u && (w % 200u) == 0u && !glink.openDone) {
 			glink.ringDoorbell();
