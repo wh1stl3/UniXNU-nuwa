@@ -4,4 +4,5 @@
 8796-zzw-native-adreno-sandbox-grant.patch
 8796-zzwb-native-sandbox-grant-set-properties.patch
 8796-zzy-native-gpu-addon-mount.patch
+8796-zzy-staged-system-apps.patch
 8796-zzyc-owner-skip-launch-constraints.patch
