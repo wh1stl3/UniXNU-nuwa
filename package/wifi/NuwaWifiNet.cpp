@@ -56,6 +56,7 @@ static unsigned boot_cpu_kick(char *out, unsigned size) { if (size) snprintf(out
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
 extern "C" volatile uint32_t nuwa_wifi_dp_stats[4];
+extern "C" volatile uint32_t nuwa_wifi_ip4_be;
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
 
@@ -102,6 +103,8 @@ static_assert(sizeof(link_event) == 32, "link event layout");
 
 ifnet_t gIf;
 IOService *gController;
+volatile bpf_tap_mode gBpfMode = BPF_MODE_DISABLED;
+volatile bpf_packet_func gBpfTap = nullptr;
 uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
@@ -138,6 +141,7 @@ void post_link(bool up) {
   }
   if (!gIf) return;
   ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
+  ifnet_set_link_quality(gIf, up ? IFNET_LQM_THRESH_GOOD : IFNET_LQM_THRESH_OFF);
   struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
   payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0; snprintf(payload.data.if_name, sizeof payload.data.if_name, "en");
   struct kev_msg msg; memset(&msg, 0, sizeof msg);
@@ -246,6 +250,10 @@ void on_rx(const uint8_t *eth, size_t length) {
   }
   if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  {
+    bpf_packet_func tap = __atomic_load_n(&gBpfTap, __ATOMIC_ACQUIRE);
+    if (tap && (__atomic_load_n(&gBpfMode, __ATOMIC_ACQUIRE) & BPF_MODE_INPUT)) tap(gIf, m);
+  }
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc); inc.packets_in = 1; inc.bytes_in = static_cast<uint32_t>(length);
   const errno_t e = ifnet_input(gIf, m, &inc);
@@ -255,9 +263,18 @@ void on_rx(const uint8_t *eth, size_t length) {
 const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx };
 
 // ---- the interface ----
+errno_t if_set_bpf_tap(ifnet_t, bpf_tap_mode mode, bpf_packet_func callback) {
+  __atomic_store_n(&gBpfTap, mode ? callback : nullptr, __ATOMIC_RELEASE);
+  __atomic_store_n(&gBpfMode, mode, __ATOMIC_RELEASE);
+  return 0;
+}
 errno_t if_output(ifnet_t, mbuf_t m) {
   size_t length = mbuf_pkthdr_len(m);
   if (length >= 14 && length <= 2000) {
+    {
+      bpf_packet_func tap = __atomic_load_n(&gBpfTap, __ATOMIC_ACQUIRE);
+      if (tap && (__atomic_load_n(&gBpfMode, __ATOMIC_ACQUIRE) & BPF_MODE_OUTPUT)) tap(gIf, m);
+    }
     uint8_t frame[2000]; mbuf_copydata(m, 0, length, frame);
     note_frame(frame, length, true);
     if (nw_wifi_tx(frame, length)) log(6, "wifi-net: a frame was dropped (queue full)");
@@ -361,8 +378,7 @@ int apple80211(bool set, apple80211req &rq) {
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: gUserJoin = true; log(6, "wifi-net: leave"); nw_wifi_disconnect(); post_link(false); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey:
-    case kSsid: case kBssid: case kChannel:
-    case kAbortScan: case 383: case kVirtualIfState: case kProtocolCleanupComplete: return 0;
+    case kSsid: case kBssid: case kChannel: return 0;
     default: return EOPNOTSUPP;
     }
   }
@@ -374,7 +390,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);   // {version, lower: open system, upper: WPA2 personal or none}
-  case kCipherKey: w[0] = 1; w[1] = gKeyed ? 4u : 0u; w[2] = 0; return copy_out(rq, w, 12);   // APPLE80211_CIPHER_NONE=0, CCMP=4
+  case kCipherKey: w[0] = 1; w[1] = 0; w[2] = gKeyed ? 4u : 0u; return copy_out(rq, out.raw, 92);   // struct apple80211_key: {version, key_len=0, key_cipher_type(0=NONE,4=CCMP)}
   case kPowerSave: return answer_value(rq, 0);
   case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
     static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
@@ -542,6 +558,7 @@ OSDefineMetaClassAndStructors(IONetworkStack, IOService);
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
 extern "C" volatile uint32_t nuwa_wifi_dp_stats[4];
+extern "C" volatile uint32_t nuwa_wifi_ip4_be;
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
 
@@ -604,8 +621,14 @@ void log_traffic() {
   if (!gIf) return;
   char text[64] = "none"; ifaddr_t *list = nullptr;
   if (!ifnet_get_address_list_family(gIf, &list, AF_INET) && list) {
+    uint32_t ip4 = 0;
     if (list[0]) { struct sockaddr_in a; memset(&a, 0, sizeof a);
-      if (!ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&a), sizeof a)) { const uint8_t *b = reinterpret_cast<const uint8_t *>(&a.sin_addr); snprintf(text, sizeof text, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]); } }
+      if (!ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&a), sizeof a)) {
+        memcpy(&ip4, &a.sin_addr, 4);
+        const uint8_t *b = reinterpret_cast<const uint8_t *>(&a.sin_addr);
+        snprintf(text, sizeof text, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+      } }
+    __atomic_store_n(&nuwa_wifi_ip4_be, ip4, __ATOMIC_RELEASE);
     ifnet_free_address_list(list); }
   struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
   char tx[160]; nw_wifi_tx_reasons(tx, sizeof tx);
@@ -748,6 +771,7 @@ extern "C" void nuwa_iokit_busy_row(char *buf, size_t cap) {
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4] = { 0, 0, 0, 0 };
 extern "C" volatile uint32_t nuwa_wifi_dp_stats[4] = { 0, 0, 0, 0 };
+extern "C" volatile uint32_t nuwa_wifi_ip4_be = 0;
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8] = { 0 };
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos = 0;
 
@@ -760,7 +784,7 @@ extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]) {
   struct ifnet_init_eparams p; memset(&p, 0, sizeof p);
   p.ver = IFNET_INIT_CURRENT_VERSION; p.len = sizeof p; p.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO; p.name = "en"; p.unit = 0; p.family = IFNET_FAMILY_ETHERNET; p.subfamily = IFNET_SUBFAMILY_WIFI; p.type = IFT_ETHER;
   p.output = if_output; p.demux = ether_demux; p.add_proto = ether_add_proto; p.del_proto = ether_del_proto; p.check_multi = ether_check_multi; p.framer = ether_frameout;
-  p.ioctl = if_ioctl; p.event = if_event_stub; static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }; p.broadcast_addr = bcast; p.broadcast_len = 6;
+  p.ioctl = if_ioctl; p.set_bpf_tap = if_set_bpf_tap; p.event = if_event_stub; static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }; p.broadcast_addr = bcast; p.broadcast_len = 6;
   // Without NX_NOAUTO the stack puts a compatibility nexus in front of a Wi-Fi "en" interface, and its input no longer goes through the
   // interface's own input thread.
   ifnet_t ifp = nullptr; errno_t e = ifnet_allocate_extended(&p, &ifp);

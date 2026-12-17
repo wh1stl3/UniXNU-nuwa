@@ -27,6 +27,7 @@ extern "C" void nuwa_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_NuwaWif
 extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]);
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
 extern "C" volatile uint32_t nuwa_wifi_dp_stats[4] __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_wifi_ip4_be __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
 
@@ -451,9 +452,11 @@ extern "C" void nuwa_wifi_nw_diag(char *buf, size_t cap) {
 	const uint32_t dpRx = (&nuwa_wifi_dp_stats != nullptr) ? __atomic_load_n(&nuwa_wifi_dp_stats[1], __ATOMIC_RELAXED) : 0u;
 	const uint32_t dpDo = (&nuwa_wifi_dp_stats != nullptr) ? __atomic_load_n(&nuwa_wifi_dp_stats[2], __ATOMIC_RELAXED) : 0u;
 	const uint32_t dpDi = (&nuwa_wifi_dp_stats != nullptr) ? __atomic_load_n(&nuwa_wifi_dp_stats[3], __ATOMIC_RELAXED) : 0u;
-	snprintf(buf, cap, "mhi=%x ee=%x flt=%x dp=%u/%u/%u/%u net=%u/%u/%u/%u[%s] log=[%.40s]",
+	const uint32_t ip4 = (&nuwa_wifi_ip4_be != nullptr) ? __atomic_load_n(&nuwa_wifi_ip4_be, __ATOMIC_ACQUIRE) : 0u;
+	const uint8_t *ipb = reinterpret_cast<const uint8_t *>(&ip4);
+	snprintf(buf, cap, "mhi=%x ee=%x flt=%x dp=%u/%u/%u/%u ip=%u.%u.%u.%u net=%u/%u/%u/%u[%s] log=[%.40s]",
 	         mhiSt, ee, gFault ? static_cast<unsigned>(*gFault) : 0u,
-	         dpTx, dpRx, dpDo, dpDi,
+	         dpTx, dpRx, dpDo, dpDi, ipb[0], ipb[1], ipb[2], ipb[3],
 	         __atomic_load_n(&nuwa_wifi_net_stats[0], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[1], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[2], __ATOMIC_RELAXED),
