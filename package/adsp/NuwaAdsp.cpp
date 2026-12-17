@@ -2588,21 +2588,34 @@ extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
 	}
 	const NuwaAudioDiag *dg = reinterpret_cast<const NuwaAudioDiag *>(
 	    reinterpret_cast<const uint8_t *>(gAudioCtl) + NUWA_AUDIO_DIAG_OFFSET);
-	char unk[40];
+	char unk[64];
 	size_t uo = 0;
 	const uint32_t cnt = dg->count < 4u ? dg->count : 4u;
-	for (uint32_t i = 0; i < cnt && uo + 6u < sizeof(unk); ++i) {
+	for (uint32_t i = 0; i < cnt && uo + 12u < sizeof(unk); ++i) {
 		const uint32_t v = dg->selector[i];
-		auto ch = [](uint32_t x) -> char { return (x >= 32u && x < 127u) ? static_cast<char>(x) : '.'; };
+		const uint32_t w = dg->where[i];
 		if (i) unk[uo++] = ',';
-		unk[uo++] = ch(v >> 24); unk[uo++] = ch((v >> 16) & 0xFFu);
-		unk[uo++] = ch((v >> 8) & 0xFFu); unk[uo++] = ch(v & 0xFFu);
+		if (w == 0xEE000000u) {
+			uo += static_cast<size_t>(snprintf(unk + uo, sizeof(unk) - uo, "T:%x", v));
+		} else {
+			auto ch = [](uint32_t x) -> char { return (x >= 32u && x < 127u) ? static_cast<char>(x) : '.'; };
+			unk[uo++] = ch(v >> 24); unk[uo++] = ch((v >> 16) & 0xFFu);
+			unk[uo++] = ch((v >> 8) & 0xFFu); unk[uo++] = ch(v & 0xFFu);
+		}
 	}
 	unk[uo] = '\0';
+	char va[128];
+	size_t vo = 0;
+	const uint32_t vlen = dg->va_path_len < (sizeof(va) - 1u) ? dg->va_path_len : (sizeof(va) - 1u);
+	for (uint32_t i = 0; i < vlen && i < sizeof(dg->va_path); ++i) {
+		const char c = dg->va_path[i];
+		va[vo++] = (c >= 32 && c < 127) ? c : '.';
+	}
+	va[vo] = '\0';
 	snprintf(buf, cap,
-	         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u unk=%u(%s)",
+	         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u unk=%u(%s) va=[%s]",
 	         s0, s1, s3, s5, dg->loads, dg->volume_milli, dg->volume_sets, dg->muted,
 	         dg->start_io_calls, dg->stop_io_calls, dg->writes, dg->frames_total,
 	         dg->mix_peak, dg->host_clock, dg->host_clock_result,
-	         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED), dg->count, unk);
+	         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED), dg->count, unk, va);
 }
