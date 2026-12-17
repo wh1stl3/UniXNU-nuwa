@@ -1426,7 +1426,10 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 		return;
 	}
 
-	// 8. PREPARE & START both subgraphs (speaker device 0x4005 first, then playback stream 0x4001)
+	// 8. PREPARE & START both subgraphs only when boot test tone is explicitly enabled (nuwa-audio-tone=1).
+	// Default OFF now that dual CS35L41 hardware playback is verified audible; TLMM/PRM/SHMEM stay ready.
+	uint32_t toneEn = 0u;
+	(void)PE_parse_boot_argn("nuwa-audio-tone", &toneEn, sizeof(toneEn));
 	auto graphCmd = [&](uint32_t op, uint32_t sg, uint32_t tok, uint32_t errCode) -> bool {
 		ArW w = { buf, 0u, sizeof(buf), false };
 		const uint32_t cmd = w.cmdStart();
@@ -1436,69 +1439,71 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 		w.cmdEnd(cmd);
 		return !w.bad && sendAndWait(1u, tok, op, w.n, errCode);
 	};
-	// Power up Dual CS35L41 BEFORE GRAPH_PREPARE/START (exact AudioProbe.cpp:668-669 order)
-	uint32_t irq0 = 0u, irq1 = 0u;
-	if (&nuwa_speaker_set_active != nullptr) {
-		(void)nuwa_speaker_set_active(true, &irq0, &irq1);
-	}
-	__atomic_store_n(&gToneStage, 7u, __ATOMIC_RELEASE);
-	if (!graphCmd(0x01001001u, kSgSpk,  0x107u, 0xE009u) ||
-	    !graphCmd(0x01001001u, kSgPlay, 0x108u, 0xE019u)) {
-		if (&nuwa_speaker_set_active != nullptr) (void)nuwa_speaker_set_active(false, &irq0, &irq1);
-		bmap->release();
-		return;
-	}
-	__atomic_store_n(&gToneStage, 8u, __ATOMIC_RELEASE);
-	if (!graphCmd(0x01001002u, kSgSpk,  0x109u, 0xE00Au) ||
-	    !graphCmd(0x01001002u, kSgPlay, 0x10Au, 0xE01Au)) {
-		if (&nuwa_speaker_set_active != nullptr) (void)nuwa_speaker_set_active(false, &irq0, &irq1);
-		bmap->release();
-		return;
-	}
-
-	// 9. Queue 4 initial periods and feed 150 periods (~1.5 s)
-	__atomic_store_n(&gToneStage, 9u, __ATOMIC_RELEASE);
-	glink.dataDoneCnt = 0u;
-	uint32_t sent = 0u;
-	constexpr uint32_t kTotalPeriods = 150u;
-	auto queuePeriod = [&](uint32_t idx) -> bool {
-		const uint32_t slot = idx & 3u;
-		ArW w = { buf, 0u, sizeof(buf), false };
-		w.put32(kBufPhys + slot * kPeriodStride); w.put32(1u); w.put32(mapH); w.put32(kPeriodBytes);
-		w.put32(0); w.put32(0); w.put32(0);
-		w.put32(0); w.put32(0); w.put32(0); w.put32(0);
-		return glink.sendGpr(kClientPort, kIidShmem, 0x200u + idx, 0x0400100Au, buf, w.n);
-	};
-	for (uint32_t i = 0; i < 4u; ++i) {
-		if (queuePeriod(sent)) sent++;
-	}
-	bool midPolled = false;
-	for (unsigned ms = 0; ms < 2200u && glink.dataDoneCnt < kTotalPeriods; ++ms) {
-		for (unsigned d = 0; d < 16u && glink.rxAvail() >= 8u; ++d) {
-			(void)glink.pollOnce(nullptr, 0, nullptr);
+	if (toneEn) {
+		// Power up Dual CS35L41 BEFORE GRAPH_PREPARE/START (exact AudioProbe.cpp:668-669 order)
+		uint32_t irq0 = 0u, irq1 = 0u;
+		if (&nuwa_speaker_set_active != nullptr) {
+			(void)nuwa_speaker_set_active(true, &irq0, &irq1);
 		}
-		if (!midPolled && glink.dataDoneCnt >= 10u) {
-			midPolled = true;
-			if (&nuwa_speaker_poll_diag != nullptr) {
-				nuwa_speaker_poll_diag();
+		__atomic_store_n(&gToneStage, 7u, __ATOMIC_RELEASE);
+		if (!graphCmd(0x01001001u, kSgSpk,  0x107u, 0xE009u) ||
+		    !graphCmd(0x01001001u, kSgPlay, 0x108u, 0xE019u)) {
+			if (&nuwa_speaker_set_active != nullptr) (void)nuwa_speaker_set_active(false, &irq0, &irq1);
+			bmap->release();
+			return;
+		}
+		__atomic_store_n(&gToneStage, 8u, __ATOMIC_RELEASE);
+		if (!graphCmd(0x01001002u, kSgSpk,  0x109u, 0xE00Au) ||
+		    !graphCmd(0x01001002u, kSgPlay, 0x10Au, 0xE01Au)) {
+			if (&nuwa_speaker_set_active != nullptr) (void)nuwa_speaker_set_active(false, &irq0, &irq1);
+			bmap->release();
+			return;
+		}
+
+		// 9. Queue 4 initial periods and feed 150 periods (~1.5 s)
+		__atomic_store_n(&gToneStage, 9u, __ATOMIC_RELEASE);
+		glink.dataDoneCnt = 0u;
+		uint32_t sent = 0u;
+		constexpr uint32_t kTotalPeriods = 150u;
+		auto queuePeriod = [&](uint32_t idx) -> bool {
+			const uint32_t slot = idx & 3u;
+			ArW w = { buf, 0u, sizeof(buf), false };
+			w.put32(kBufPhys + slot * kPeriodStride); w.put32(1u); w.put32(mapH); w.put32(kPeriodBytes);
+			w.put32(0); w.put32(0); w.put32(0);
+			w.put32(0); w.put32(0); w.put32(0); w.put32(0);
+			return glink.sendGpr(kClientPort, kIidShmem, 0x200u + idx, 0x0400100Au, buf, w.n);
+		};
+		for (uint32_t i = 0; i < 4u; ++i) {
+			if (queuePeriod(sent)) sent++;
+		}
+		bool midPolled = false;
+		for (unsigned ms = 0; ms < 2200u && glink.dataDoneCnt < kTotalPeriods; ++ms) {
+			for (unsigned d = 0; d < 16u && glink.rxAvail() >= 8u; ++d) {
+				(void)glink.pollOnce(nullptr, 0, nullptr);
 			}
+			if (!midPolled && glink.dataDoneCnt >= 10u) {
+				midPolled = true;
+				if (&nuwa_speaker_poll_diag != nullptr) {
+					nuwa_speaker_poll_diag();
+				}
+			}
+			while (sent < kTotalPeriods && (sent - glink.dataDoneCnt) < 4u) {
+				if (!queuePeriod(sent)) break;
+				sent++;
+			}
+			if (sent >= kTotalPeriods && ms > 1800u) break;
+			IOSleep(1);
 		}
-		while (sent < kTotalPeriods && (sent - glink.dataDoneCnt) < 4u) {
-			if (!queuePeriod(sent)) break;
-			sent++;
+		if (&nuwa_speaker_set_active != nullptr) {
+			(void)nuwa_speaker_set_active(false, &irq0, &irq1);
 		}
-		if (sent >= kTotalPeriods && ms > 1800u) break;
-		IOSleep(1);
-	}
-	if (&nuwa_speaker_set_active != nullptr) {
-		(void)nuwa_speaker_set_active(false, &irq0, &irq1);
-	}
-	__atomic_store_n(&gToneSent, sent, __ATOMIC_RELEASE);
-	__atomic_store_n(&gToneDone, glink.dataDoneCnt, __ATOMIC_RELEASE);
+		__atomic_store_n(&gToneSent, sent, __ATOMIC_RELEASE);
+		__atomic_store_n(&gToneDone, glink.dataDoneCnt, __ATOMIC_RELEASE);
 
-	// 10. STOP & CLOSE cleanly (stream first, then speaker device)
-	(void)graphCmd(0x01001003u, kSgPlay, 0x10Bu, 0u);
-	(void)graphCmd(0x01001003u, kSgSpk,  0x10Cu, 0u);
+		// 10. STOP & CLOSE cleanly (stream first, then speaker device)
+		(void)graphCmd(0x01001003u, kSgPlay, 0x10Bu, 0u);
+		(void)graphCmd(0x01001003u, kSgSpk,  0x10Cu, 0u);
+	}
 	(void)graphCmd(0x01001004u, kSgPlay, 0x10Du, 0u);
 	(void)graphCmd(0x01001004u, kSgSpk,  0x10Eu, 0u);
 	__atomic_store_n(&gToneStage, 10u, __ATOMIC_RELEASE);

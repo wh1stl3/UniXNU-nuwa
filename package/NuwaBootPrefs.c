@@ -267,6 +267,61 @@ bp_clear_stale_icons_cache(proc_t p, user_addr_t scratch,
 }
 
 static void
+bp_clear_stale_posterboard_cache(proc_t p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-cleared";
+	static const char src[]    = "/private/var/mobile/Library/PosterBoard";
+	static const char dst[]    = "/private/var/mobile/Library/PosterBoard.stale";
+
+	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
+	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };
+	int32_t dfd = -1;
+	if (open(p, &dir_oa, &dfd) != 0 || dfd < 0) { (*skipped)++; return; }
+	struct close_args dcl = { .fd = dfd };
+	int32_t dres = 0;
+	(void)sys_close(p, &dcl, &dres);
+
+	if (bp_copy_path(scratch, marker, 0x200) != 0) { (*failed)++; return; }
+	struct open_args check_oa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
+	int32_t fd = -1;
+	if (open(p, &check_oa, &fd) == 0 && fd >= 0) {
+		struct close_args cla = { .fd = fd };
+		int32_t cres = 0;
+		(void)sys_close(p, &cla, &cres);
+		(*skipped)++;
+		return;
+	}
+	if (bp_copy_path(scratch, src, 0x200) == 0 &&
+	    bp_copy_path(scratch + 0x200, dst, 0x200) == 0) {
+		struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
+		int32_t rres = 0;
+		(void)rename(p, &ra, &rres);
+	}
+	if (bp_copy_path(scratch, marker, 0x200) == 0) {
+		struct open_args moa = {
+			.path = scratch,
+			.flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+			.mode = 0644,
+		};
+		fd = -1;
+		if (open(p, &moa, &fd) == 0 && fd >= 0) {
+			struct fchown_args ca = { .fd = fd, .uid = 501, .gid = 501 };
+			int32_t cres = 0;
+			(void)fchown(p, &ca, &cres);
+			struct close_args cla = { .fd = fd };
+			(void)sys_close(p, &cla, &cres);
+			(*written)++;
+		} else {
+			(*failed)++;
+		}
+	} else {
+		(*failed)++;
+	}
+}
+
+static void
 bp_ensure_no_surface_flush(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
@@ -326,6 +381,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	/* Keep skip_setup seed's native Apple com.apple.purplebuddy.plist intact. */
 	bp_clear_stale_wallpaper_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_icons_cache(p, scratch, &written, &skipped, &failed);
+	bp_clear_stale_posterboard_cache(p, scratch, &written, &skipped, &failed);
 	bp_ensure_no_surface_flush(p, scratch, &written, &skipped, &failed);
 
 	nuwa_boot_prefs_diag = (failed << 16) | (skipped << 8) | written;
