@@ -32,6 +32,7 @@ void nuwa_wifi_mhi_start(volatile uint32_t *atu, volatile uint32_t *cfg,
 int32_t nuwa_wifi_mhi_prep_rc(void) __attribute__((weak_import));
 void nuwa_wifi_nw_status(uint32_t *outStart, int32_t *outRc, uint32_t *outStage,
                          uint32_t *outScans, uint32_t *outBss, uint32_t *outMsi, int32_t *outErr) __attribute__((weak_import));
+void nuwa_wifi_nw_diag(char *buf, size_t cap) __attribute__((weak_import));
 }
 
 namespace {
@@ -666,7 +667,6 @@ void wifiBringupThread(void *, wait_result_t) {
 	wr32(dbi.va, 0x0024u, 0x0000FFF0u);                                         // Disable Prefetchable MEM window
 	wr32(dbi.va, 0x0028u, 0u);                                                  // Prefetchable Base Upper 32b = 0
 	wr32(dbi.va, 0x002Cu, 0u);                                                  // Prefetchable Limit Upper 32b = 0
-	wr32(dbi.va, 0x00A0u, (rd32(dbi.va, 0x00A0u) & ~0xFu) | 1u);                // LNKCTL2: Gen1 for reliable PBL BHI
 	wr32(dbi.va, 0x08BCu, rd32(dbi.va, 0x08BCu) & ~1u);                         // clear DBI_RO_WR_EN
 
 	tlmmConfigPin(tlmm.va, kGpioPerst, 0u, 0u, 0u, true, true);
@@ -1259,8 +1259,12 @@ extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
 	if (&nuwa_wifi_nw_status != nullptr) {
 		nuwa_wifi_nw_status(&nwStart, &nwRc, &nwSt, &nwScans, &nwBss, &nwMsi, &nwErr);
 	}
+	char diag[160] = "";
+	if (&nuwa_wifi_nw_diag != nullptr) {
+		nuwa_wifi_nw_diag(diag, sizeof(diag));
+	}
 	snprintf(buf, cap,
-	         "WIFI st=%u rails=%u/8 sn7=%u phy=%u ltssm=%02x lnk=%x id=%08x nw=%d/%u/%d/%u/%u/%u/%u/%d",
+	         "WIFI st=%u rails=%u/8 sn7=%u phy=%u ltssm=%02x lnk=%x id=%08x nw=%d/%u/%d/%u/%u/%u/%u/%d %s",
 	         static_cast<unsigned>(gWifiStage),
 	         static_cast<unsigned>(gWifiRailsOk),
 	         static_cast<unsigned>(gWifiSn7Ok),
@@ -1275,5 +1279,6 @@ extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(nwScans),
 	         static_cast<unsigned>(nwBss),
 	         static_cast<unsigned>(nwMsi),
-	         static_cast<int>(nwErr));
+	         static_cast<int>(nwErr),
+	         diag);
 }
