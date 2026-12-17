@@ -25,6 +25,8 @@ extern "C" int nuwa_wifi_firmware_get(const char *name, const uint8_t **data, si
 extern "C" uint8_t *nuwa_wifi_dma_cached_alias(const uint8_t *wc);
 extern "C" void nuwa_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_NuwaWifiNet.cpp");
 extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]);
+extern "C" void nuwa_wifi_net_flush_rx(void);
+extern "C" void thread_yield_to_preemption(void);
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
 extern "C" volatile uint32_t nuwa_wifi_dp_stats[4] __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_wifi_ip4_be __attribute__((weak_import));
@@ -390,7 +392,6 @@ void workerWait(unsigned ms) {
 		return;
 	}
 	(void)thread_block(THREAD_CONTINUE_NULL);
-	__atomic_store_n(&gWake, 0u, __ATOMIC_RELEASE);
 }
 
 bool netStart() {
@@ -503,8 +504,10 @@ extern "C" void nuwa_wifi_nw_run(volatile uint32_t *bar, size_t barBytes,
 
 	(void)msiAttach();
 	bool netDone = false;
+	uint64_t sliceStarted = pNow();
 	for (;;) {
 		const int busy = nw_wifi_step();
+		if (netDone) nuwa_wifi_net_flush_rx();
 		if (!netDone && nw_wifi_stats.stage >= 4u) {
 			netDone = true;
 			nwLog(5, "wifi: network side %s", netStart() ? "started" : "failed");
@@ -512,6 +515,13 @@ extern "C" void nuwa_wifi_nw_run(volatile uint32_t *bar, size_t barBytes,
 		if (!busy) {
 			if (gMsiAttached) workerWait(10u);
 			else IOSleep(1);
+			sliceStarted = pNow();
+		} else {
+			const uint64_t now = pNow();
+			if (now - sliceStarted >= 2ULL) {
+				thread_yield_to_preemption();
+				sliceStarted = pNow();
+			}
 		}
 	}
 }
