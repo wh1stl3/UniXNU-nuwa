@@ -26,6 +26,7 @@ void nuwa_spmi_lock(void) __attribute__((weak_import));
 void nuwa_spmi_unlock(void) __attribute__((weak_import));
 void nuwa_wifi_dma_reserve(void) __attribute__((weak_import));
 void nuwa_wifi_publish_mac(void) __attribute__((weak_import));
+bool nuwa_wifi_embedded_fw_get(const char *name, const uint8_t **outData, size_t *outSize) __attribute__((weak_import));
 void nuwa_wifi_mhi_start(volatile uint32_t *atu, volatile uint32_t *cfg,
                          volatile uint32_t *dbi, volatile uint32_t *parf,
                          bool coldReset) __attribute__((weak_import));
@@ -524,18 +525,14 @@ void prepareWifiSleepClock() {
 }
 
 void wifiBringupThread(void *, wait_result_t) {
-	// Wait until lock screen is settled (dispFlips >= 15), then wait until NuwaAdsp finishes
-	// its LUN 4 read & PAS_AUTH_AND_RESET (+ 3s settle) so WCN7850 8-rail VRM power-on
-	// and PCIe0 link training NEVER overlap ADSP power-on current or LUN 4 UFS reads.
-	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
-		IOSleep(500);
+	// Publish /chosen/mac-address-wifi0 immediately at early boot BEFORE launchd starts
+	// MobileGestalt/wifid/configd, and bring up WCN7850 + en0 early (firmware is embedded
+	// in kernel RAM via NuwaWifiFwStore, so it never touches UFS LUN 4 and completes well
+	// before ADSP starts at flips >= 15 + 5s).
+	if (&nuwa_wifi_publish_mac != nullptr) {
+		nuwa_wifi_publish_mac();
 	}
-	if (&nuwa_adsp_lun4_done != nullptr) {
-		for (unsigned w = 0; w < 200u && !nuwa_adsp_lun4_done(); ++w) {
-			IOSleep(200);
-		}
-	}
-	IOSleep(3000);
+	IOSleep(2000);
 
 	Region gcc, tlmm, cmddb, rsc, parf, phy, tcsr, dbi, ecam;
 	if (!mapRegion(kGccPhys, kGccSize, gcc) ||
@@ -711,13 +708,15 @@ void wifiBringupThread(void *, wait_result_t) {
 	// Wait for NuwaAdsp LUN 4 reads to finish, mount modem_b/modem_a FAT16 once for
 	// nuwa_wifi_firmware_get(), then hand off BAR0/SID/SMMU(0x80000000)/MHI/QMI/WMI.
 	if (&nuwa_wifi_mhi_start != nullptr) {
-		if (&nuwa_adsp_lun4_done != nullptr) {
-			for (unsigned w = 0; w < 200u && !nuwa_adsp_lun4_done(); ++w) {
-				IOSleep(200);
+		if (&nuwa_wifi_embedded_fw_get == nullptr) {
+			if (&nuwa_adsp_lun4_done != nullptr) {
+				for (unsigned w = 0; w < 200u && !nuwa_adsp_lun4_done(); ++w) {
+					IOSleep(200);
+				}
 			}
-		}
-		if (!gWifiModemFs.mountFromGpt(wifiUfsLun4Read, nullptr, "modem_b")) {
-			(void)gWifiModemFs.mountFromGpt(wifiUfsLun4Read, nullptr, "modem_a");
+			if (!gWifiModemFs.mountFromGpt(wifiUfsLun4Read, nullptr, "modem_b")) {
+				(void)gWifiModemFs.mountFromGpt(wifiUfsLun4Read, nullptr, "modem_a");
+			}
 		}
 		gWifiStage = 12u;
 		nuwa_wifi_mhi_start(

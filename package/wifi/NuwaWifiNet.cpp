@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/OSAtomic.h>
@@ -54,6 +55,8 @@ static int boot_kthread_report(const char *, char *out, unsigned size) { if (siz
 static unsigned boot_cpu_kick(char *out, unsigned size) { if (size) snprintf(out, size, "not available on nuwa"); return 0; }
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
+extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
+extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
 
 namespace {
 
@@ -71,6 +74,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kAbortScan = 382, kVirtualIfState = 503, kProtocolCleanupComplete = 560,
 };
 // events
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
@@ -313,7 +317,18 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) nw_wifi_disconnect(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: {
+      bool on = rq.req_val != 0;
+      if (rq.req_data && rq.req_len >= 12) {
+        uint32_t in[6];
+        if (copy_in(rq, in, sizeof in)) return EFAULT;
+        on = in[2] != 0;
+      }
+      gUserJoin = true; gPower = on;
+      log(6, "wifi-net: power set %u", on ? 1u : 0u);
+      if (!gPower) nw_wifi_disconnect();
+      post_event(kEvPowerChanged, nullptr, 0);
+      return 0; }
     case kScanReq: case kScanReqMultiple: {
       uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;
       uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;
@@ -343,7 +358,10 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24);
+  case kPower:
+    rq.req_val = gPower ? 1 : 0;
+    if (rq.req_data && rq.req_len > 0) { w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24); }
+    return 0;
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);   // {version, lower: open system, upper: WPA2 personal or none}
@@ -396,6 +414,15 @@ errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
     }
     __atomic_store_n(&nuwa_wifi_net_stats[3], static_cast<uint32_t>(rq->req_type), __ATOMIC_RELAXED);
     int e = apple80211(cmd == SIOCSA80211, *rq);
+    // Record compact ioctl trace (last 8 entries) into nuwa_wifi_net_hist for status row.
+    {
+      const uint32_t idx = __atomic_fetch_add(&nuwa_wifi_net_hist_pos, 1u, __ATOMIC_RELAXED) & 7u;
+      const uint32_t packed = (static_cast<uint32_t>(rq->req_type & 0xFFFF) << 16) |
+                              ((cmd == SIOCSA80211 ? 1u : 0u) << 15) |
+                              (static_cast<uint32_t>(e & 0xFF) << 7) |
+                              static_cast<uint32_t>(len > 127u ? 127u : len);
+      __atomic_store_n(&nuwa_wifi_net_hist[idx], packed, __ATOMIC_RELAXED);
+    }
     // every request with its answer, for the first few hundred; then a type's first one only
     static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
     if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
@@ -422,8 +449,10 @@ class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Co
 OSDefineMetaClassAndStructors(IO80211Controller, IOService);
 class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
 OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
+class IOEthernetInterface : public IONetworkInterface { OSDeclareDefaultStructors(IOEthernetInterface); };
+OSDefineMetaClassAndStructors(IOEthernetInterface, IONetworkInterface);
 // The system's network configuration and wireless daemon tell a wireless interface by its class name.
-class IO80211Interface : public IONetworkInterface {
+class IO80211Interface : public IOEthernetInterface {
   OSDeclareDefaultStructors(IO80211Interface);
  public:
   IOReturn newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **) APPLE_KEXT_OVERRIDE {
@@ -431,7 +460,7 @@ class IO80211Interface : public IONetworkInterface {
     return kIOReturnUnsupported;
   }
 };
-OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface);
+OSDefineMetaClassAndStructors(IO80211Interface, IOEthernetInterface);
 
 // The network configuration's interface namer waits for a service of this class, opens it and only then publishes that IOKit is quiet;
 // everything that lists interfaces (the wireless daemon among them) waits for that. Interfaces here are named when they are made, so the
@@ -466,6 +495,8 @@ class IONetworkStack : public IOService {
 OSDefineMetaClassAndStructors(IONetworkStack, IOService);
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
+extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
+extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
 
 namespace {
 
@@ -486,21 +517,36 @@ void publish_registry(const char *ifname) {
       if (!publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else stack->release();
     }
   }
+  IORegistryEntry *wlanEntry = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane);
+  IOService *ctrlProvider = OSDynamicCast(IOService, wlanEntry);
+  if (!ctrlProvider) ctrlProvider = platform;
   IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
   IO80211Interface *wlan = OSTypeAlloc(IO80211Interface);
-  if (!platform || !controller || !wlan || !controller->init() || !wlan->init()) { OSSafeReleaseNULL(controller); OSSafeReleaseNULL(wlan); log(3, "wifi-net: registry objects not made"); return; }
+  if (!platform || !controller || !wlan || !controller->init() || !wlan->init()) {
+    OSSafeReleaseNULL(controller); OSSafeReleaseNULL(wlan);
+    if (wlanEntry) wlanEntry->release();
+    log(3, "wifi-net: registry objects not made"); return;
+  }
   if (OSData *mac = OSData::withBytes(gMac, 6)) { controller->setProperty("IOMACAddress", mac); mac->release(); }
+  if (OSNumber *n = OSNumber::withNumber(1ULL, 32)) { controller->setProperty("IOLinkStatus", n); n->release(); }
+  if (OSNumber *n = OSNumber::withNumber(0ULL, 64)) { controller->setProperty("IOLinkSpeed", n); n->release(); }
   controller->setProperty("IOBuiltin", true);
   controller->setProperty("NativeSandboxGrantProcess", kWifiGrant);
-  controller = static_cast<IO80211Controller *>(publish(controller, platform, "NuwaWLANController"));
+  controller = static_cast<IO80211Controller *>(publish(controller, ctrlProvider, "NuwaWLANController"));
+  if (wlanEntry) wlanEntry->release();
   if (!controller) { wlan->release(); log(3, "wifi-net: the controller did not start"); return; }
   wlan->setProperty("IOInterfaceName", ifname); wlan->setProperty("BSD Name", ifname); wlan->setProperty("IOInterfaceNamePrefix", "en");
   if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
   if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
+  if (OSNumber *n = OSNumber::withNumber(1500ULL, 32)) { wlan->setProperty("IOMaxTransferUnit", n); n->release(); }
+  if (OSNumber *n = OSNumber::withNumber(6ULL, 32)) { wlan->setProperty("IOMediaAddressLength", n); n->release(); }
+  if (OSNumber *n = OSNumber::withNumber(14ULL, 32)) { wlan->setProperty("IOMediaHeaderLength", n); n->release(); }
+  if (OSData *mac = OSData::withBytes(gMac, 6)) { wlan->setProperty("IOMACAddress", mac); mac->release(); }
   wlan->setProperty("IOBuiltin", true); wlan->setProperty("IOPrimaryInterface", true); wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
+  wlan->setProperty("IO80211CountryCode", "US");
   wlan->setProperty("IO80211HardwareVersion", "WCN7850"); wlan->setProperty("IO80211DriverVersion", "nuwa-1.0");
   wlan->setProperty("NativeSandboxGrantProcess", kWifiGrant);
-  if (!publish(wlan, controller, "NuwaWLAN")) log(3, "wifi-net: the interface service did not start");
+  if (!publish(wlan, controller, ifname)) log(3, "wifi-net: the interface service did not start");
   else { __atomic_store_n(&nuwa_wifi_net_stats[0], 3u, __ATOMIC_RELEASE); wlan->release(); }
   controller->release();
 }
@@ -619,6 +665,8 @@ void autoJoin(void *, wait_result_t) {
 }  // namespace
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4] = { 0, 0, 0, 0 };
+extern "C" volatile uint32_t nuwa_wifi_net_hist[8] = { 0 };
+extern "C" volatile uint32_t nuwa_wifi_net_hist_pos = 0;
 
 // Called once the module has a station interface and a hardware address.
 extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]) {

@@ -26,6 +26,8 @@ extern "C" uint8_t *nuwa_wifi_dma_cached_alias(const uint8_t *wc);
 extern "C" void nuwa_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_NuwaWifiNet.cpp");
 extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]);
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
+extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
+extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
 
 namespace {
 
@@ -433,16 +435,24 @@ extern "C" void nuwa_wifi_nw_diag(char *buf, size_t cap) {
 			ee = gBar[(bhi + 0x28u) / 4];
 		}
 	}
-	snprintf(buf, cap, "mhi=%x ee=%x flt=%x net=%u/%u/%u/%u fw=%s(%d,%u) log=[%.64s]",
+	char hist[96];
+	size_t ho = 0;
+	const uint32_t hp = __atomic_load_n(&nuwa_wifi_net_hist_pos, __ATOMIC_RELAXED);
+	const uint32_t hn = hp < 8u ? hp : 8u;
+	for (uint32_t i = 0; i < hn && ho + 12u < sizeof(hist); ++i) {
+		const uint32_t p = __atomic_load_n(&nuwa_wifi_net_hist[(hp - hn + i) & 7u], __ATOMIC_RELAXED);
+		if (i) hist[ho++] = ',';
+		ho += static_cast<size_t>(snprintf(hist + ho, sizeof(hist) - ho, "%u%c%u",
+		                                   (p >> 16) & 0xFFFFu, (p & 0x8000u) ? 's' : 'g', (p >> 7) & 0xFFu));
+	}
+	hist[ho] = '\0';
+	snprintf(buf, cap, "mhi=%x ee=%x flt=%x net=%u/%u/%u/%u[%s] log=[%.48s]",
 	         mhiSt, ee, gFault ? static_cast<unsigned>(*gFault) : 0u,
 	         __atomic_load_n(&nuwa_wifi_net_stats[0], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[1], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[2], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[3], __ATOMIC_RELAXED),
-	         gLastFwName,
-	         static_cast<int>(__atomic_load_n(&gLastFwRc, __ATOMIC_RELAXED)),
-	         static_cast<unsigned>(__atomic_load_n(&gLastFwSz, __ATOMIC_RELAXED)),
-	         gLastNwLog);
+	         hist, gLastNwLog);
 }
 
 extern "C" void nuwa_wifi_nw_status(uint32_t *outStart, int32_t *outRc, uint32_t *outStage,
