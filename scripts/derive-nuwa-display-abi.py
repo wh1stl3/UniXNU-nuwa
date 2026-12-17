@@ -646,6 +646,12 @@ public:
         memcpy(&head, reinterpret_cast<const char *>(this) + %(pending_head)d, sizeof(head));
         return head;
     }
+    const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {
+        if (!request) return nullptr;
+        const OriginalLegacySwapRequest *next = nullptr;
+        memcpy(&next, reinterpret_cast<const char *>(request) + %(node_next)d, sizeof(next));
+        return next;
+    }
     // Tail-queue representation read from this image's enqueue/remove/completion bodies:
     // the head field holds the first request base, the first node's previous link points at
     // the head field's own address, and each request carries next/previous at +%(node_next)d/+%(node_previous)d.

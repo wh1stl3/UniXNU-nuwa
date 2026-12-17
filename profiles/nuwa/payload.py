@@ -20,7 +20,7 @@ TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.tr
 GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
 GPU_TRUSTCACHE_SHA256 = "d698b27c05a2d60cf9607a679662e2fff9beb2828309d3a5d14bb9bf4e2be909"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
-GPU_ADDON_SHA256 = "7b72e1a9b0e122f94165c309b343f16556b5afecc43575074f9167be97452c16"
+GPU_ADDON_SHA256 = "6397daf0214abbb054a4082a19ec15b3543ad3748d5b9d00b9552ac7d0c059ae"
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",
@@ -89,13 +89,13 @@ def build_boot_args(variant):
     if variant["touch_stage"]:
         tokens.append(f"nuwa-touch={variant['touch_stage']}")
     if variant.get("smp_cpus"):
-        tokens.extend(["sheng-smp=1", "armcpu-spi-ipi=1", f"cpus={variant['smp_cpus']}"])
+        tokens.extend(["smp=1", "armcpu-spi-ipi=1", f"cpus={variant['smp_cpus']}"])
         if not variant.get("diag_sb") and not variant.get("data_reset"):
             tokens.append("armcpu-psci-idle=1")
     if variant.get("gpu"):
-        tokens.extend(["nuwa-gpu-probe=5", "nuwa-gpu-addon=1", "nuwa-no-lc=1", "sheng-fb-gpu=1", "sheng-vsync=120"])
+        tokens.extend(["nuwa-gpu-probe=5", "nuwa-gpu-addon=1", "nuwa-no-lc=1", "fb-gpu=1", "vsync=120"])
         if not variant.get("diag_banner", True):
-            tokens.append("sheng-dpu-scanout=2")
+            tokens.append("dpu-scanout=2")
     if variant["data_reset"]:
         tokens.append("sheng-data-reset=1")
     args = " ".join(tokens)
