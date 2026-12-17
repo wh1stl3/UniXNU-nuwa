@@ -1347,6 +1347,7 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 					acc->setProperty("IOClass", "AGXAccelerator");
 					acc->setProperty("NativeSandboxGrantProcess",
 					                 "backboardd,SpringBoard,iconservicesagent,Preferences,MobileSafari,kbd,MobilePhone,chronod,"
+					                 "com.apple.WebKit.GPU,com.apple.WebKit.WebContent,"
 					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,PhotosPosterProvider,"
 					                 "GradientPosterExtension,EmojiPosterExtension,PridePosterExtension,"
 					                 "UnityPosterExtension,ExtragalacticPoster,WallpaperPosterExtension,"

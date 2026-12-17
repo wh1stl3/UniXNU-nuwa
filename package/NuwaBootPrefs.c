@@ -443,40 +443,22 @@ bp_ensure_no_surface_flush(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	/*
-	 * NativeBridgeMetalFrontend on iOS 16 defaults kSurfaceFlush=true, calling EL0
-	 * sys_dcache_flush() on every IOSurface on every command buffer commit/completion.
-	 * Purged app surfaces (Settings -> Home) trigger backboardd SIGBUS (sig=10) and
-	 * 18.8MB/frame flushes cause swipe/CC stutter. Creating this marker disables it.
+	 * R102: NativeBridgeMetalFrontend now uses safe ARM64 DC CVAC (commit-only, skips
+	 * kIOSurfacePurgeableEmpty & >=16MB scanout surfaces) instead of trapping DC CIVAC.
+	 * Remove any legacy no-surface-flush marker so CPU-written IOSurfaces (Safari/Settings/Phone)
+	 * flush cleanly to PoC without 64-byte cache-line black dashes.
 	 */
-	static const char dbg_dir[] = "/private/var/ngpu/debug";
 	static const char flag_path[] = "/private/var/ngpu/debug/no-surface-flush";
-	(void)bp_mkdir_p(p, scratch, dbg_dir, 0755);
 	if (bp_copy_path(scratch, flag_path, 0x200) != 0) {
 		(*failed)++;
 		return;
 	}
-	struct open_args check_oa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
-	int32_t fd = -1;
-	if (open(p, &check_oa, &fd) == 0 && fd >= 0) {
-		struct close_args cla = { .fd = fd };
-		int32_t cres = 0;
-		(void)sys_close(p, &cla, &cres);
-		(*skipped)++;
-		return;
-	}
-	struct open_args moa = {
-		.path = scratch,
-		.flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
-		.mode = 0644,
-	};
-	fd = -1;
-	if (open(p, &moa, &fd) == 0 && fd >= 0) {
-		struct close_args cla = { .fd = fd };
-		int32_t cres = 0;
-		(void)sys_close(p, &cla, &cres);
+	struct unlink_args ua = { .path = scratch };
+	int32_t ures = 0;
+	if (unlink(p, &ua, &ures) == 0) {
 		(*written)++;
 	} else {
-		(*failed)++;
+		(*skipped)++;
 	}
 }
 
