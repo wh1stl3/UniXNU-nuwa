@@ -279,9 +279,9 @@ bp_clear_stale_posterboard_cache(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-cleared";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-cleared-v5";
 	static const char src[]    = "/private/var/mobile/Library/PosterBoard";
-	static const char dst[]    = "/private/var/mobile/Library/PosterBoard.stale";
+	static const char dst[]    = "/private/var/mobile/Library/PosterBoard.stale-v5";
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
 	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };
@@ -334,7 +334,7 @@ bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v4";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v5";
 	static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
@@ -382,7 +382,7 @@ bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
 					if (!ent->d_ino || name[0] == '.') continue;
 					char src[256], dst[256];
 					snprintf(src, sizeof(src), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore", apps_dir, name);
-					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale-v4", apps_dir, name);
+					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale-v5", apps_dir, name);
 					if (bp_copy_path(scratch, src, 0x200) == 0 &&
 					    bp_copy_path(scratch + 0x200, dst, 0x200) == 0) {
 						struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
