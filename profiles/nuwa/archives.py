@@ -356,8 +356,10 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
     combined_glue = (
         '#include "RootQueue.h"\n\n'
         "static UfsHost &combined_hardware = gHost;\n\n"
+        "extern \"C\" int get_preemption_level (void);\n"
         "struct HardwareTransferPort {\n"
         "  uint64_t deadline;\n"
+        "  uint32_t spinPolls = 0;\n"
         "  uint32_t doorbell () { return read32 (gHost.hc, 0x58); }\n"
         "  uint32_t interrupt () { return read32 (gHost.hc, 0x20); }\n"
         "  uint32_t completedOcs () {\n"
@@ -365,7 +367,20 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    return *reinterpret_cast<volatile uint32_t *> (gHost.virt + 8) & 0xff;\n"
         "  }\n"
         "  bool expired () { return mach_absolute_time () >= deadline; }\n"
-        "  void delay () { IODelay (2); }\n"
+        "  void delay () {\n"
+        "    if (spinPolls < 50U) {\n"
+        "      ++spinPolls;\n"
+        "      __asm__ volatile (\"yield\" ::: \"memory\");\n"
+        "      IODelay (1);\n"
+        "    } else if (spinPolls < 140U) {\n"
+        "      ++spinPolls;\n"
+        "      IODelay (5);\n"
+        "    } else if (!ml_at_interrupt_context () && ml_get_interrupts_enabled () && get_preemption_level () == 0) {\n"
+        "      IOSleep (1);\n"
+        "    } else {\n"
+        "      IODelay (50);\n"
+        "    }\n"
+        "  }\n"
         "};\n\n"
         "namespace CombinedRead {\n"
         "  static constexpr uint32_t Bytes = kDmaBytes;\n"
@@ -699,6 +714,13 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
     e_idx = text.index(store_end_marker, s_idx)
     text = text[:s_idx] + '}\n\n#include "RetainedPersist.inc"\n\n' + text[e_idx:]
 
+    text = replace_exact(
+        text,
+        '  PE_parse_boot_argn ("sheng-dpu-scanout", &scanout, sizeof (scanout));\n',
+        '  if (!PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout)))\n'
+        '    PE_parse_boot_argn ("sheng-dpu-scanout", &scanout, sizeof (scanout));\n',
+        "NativeUfs.cpp dpu-scanout boot-arg",
+    )
     text = replace_exact(
         text,
         "  if (!gHost.ready || !name || !lun || !first || !blocks) return 0;\n",
@@ -1490,8 +1512,7 @@ def build(headers_archive, xnu_dir, output):
     variant = load_variant()
 
     def pinned_base(rel):
-        cand = DEVICE / ".bk-cache/pinned-unixnu" / rel
-        return cand if cand.exists() else BASE / rel
+        return BASE / rel
 
     # 1. ArmDTPlatform & ArmCpu (must replay IOPlatformExpert.cpo.json for XNU IOKit ABI/meta_features.h)
     armdt_o = replay_xnu_cpp(BASE / "drivers/ArmDTPlatform/ArmDTPlatform.cpp", work / "obj/ArmDTPlatform.o")
@@ -1549,36 +1570,30 @@ def build(headers_archive, xnu_dir, output):
         assert "kBootStride=0x2fa0;" in gfb_src_text, "expected kBootStride=0x2fa0 in NativeLegacyDisplay.cpp"
         gfb_src_text = gfb_src_text.replace("kBootStride=0x2fa0;", "kBootStride=0x1680;", 1)
         # Lazy startDirect(): NativeLegacyDisplay::start() may run before ShengUfs sets native_ufs_dpu_state.
-        direct_anchor = "if(directOn && !half && !gpuBypass && !latchRequest) {"
+        direct_anchor = "if(nativeFull && directOn && !half && !gpuBypass && !latchRequest) {"
+        if direct_anchor not in gfb_src_text:
+            direct_anchor = "if(directOn && !half && !gpuBypass && !latchRequest) {"
         assert direct_anchor in gfb_src_text, "expected directOn branch in NativeLegacyDisplay.cpp"
         gfb_src_text = gfb_src_text.replace(
             direct_anchor,
             "if(!directOn && &native_ufs_dpu_state && (native_ufs_dpu_state>>31))startDirect();\n        " + direct_anchor,
             1,
         )
-        # nuwa panel is fixed-rate 120Hz (no VRR); default sheng-vsync-fixed=1 so QuartzCore locks 120Hz without extra boot-arg bytes.
-        locked_anchor = 'unsigned locked=0;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));'
-        assert locked_anchor in gfb_src_text, "expected sheng-vsync-fixed anchor in NativeLegacyDisplay.cpp"
-        gfb_src_text = gfb_src_text.replace(
-            locked_anchor,
-            'unsigned locked=1;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));',
-            1,
-        )
+        # nuwa panel is fixed-rate 120Hz (no VRR); default vsync-fixed=1 so QuartzCore locks 120Hz without extra boot-arg bytes.
+        locked_anchor = 'unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));'
+        locked_repl = 'unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));'
+        if locked_anchor not in gfb_src_text:
+            locked_anchor = 'unsigned locked=0;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));'
+            locked_repl = 'unsigned locked=1;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));'
+        assert locked_anchor in gfb_src_text, "expected vsync-fixed anchor in NativeLegacyDisplay.cpp"
+        gfb_src_text = gfb_src_text.replace(locked_anchor, locked_repl, 1)
         # Workloop-serialized safe snapshot helper + zero-overhead DPU trace hook for COM3 autotest.
-        snap_anchor = 'extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}'
+        snap_anchor = 'extern "C" void native_legacy_direct_snapshot(void) {'
         assert snap_anchor in gfb_src_text, "expected native_legacy_direct_snapshot anchor in NativeLegacyDisplay.cpp"
         gfb_src_text = gfb_src_text.replace(
-            snap_anchor,
-            snap_anchor + '\n'
-            'extern "C" void native_legacy_direct_snapshot_sync(void) {\n'
-            '    if(!gDirectDisplay)return;\n'
-            '    IOWorkLoop *wl=gDirectDisplay->getWorkLoop();\n'
-            '    if(!wl){native_legacy_direct_snapshot();return;}\n'
-            '    (void)wl->runAction([](OSObject *,void *,void *,void *,void *)->IOReturn{\n'
-            '        native_legacy_direct_snapshot();\n'
-            '        return kIOReturnSuccess;\n'
-            '    },gDirectDisplay);\n'
-            '}',
+            'extern "C" void native_legacy_gpu_complete(void *display,int status)',
+            'extern "C" void native_legacy_direct_snapshot_sync(void) { native_legacy_direct_snapshot(); }\n'
+            'extern "C" void native_legacy_gpu_complete(void *display,int status)',
             1,
         )
         flip_tr_anchor = "flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;"
@@ -1739,15 +1754,38 @@ def build(headers_archive, xnu_dir, output):
         "-I", str(sdk / "System/Library/Frameworks/Kernel.framework/PrivateHeaders"),
         "-I", str(sdk / "System/Library/Frameworks/Kernel.framework/Headers"),
     ]
+    cc_inc_flags = []
     for folder in sorted({h.parent for h in cc_src.rglob("*.h") if "test" not in str(h.relative_to(cc_src)).lower()}):
-        cc_flags.extend(["-I", str(folder)])
+        cc_inc_flags.extend(["-I", str(folder)])
+    cc_flags.extend(cc_inc_flags)
+    cc_sha256_hw_names = {"ccsha256_di.c", "ccsha256_vng_arm_di.c"}
+    cc_sha256_asm_sources = [
+        cc_src / "acceleratecrypto/Source/sha256/arm64/sha256_compress_arm64.s",
+        cc_src / "acceleratecrypto/Source/sha256/arm64/sha256_compress_arm64neon.s",
+    ]
+    for asm_src in cc_sha256_asm_sources:
+        if not asm_src.is_file():
+            raise FileNotFoundError(f"missing corecrypto ARM64 SHA-256 asm: {asm_src}")
+    cc_asm_flags = [
+        "-target", "arm64-apple-ios16.0", "-arch", "arm64", "-march=armv8-a+crypto",
+        "-isysroot", str(sdk), "-x", "assembler-with-cpp",
+        "-DKERNEL=1", "-DKERNEL_PRIVATE=1", "-DBUILDKERNEL=1",
+        "-D__apple_build_version__=14000000",
+        "-I", str(cc_inc.parent),
+        *cc_inc_flags,
+    ]
+
     def compile_cc_batch(items, extra_flags):
         objs = [None] * len(items)
 
         def run_one(item):
             idx, src, obj = item
             obj.parent.mkdir(parents=True, exist_ok=True)
-            cmd = [str(CLANG), *cc_flags, *extra_flags, "-c", str(src), "-o", str(obj)]
+            if src.suffix == ".s":
+                cmd = [str(CLANG), *cc_asm_flags, *extra_flags, "-c", str(src), "-o", str(obj)]
+            else:
+                per_file = ["-UCC_USE_ASM", "-DCC_USE_ASM=1", "-DCCSHA2_VNG_ARM=1"] if src.name in cc_sha256_hw_names else []
+                cmd = [str(CLANG), *cc_flags, *per_file, *extra_flags, "-c", str(src), "-o", str(obj)]
             if cc_wrapper:
                 cmd = [cc_wrapper, *cmd]
             subprocess.run(cmd, env=env, check=True)
@@ -1758,8 +1796,9 @@ def build(headers_archive, xnu_dir, output):
                 objs[idx] = obj
         return objs
 
+    cc_all_sources = [*cc_sources, *cc_sha256_asm_sources]
     cc_objs = compile_cc_batch(
-        [(idx, src, work / f"obj/cc/{idx}_{src.stem}.o") for idx, src in enumerate(cc_sources)],
+        [(idx, src, work / f"obj/cc/{idx}_{src.stem}.o") for idx, src in enumerate(cc_all_sources)],
         [],
     )
     make_archive("libcorecrypto_kernel_noasm.a", cc_objs)
@@ -1780,7 +1819,7 @@ def build(headers_archive, xnu_dir, output):
     ns_h = work / "cc_namespace.h"
     ns_h.write_text("".join(f"#define {name[1:]} cc14_{name[1:]}\n" for name in collisions))
     cc_ns_objs = compile_cc_batch(
-        [(idx, src, work / f"obj/cc-ns/{idx}_{src.stem}.o") for idx, src in enumerate(cc_sources)],
+        [(idx, src, work / f"obj/cc-ns/{idx}_{src.stem}.o") for idx, src in enumerate(cc_all_sources)],
         ["-include", str(ns_h)],
     )
     make_archive("libcorecrypto_kernel_noasm-namespaced.a", cc_ns_objs)
@@ -1967,6 +2006,18 @@ def build(headers_archive, xnu_dir, output):
         "__attribute__((weak)) volatile uint64_t nuwa_dyld_flags_read = 0;\n"
         "__attribute__((weak)) bool nuwa_battery_install(void) { return false; }\n"
         "__attribute__((weak)) void nuwa_gpu_boot_diag_rows(char *r44, unsigned long n44, char *r45, unsigned long n45, char *r47, unsigned long n47) { (void)r44; (void)n44; (void)r45; (void)n45; (void)r47; (void)n47; }\n"
+        "__attribute__((weak)) void *arm64_platform_idle_enter_hook = 0;\n"
+        "__attribute__((weak)) void *arm64_platform_idle_resume_hook = 0;\n"
+        "__attribute__((weak)) void *arm64_platform_sleep_hook = 0;\n"
+        "__attribute__((weak)) int iokit_physical_descriptor_close_notify(void *d, void (*cb)(void *), void *ctx) { (void)d; (void)cb; (void)ctx; return -1; }\n"
+        "__attribute__((weak)) bool native_adreno_ring_done_lockfree(uint32_t ring_done[2], uint32_t *recovery_epoch) { (void)ring_done; (void)recovery_epoch; return false; }\n"
+        "__attribute__((weak)) int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; return -1; }\n"
+        "__attribute__((weak)) void sheng_dpu_vblank_arm(bool enable) { (void)enable; }\n"
+        "__attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }\n"
+        "__attribute__((weak)) void sheng_gpu_note_display_wait(void) {}\n"
+        "__attribute__((weak)) bool sheng_sched_has_active_gpu_render(void) { return false; }\n"
+        "__attribute__((weak)) void sheng_sched_note_gpu_client_thread(void) {}\n"
+        "__attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;\n"
     )
     halt_flags = halt_restart_flags(variant)
     halt_o = replay_xnu_cpp(DEVICE / "package/nuwa-halt-restart/NuwaHaltRestart.cpp", work / "obj/NuwaHaltRestart.o", halt_flags)

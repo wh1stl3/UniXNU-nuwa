@@ -74,12 +74,41 @@ NUWA_HARDWARE_RETURN = '''        OSSafeReleaseNULL(mapping);
         return valid;'''
 
 
+BASE_METHOD_V2 = '''    IOReturn supportedFrameInfo(uint32_t index,uint32_t *count,char *key,uint32_t *mask) override {
+        native_legacy_c2_stats[0]=native_legacy_c2_stats[0]+1;
+        if(!count || !key || !mask)return kIOReturnBadArgument;
+        *count=0;*mask=0;bzero(key,64);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(!legacyFrameInfoEnabled())return kIOReturnUnsupported;
+        static const char kKeys[3][24] __attribute__((section("__DATA_CONST,__const")))={
+            "Presentation_time",
+            "Presentation_delta",
+            "Requested_presentation",
+        };
+        *count=3;
+        if(index>=3)return kIOReturnBadArgument;
+        memcpy(key,kKeys[index],sizeof(kKeys[index]));
+        return kIOReturnSuccess;
+#else
+        (void)index;
+        return kIOReturnUnsupported;
+#endif
+    }'''
+BASE_REGISTER_REFRESH_V2 = '''        // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
+        unsigned hz=native_legacy_refresh_hz();
+        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+'''
+
+
 def adapt_source(text, original):
+    method_anchor = BASE_METHOD_V2 if BASE_METHOD_V2 in text else BASE_METHOD
+    refresh_anchor = BASE_REGISTER_REFRESH_V2 if BASE_REGISTER_REFRESH_V2 in text else BASE_REGISTER_REFRESH
     for before, after in (
-            (BASE_METHOD, NUWA_METHOD),
+            (method_anchor, NUWA_METHOD),
             ('extern "C" bool native_legacy_set_refresh_properties(void *display);',
              '#include "NuwaDisplayRefresh.h"'),
-            (BASE_REGISTER_REFRESH,
+            (refresh_anchor,
              '        unsigned hz=native_legacy_refresh_hz();\n'
              '        if(primary && hz>60 && hz<=240)nuwa_legacy_publish_start_refresh(*this,hz);\n'),
             (BASE_HARDWARE_RETURN, NUWA_HARDWARE_RETURN)):
