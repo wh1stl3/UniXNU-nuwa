@@ -86,6 +86,8 @@ typedef struct {
 	volatile uint32_t stop_io_calls;
 	volatile uint32_t host_clock;
 	volatile int32_t  host_clock_result;
+	volatile uint32_t va_path_len;
+	char              va_path[192];
 } NuwaAudioDiag;
 
 #endif /* NUWA_AUDIO_ABI_H */

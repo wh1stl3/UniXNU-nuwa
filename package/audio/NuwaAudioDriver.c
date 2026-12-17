@@ -323,6 +323,42 @@ static void loadIOKitSymbols(void) {
 	pIOConnectCallScalarMethod   = (fn_IOConnectCallScalarMethod)dlsym(h, "IOConnectCallScalarMethod");
 }
 
+static uint64_t scanHostClockConst(const uint32_t *code, unsigned maxInsns, unsigned depth) {
+	if (!code) return 0;
+	for (unsigned i = 0; i + 1u < maxInsns; ++i) {
+		const uint32_t insn = code[i];
+		if (insn == 0xD65F03C0u) break; // ret
+		if ((insn & 0x9F000000u) == 0x90000000u) {
+			const uint32_t rd = insn & 31u;
+			int64_t page = (int64_t)(((insn >> 5) & 0x7FFFFu) << 2 | ((insn >> 29) & 3u));
+			if (page & (1 << 20)) page -= (1 << 21);
+			const uint64_t pageBase = (((uintptr_t)&code[i]) & ~(uintptr_t)0xFFF) + (uint64_t)(page << 12);
+			for (unsigned j = i + 1u; j < i + 6u && j < maxInsns; ++j) {
+				const uint32_t nxt = code[j];
+				if ((nxt & 0xFFC00000u) == 0xFD400000u && ((nxt >> 5) & 31u) == rd) {
+					return pageBase + ((nxt >> 10) & 0xFFFu) * 8u;
+				}
+				if ((nxt & 0xFFC00000u) == 0x91000000u && ((nxt >> 5) & 31u) == rd && j + 1u < maxInsns) {
+					const uint32_t imm12 = (nxt >> 10) & 0xFFFu;
+					const uint32_t addRd = nxt & 31u;
+					const uint32_t ldr = code[j + 1u];
+					if ((ldr & 0xFFC00000u) == 0xFD400000u && ((ldr >> 5) & 31u) == addRd) {
+						return pageBase + imm12 + ((ldr >> 10) & 0xFFFu) * 8u;
+					}
+				}
+			}
+		}
+		if (depth < 1u && ((insn & 0xFC000000u) == 0x94000000u || (insn & 0xFC000000u) == 0x14000000u)) {
+			int32_t imm26 = (int32_t)(insn & 0x03FFFFFFu);
+			if (imm26 & 0x02000000) imm26 |= (int32_t)0xFC000000u;
+			const uint32_t *callee = code + i + imm26;
+			uint64_t sub = scanHostClockConst(callee, 24u, depth + 1u);
+			if (sub) return sub;
+		}
+	}
+	return 0;
+}
+
 static void patchHostClockLocked(void) {
 	NuwaAudioDiag *dg = getDiag();
 	if (!dg || !gConnect || !pIOConnectCallScalarMethod) return;
@@ -332,30 +368,7 @@ static void patchHostClockLocked(void) {
 	uintptr_t addr = (uintptr_t)sym & (((uintptr_t)1 << 47) - 1);
 	if (!addr) { dg->host_clock_result = -1; return; }
 	const uint32_t *code = (const uint32_t *)addr;
-	uint64_t target = 0;
-	// Scan first 6 insns (tolerating optional bti/pacibsp prologue) for adrp + ldr d0
-	for (unsigned i = 0; i < 5u; ++i) {
-		const uint32_t adrp = code[i];
-		if ((adrp & 0x9F000000u) != 0x90000000u) continue;
-		const uint32_t rd = adrp & 31u;
-		int64_t page = (int64_t)(((adrp >> 5) & 0x7FFFFu) << 2 | ((adrp >> 29) & 3u));
-		if (page & (1 << 20)) page -= (1 << 21);
-		const uint64_t pageBase = (((uintptr_t)&code[i]) & ~(uintptr_t)0xFFF) + (uint64_t)(page << 12);
-		const uint32_t next = code[i + 1u];
-		if ((next & 0xFFC00000u) == 0xFD400000u && ((next >> 5) & 31u) == rd) {
-			target = pageBase + ((next >> 10) & 0xFFFu) * 8u;
-			break;
-		}
-		if ((next & 0xFFC00000u) == 0x91000000u && ((next >> 5) & 31u) == rd) {
-			const uint32_t imm12 = (next >> 10) & 0xFFFu;
-			const uint32_t addRd = next & 31u;
-			const uint32_t ldr = code[i + 2u];
-			if ((ldr & 0xFFC00000u) == 0xFD400000u && ((ldr >> 5) & 31u) == addRd) {
-				target = pageBase + imm12 + ((ldr >> 10) & 0xFFFu) * 8u;
-				break;
-			}
-		}
-	}
+	uint64_t target = scanHostClockConst(code, 24u, 0u);
 	if (!target) { dg->host_clock_result = -2; dg->host_clock = code[0]; return; }
 	kern_return_t kr = pIOConnectCallScalarMethod(gConnect, NuwaAudioSetHostClock, &target, 1u, NULL, NULL);
 	dg->host_clock_result = (int32_t)kr;
@@ -1118,9 +1131,31 @@ struct nuwa_nlist64 { uint32_t n_strx; uint8_t n_type, n_sect; uint16_t n_desc; 
 
 static int (*gRealFeature)(const char *, const char *);
 static OSStatus (*gRealGet)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *);
+static OSStatus (*gRealGetSize)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *);
 static Boolean (*gRealHas)(AudioObjectID, const AudioObjectPropertyAddress *);
 static void (*gRealThrow)(void *, void *, void (*)(void *));
+static void *(*gRealFopen)(const char *, const char *);
+static uint32_t (*gRealIorPath)(mach_port_t, const char *);
 static uintptr_t gVaBase;
+
+static void recordVaPath(char tag, const char *path) {
+	NuwaAudioDiag *dg = getDiag();
+	if (!dg || !path || !path[0]) return;
+	size_t plen = 0;
+	while (path[plen]) plen++;
+	const char *tail = (plen > 38u) ? (path + plen - 38u) : path;
+	size_t tlen = plen > 38u ? 38u : plen;
+	UInt32 cur = dg->va_path_len;
+	if (cur >= sizeof(dg->va_path) - 4u) return;
+	if (cur > 0u) dg->va_path[cur++] = ';';
+	if (cur + 2u + tlen >= sizeof(dg->va_path)) return;
+	dg->va_path[cur++] = tag;
+	dg->va_path[cur++] = ':';
+	memcpy(dg->va_path + cur, tail, tlen);
+	cur += (UInt32)tlen;
+	dg->va_path[cur] = '\0';
+	dg->va_path_len = cur;
+}
 
 static void recordVaDiag(UInt32 sel, UInt32 wh) {
 	NuwaAudioDiag *dg = getDiag();
@@ -1150,6 +1185,12 @@ static OSStatus hookGet(AudioObjectID o, const AudioObjectPropertyAddress *a, UI
 	return r;
 }
 
+static OSStatus hookGetSize(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 *sz) {
+	OSStatus r = gRealGetSize ? gRealGetSize(o, a, qs, q, sz) : kAudioHardwareUnknownPropertyError;
+	if (r && o && a) recordVaDiag(a->mSelector, (0x60u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
+	return r;
+}
+
 static Boolean hookHas(AudioObjectID o, const AudioObjectPropertyAddress *a) {
 	Boolean r = gRealHas ? gRealHas(o, a) : 0;
 	if (!r && o && a) recordVaDiag(a->mSelector, (0x40u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
@@ -1160,6 +1201,18 @@ static void hookThrow(void *thrown, void *type, void (*destroy)(void *)) {
 	const uintptr_t at = (uintptr_t)__builtin_return_address(0) - gVaBase;
 	recordVaDiag((UInt32)at, 0xEE000000u);
 	if (gRealThrow) gRealThrow(thrown, type, destroy);
+}
+
+static void *hookFopen(const char *path, const char *mode) {
+	void *f = gRealFopen ? gRealFopen(path, mode) : NULL;
+	if (!f && path) recordVaPath('F', path);
+	return f;
+}
+
+static uint32_t hookIorPath(mach_port_t port, const char *path) {
+	uint32_t e = gRealIorPath ? gRealIorPath(port, path) : 0u;
+	if (!e && path) recordVaPath('R', path);
+	return e;
 }
 
 static void rebindVa(const struct nuwa_mh64 *h, intptr_t slide) {
@@ -1177,11 +1230,18 @@ static void rebindVa(const struct nuwa_mh64 *h, intptr_t slide) {
 	const struct nuwa_nlist64 *syms = (const struct nuwa_nlist64 *)(base + symtab->symoff);
 	const char *strs = (const char *)(base + symtab->stroff);
 	const uint32_t *indirect = (const uint32_t *)(base + dysym->indirectsymoff);
-	static const char *const names[4] = {
-		"__os_feature_enabled_impl", "_AudioObjectGetPropertyData", "_AudioObjectHasProperty", "___cxa_throw"
+	static const char *const names[7] = {
+		"__os_feature_enabled_impl", "_AudioObjectGetPropertyData", "_AudioObjectGetPropertyDataSize",
+		"_AudioObjectHasProperty", "___cxa_throw", "_fopen", "_IORegistryEntryFromPath"
 	};
-	void *const hooks[4] = { (void *)hookFeature, (void *)hookGet, (void *)hookHas, (void *)hookThrow };
-	void **const reals[4] = { (void **)&gRealFeature, (void **)&gRealGet, (void **)&gRealHas, (void **)&gRealThrow };
+	void *const hooks[7] = {
+		(void *)hookFeature, (void *)hookGet, (void *)hookGetSize,
+		(void *)hookHas, (void *)hookThrow, (void *)hookFopen, (void *)hookIorPath
+	};
+	void **const reals[7] = {
+		(void **)&gRealFeature, (void **)&gRealGet, (void **)&gRealGetSize,
+		(void **)&gRealHas, (void **)&gRealThrow, (void **)&gRealFopen, (void **)&gRealIorPath
+	};
 	const size_t pgsz = (size_t)getpagesize();
 	lc = (const struct nuwa_lc *)(h + 1);
 	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const struct nuwa_lc *)((const uint8_t *)lc + lc->cmdsize)) {
@@ -1196,7 +1256,7 @@ static void rebindVa(const struct nuwa_mh64 *h, intptr_t slide) {
 				const uint32_t idx = indirect[sect->reserved1 + k];
 				if (idx & 0xC0000000u) continue;
 				const char *name = strs + syms[idx].n_strx;
-				for (unsigned n = 0; n < 4u; ++n) {
+				for (unsigned n = 0; n < 7u; ++n) {
 					if (strcmp(name, names[n]) != 0 || slots[k] == hooks[n]) continue;
 					const uintptr_t page = (uintptr_t)&slots[k] & ~(pgsz - 1u);
 					if (mprotect((void *)page, pgsz, 3) != 0 &&
