@@ -75,6 +75,7 @@ static volatile uint32_t gCamWideId  = 0;
 static volatile uint32_t gCamTeleId  = 0;
 static volatile uint32_t gCamUltraId = 0;
 static volatile uint32_t gCamRailsOk = 0;
+static volatile uint32_t gCamFrontPin = 0;
 static volatile uint32_t gCamLastIrq = 0;
 static volatile uint32_t gCamErrMask = 0;
 static bool gCamStarted = false;
@@ -361,8 +362,6 @@ void cameraProbeThread(void *, wait_result_t) {
 	tlmmConfigPin(tlmm.va, 113u, 1u, 3u, 0u, false, false, false); // CCI0 M1 SCL
 	tlmmConfigPin(tlmm.va, 114u, 1u, 3u, 0u, false, false, false); // CCI1 M0 SDA (Ultra)
 	tlmmConfigPin(tlmm.va, 115u, 1u, 3u, 0u, false, false, false); // CCI1 M0 SCL
-	tlmmConfigPin(tlmm.va, 208u, 1u, 3u, 0u, false, false, true);  // CCI1 M1 SDA (Front, AON EGPIO)
-	tlmmConfigPin(tlmm.va, 209u, 1u, 3u, 0u, false, false, true);  // CCI1 M1 SCL (Front, AON EGPIO)
 
 	const volatile uint8_t *cdb = reinterpret_cast<const volatile uint8_t *>(cmddb.va);
 	auto railOn = [&](const char *name, uint32_t mv, uint32_t mode) -> bool {
@@ -380,14 +379,22 @@ void cameraProbeThread(void *, wait_result_t) {
 	IOSleep(5);
 
 	// 4a. Probe Front OV32C (CCI1 M1, MCLK4 gpio104, reset gpio120 EGPIO, L3M 2800mV -> L5M 1800mV -> L1M 1104mV)
-	// Per live.dts:2223-2235, ldom3 has no qcom,supported-modes -> pass mode=0 (omit mode write);
-	// gpio208/209 are strictly func=1 (aon_cci) with EGPIO bit12=1 (qcom,apps).
+	// Power rails FIRST, then configure gpio208/209 (aon_cci, EGPIO bit12=1) after cam_vio (L5M) is up.
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, false, true);
-	railOn("ldom3", 2800u, 0u);
+	const bool rL3 = railOn("ldom3", 2800u, 0u);
 	IOSleep(2);
-	railOn("ldom5", 1800u, 0u);
+	const bool rL5 = railOn("ldom5", 1800u, 0u);
 	IOSleep(2);
-	railOn("ldom1", 1104u, 4u);
+	const bool rL1 = railOn("ldom1", 1104u, 4u);
+	IOSleep(2);
+	tlmmConfigPin(tlmm.va, 208u, 1u, 3u, 0u, false, false, true);  // CCI1 M1 SDA (Front, AON EGPIO)
+	tlmmConfigPin(tlmm.va, 209u, 1u, 3u, 0u, false, false, true);  // CCI1 M1 SCL (Front, AON EGPIO)
+	IOSleep(2);
+	const uint32_t cfg208 = rd32(tlmm.va, 208u * 0x1000u) & 0x1FFFu;
+	const uint32_t in208  = rd32(tlmm.va, 208u * 0x1000u + 4u) & 1u;
+	const uint32_t in209  = rd32(tlmm.va, 209u * 0x1000u + 4u) & 1u;
+	const uint32_t rMask  = (rL3 ? 1u : 0u) | (rL5 ? 2u : 0u) | (rL1 ? 4u : 0u);
+	__atomic_store_n(&gCamFrontPin, (rMask << 20) | (in209 << 17) | (in208 << 16) | cfg208, __ATOMIC_RELEASE);
 	tlmmConfigPin(tlmm.va, 104u, 2u, 0u, 1u, false, false, false); // func=2: cam_aon_mclk4 (pinctrl-sm8550.c)
 	setRcgXo(camcc.va, kCamMclk4Rcg);
 	(void)enableCbcr(camcc.va, kCamMclk4Cbcr, true);
@@ -496,11 +503,12 @@ extern "C" void nuwa_camera_start(void) {
 extern "C" void nuwa_camera_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "CAM  st=%u cci=%08x/%08x r=%u irq=%08x front=%04x wide=%04x tele=%04x ultra=%04x err=%x",
+	         "CAM  st=%u cci=%08x/%08x r=%u fp=%x irq=%08x front=%04x wide=%04x tele=%04x ultra=%04x err=%x",
 	         static_cast<unsigned>(gCamStage),
 	         static_cast<unsigned>(gCamCci0Ver),
 	         static_cast<unsigned>(gCamCci1Ver),
 	         static_cast<unsigned>(gCamRailsOk),
+	         static_cast<unsigned>(__atomic_load_n(&gCamFrontPin, __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(gCamLastIrq),
 	         static_cast<unsigned>(gCamFrontId),
 	         static_cast<unsigned>(gCamWideId),
