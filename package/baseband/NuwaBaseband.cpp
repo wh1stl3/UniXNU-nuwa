@@ -338,6 +338,12 @@ void basebandProbeThread(void *, wait_result_t) {
 			uint32_t addr = 0u, mask = 0u;
 			if (nuwa_rpmh::cmdDbFind(cdb, "cx.lvl", addr) && bbVoteArc(rsc, addr, 6u)) mask |= 1u;
 			if (nuwa_rpmh::cmdDbFind(cdb, "mss.lvl", addr) && bbVoteArc(rsc, addr, 6u)) mask |= 2u;
+			if (nuwa_rpmh::cmdDbFind(cdb, "mx.lvl", addr) && bbVoteArc(rsc, addr, 6u)) mask |= 4u;
+			// Probe QCOM_SCM_PIL_PAS_IS_SUPPORTED (0x42000207, arginfo=1) for DTB (0x26) & MPSS (4)
+			const ScmRes supDtb = bbScmSmc(0x42000207u, 0x01u, kPasIdMpssDtb, 0, 0, 0);
+			if (supDtb.a0 == 0 && supDtb.a1 != 0) mask |= 0x10u;
+			const ScmRes supMdm = bbScmSmc(0x42000207u, 0x01u, kPasIdMpss, 0, 0, 0);
+			if (supMdm.a0 == 0 && supMdm.a1 != 0) mask |= 0x20u;
 			__atomic_store_n(&gBbArcOk, mask, __ATOMIC_RELEASE);
 		}
 		if (rmap) rmap->release();
