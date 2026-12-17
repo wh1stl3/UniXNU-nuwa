@@ -5,6 +5,7 @@
 // and IPCC MPROC client=2 (MPSS) readiness. Read-only Stage 1 foundation before MPSS PAS.
 #include "NuwaBaseband.h"
 #include "../adsp/NuwaModemFat.h"
+#include "../common/NuwaRpmhVrm.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -90,8 +91,50 @@ static volatile uint32_t gBbSmemPartSz = 0;
 static volatile int32_t  gBbDtbRc = -1;
 static volatile int32_t  gBbMdmInitRc = -1;
 static volatile uint32_t gBbMdmSpanMb = 0;
+static volatile uint32_t gBbArcOk = 0;
+static volatile uint64_t gBbLastPa = 0;
 static bool gBbStarted = false;
 static NuwaModemFat::Fs gBbFs;
+
+bool bbVoteArc(uintptr_t rsc, uint32_t resAddr, uint32_t level) {
+	if (!resAddr || resAddr == 0xFFFFFFFFu || resAddr >= 0x80000u || (resAddr & 3u)) return false;
+	constexpr uint32_t kTcsOff = 0x0D00u, kTcsStride = 672u;
+	const uintptr_t tb = rsc + kTcsOff;
+	unsigned tcs = 3u;
+	uintptr_t t = 0;
+	for (unsigned i = 0; i < 3u; ++i) {
+		uintptr_t cand = tb + i * kTcsStride;
+		if (nuwa_rpmh::rd32(cand, 0x28u) & 1u) { tcs = i; t = cand; break; }
+	}
+	if (tcs >= 3u) return false;
+	nuwa_rpmh::wr32(t, 0x2Cu, 0u);
+	nuwa_rpmh::wr32(t, 0x20u, 0u);
+	uint32_t ctrl = nuwa_rpmh::rd32(t, 0x24u);
+	nuwa_rpmh::wr32(t, 0x24u, ctrl & ~(1u << 24));
+	nuwa_rpmh::wr32(t, 0x24u, ctrl & ~((1u << 24) | (1u << 16)));
+	const uint32_t msgId = 8u | (1u << 16) | (1u << 8);
+	nuwa_rpmh::wr32(t, 0x34u, msgId);
+	nuwa_rpmh::wr32(t, 0x38u, resAddr);
+	nuwa_rpmh::wr32(t, 0x3Cu, level);
+	nuwa_rpmh::wr32(t, 0x20u, 1u);
+	nuwa_rpmh::wr32(t, 0x2Cu, 1u);
+	nuwa_rpmh::wr32(tb, 0x00u, nuwa_rpmh::rd32(tb, 0x00u) | (1u << tcs));
+	nuwa_rpmh::wr32(tb, 0x08u, 1u << tcs);
+	nuwa_rpmh::wr32(t, 0x24u, 1u << 16);
+	nuwa_rpmh::wr32(t, 0x24u, (1u << 16) | (1u << 24));
+	bool ok = false;
+	for (unsigned i = 0; i < 5000u; ++i) {
+		if (nuwa_rpmh::rd32(tb, 0x04u) & (1u << tcs)) { ok = true; break; }
+		IODelay(100);
+	}
+	ctrl = nuwa_rpmh::rd32(t, 0x24u);
+	nuwa_rpmh::wr32(t, 0x24u, ctrl & ~(1u << 24));
+	nuwa_rpmh::wr32(t, 0x24u, ctrl & ~((1u << 24) | (1u << 16)));
+	nuwa_rpmh::wr32(t, 0x2Cu, 0u);
+	nuwa_rpmh::wr32(t, 0x20u, 0u);
+	nuwa_rpmh::wr32(tb, 0x08u, 1u << tcs);
+	return ok;
+}
 
 bool bbUfsLun4Read(void *, uint64_t lba, uint32_t blocks, void *dst) {
 	return native_ufs_read_lun_blocks(4u, lba, blocks, dst) != 0;
@@ -119,12 +162,14 @@ int bootMpssDtbPas(NuwaModemFat::Fs &fs) {
 	if (!mdtDesc) return -10;
 	uint8_t *mdtBuf = static_cast<uint8_t *>(mdtDesc->getBytesNoCopy());
 	if (!mdtBuf) { mdtDesc->release(); return -11; }
+	memset(mdtBuf, 0, 16384u);
 	const uint32_t mdtSz = fs.readFile("modem_dtb.mdt", mdtBuf, 16384u);
 	if (mdtSz < sizeof(Elf32Ehdr)) { mdtDesc->release(); return -13; }
 	IOByteCount segLen = 0;
 	const addr64_t mdtPhys = mdtDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
 	if (!mdtPhys || segLen < mdtSz) { mdtDesc->release(); return -13; }
-	bbCacheClean(mdtBuf, mdtSz);
+	__atomic_store_n(&gBbLastPa, static_cast<uint64_t>(mdtPhys), __ATOMIC_RELEASE);
+	bbCacheClean(mdtBuf, (mdtSz + 0xFFFu) & ~0xFFFu);
 
 	int64_t rc = bbScmErr(bbScmSmc(0x42000201u, 0x82u, kPasIdMpssDtb, mdtPhys, 0, 0));
 	if (rc != 0) { mdtDesc->release(); return static_cast<int>(rc); }
@@ -187,12 +232,14 @@ int initMpssImageMetadata(NuwaModemFat::Fs &fs, uint32_t *outSpanMb) {
 	if (!mdtDesc) return -10;
 	uint8_t *mdtBuf = static_cast<uint8_t *>(mdtDesc->getBytesNoCopy());
 	if (!mdtBuf) { mdtDesc->release(); return -11; }
+	memset(mdtBuf, 0, 16384u);
 	const uint32_t mdtSz = fs.readFile("modem.mdt", mdtBuf, 16384u);
 	if (mdtSz < sizeof(Elf32Ehdr)) { mdtDesc->release(); return -13; }
 	IOByteCount segLen = 0;
 	const addr64_t mdtPhys = mdtDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
 	if (!mdtPhys || segLen < mdtSz) { mdtDesc->release(); return -13; }
-	bbCacheClean(mdtBuf, mdtSz);
+	__atomic_store_n(&gBbLastPa, static_cast<uint64_t>(mdtPhys), __ATOMIC_RELEASE);
+	bbCacheClean(mdtBuf, (mdtSz + 0xFFFu) & ~0xFFFu);
 
 	const auto *eh = reinterpret_cast<const Elf32Ehdr *>(mdtBuf);
 	if (eh->e_ident[0] == 0x7Fu && eh->e_ident[1] == 'E' && eh->e_phnum > 0u && eh->e_phnum <= 96u &&
@@ -250,6 +297,26 @@ void basebandProbeThread(void *, wait_result_t) {
 		smemMap->release();
 	}
 
+	// Vote cx.lvl + mss.lvl (ARC corner 6) via RPMh RSC DRV2 before MPSS PAS
+	{
+		IODeviceMemory *cm = IODeviceMemory::withRange(nuwa_rpmh::kCmdDbPhys, nuwa_rpmh::kCmdDbSize);
+		IOMemoryMap *cmap = cm ? cm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (cm) cm->release();
+		IODeviceMemory *rm = IODeviceMemory::withRange(nuwa_rpmh::kRscDrv2Phys, nuwa_rpmh::kRscDrv2Size);
+		IOMemoryMap *rmap = rm ? rm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (rm) rm->release();
+		if (cmap && rmap) {
+			const auto *cdb = reinterpret_cast<const volatile uint8_t *>(cmap->getVirtualAddress());
+			const uintptr_t rsc = static_cast<uintptr_t>(rmap->getVirtualAddress());
+			uint32_t addr = 0u, mask = 0u;
+			if (nuwa_rpmh::cmdDbFind(cdb, "cx.lvl", addr) && bbVoteArc(rsc, addr, 6u)) mask |= 1u;
+			if (nuwa_rpmh::cmdDbFind(cdb, "mss.lvl", addr) && bbVoteArc(rsc, addr, 6u)) mask |= 2u;
+			__atomic_store_n(&gBbArcOk, mask, __ATOMIC_RELEASE);
+		}
+		if (rmap) rmap->release();
+		if (cmap) cmap->release();
+	}
+
 	// Stage 1b: Authenticate & boot modem_dtb (PAS 0x26 -> 0x9B000000) and verify modem.mdt TZ signature (PAS 4)
 	if (gBbDtbSz > 0u) {
 		const int dtbRc = bootMpssDtbPas(gBbFs);
@@ -281,12 +348,14 @@ extern "C" void nuwa_baseband_start(void) {
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
-	snprintf(buf, cap, "BB   st=%u dtb=%u(rc=%d) mdm=%u(rc=%d,span=%uMB) smem01=%u",
+	snprintf(buf, cap, "BB   st=%u dtb=%u(rc=%d) mdm=%u(rc=%d,span=%uMB) smem01=%u arc=%u pa=%llx",
 	         static_cast<unsigned>(gBbStage),
 	         static_cast<unsigned>(gBbDtbSz),
 	         static_cast<int>(__atomic_load_n(&gBbDtbRc, __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(gBbMdmSz),
 	         static_cast<int>(__atomic_load_n(&gBbMdmInitRc, __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(__atomic_load_n(&gBbMdmSpanMb, __ATOMIC_RELAXED)),
-	         static_cast<unsigned>(gBbSmemPartSz));
+	         static_cast<unsigned>(gBbSmemPartSz),
+	         static_cast<unsigned>(__atomic_load_n(&gBbArcOk, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&gBbLastPa, __ATOMIC_RELAXED)));
 }
