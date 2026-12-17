@@ -101,6 +101,7 @@ static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
 
 ifnet_t gIf;
+IOService *gController;
 uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
@@ -131,6 +132,10 @@ void post_event(uint32_t code, const void *payload, size_t length) {
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
+  if (gController) {
+    if (OSNumber *n = OSNumber::withNumber(up ? 3ULL : 1ULL, 32)) { gController->setProperty("IOLinkStatus", n); n->release(); }
+    if (OSNumber *n = OSNumber::withNumber(up ? 54000000ULL : 0ULL, 64)) { gController->setProperty("IOLinkSpeed", n); n->release(); }
+  }
   if (!gIf) return;
   ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
   struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
@@ -356,7 +361,8 @@ int apple80211(bool set, apple80211req &rq) {
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: gUserJoin = true; log(6, "wifi-net: leave"); nw_wifi_disconnect(); post_link(false); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey:
-    case kSsid: case kBssid: case kChannel: return 0;
+    case kSsid: case kBssid: case kChannel:
+    case kAbortScan: case 383: case kVirtualIfState: case kProtocolCleanupComplete: return 0;
     default: return EOPNOTSUPP;
     }
   }
@@ -368,6 +374,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);   // {version, lower: open system, upper: WPA2 personal or none}
+  case kCipherKey: w[0] = 1; w[1] = gKeyed ? 4u : 0u; w[2] = 0; return copy_out(rq, w, 12);   // APPLE80211_CIPHER_NONE=0, CCMP=4
   case kPowerSave: return answer_value(rq, 0);
   case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
     static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
@@ -403,7 +410,10 @@ int apple80211(bool set, apple80211req &rq) {
     if (st.state < NW_STA_ASSOC) return ENOENT;
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) { fill_result(out.res, b); return copy_out(rq, &out.res, sizeof out.res); }
-    return ENOENT; }
+    memset(&out.res, 0, sizeof out.res); out.res.version = 1; fill_channel(out.res.ch, st.freq_mhz ? st.freq_mhz : 2412);
+    out.res.noise_known = 1; out.res.noise = -95; out.res.rssi = st.signal_dbm; out.res.snr = st.signal_dbm + 95;
+    memcpy(out.res.bssid, st.bssid, 6); out.res.ssid_length = st.ssid_len <= 32 ? st.ssid_len : 32; memcpy(out.res.ssid, st.ssid, out.res.ssid_length);
+    return copy_out(rq, &out.res, sizeof out.res); }
   default: return EOPNOTSUPP;
   }
 }
@@ -572,6 +582,7 @@ void publish_registry(const char *ifname) {
   controller = static_cast<IO80211Controller *>(publish(controller, ctrlProvider, "NuwaWLANController"));
   if (wlanEntry) wlanEntry->release();
   if (!controller) { wlan->release(); log(3, "wifi-net: the controller did not start"); return; }
+  gController = controller;
   wlan->setProperty("IOInterfaceName", ifname); wlan->setProperty("BSD Name", ifname); wlan->setProperty("IOInterfaceNamePrefix", "en");
   if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
   if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
