@@ -18,9 +18,9 @@ BOARD_TOML = DEVICE / "board.toml"
 VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
 TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
 GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
-GPU_TRUSTCACHE_SHA256 = "92ed5a9abd90bacfccbe2d0ec502c118a809a43126a523b8ca25994fa327592b"
+GPU_TRUSTCACHE_SHA256 = "b49493263b9339ebb5133270cb24b5393e91cf9381a8f0a7a86ffaaca2309288"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
-GPU_ADDON_SHA256 = "1e5fe044bf874c8cf042d73887c0283c91dabaab31a56d6cdd6cb53db51d6484"
+GPU_ADDON_SHA256 = "e632d3bd7a15c434e79f464f8e29786f5668f808e8953cdee602144640dfed2c"
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",

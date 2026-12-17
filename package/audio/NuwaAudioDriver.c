@@ -397,11 +397,11 @@ static uint64_t scanHostClockConst(const uint32_t *code, unsigned maxInsns, unsi
 				}
 			}
 		}
-		if (depth < 1u && ((insn & 0xFC000000u) == 0x94000000u || (insn & 0xFC000000u) == 0x14000000u)) {
+		if (depth < 3u && ((insn & 0xFC000000u) == 0x94000000u || (insn & 0xFC000000u) == 0x14000000u)) {
 			int32_t imm26 = (int32_t)(insn & 0x03FFFFFFu);
 			if (imm26 & 0x02000000) imm26 |= (int32_t)0xFC000000u;
 			const uint32_t *callee = code + i + imm26;
-			uint64_t sub = scanHostClockConst(callee, 24u, depth + 1u);
+			uint64_t sub = scanHostClockConst(callee, 64u, depth + 1u);
 			if (sub) return sub;
 		}
 	}
@@ -417,7 +417,7 @@ static void patchHostClockLocked(void) {
 	uintptr_t addr = (uintptr_t)sym & (((uintptr_t)1 << 47) - 1);
 	if (!addr) { dg->host_clock_result = -1; return; }
 	const uint32_t *code = (const uint32_t *)addr;
-	uint64_t target = scanHostClockConst(code, 24u, 0u);
+	uint64_t target = scanHostClockConst(code, 64u, 0u);
 	if (!target) { dg->host_clock_result = -2; dg->host_clock = code[0]; return; }
 	kern_return_t kr = pIOConnectCallScalarMethod(gConnect, NuwaAudioSetHostClock, &target, 1u, NULL, NULL);
 	dg->host_clock_result = (int32_t)kr;
