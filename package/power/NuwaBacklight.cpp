@@ -351,7 +351,7 @@ public:
 		}
 		unsigned vsyncHz = 0u;
 		(void)PE_parse_boot_argn("sheng-vsync", &vsyncHz, sizeof(vsyncHz));
-		unsigned hz120 = (vsyncHz >= 120u) ? 1u : 0u;
+		unsigned hz120 = 0u; // R66 A/B: skip 120Hz DCS switch to isolate bottom ~12px rainbow/black strip
 		(void)PE_parse_boot_argn("nuwa-120hz", &hz120, sizeof(hz120));
 		if (hz120) {
 			const int rc120 = dsiSwitch120Hz();
