@@ -121,6 +121,29 @@ class TestBuildWrapper(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertTrue((work_root / "build-failed-456").is_dir())
 
+    def test_build_rejects_9p_cache_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mounts = root / "mounts"
+            mounts.write_text(
+                "/dev/sdc / ext4 rw 0 0\n"
+                "D:\\ /mnt/d 9p rw 0 0\n"
+                "/dev/sdd /mnt/d/Code/PortingiOS/nuwa/UniXNU-nuwa/.bk-cache ext4 rw 0 0\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self.build_mod.fstype_for_path("/mnt/d/Code/PortingiOS/nuwa/.bk-cache", mounts),
+                "9p",
+            )
+            self.assertEqual(
+                self.build_mod.fstype_for_path("/mnt/d/Code/PortingiOS/nuwa/UniXNU-nuwa/.bk-cache", mounts),
+                "ext4",
+            )
+            with mock.patch.object(self.build_mod, "fstype_for_path", return_value="9p"):
+                with self.assertRaises(SystemExit) as ctx:
+                    self.build_mod.check_fast_fs("--cache-root", root / "cache")
+                self.assertIn("9p", str(ctx.exception))
+
 
 class TestKernelLinkNoTempPaths(unittest.TestCase):
     def setUp(self):
