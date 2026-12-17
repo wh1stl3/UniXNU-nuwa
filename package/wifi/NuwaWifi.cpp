@@ -708,9 +708,12 @@ void wifiBringupThread(void *, wait_result_t) {
 			uint32_t fwSz = 0;
 			if (mounted && fs.findInSubdir("kiwi", "amss.bin", &clus, &fwSz) && fwSz >= 0x80000u) {
 				gWifiFwSz = fwSz;
-				constexpr uint32_t kSblBytes = 0x80000u; // 512 KiB SBL segment
-				constexpr uint32_t kSblLowPhys = 0xD0100000u; // Low 32-bit DRAM (unallocated gap 0xC7CC0000..0xD8140000)
-				IODeviceMemory *sblMem = IODeviceMemory::withRange(kSblLowPhys, kSblBytes);
+				constexpr uint32_t kSblBytes   = 0x80000u;     // 512 KiB SBL segment
+				constexpr uint32_t kSblLowPhys = 0xD0100000u;  // Low 32-bit DRAM (unallocated gap)
+				constexpr uint32_t kCtxOff     = 0x80000u;     // +512 KiB: 32 KiB MHI contexts + ER0/ER1/CR rings
+				constexpr uint32_t kSinkOff    = 0x88000u;     // +544 KiB: 4 KiB MSI sink page
+				constexpr uint32_t kMapTotal   = 0x90000u;     // 576 KiB total WC window
+				IODeviceMemory *sblMem = IODeviceMemory::withRange(kSblLowPhys, kMapTotal);
 				IOMemoryMap *sblMap = sblMem ? sblMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
 				if (sblMem) sblMem->release();
 				if (sblMap) {
@@ -758,22 +761,26 @@ void wifiBringupThread(void *, wait_result_t) {
 									smmuOk = true;
 									for (unsigned k = 0; k < 2u; ++k) {
 										uint32_t freeSlot = smrCnt;
-										bool found = false;
+										uint32_t matchSlot = smrCnt;
 										for (uint32_t i = 0; i < smrCnt; ++i) {
 											const uint32_t smr = rd32(smmu.va, 0x800u + 4u * i);
 											const uint32_t s2cr = rd32(smmu.va, 0xC00u + 4u * i);
 											const bool live = hasExids ? ((s2cr & (1u << 10)) != 0u) : ((smr & 0x80000000u) != 0u);
 											if (live) {
-												if ((smr & 0x7FFFu) == kSids[k]) { found = true; break; }
+												if ((smr & (hasExids ? 0xFFFFu : 0x7FFFu)) == kSids[k]) {
+													matchSlot = i;
+													break;
+												}
 											} else if (freeSlot == smrCnt) {
 												freeSlot = i;
 											}
 										}
-										if (!found && freeSlot < smrCnt) {
-											wr32(smmu.va, 0xC00u + 4u * freeSlot, 0x00020000u);
-											wr32(smmu.va, 0x800u + 4u * freeSlot, (hasExids ? 0u : 0x80000000u) | kSids[k]);
-											wr32(smmu.va, 0xC00u + 4u * freeSlot, bank | (hasExids ? (1u << 10) : 0u));
-										} else if (!found) {
+										const uint32_t targetSlot = (matchSlot < smrCnt) ? matchSlot : freeSlot;
+										if (targetSlot < smrCnt) {
+											wr32(smmu.va, 0xC00u + 4u * targetSlot, 0x00020000u);
+											wr32(smmu.va, 0x800u + 4u * targetSlot, (hasExids ? 0u : 0x80000000u) | kSids[k]);
+											wr32(smmu.va, 0xC00u + 4u * targetSlot, bank | (hasExids ? (1u << 10) : 0u));
+										} else {
 											smmuOk = false;
 										}
 									}
@@ -812,30 +819,159 @@ void wifiBringupThread(void *, wait_result_t) {
 							chipWr(0x1F80504u, 0u);
 							IOSleep(10);
 							(void)chipRd(0x1F8060Cu);
+							// Save EP BAR0 before PCIE_SOC_GLOBAL_RESET (0x3008)
+							const uint32_t savedBarLo = rd32(ecam.va, 0x10u);
+							const uint32_t savedBarHi = rd32(ecam.va, 0x14u);
 							v = chipRd(0x3008u);
 							chipWr(0x3008u, v | 1u); (void)chipRd(0x3008u);
 							IOSleep(10);
 							chipWr(0x3008u, v & ~1u); (void)chipRd(0x3008u);
 							IOSleep(10);
+							// Restore EP BAR0, disable ASPM, cap MaxReadReq=128B, and program EP MSI -> sink page
+							wr32(ecam.va, 0x10u, savedBarLo);
+							wr32(ecam.va, 0x14u, savedBarHi);
+							wr32(ecam.va, 0x04u, (rd32(ecam.va, 0x04u) | 2u) & ~4u);
+							const uint32_t sinkPa = kSblLowPhys + kSinkOff;
+							memset(sblVa + kSinkOff, 0, 4096u);
+							uint32_t capPtr = rd32(ecam.va, 0x34u) & 0xFCu;
+							for (unsigned ci = 0; ci < 32u && capPtr >= 0x40u && capPtr < 0x100u; ++ci) {
+								const uint32_t cw = rd32(ecam.va, capPtr);
+								const uint8_t cid = static_cast<uint8_t>(cw & 0xFFu);
+								if (cid == 0x10u) {
+									// PCIe Cap: disable ASPM + set MaxReadReq = 128 B
+									wr32(ecam.va, capPtr + 0x10u, rd32(ecam.va, capPtr + 0x10u) & ~3u);
+									wr32(ecam.va, capPtr + 0x08u, rd32(ecam.va, capPtr + 0x08u) & ~(7u << 12));
+								} else if (cid == 0x05u) {
+									// MSI Cap: 4 vectors (MME=2), MSI Enable=1, addr=sinkPa, data=0
+									const bool is64 = ((cw >> 16) & 0x80u) != 0u;
+									wr32(ecam.va, capPtr + 0x04u, sinkPa);
+									if (is64) {
+										wr32(ecam.va, capPtr + 0x08u, 0u);
+										wr32(ecam.va, capPtr + 0x0Cu, 0u);
+									} else {
+										wr32(ecam.va, capPtr + 0x08u, 0u);
+									}
+									const uint32_t ctrl = (((cw >> 16) & ~0x70u) | 0x20u | 1u);
+									wr32(ecam.va, capPtr, (cw & 0xFFFFu) | (ctrl << 16));
+								}
+								capPtr = (cw >> 8) & 0xFCu;
+							}
 							wr32(bar0.va, 0x310Cu, 0x40000000u | (curWin == 0xFFFFFFFFu ? 0u : curWin));
 							(void)rd32(bar0.va, 0x310Cu);
-							wr32(bar0.va, 0x38u, 2u); // MHICTRL reset
-							IOSleep(10);
-							wr32(bar0.va, bhiOff + 0x20u, 0u);          // BHI_INTVEC = 0 (polled)
-							wr32(bar0.va, bhiOff + 0x2Cu, 0u);          // Clear BHI_STATUS before doorbell
-							wr32(bar0.va, bhiOff + 0x08u, kSblLowPhys); // BHI_IMGADDR_LOW = 0xD0100000
-							wr32(bar0.va, bhiOff + 0x0Cu, 0u);          // BHI_IMGADDR_HIGH = 0
-							wr32(bar0.va, bhiOff + 0x10u, kSblBytes);
+							// Wait for MHI BHI/BHIE offsets valid & 200 ms settle (required by WCN7850 PBL)
+							uint32_t curBhiOff = bhiOff;
+							for (unsigned w = 0; w < 200u; ++w) {
+								const uint32_t bo = rd32(bar0.va, 0x28u);
+								const uint32_t be = rd32(bar0.va, 0x2Cu);
+								if (bo >= 0x100u && bo < 0x200000u && (bo & 3u) == 0u &&
+								    be >= 0x100u && be < 0x200000u && (be & 3u) == 0u) {
+									curBhiOff = bo;
+									break;
+								}
+								IOSleep(5);
+							}
+							IOSleep(200);
+
+							// Build MHI contexts & rings in 0xD0180000 and program MHI MMIO windows BEFORE BHI_IMGTXDB
+							// (Without MHICTRLBASE/LIMIT & MHIDATABASE/LIMIT, WCN7850 PBL rejects BHI with 0xEF0E0003.)
+							const uint32_t ctxPa = kSblLowPhys + kCtxOff;
+							uint8_t *ctxVa = sblVa + kCtxOff;
+							auto programMhiContexts = [&]() {
+								memset(ctxVa, 0, 32768u);
+								constexpr uint32_t kChOff   = 0u;
+								constexpr uint32_t kEvOff   = 128u * 44u;          // 0x1600
+								constexpr uint32_t kCmdOff  = kEvOff + 2u * 44u;
+								constexpr uint32_t kRingOff = (kCmdOff + 44u + 4095u) & ~4095u; // 0x2000
+								const uint64_t evBase0  = ctxPa + kRingOff;
+								const uint64_t evLen0   = 32u * 16u;
+								const uint64_t evBase1  = evBase0 + evLen0;
+								const uint64_t evLen1   = 256u * 16u;
+								const uint64_t cmdBase  = evBase1 + evLen1;
+								const uint64_t cmdLen   = 8u * 16u;
+								auto put32 = [&](uint32_t o, uint32_t val) { memcpy(ctxVa + o, &val, 4u); };
+								auto put64 = [&](uint32_t o, uint64_t val) { memcpy(ctxVa + o, &val, 8u); };
+								// ER0 (vec 1)
+								put32(kEvOff + 0x00u, 0u);
+								put32(kEvOff + 0x04u, 1u);
+								put32(kEvOff + 0x08u, 1u);
+								put64(kEvOff + 0x0Cu, evBase0);
+								put64(kEvOff + 0x14u, evLen0);
+								put64(kEvOff + 0x1Cu, evBase0);
+								put64(kEvOff + 0x24u, evBase0 + evLen0 - 16u);
+								// ER1 (vec 2, 1 ms intmod)
+								put32(kEvOff + 44u + 0x00u, 1u << 16);
+								put32(kEvOff + 44u + 0x04u, 1u);
+								put32(kEvOff + 44u + 0x08u, 2u);
+								put64(kEvOff + 44u + 0x0Cu, evBase1);
+								put64(kEvOff + 44u + 0x14u, evLen1);
+								put64(kEvOff + 44u + 0x1Cu, evBase1);
+								put64(kEvOff + 44u + 0x24u, evBase1 + evLen1 - 16u);
+								// Command Ring
+								put64(kCmdOff + 0x0Cu, cmdBase);
+								put64(kCmdOff + 0x14u, cmdLen);
+								put64(kCmdOff + 0x1Cu, cmdBase);
+								put64(kCmdOff + 0x24u, cmdBase);
+								__asm__ volatile("dsb sy" ::: "memory");
+
+								auto wrBar64 = [&](uint32_t o, uint64_t val) {
+									wr32(bar0.va, o, static_cast<uint32_t>(val));
+									wr32(bar0.va, o + 4u, static_cast<uint32_t>(val >> 32));
+								};
+								wrBar64(0x58u, ctxPa + kChOff);   // CCABAP
+								wrBar64(0x60u, ctxPa + kEvOff);   // ECABAP
+								wrBar64(0x68u, ctxPa + kCmdOff);  // CRCBAP
+								wrBar64(0x80u, 0ULL);             // MHICTRLBASE
+								wrBar64(0x88u, 0xFFFFFFFFULL);    // MHICTRLLIMIT
+								wrBar64(0x98u, 0ULL);             // MHIDATABASE
+								wrBar64(0xA0u, 0xFFFFFFFFULL);    // MHIDATALIMIT
+								wr32(bar0.va, 0x10u, (rd32(bar0.va, 0x10u) & 0x0000FFFFu) | (2u << 16)); // MHICFG NER=2
+								const uint32_t erdb = rd32(bar0.va, 0x20u);
+								if (erdb >= 0x100u && erdb < 0x4000u) {
+									wrBar64(erdb + 0u, evBase0 + evLen0 - 16u);
+									wrBar64(erdb + 8u, evBase1 + evLen1 - 16u);
+								}
+							};
+
+							programMhiContexts();
+							// Enable Bus Master on BOTH RC and EP right before BHI
+							wr32(dbi.va,  0x04u, rd32(dbi.va,  0x04u) | 6u);
+							wr32(ecam.va, 0x04u, rd32(ecam.va, 0x04u) | 6u);
 							__asm__ volatile("dsb sy" ::: "memory");
-							wr32(bar0.va, bhiOff + 0x18u, 0x5EEDu);     // BHI_IMGTXDB = seq 0x5EED
-							IOSleep(500); // Stay off BAR0 while PBL reads 512 KiB SBL
+							const uint32_t mhiStPre = rd32(bar0.va, 0x48u);
+							if ((mhiStPre & 4u) || (((mhiStPre >> 8) & 0xFFu) == 0xFFu)) {
+								wr32(bar0.va, 0x38u, 2u); // MHI_CTRL_RESET
+								for (unsigned r = 0; r < 200u && (rd32(bar0.va, 0x38u) & 2u); ++r) IOSleep(5);
+								programMhiContexts();
+							}
+
+							// Offer 512 KiB SBL via BHI (do NOT write BHI_STATUS before doorbell)
+							wr32(bar0.va, curBhiOff + 0x20u, 0u);          // BHI_INTVEC = 0
+							wr32(bar0.va, curBhiOff + 0x0Cu, 0u);          // BHI_IMGADDR_HIGH = 0
+							wr32(bar0.va, curBhiOff + 0x08u, kSblLowPhys); // BHI_IMGADDR_LOW = 0xD0100000
+							wr32(bar0.va, curBhiOff + 0x10u, kSblBytes);   // BHI_IMGSIZE = 512 KiB
+							__asm__ volatile("dsb sy" ::: "memory");
+							wr32(bar0.va, curBhiOff + 0x18u, 0x5EEDu);     // BHI_IMGTXDB = seq 0x5EED
 							uint32_t st = 0, ee = 0;
 							for (unsigned w = 0; w < 600u; ++w) {
-								st = rd32(bar0.va, bhiOff + 0x2Cu);
-								ee = rd32(bar0.va, bhiOff + 0x28u);
+								st = rd32(bar0.va, curBhiOff + 0x2Cu);
+								ee = rd32(bar0.va, curBhiOff + 0x28u);
 								if (ee == 1u) break;
-								if (st != 0xFFFFFFFFu && (st >> 30) == 3u) break;
+								if (st != 0xFFFFFFFFu && ((st >> 30) == 2u || (st >> 30) == 3u)) break;
 								IOSleep(5);
+							}
+							if (st != 0xFFFFFFFFu && (st >> 30) == 2u) {
+								// BHI transfer succeeded -> wait for MHI READY, reprogram contexts, request M0 -> EE=1 (SBL)
+								for (unsigned w = 0; w < 400u; ++w) {
+									if ((rd32(bar0.va, 0x38u) & 2u) == 0u && (rd32(bar0.va, 0x48u) & 1u) != 0u) break;
+									IOSleep(5);
+								}
+								programMhiContexts();
+								wr32(bar0.va, 0x38u, (rd32(bar0.va, 0x38u) & ~0xFF02u) | (2u << 8)); // MHI_STATE_M0
+								for (unsigned w = 0; w < 400u; ++w) {
+									ee = rd32(bar0.va, curBhiOff + 0x28u);
+									if (ee == 1u) break;
+									IOSleep(5);
+								}
 							}
 							gWifiBhiSt = st;
 							gWifiBhiEe = ee;
