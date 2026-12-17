@@ -221,9 +221,57 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
   }
   log(6, "wifi-net: dhcp %s type %u options%s", dir, msg, opts);
 }
+mbuf_t gRxHead, gRxTail, gRxSpare, gRxSpareParked;
+uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches;
+
+void free_rx_list(mbuf_t list) {
+  while (list) {
+    mbuf_t pkt = list; list = mbuf_nextpkt(pkt);
+    mbuf_setnextpkt(pkt, nullptr); mbuf_freem(pkt);
+  }
+}
+void age_rx_spares() {
+  static uint32_t seen;
+  const uint32_t batches = __atomic_load_n(&gRxBatches, __ATOMIC_RELAXED);
+  if (batches == seen) free_rx_list(__atomic_exchange_n(&gRxSpareParked, static_cast<mbuf_t>(nullptr), __ATOMIC_ACQ_REL));
+  seen = batches;
+}
+void flush_rx() {
+  if (gRxHead) {
+    mbuf_t packets = gRxHead;
+    const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
+    gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
+    struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc);
+    inc.packets_in = count; inc.bytes_in = bytes;
+    const errno_t e = ifnet_input(gIf, packets, &inc);
+    __atomic_fetch_add(&gRxBatches, 1u, __ATOMIC_RELAXED);
+    if (e) { gRxErrors += count; gRxLastError = e; }
+    else { gRxFrames += count; __atomic_fetch_add(&nuwa_wifi_dp_stats[1], count, __ATOMIC_RELAXED); }
+    __atomic_store_n(&nuwa_wifi_dp_stats[3], gKindsIn.dhcp, __ATOMIC_RELAXED);
+  }
+  if (gRxSpare) {
+    free_rx_list(__atomic_exchange_n(&gRxSpareParked, gRxSpare, __ATOMIC_ACQ_REL));
+    gRxSpare = nullptr;
+  }
+}
+mbuf_t allocate_rx(size_t length) {
+  if (length <= 2048) {
+    if (!gRxSpare) gRxSpare = __atomic_exchange_n(&gRxSpareParked, static_cast<mbuf_t>(nullptr), __ATOMIC_ACQ_REL);
+    if (!gRxSpare) {
+      unsigned chunks = 1;
+      (void)mbuf_allocpacket_list(16, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare);
+    }
+    if (gRxSpare) {
+      mbuf_t pkt = gRxSpare; gRxSpare = mbuf_nextpkt(pkt);
+      mbuf_setnextpkt(pkt, nullptr); return pkt;
+    }
+  }
+  mbuf_t pkt = nullptr;
+  if (mbuf_allocpacket(MBUF_DONTWAIT, length, nullptr, &pkt)) return nullptr;
+  return pkt;
+}
 void on_rx(const uint8_t *eth, size_t length) {
   if (!gIf || length < 14) return;
-  note_frame(eth, length, false);
   // fuxi 2026-11-18: "connected, no internet": IPv4 works (TCP handshakes, network time) but iOS sends nearly everything over IPv6 once
   // the router advertises a prefix, and that path does not work here. Dropping router advertisements (ICMPv6 type 134) leaves only the
   // link-local address, so name lookups and the captive check go over IPv4. nuwa-wifi-v6ra=1 lets them through again.
@@ -237,8 +285,8 @@ void on_rx(const uint8_t *eth, size_t length) {
   // than one cluster, or no large cluster free): each buffer gets only what fits in it. Setting the whole length on the first one (as
   // before) let the stack read past that buffer's end (i469: a data abort in m_copydata reading across a page).
   enum : size_t { Align = 2 };
-  mbuf_t m = nullptr;
-  if (mbuf_allocpacket(MBUF_DONTWAIT, length + Align, nullptr, &m) || !m) { gRxNoBuffer++; return; }
+  mbuf_t m = allocate_rx(length + Align);
+  if (!m) { gRxNoBuffer++; return; }
   if (length > gRxLongest) gRxLongest = static_cast<uint32_t>(length);
   if (mbuf_next(m)) gRxChains++;
   size_t done = 0; bool first = true;
@@ -249,16 +297,19 @@ void on_rx(const uint8_t *eth, size_t length) {
     memcpy(mbuf_data(n), eth + done, take); mbuf_setlen(n, take); done += take; first = false;
   }
   if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
+  note_frame(eth, length, false);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
   {
     bpf_packet_func tap = __atomic_load_n(&gBpfTap, __ATOMIC_ACQUIRE);
     if (tap && (__atomic_load_n(&gBpfMode, __ATOMIC_ACQUIRE) & BPF_MODE_INPUT)) tap(gIf, m);
   }
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
-  struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc); inc.packets_in = 1; inc.bytes_in = static_cast<uint32_t>(length);
-  const errno_t e = ifnet_input(gIf, m, &inc);
-  if (e) { gRxErrors++; gRxLastError = e; } else { gRxFrames++; __atomic_fetch_add(&nuwa_wifi_dp_stats[1], 1u, __ATOMIC_RELAXED); }
-  __atomic_store_n(&nuwa_wifi_dp_stats[3], gKindsIn.dhcp, __ATOMIC_RELAXED);
+  mbuf_setnextpkt(m, nullptr);
+  if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
+  gRxTail = m;
+  gRxPendingPackets++;
+  gRxPendingBytes += static_cast<uint32_t>(length);
+  if (gRxPendingPackets >= 64u) flush_rx();
 }
 const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx };
 
@@ -645,6 +696,7 @@ void log_traffic() {
 // stack, so the DHCP answers never reached the client and the lease was lost). Checked every second: on a stall where that thread is, and
 // every processor asked to check its ASTs again, which is what a preemption signal that never arrived would have done.
 void check_input() {
+  age_rx_spares();
   static uint64_t lastIn; static uint32_t lastFrames; static unsigned stalled;
   struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
   // fuxi 2026-11-20: en0's real throughput, once a second while it moves more than 256 KiB in either direction, so a speed test is read
@@ -774,6 +826,8 @@ extern "C" volatile uint32_t nuwa_wifi_dp_stats[4] = { 0, 0, 0, 0 };
 extern "C" volatile uint32_t nuwa_wifi_ip4_be = 0;
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8] = { 0 };
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos = 0;
+
+extern "C" void nuwa_wifi_net_flush_rx(void) { flush_rx(); }
 
 // Called once the module has a station interface and a hardware address.
 extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]) {
