@@ -2,6 +2,9 @@
 
 - **设备与槽位**：`fe5ed56e`（Xiaomi 13 Pro / `nuwa` / SM8550，iOS 16.7.16 `20H392`，XNU `8796.141.3`）。**双槽隔离**：`slot a` 永久保留原厂 HyperOS（`OS4.0.0.44`），**`slot b` 运行 UniXNU iOS**（`boot_b = firmware-2.bin`、`vendor_boot_b = vendor-boot-0.bin`、`userdata = userdata-root.simg`）。**强制刷机/重启规则**：每次 `fastboot -s fe5ed56e reboot` 前必须先执行 `fastboot -s fe5ed56e set_active b`；每轮上机先核查确认越过 Apple Logo 且 `flips > 3`，采齐 `COM3` 日志后第一时间 `reboot-fastboot` 退回 `fastboot` 待机；每次刷机前必须先通过独立 Scheme B 静态复核（`PASS`）。
 - **最新实机里程碑（`main`）**：
+  - **2026-12-18 阶段 0+1 实机通过（`uefi-nuwa@010768e` + `UniXNU-nuwa@d2f08c9`，Scheme B 复审 `PASS WITH CONDITIONS`，26/26 单测通过，`fe5ed56e slot b` 安全停在 `fastboot`）**：
+    - 阶段 0 临时拉起模拟 `DarwinBoot` 失败自动回 `fastboot`（~30s 零触碰）+ 正常进锁屏过 90s 无看门狗误杀均实机通过，已刷入 `slot b`；
+    - 阶段 1 3.5 分钟 COM3 连续观测（`t=269s crashes=0 disconnects=0`）：WCN7850 PCIe ASPM L1 **`aspm=1/1/a0002`**（`flt=0`）、双 CS35L41 按需上下电 **`SPK act=0 pwr=1/1 otp=69/0:69/0`**、Wave B1 GPU 静置降至 **`220 MHz (L1)`** 且触控回弹 `680 MHz (L8)`、VBUS 稳在 `5007–5040 mV`（`pmic_glink lim1500/m3`）；详见 [nuwa-stage0-1-observation-20261218.md](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/docs/nuwa-stage0-1-observation-20261218.md)。
   - **2026-12-18 迭代 R109（`73fe907`，Scheme B `PASS`，19/19 单测通过，实机运行中 `crashes=0`）**：
     - **XNU `pmap` 批量 WB→WC 刷缓存移至 Pass 3（TLB 全局失效之后）**：升级 `patches/xnu/8796-zzxb-pmap-batch-sync-wimg.patch`，在 Pass 1 设 `rt_cache_flush_pass_needed = true`、在 Pass 3（`FLUSH_PTE_STRONG()` + Pass 2 `arm64_sync_tlb()` 之后）调用 `pmap_sync_page_attributes_phys()`，根治 Pass 1→Pass 2 窗口内 8 核预取残留脏行。
     - **Wi-Fi RX 批处理提速**：移植 `pubglite55-UniXNU-nuwa` 的 16 包 `mbuf_allocpacket_list` 预分配池 + 64 包 `ifnet_input` 批处理 + `2 ms` `thread_yield_to_preemption()` 让出 + 删除 `workerWait()` 末尾 `gWake` 竞态清零 → 实机 Wi-Fi 秒连 `ip=10.117.12.36`、`dp=19213/29256/2/2`、自动完成 NTP 授时与苹果时区更新下载。
