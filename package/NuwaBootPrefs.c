@@ -279,9 +279,9 @@ bp_clear_stale_posterboard_cache(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-cleared-v5";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-cleared-v6";
 	static const char src[]    = "/private/var/mobile/Library/PosterBoard";
-	static const char dst[]    = "/private/var/mobile/Library/PosterBoard.stale-v5";
+	static const char dst[]    = "/private/var/mobile/Library/PosterBoard.stale-v6";
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
 	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };
@@ -334,7 +334,7 @@ bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v5";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v6";
 	static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
@@ -382,7 +382,7 @@ bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
 					if (!ent->d_ino || name[0] == '.') continue;
 					char src[256], dst[256];
 					snprintf(src, sizeof(src), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore", apps_dir, name);
-					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale-v5", apps_dir, name);
+					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale-v6", apps_dir, name);
 					if (bp_copy_path(scratch, src, 0x200) == 0 &&
 					    bp_copy_path(scratch + 0x200, dst, 0x200) == 0) {
 						struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
@@ -665,6 +665,129 @@ bp_mount_cryptex_os_view(struct proc *p, user_addr_t scratch)
 	nuwa_cryptex_os_status = error;
 }
 
+/*
+ * Drop only the mobile user-domain LaunchServices cache under InternalDaemon
+ * (matching upstream zzyb-native-cryptex-os-view.patch native_ls_store_drop)
+ * without touching /private/var/db/lsd/*.csstore. Lets lsd re-register
+ * ExtensionKit / PlugInKit poster & widget extensions now that Cryptexes/OS
+ * and union getattrlistbulk are mounted.
+ */
+static void
+bp_drop_user_ls_store(struct proc *p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-ls-user-store-v1";
+	static const char daemon_dir[] = "/private/var/mobile/Containers/Data/InternalDaemon";
+	static const char prefix[] = "com.apple.LaunchServices-";
+
+	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
+	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };
+	int32_t dfd = -1;
+	if (open(p, &dir_oa, &dfd) != 0 || dfd < 0) { (*skipped)++; return; }
+	struct close_args dcl = { .fd = dfd };
+	int32_t dres = 0;
+	(void)sys_close(p, &dcl, &dres);
+
+	if (bp_copy_path(scratch, marker, 0x200) != 0) { (*failed)++; return; }
+	struct open_args check_oa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
+	int32_t fd = -1;
+	if (open(p, &check_oa, &fd) == 0 && fd >= 0) {
+		struct close_args cla = { .fd = fd };
+		int32_t cres = 0;
+		(void)sys_close(p, &cla, &cres);
+		(*skipped)++;
+		return;
+	}
+
+	vfs_context_t ctx = vfs_context_current();
+	vnode_t dvp = NULLVP;
+	if (vnode_lookup(daemon_dir, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx) == 0 && dvp != NULLVP) {
+		if (VNOP_OPEN(dvp, FREAD, ctx) == 0) {
+			static uint8_t d_entries[4096];
+			static uint8_t c_entries[4096];
+			off_t doff = 0;
+			for (int deof = 0; !deof;) {
+				uio_t duio = uio_create(1, doff, UIO_SYSSPACE, UIO_READ);
+				if (!duio) break;
+				uio_addiov(duio, CAST_USER_ADDR_T(d_entries), sizeof(d_entries));
+				int dcnt = 0;
+				int derr = vnode_readdir64(dvp, duio, VNODE_READDIR_EXTENDED, &deof, &dcnt, ctx);
+				uint32_t dfilled = (uint32_t)sizeof(d_entries) - (uint32_t)uio_resid(duio);
+				doff = uio_offset(duio);
+				uio_free(duio);
+				if (derr || !dfilled) break;
+				for (uint32_t dat = 0; dat + offsetof(struct direntry, d_name) < dfilled;) {
+					struct direntry *dent = (struct direntry *)(d_entries + dat);
+					if (!dent->d_reclen || dat + dent->d_reclen > dfilled) break;
+					dat += dent->d_reclen;
+					if (!dent->d_ino || dent->d_name[0] == '.') continue;
+					char cdir[256];
+					snprintf(cdir, sizeof(cdir), "%s/%s/Library/Caches", daemon_dir, dent->d_name);
+					vnode_t cvp = NULLVP;
+					if (vnode_lookup(cdir, VNODE_LOOKUP_NOFOLLOW, &cvp, ctx) != 0 || cvp == NULLVP) continue;
+					if (VNOP_OPEN(cvp, FREAD, ctx) == 0) {
+						char victims[8][96];
+						unsigned nv = 0;
+						off_t coff = 0;
+						for (int ceof = 0; !ceof && nv < 8;) {
+							uio_t cuio = uio_create(1, coff, UIO_SYSSPACE, UIO_READ);
+							if (!cuio) break;
+							uio_addiov(cuio, CAST_USER_ADDR_T(c_entries), sizeof(c_entries));
+							int ccnt = 0;
+							int cerr = vnode_readdir64(cvp, cuio, VNODE_READDIR_EXTENDED, &ceof, &ccnt, ctx);
+							uint32_t cfilled = (uint32_t)sizeof(c_entries) - (uint32_t)uio_resid(cuio);
+							coff = uio_offset(cuio);
+							uio_free(cuio);
+							if (cerr || !cfilled) break;
+							for (uint32_t cat = 0; cat + offsetof(struct direntry, d_name) < cfilled && nv < 8;) {
+								struct direntry *cent = (struct direntry *)(c_entries + cat);
+								if (!cent->d_reclen || cat + cent->d_reclen > cfilled) break;
+								cat += cent->d_reclen;
+								if (!cent->d_ino || cent->d_name[0] == '.') continue;
+								if (strncmp(cent->d_name, prefix, sizeof(prefix) - 1) == 0) {
+									strlcpy(victims[nv], cent->d_name, sizeof(victims[nv]));
+									nv++;
+								}
+							}
+						}
+						VNOP_CLOSE(cvp, FREAD, ctx);
+						for (unsigned i = 0; i < nv; ++i) {
+							char full[384];
+							snprintf(full, sizeof(full), "%s/%s", cdir, victims[i]);
+							if (bp_copy_path(scratch, full, 0x200) == 0) {
+								struct unlink_args ua = { .path = scratch };
+								int32_t ures = 0;
+								(void)unlink(p, &ua, &ures);
+							}
+						}
+					}
+					vnode_put(cvp);
+				}
+			}
+			VNOP_CLOSE(dvp, FREAD, ctx);
+		}
+		vnode_put(dvp);
+	}
+
+	if (bp_copy_path(scratch, marker, 0x200) == 0) {
+		struct open_args moa = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
+		fd = -1;
+		if (open(p, &moa, &fd) == 0 && fd >= 0) {
+			struct fchown_args ca = { .fd = fd, .uid = 501, .gid = 501 };
+			int32_t cres = 0;
+			(void)fchown(p, &ca, &cres);
+			struct close_args cla = { .fd = fd };
+			(void)sys_close(p, &cla, &cres);
+			(*written)++;
+		} else {
+			(*failed)++;
+		}
+	} else {
+		(*failed)++;
+	}
+}
+
 void
 nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 {
@@ -682,6 +805,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	 */
 	/* Keep skip_setup seed's native Apple com.apple.purplebuddy.plist intact. */
 	bp_mount_cryptex_os_view(p, scratch);
+	bp_drop_user_ls_store(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_wallpaper_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_icons_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_posterboard_cache(p, scratch, &written, &skipped, &failed);
