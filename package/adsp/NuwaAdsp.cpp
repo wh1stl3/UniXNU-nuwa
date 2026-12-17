@@ -83,6 +83,9 @@ constexpr uint16_t kGlinkCmdTxData       = 9u;
 constexpr uint16_t kGlinkCmdCloseAck     = 11u;
 constexpr uint16_t kGlinkCmdRxDoneReuse  = 14u;
 
+static volatile uint32_t gXmScanReq = 0;
+static char gXmScanBuf[960] = {};
+
 // pmic_glink / qcom_battmgr (QCOM_BATTMGR_SM8350 / SM8550)
 constexpr uint32_t kPmicOwnerBattmgr     = 32778u;
 constexpr uint32_t kPmicTypeReqResp      = 1u;
@@ -2720,6 +2723,18 @@ static void adspThreadEntry(void *, wait_result_t) {
 				}
 			}
 		}
+		if (__atomic_load_n(&gXmScanReq, __ATOMIC_ACQUIRE) == 1u) {
+			size_t pos = 0;
+			gXmScanBuf[0] = '\0';
+			for (uint32_t pid = 0u; pid < 96u && pos + 24u < sizeof(gXmScanBuf); ++pid) {
+				uint32_t val = 0;
+				if (glink.queryBattmgrProp(kOpBoardPropGet, pid, &val)) {
+					int n = snprintf(gXmScanBuf + pos, sizeof(gXmScanBuf) - pos, " %x=%u", pid, val);
+					if (n > 0) pos += static_cast<size_t>(n);
+				}
+			}
+			__atomic_store_n(&gXmScanReq, 2u, __ATOMIC_RELEASE);
+		}
 		glink.saveRingSnap();
 		for (unsigned slice = 0; slice < 40u; ++slice) {
 			const uint32_t want = __atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE);
@@ -2892,4 +2907,21 @@ extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
 	         dg->mix_peak, dg->host_clock, dg->host_clock_result,
 	         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED),
 	         __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED), dg->count, unk, va);
+}
+
+extern "C" int nuwa_adsp_xm_scan(char *buf, size_t cap) {
+	if (!buf || !cap) return -1;
+	uint32_t st = __atomic_load_n(&gXmScanReq, __ATOMIC_ACQUIRE);
+	if (st == 0u) {
+		__atomic_store_n(&gXmScanReq, 1u, __ATOMIC_RELEASE);
+		snprintf(buf, cap, "XM scan queued (re-run xm-scan in 2s)\r\n");
+		return 1;
+	}
+	if (st == 1u) {
+		snprintf(buf, cap, "XM scan in progress\r\n");
+		return 1;
+	}
+	snprintf(buf, cap, "XM:%s\r\n", gXmScanBuf);
+	__atomic_store_n(&gXmScanReq, 0u, __ATOMIC_RELEASE);
+	return 0;
 }

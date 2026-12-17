@@ -104,6 +104,9 @@ extern volatile uint32_t native_adreno_map_fail[7][2] __attribute__((weak_import
 extern volatile uint32_t native_adreno_view_diag[6] __attribute__((weak_import));
 extern struct NativeAdrenoAskerRecord native_adreno_metal_askers[12] __attribute__((weak_import));
 extern void nuwa_aes_probe_row(char *buf, size_t cap) __attribute__((weak_import));
+extern int nuwa_adsp_xm_scan(char *buf, size_t cap) __attribute__((weak_import));
+extern void nuwa_spmi_lock(void) __attribute__((weak_import));
+extern void nuwa_spmi_unlock(void) __attribute__((weak_import));
 extern void nuwa_iokit_busy_row(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile int32_t nuwa_aes_init_rc __attribute__((weak_import));
 extern volatile uint32_t native_aes_kat_status __attribute__((weak_import));
@@ -221,8 +224,8 @@ static const uint8_t kDevQualDesc[10] = {
 };
 
 static const uint8_t kCfgDesc[67] = {
-	/* Configuration Descriptor (9) */
-	9, 0x02, 67, 0, 2, 1, 0, 0xc0, 50,
+	/* Configuration Descriptor (9): bMaxPower=250 (500 mA USB 2.0 full-power -> unlocks BC1.2 CDP) */
+	9, 0x02, 67, 0, 2, 1, 0, 0xc0, 250,
 	/* Interface 0: CDC Control (9) */
 	9, 0x04, 0, 0, 1, 0x02, 0x02, 0x00, 0,
 	/* CDC Header Functional (5) */
@@ -1505,6 +1508,70 @@ static void handleBulkCmd(const char *cmd) {
 			logRingPush(row, strlen(row));
 		}
 		logRingPush("=== END GPU CLIENTS ===\r\n", 25);
+	} else if (strcmp(cmd, "xm-scan") == 0) {
+		char row[1024] = "ERR nuwa_adsp_xm_scan missing\r\n";
+		if (nuwa_adsp_xm_scan) (void)nuwa_adsp_xm_scan(row, sizeof(row));
+		logRingPush(row, strlen(row));
+	} else if (strcmp(cmd, "pmic-usb") == 0) {
+		/* Pure read-only SPMI v7 Observer (EE=0) scan of PM8550B (SID=7) charger/USB peripherals. */
+		IODeviceMemory *mCore = IODeviceMemory::withRange(0x0C400000ULL, 0x10000u);
+		IODeviceMemory *mCnfg = IODeviceMemory::withRange(0x0C42D000ULL, 0x1000u);
+		IODeviceMemory *mObs  = IODeviceMemory::withRange(0x0C440000ULL, 0x10000u);
+		IOMemoryMap *pCore = mCore ? mCore->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		IOMemoryMap *pCnfg = mCnfg ? mCnfg->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		IOMemoryMap *pObs  = mObs  ? mObs->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (!pCore || !pCnfg || !pObs) {
+			logRingPush("ERR pmic-usb map fail\r\n", 23);
+		} else {
+			volatile uint8_t *vCore = reinterpret_cast<volatile uint8_t *>(pCore->getVirtualAddress());
+			volatile uint8_t *vCnfg = reinterpret_cast<volatile uint8_t *>(pCnfg->getVirtualAddress());
+			volatile uint8_t *vObs  = reinterpret_cast<volatile uint8_t *>(pObs->getVirtualAddress());
+			auto obsRd = [&](uint16_t apid, uint16_t addr, uint8_t *out) -> bool {
+				const uint32_t chOff = static_cast<uint32_t>(apid) * 0x20u;
+				if (chOff + 0x20u > 0x8000u) return false;
+				const uint32_t c = (0x1u << 27) | ((static_cast<uint32_t>(addr) & 0xFFu) << 4);
+				wr32(vObs, chOff + 0x00u, c);
+				for (unsigned t = 0; t < 2000u; ++t) {
+					const uint32_t st = rd32(vObs, chOff + 0x08u);
+					if (st & 0x0Eu) return false;
+					if (st & 0x01u) { *out = static_cast<uint8_t>(rd32(vObs, chOff + 0x18u) & 0xFFu); return true; }
+				}
+				return false;
+			};
+			logRingPush("=== PM8550B SPMI SID=7 ===\r\n", 28);
+			for (uint16_t apid = 0; apid < 1024u; ++apid) {
+				const uint32_t ppid = (rd32(vCore, 0x2000u + apid * 4u) >> 8) & 0xFFFu;
+				if ((ppid >> 8) != 7u) continue;
+				const uint8_t periph = static_cast<uint8_t>(ppid & 0xFFu);
+				if (!((periph >= 0x10u && periph <= 0x3Fu) || periph == 0xFDu)) continue;
+				const uint32_t owner = rd32(vCnfg, apid * 4u) & 0x7u;
+				uint8_t pt = 0, ps = 0, r6 = 0, r7 = 0, r8 = 0, r9 = 0, ra = 0, rb = 0;
+				bool ok = false;
+				if (&nuwa_spmi_lock) nuwa_spmi_lock();
+				ok = obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x04u, &pt) &&
+				     obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x05u, &ps);
+				if (ok) {
+					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x06u, &r6);
+					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x07u, &r7);
+					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x08u, &r8);
+					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x09u, &r9);
+					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x0Au, &ra);
+					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x0Bu, &rb);
+				}
+				if (&nuwa_spmi_unlock) nuwa_spmi_unlock();
+				char row[128];
+				snprintf(row, sizeof(row), "PPID=%03x apid=%u ee=%u type=%02x/%02x r6..b=%02x %02x %02x %02x %02x %02x\r\n",
+				         ppid, apid, owner, pt, ps, r6, r7, r8, r9, ra, rb);
+				logRingPush(row, strlen(row));
+			}
+			logRingPush("=== END PM8550B ===\r\n", 21);
+		}
+		if (pObs) pObs->release();
+		if (pCnfg) pCnfg->release();
+		if (pCore) pCore->release();
+		if (mObs) mObs->release();
+		if (mCnfg) mCnfg->release();
+		if (mCore) mCore->release();
 	} else if (strcmp(cmd, "aes-probe") == 0) {
 		char row[200] = "ERR nuwa_aes_probe_row missing\r\n";
 		if (nuwa_aes_probe_row) nuwa_aes_probe_row(row, sizeof(row));
