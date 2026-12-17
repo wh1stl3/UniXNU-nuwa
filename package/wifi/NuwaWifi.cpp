@@ -249,14 +249,22 @@ static bool wifiSmmuMapSbl32(uintptr_t smmuVa, uint64_t sblPa, uint32_t sblBytes
 	wr(cbOff + 0x00u, 0x1167u);               // SCTLR: M=1, TRE=1, AFE=1, CFRE=1, HUPCF=1, ASIDPNE=1
 	IODelay(50);
 
-	// Bind both RC SID 0x1400 and EP SID 0x1401 to this CB (check SMR mask overlap too)
+	// Bind both RC SID 0x1400 and EP SID 0x1401 to this CB using exact ArmSmmu4K EXIDS rules:
+	// when IDR0.EXIDS (bit 8) == 1 (SM8550 apps-smmu), slot validity is S2CR[10] (EXIDVALID)
+	// and SMR[31] is MASK[15] (must be 0, NOT 1<<31!).
+	const bool hasExids = ((idr0 >> 8) & 1u) != 0u;
+	const uint32_t smrValid = hasExids ? 0u : 0x80000000u;
+	const uint32_t s2crValid = hasExids ? (1u << 10) : 0u;
+	const uint32_t maskBits = hasExids ? 0xFFFFu : 0x7FFFu;
 	const uint16_t sids[2] = { 0x1400u, 0x1401u };
 	for (unsigned k = 0; k < 2u; ++k) {
 		uint32_t slot = 0xFFFFFFFFu;
 		for (uint32_t i = 0; i < smrCount; ++i) {
-			const uint32_t smr = rd(0x800u + 4u * i);
-			if (smr & 0x80000000u) {
-				const uint32_t mask = (smr >> 16) & 0x7FFFu;
+			const uint32_t smr  = rd(0x800u + 4u * i);
+			const uint32_t s2cr = rd(0xC00u + 4u * i);
+			const bool live = hasExids ? ((s2cr & (1u << 10)) != 0u) : ((smr & 0x80000000u) != 0u);
+			if (live) {
+				const uint32_t mask = (smr >> 16) & maskBits;
 				if ((((smr ^ sids[k]) & 0xFFFFu) & ~mask) == 0u) {
 					if (mask != 0u) {
 						wr(cbOff, 0u);
@@ -277,8 +285,10 @@ static bool wifiSmmuMapSbl32(uintptr_t smmuVa, uint64_t sblPa, uint32_t sblBytes
 			ptDesc->release();
 			return false;
 		}
-		wr(0xC00u + 4u * slot, cb);
-		wr(0x800u + 4u * slot, 0x80000000u | sids[k]);
+		// Program SMR while S2CR is FAULT/invalid, then activate S2CR with EXIDVALID (matching ArmSmmu4KStreams.c)
+		wr(0xC00u + 4u * slot, 0x00020000u);
+		wr(0x800u + 4u * slot, smrValid | sids[k]);
+		wr(0xC00u + 4u * slot, cb | s2crValid);
 	}
 	*outPtDesc = ptDesc;
 	*outCbOff = cbOff;
@@ -566,10 +576,16 @@ void wifiBringupThread(void *, wait_result_t) {
 	wr32(parf.va, 0x01A8u, rd32(parf.va, 0x01A8u) | (1u << 31));                // PARF_AXI_MSTR_WR_ADDR_HALT_V2 EN
 	wr32(parf.va, 0x01ACu, 0u);                                                 // PARF_Q2A_FLUSH = 0
 	wr32(parf.va, 0x03D4u, (1u << 1) | (1u << 3));                              // NO_SNOOP_OVERRIDE (dma-coherent)
-	// Bypass BDF-to-SID hash table so all PCIE0 EP DMA unconditionally uses base SID 0x1400
-	// (which wifiSmmuMapSbl32 binds to our Stage-1 SMMU CB) without CRC-8 table format ambiguity.
+	// Program BDF-to-SID table (matching Linux pcie-qcom.c qcom_pcie_config_sid_1_9_0):
+	// base SID is hardwired 0x1400 on SM8550, offset=0.
+	// CRC-8 (poly 0x07, MSB-first, init 0) over big-endian BDF {0x01, 0x00} = 0x15 -> maps EP 01:00.0 to SID 0x1401.
 	wr32(parf.va, 0x0234u, 0u);                                                 // PARF_SID_OFFSET = 0
-	wr32(parf.va, 0x2C00u, rd32(parf.va, 0x2C00u) | 1u);                        // BDF_TO_SID_CFG: BYPASS=1 -> SID 0x1400
+	for (uint32_t i = 0; i < 256u; ++i) {
+		wr32(parf.va, 0x2000u + i * 4u, 0u);
+	}
+	wr32(parf.va, 0x2C00u, rd32(parf.va, 0x2C00u) & ~1u);                       // BDF_TO_SID_CFG: BYPASS=0
+	wr32(parf.va, 0x2000u + (0x15u * 4u), (0x0100u << 16) | (1u << 8));         // BDF 01:00.0 -> SID +1 (0x1401)
+	wr32(parf.va, 0x024Cu, (0x1401u << 16) | 0x0100u);                          // PARF_BDF_TRANSLATE_CFG
 
 	// Configure DBI RC bridge & clear RC BAR0/BAR1/PREF/IO windows so inbound EP DMA never collides.
 	wr32(dbi.va, 0x08BCu, rd32(dbi.va, 0x08BCu) | 1u);                          // DBI_RO_WR_EN
