@@ -10,15 +10,21 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <string.h>
 
 #include "nw_abi.h"
 
+extern kmod_info_t g_kernel_kmod_info;
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int nuwa_wifi_embedded_fw_get(const char *name, const uint8_t **data, size_t *size) __attribute__((weak_import));
 extern "C" int nuwa_wifi_firmware_get(const char *name, const uint8_t **data, size_t *size);
 extern "C" uint8_t *nuwa_wifi_dma_cached_alias(const uint8_t *wc);
+extern "C" void nuwa_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_NuwaWifiNet.cpp");
+extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]);
 
 namespace {
 
@@ -27,6 +33,10 @@ volatile uint32_t *gFault = nullptr;
 volatile uint64_t *gFar = nullptr;
 unsigned gLogLevel = 6u;
 uint32_t gLogRepeats = 0, gDebugLines = 0;
+char gLastNwLog[96] = "none";
+char gLastFwName[24] = "none";
+volatile int32_t gLastFwRc = 0;
+volatile uint32_t gLastFwSz = 0;
 
 bool has(const char *s, const char *w) {
 	for (; *s; ++s) {
@@ -57,6 +67,7 @@ void pLog(int level, const char *line) {
 	recent[0] = h;
 	const uint64_t now = pNow();
 	if (!first) first = now;
+	strlcpy(gLastNwLog, line, sizeof(gLastNwLog));
 	IOLog("[NuwaNw] %u %d %.150s\n", static_cast<unsigned>(now - first), level, line);
 }
 
@@ -288,7 +299,12 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
 		*size = len;
 		return 0;
 	}
-	return nuwa_wifi_firmware_get(base, data, size);
+	int rc = (&nuwa_wifi_embedded_fw_get != nullptr) ? nuwa_wifi_embedded_fw_get(base, data, size) : -2;
+	if (rc == -2) rc = nuwa_wifi_firmware_get(base, data, size);
+	strlcpy(gLastFwName, base, sizeof(gLastFwName));
+	__atomic_store_n(&gLastFwRc, rc, __ATOMIC_RELEASE);
+	__atomic_store_n(&gLastFwSz, (rc == 0 && size) ? static_cast<uint32_t>(*size) : 0u, __ATOMIC_RELEASE);
+	return rc;
 }
 
 uint32_t gPcieCap = 0, gMsiCap = 0;
@@ -372,6 +388,18 @@ void workerWait(unsigned ms) {
 	__atomic_store_n(&gWake, 0u, __ATOMIC_RELEASE);
 }
 
+bool netStart() {
+	struct nw_wifi_status status;
+	nw_wifi_status_get(&status);
+	void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+	if (!handle) { nwLog(3, "wifi: network classes: no module handle"); return false; }
+	nuwa_wifi_net_static_init();
+	const OSReturn r = OSMetaClass::postModLoad(handle);
+	if (r) { nwLog(3, "wifi: network classes not registered: %d", static_cast<int>(r)); return false; }
+	nuwa_wifi_net_start(status.mac);
+	return true;
+}
+
 }  // namespace
 
 // Required by Ath12kWifiLegacy nw_net.c alloc_skb()
@@ -382,7 +410,37 @@ extern "C" void *fuxi_wifi_dma_alloc_stream(size_t n, uint64_t *bus) {
 	return arenaAlloc(n, bus);
 }
 
+extern "C" void nuwa_wifi_wake(void) { wakeWorker(); }
+extern "C" int nuwa_wifi_file(const char *, const uint8_t **, size_t *) { return -1; }
+extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
+	char line[180];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	pLog(level, line);
+}
 extern "C" void nuwa_wifi_publish_mac(void) { publishMac(); }
+
+extern "C" void nuwa_wifi_nw_diag(char *buf, size_t cap) {
+	if (!buf || cap == 0u) return;
+	uint32_t mhiSt = 0, ee = 0xFFFFFFFFu;
+	if (gBar && gCfg && gCfg[0] == 0x110717CBu && (gCfg[1] & 2u)) {
+		mhiSt = gBar[0x48 / 4];
+		const uint32_t bhi = gBar[0x28 / 4];
+		if (bhi >= 0x100u && bhi < 0x1000u && !(bhi & 3u)) {
+			ee = gBar[(bhi + 0x28u) / 4];
+		}
+	}
+	snprintf(buf, cap, "mhi=%x ee=%x flt=%x fw=%s(%d,%u) w=%llu/%llx log=[%.64s]",
+	         mhiSt, ee, gFault ? static_cast<unsigned>(*gFault) : 0u,
+	         gLastFwName,
+	         static_cast<int>(__atomic_load_n(&gLastFwRc, __ATOMIC_RELAXED)),
+	         static_cast<unsigned>(__atomic_load_n(&gLastFwSz, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(nw_wifi_where[0]),
+	         static_cast<unsigned long long>(nw_wifi_where[1]),
+	         gLastNwLog);
+}
 
 extern "C" void nuwa_wifi_nw_status(uint32_t *outStart, int32_t *outRc, uint32_t *outStage,
                                     uint32_t *outScans, uint32_t *outBss, uint32_t *outMsi, int32_t *outErr) {
@@ -422,12 +480,12 @@ extern "C" void nuwa_wifi_nw_run(volatile uint32_t *bar, size_t barBytes,
 	if (r) for (;;) IOSleep(1000);
 
 	(void)msiAttach();
-	bool scanKicked = false;
+	bool netDone = false;
 	for (;;) {
 		const int busy = nw_wifi_step();
-		if (!scanKicked && nw_wifi_stats.stage >= 4u) {
-			scanKicked = true;
-			(void)nw_wifi_scan(nullptr, 0u);
+		if (!netDone && nw_wifi_stats.stage >= 4u) {
+			netDone = true;
+			nwLog(5, "wifi: network side %s", netStart() ? "started" : "failed");
 		}
 		if (!busy) {
 			if (gMsiAttached) workerWait(10u);

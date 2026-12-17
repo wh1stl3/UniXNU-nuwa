@@ -2029,10 +2029,45 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/NuwaWifiNw.o",
         ["-I", str(wifi_dir)],
     )
+    wifi_net_o = replay_xnu_cpp(
+        wifi_dir / "NuwaWifiNet.cpp",
+        work / "obj/NuwaWifiNet.o",
+        ["-I", str(wifi_dir)],
+    )
+    wifi_net_late_o = late_transform(
+        wifi_net_o,
+        work / "obj/NuwaWifiNet.late.o",
+        "__GLOBAL__sub_I_NuwaWifiNet.cpp",
+    )
+    wifi_objs = [wifi_o, wifi_mhi_o, wifi_nw_o, wifi_net_late_o]
+    fw_cache_dir = DEVICE / ".bk-cache/wifi-firmware"
+    if all((fw_cache_dir / f"{n}.zlib").is_file() for n in ("amss.bin", "m3.bin", "board-2.bin")):
+        wifi_fw_store_o = replay_xnu_cpp(
+            wifi_dir / "NuwaWifiFwStore.cpp",
+            work / "obj/NuwaWifiFwStore.o",
+            ["-I", str(wifi_dir)],
+        )
+        fw_s = work / "obj/NuwaWifiFirmware.S"
+        fw_s.write_text(
+            ".section __DATA,__data\n.p2align 4\n"
+            f".globl _nuwa_wifi_amss_z_start\n_nuwa_wifi_amss_z_start:\n.incbin \"{fw_cache_dir / 'amss.bin.zlib'}\"\n"
+            ".globl _nuwa_wifi_amss_z_end\n_nuwa_wifi_amss_z_end:\n.p2align 4\n"
+            f".globl _nuwa_wifi_m3_z_start\n_nuwa_wifi_m3_z_start:\n.incbin \"{fw_cache_dir / 'm3.bin.zlib'}\"\n"
+            ".globl _nuwa_wifi_m3_z_end\n_nuwa_wifi_m3_z_end:\n.p2align 4\n"
+            f".globl _nuwa_wifi_board2_z_start\n_nuwa_wifi_board2_z_start:\n.incbin \"{fw_cache_dir / 'board-2.bin.zlib'}\"\n"
+            ".globl _nuwa_wifi_board2_z_end\n_nuwa_wifi_board2_z_end:\n",
+            encoding="utf-8",
+        )
+        fw_o = work / "obj/NuwaWifiFirmware.o"
+        subprocess.run(
+            ["/opt/unixnu-linux/llvm/bin/clang", "-target", "arm64-apple-ios16.0", "-c", str(fw_s), "-o", str(fw_o)],
+            check=True,
+        )
+        wifi_objs.extend([wifi_fw_store_o, fw_o])
     # Bundle prefix-mapped Ath12kWifiLegacy arm64-apple-ios16.0 objects into libNuwaWifi.a
     ath12k_dir = DEVICE / ".bk-cache/ath12k-ios16-obj"
     ath12k_objs = sorted(ath12k_dir.glob("*.o")) if ath12k_dir.is_dir() else []
-    make_archive("libNuwaWifi.a", [wifi_o, wifi_mhi_o, wifi_nw_o] + ath12k_objs)
+    make_archive("libNuwaWifi.a", wifi_objs + ath12k_objs)
 
     # 10b1d. NuwaCamera (SM8550 CAM_CC + CCI0/1 read-only Front/Rear Sensor Chip ID probe)
     cam_dir = DEVICE / "package/camera"

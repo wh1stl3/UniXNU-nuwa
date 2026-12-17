@@ -129,7 +129,7 @@ volume = "NUWAESP"
 # kernel (~53 MiB) plus trust cache and ADT needs 64 MiB, which stays under the partition while the
 # profile default of 192 MiB would not fit. The ramdisk load address stays the stock 0x01000000
 # (see step5-firmware.md stage 3: the ABL relocates the initrd to the Kernel region ~0xB7xxxxxx).
-size_mib = 64
+size_mib = 88
 loader = "firmware"
 title = "UniXNU"
 # R-012 批准 A（2026-10-24）：实机 FDT /memory 9 条 reg 合并后最大连续段跨度 0x240000000（base 0x8c0000000，9216 MiB）。
