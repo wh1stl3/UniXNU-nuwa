@@ -88,6 +88,16 @@ extern volatile uint32_t nuwa_hid_stage __attribute__((weak_import));
 extern void native_legacy_direct_snapshot_sync(void) __attribute__((weak_import));
 extern void nuwa_boot_progress_copy_crashes(char *out, size_t cap) __attribute__((weak_import));
 extern void nuwa_aes_install(void) __attribute__((weak_import));
+struct NativeAdrenoOpenRecord { char name[20]; uint32_t type, macf, res, attach, foreign; };
+struct NativeAdrenoClientRecord { char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal; };
+struct NativeAdrenoClientText { char name[20]; char text[64]; };
+struct NativeAdrenoAskerRecord { char name[20]; uint32_t reads; };
+extern struct NativeAdrenoOpenRecord native_adreno_open_log[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_open_log_count __attribute__((weak_import));
+extern struct NativeAdrenoClientRecord native_adreno_client_log[8] __attribute__((weak_import));
+extern struct NativeAdrenoClientText native_adreno_client_text[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_mount_fail[4] __attribute__((weak_import));
+extern struct NativeAdrenoAskerRecord native_adreno_metal_askers[12] __attribute__((weak_import));
 extern void nuwa_aes_probe_row(char *buf, size_t cap) __attribute__((weak_import));
 extern void nuwa_iokit_busy_row(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile int32_t nuwa_aes_init_rc __attribute__((weak_import));
@@ -1400,6 +1410,56 @@ static void handleBulkCmd(const char *cmd) {
 		char r[64]; snprintf(r, sizeof(r), "OK trace-stop count=%u\r\n", nuwa_trace_count()); logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "trace-dump") == 0) {
 		__atomic_store_n(&gPendOp, kPendTraceDump, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "gpu-clients") == 0) {
+		char row[192];
+		logRingPush("=== GPU CLIENTS ===\r\n", 21);
+		if (&native_adreno_mount_fail != nullptr) {
+			snprintf(row, sizeof(row), "MF why=%u rc=%x q=%u fail=%u\r\n",
+			         native_adreno_mount_fail[0], native_adreno_mount_fail[1],
+			         native_adreno_mount_fail[2], native_adreno_mount_fail[3]);
+			logRingPush(row, strlen(row));
+		}
+		if (&native_adreno_metal_askers != nullptr) {
+			for (unsigned i = 0; i < 12u; ++i) {
+				if (!native_adreno_metal_askers[i].name[0]) continue;
+				snprintf(row, sizeof(row), "ASK[%u] %.19s r=%u\r\n",
+				         i, native_adreno_metal_askers[i].name, native_adreno_metal_askers[i].reads);
+				logRingPush(row, strlen(row));
+			}
+		}
+		if (&native_adreno_open_log != nullptr) {
+			const uint32_t oc = (&native_adreno_open_log_count != nullptr) ? native_adreno_open_log_count : 0u;
+			snprintf(row, sizeof(row), "OPEN_CNT=%u\r\n", oc);
+			logRingPush(row, strlen(row));
+			for (unsigned i = 0; i < 8u; ++i) {
+				if (!native_adreno_open_log[i].name[0]) continue;
+				snprintf(row, sizeof(row), "OPN[%u] %.19s t=%u macf=%u res=%x att=%u f=%u\r\n",
+				         i, native_adreno_open_log[i].name, native_adreno_open_log[i].type,
+				         native_adreno_open_log[i].macf, native_adreno_open_log[i].res,
+				         native_adreno_open_log[i].attach, native_adreno_open_log[i].foreign);
+				logRingPush(row, strlen(row));
+			}
+		}
+		if (&native_adreno_client_log != nullptr) {
+			for (unsigned i = 0; i < 8u; ++i) {
+				if (!native_adreno_client_log[i].name[0]) continue;
+				snprintf(row, sizeof(row), "CLI[%u] %.19s op=%u ref=%u cl=%u sl=%u pk=%u lr=%x\r\n",
+				         i, native_adreno_client_log[i].name, native_adreno_client_log[i].opens,
+				         native_adreno_client_log[i].refused, native_adreno_client_log[i].closes,
+				         native_adreno_client_log[i].slot, native_adreno_client_log[i].peak_mib,
+				         native_adreno_client_log[i].last_refusal);
+				logRingPush(row, strlen(row));
+			}
+		}
+		if (&native_adreno_client_text != nullptr) {
+			for (unsigned i = 0; i < 8u; ++i) {
+				if (!native_adreno_client_text[i].name[0]) continue;
+				snprintf(row, sizeof(row), "TXT[%u] %.19s: %.63s\r\n",
+				         i, native_adreno_client_text[i].name, native_adreno_client_text[i].text);
+				logRingPush(row, strlen(row));
+			}
+		}
+		logRingPush("=== END GPU CLIENTS ===\r\n", 25);
 	} else if (strcmp(cmd, "aes-probe") == 0) {
 		char row[200] = "ERR nuwa_aes_probe_row missing\r\n";
 		if (nuwa_aes_probe_row) nuwa_aes_probe_row(row, sizeof(row));

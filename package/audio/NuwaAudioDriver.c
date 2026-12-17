@@ -460,10 +460,6 @@ static int isControl(AudioObjectID oid) {
 	return oid == kObjVolumeOut || oid == kObjMuteOut;
 }
 
-static UInt32 latencyFrames(void) {
-	return gControl ? gControl->lead_frames : (30u * NUWA_AUDIO_PERIOD_FRAMES);
-}
-
 static HRESULT drvQueryInterface(void *inDriver, CFUUIDBytes inUUID, LPVOID *outInterface) {
 	(void)inDriver;
 	if (!outInterface) return (HRESULT)0x80000005u;
@@ -484,6 +480,23 @@ static HRESULT drvQueryInterface(void *inDriver, CFUUIDBytes inUUID, LPVOID *out
 static ULONG drvAddRef(void *d) { (void)d; return 1; }
 static ULONG drvRelease(void *d) { (void)d; return 1; }
 
+static void *notifyPlugInReadyThread(void *arg) {
+	(void)arg;
+	struct timespec ts = { 3, 0 };
+	nanosleep(&ts, NULL);
+	pthread_mutex_lock(&gStateLock);
+	const AudioServerPlugInHostInterface *host = gHost;
+	const UInt32 io = gIoClients;
+	pthread_mutex_unlock(&gStateLock);
+	if (host && host->PropertiesChanged && io == 0u) {
+		AudioObjectPropertyAddress devAddr = { 'dev#', kScopeGlobal, 0u };
+		host->PropertiesChanged(host, kObjPlugIn, 1u, &devAddr);
+		AudioObjectPropertyAddress jackAddr = { 'jack', kScopeOutput, 0u };
+		host->PropertiesChanged(host, kObjDevice, 1u, &jackAddr);
+	}
+	return NULL;
+}
+
 static OSStatus drvInitialize(void *inDriver, void *inHost) {
 	(void)inDriver;
 	pthread_mutex_lock(&gStateLock);
@@ -497,6 +510,10 @@ static OSStatus drvInitialize(void *inDriver, void *inHost) {
 		if (pthread_create(&th, NULL, connectRetryThread, NULL) == 0) {
 			pthread_detach(th);
 		}
+	}
+	pthread_t nth;
+	if (pthread_create(&nth, NULL, notifyPlugInReadyThread, NULL) == 0) {
+		pthread_detach(nth);
 	}
 	return kAudioHardwareNoError;
 }
@@ -513,7 +530,7 @@ static OSStatus getPropDataInternal(AudioObjectID oid, const AudioObjectProperty
 	const UInt32 s = addr->mSelector;
 	if (oid <= kLastObject &&
 	    (s == 'cust' || ((s == 'box#' || s == 'clk#') && oid == kObjPlugIn) ||
-	     (s == 'taps' && (oid == kObjDevice || oid == kObjStreamOut || oid == kObjStreamIn)))) {
+	     (s == 'taps' && (oid == kObjPlugIn || oid == kObjDevice || oid == kObjStreamOut || oid == kObjStreamIn)))) {
 		*outSz = 0u;
 		return kAudioHardwareNoError;
 	}
@@ -862,7 +879,9 @@ static OSStatus drvGetSize(void *d, AudioObjectID oid, int32_t pid, const AudioO
 	if (!addr || !outSz) return kAudioHardwareBadPropertySizeError;
 	uint8_t scratch[512];
 	UInt32 written = 0u;
+	pthread_mutex_lock(&gStateLock);
 	OSStatus r = getPropDataInternal(oid, addr, qsz, q, sizeof(scratch), &written, scratch);
+	pthread_mutex_unlock(&gStateLock);
 	if (r == kAudioHardwareNoError) {
 		const UInt32 s = addr->mSelector;
 		if (written == sizeof(CFStringRef) &&
@@ -887,8 +906,7 @@ static OSStatus drvIsSettable(void *d, AudioObjectID oid, int32_t pid, const Aud
 	*outSet = ((oid == kObjVolumeOut && (s == 'lcsv' || s == 'lcdv')) ||
 	           (oid == kObjMuteOut && s == 'bcvl') ||
 	           ((oid == kObjStreamOut || oid == kObjStreamIn) && (s == 'sfmt' || s == 'pft ' || s == 'sact')) ||
-	           (oid == kObjDevice && s == 'nsrt') ||
-	           (oid == kObjDevice && s == 'mute' && addr->mScope == kScopeOutput)) ? 1 : 0;
+	           (oid == kObjDevice && s == 'nsrt')) ? 1 : 0;
 	return drvHasProperty(d, oid, pid, addr) ? kAudioHardwareNoError : kAudioHardwareUnknownPropertyError;
 }
 
@@ -1186,20 +1204,27 @@ static int hookFeature(const char *domain, const char *feature) {
 
 static OSStatus hookGet(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 *sz, void *data) {
 	OSStatus r = gRealGet ? gRealGet(o, a, qs, q, sz, data) : kAudioHardwareUnknownPropertyError;
-	if (r && o && a) recordVaDiag(a->mSelector, (0x80u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
+	if (a && a->mSelector == 'vcsp' && r == 0 && data && sz && *sz >= sizeof(UInt32)) {
+		recordVaPath('V', (*(const UInt32 *)data) ? "1" : "0");
+	}
+	if (r && o && a &&
+	    a->mSelector != 'saft' && a->mSelector != 'dac3' && a->mSelector != 'mtb+' && a->mSelector != 'mtc+') {
+		recordVaDiag(a->mSelector, (0x80u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
+	}
 	return r;
 }
 
 static OSStatus hookGetSize(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 *sz) {
 	OSStatus r = gRealGetSize ? gRealGetSize(o, a, qs, q, sz) : kAudioHardwareUnknownPropertyError;
-	if (r && o && a) recordVaDiag(a->mSelector, (0x60u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
+	if (r && o && a &&
+	    a->mSelector != 'saft' && a->mSelector != 'dac3' && a->mSelector != 'mtb+' && a->mSelector != 'mtc+') {
+		recordVaDiag(a->mSelector, (0x60u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
+	}
 	return r;
 }
 
 static Boolean hookHas(AudioObjectID o, const AudioObjectPropertyAddress *a) {
-	Boolean r = gRealHas ? gRealHas(o, a) : 0;
-	if (!r && o && a) recordVaDiag(a->mSelector, (0x40u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
-	return r;
+	return gRealHas ? gRealHas(o, a) : 0;
 }
 
 static void hookThrow(void *thrown, void *type, void (*destroy)(void *)) {

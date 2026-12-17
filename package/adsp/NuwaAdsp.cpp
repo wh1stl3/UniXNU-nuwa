@@ -2825,19 +2825,25 @@ extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
 	}
 	const NuwaAudioDiag *dg = reinterpret_cast<const NuwaAudioDiag *>(
 	    reinterpret_cast<const uint8_t *>(gAudioCtl) + NUWA_AUDIO_DIAG_OFFSET);
-	char unk[64];
+	char unk[80];
 	size_t uo = 0;
-	const uint32_t cnt = dg->count < 4u ? dg->count : 4u;
-	for (uint32_t i = 0; i < cnt && uo + 12u < sizeof(unk); ++i) {
-		const uint32_t v = dg->selector[i];
-		const uint32_t w = dg->where[i];
-		if (i) unk[uo++] = ',';
-		if (w == 0xEE000000u) {
-			uo += static_cast<size_t>(snprintf(unk + uo, sizeof(unk) - uo, "T:%x", v));
-		} else {
-			auto ch = [](uint32_t x) -> char { return (x >= 32u && x < 127u) ? static_cast<char>(x) : '.'; };
-			unk[uo++] = ch(v >> 24); unk[uo++] = ch((v >> 16) & 0xFFu);
-			unk[uo++] = ch((v >> 8) & 0xFFu); unk[uo++] = ch(v & 0xFFu);
+	const uint32_t total = dg->count < NUWA_AUDIO_DIAG_SLOTS ? dg->count : NUWA_AUDIO_DIAG_SLOTS;
+	uint32_t emitted = 0u;
+	for (uint32_t pass = 0u; pass < 2u && emitted < 6u; ++pass) {
+		for (uint32_t i = 0u; i < total && emitted < 6u && uo + 12u < sizeof(unk); ++i) {
+			const uint32_t v = dg->selector[i];
+			const uint32_t w = dg->where[i];
+			const bool isThrow = (w == 0xEE000000u);
+			if ((pass == 0u) != isThrow) continue;
+			if (emitted) unk[uo++] = ',';
+			if (isThrow) {
+				uo += static_cast<size_t>(snprintf(unk + uo, sizeof(unk) - uo, "T:%x", v));
+			} else {
+				auto ch = [](uint32_t x) -> char { return (x >= 32u && x < 127u) ? static_cast<char>(x) : '.'; };
+				unk[uo++] = ch(v >> 24); unk[uo++] = ch((v >> 16) & 0xFFu);
+				unk[uo++] = ch((v >> 8) & 0xFFu); unk[uo++] = ch(v & 0xFFu);
+			}
+			emitted++;
 		}
 	}
 	unk[uo] = '\0';
