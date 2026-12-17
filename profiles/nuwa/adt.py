@@ -109,6 +109,14 @@ def build(output):
             fixups = b"\0".join(fixup_entries) + b"\0"
             chosen["properties"] = [p for p in chosen["properties"] if p[0] != "text-fixups"]
             chosen["properties"].append(("text-fixups", 0, fixups))
+    chosen = launch_ctx.find(tree, "/chosen")
+    # Stage 3: emit 64-entry zero-filled /chosen/darwinboot-memory-outside table for DarwinBoot@59fcf5d.
+    # Hard gate: NEVER emit darwinboot-memory-excluded without window-memory-excluded-ranges.patch.
+    chosen["properties"] = [
+        p for p in chosen["properties"]
+        if p[0] not in ("darwinboot-memory-outside", "darwinboot-memory-excluded")
+    ]
+    chosen["properties"].append(("darwinboot-memory-outside", 0, bytes(64 * 16)))
     manifest = launch_ctx.find(tree, "/chosen/manifest-properties")
     manifest["properties"] = [p for p in manifest["properties"] if p[0] != "BNCH"]
     manifest["properties"].append(("BNCH", 0, bytes(48)))

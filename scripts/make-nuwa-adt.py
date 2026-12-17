@@ -254,7 +254,10 @@ def main():
         # The Data seed's actual lifetime: volatile unless declared persistent.
         *([('ephemeral-storage', u32(1))]
           if (args.data_ramdisk or args.packed_data_ramdisk) and not args.persistent_data else []),
-        *([('darwinboot-memory-size', u64(args.owned_memory_size))]
+        *([('darwinboot-memory-size', u64(args.owned_memory_size)),
+           # Stage 3: zero-filled 64-entry (base, size) table populated by DarwinBoot@59fcf5d.
+           # Hard gate: NEVER emit darwinboot-memory-excluded without window-memory-excluded-ranges.patch.
+           ('darwinboot-memory-outside', bytes(64 * 16))]
           if args.owned_memory_size else []),
         # Advertised bank, not a certification that firmware can allocate it.
         ('dram-base', u64(DRAM_BASE)),

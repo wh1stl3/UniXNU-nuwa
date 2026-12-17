@@ -33,7 +33,13 @@
 
 #include "../nuwa-touch/BootResetCore.h"
 #include "../nuwa-touch/SmmuBypass.h"
+extern "C" {
+extern uint32_t ml_outside_memory_pages __attribute__((weak_import));
+extern uint32_t ml_outside_memory_refused __attribute__((weak_import));
+}
+
 #include "../common/AppsSmmuLock.h"
+#include "../common/NuwaRamTier.h"
 #include "NuwaUsbHotplugCore.h"
 #include "NuwaAutotestCore.h"
 
@@ -1055,6 +1061,17 @@ static void dumpStatusToUsb() {
 			char crow[144];
 			snprintf(crow, sizeof(crow), "COH  %s\r\n", native_gpu_coherence_row);
 			logRingPush(crow, strlen(crow));
+		}
+		{
+			const uint64_t mm = max_mem;
+			const uint32_t outPages = (&ml_outside_memory_pages != nullptr) ? ml_outside_memory_pages : 0u;
+			const uint32_t refPages = (&ml_outside_memory_refused != nullptr) ? ml_outside_memory_refused : 0u;
+			const NuwaRamTierPolicy tier = nuwa_ram_tier_for_max_mem(mm);
+			char mrow[128];
+			snprintf(mrow, sizeof(mrow), "MEM  max=%lluMB out=%uMB ref=%u tier=%s bo_cap=%uMB\r\n",
+			         static_cast<unsigned long long>(mm >> 20), outPages >> 8, refPages,
+			         tier.skuName, tier.nonCompBoCapMiB);
+			logRingPush(mrow, strlen(mrow));
 		}
 		if (&nuwa_adsp_status_row != nullptr) {
 			char arow[200];

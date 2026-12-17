@@ -1,8 +1,18 @@
-# nuwa 会话交接与阶段进度 — 2026-12-17
+# nuwa 会话交接与阶段进度 — 2026-12-18
 
 - **设备与槽位**：`fe5ed56e`（Xiaomi 13 Pro / `nuwa` / SM8550，iOS 16.7.16 `20H392`，XNU `8796.141.3`）。**双槽隔离**：`slot a` 永久保留原厂 HyperOS（`OS4.0.0.44`），**`slot b` 运行 UniXNU iOS**（`boot_b = firmware-2.bin`、`vendor_boot_b = vendor-boot-0.bin`、`userdata = userdata-root.simg`）。**强制刷机/重启规则**：每次 `fastboot -s fe5ed56e reboot` 前必须先执行 `fastboot -s fe5ed56e set_active b`；每轮上机先核查确认越过 Apple Logo 且 `flips > 3`，采齐 `COM3` 日志后第一时间 `reboot-fastboot` 退回 `fastboot` 待机；每次刷机前必须先通过独立 Scheme B 静态复核（`PASS`）。
 - **最新实机里程碑（`main`）**：
-  - **2026-12-18 阶段 2 波次 2.1 实机通过（Scheme B `PASS`，30/30 单测通过，`fe5ed56e slot b` `crashes=0`）**：
+  - **2026-12-18 阶段 3 满血 RAM 动态兼容实机通过（Scheme B 复审 `PASS`，3/3 单测通过，`DarwinBoot@59fcf5d` + `boot_b` 已刷入并冷启通过，`fe5ed56e slot b` 安全停在 `fastboot`）**：
+    - `d:\Code\PortingiOS\UniXNU\drivers\DarwinBoot` 打标签 `pre-darwinboot-20261217` 后纯净升至 `59fcf5d`；主窗口严守 `owned_memory_size = "0x130000000"`（4.75 GiB < 6 GiB）；仅输出 `/chosen/darwinboot-memory-outside`（绝不输出 `darwinboot-memory-excluded`），保留 `payload-disk-outside=0` 与 XNU 一键回退 `memory-outside=0`。
+    - 落地双向 `patches/xnu/8796-nuwa-window-outside-memory-adoption.patch`（`below gPhysBase` / `above gPhysBase + mem_size` 8 GiB 簇选择器）与 `package/common/NuwaRamTier.h`（8G/12G/16G `max_mem` 分档策略）。
+    - 临时启动 3.6 小时实机长稳（`t=12961s crashes=0`，**`MEM max=9214MB out=4350MB ref=0 tier=12G bo_cap=256MB`**，热拔插自动重连并命中 BC 1.2 CDP `-250mA` 净充至 89%）+ 刷入 `boot_b` 冷启 67s 进锁屏（`flips=23 crashes=0`、`MEM max=9214MB out=4350MB ref=0`）；详见 [nuwa-stage3-fullram-observation-20261218.md](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/docs/nuwa-stage3-fullram-observation-20261218.md)。
+  - **2026-12-18 阶段 2 波次 2.2b 实机通过（`81c3a50`，Scheme B `PASS WITH CONDITIONS`）**：
+    - `NuwaAdsp.cpp` 修正 `op=0x33` 仅写 `prop 5`（SDP 900 mA / CDP 1500 mA）+ 接入小米 `op=0x51` `XM_PROP_MTBF_CURRENT (0x55)` 1500 mA 周期保活 + `nuwa-usb-force=1`；实机 `xm-scan` 确认 `55=1500`，SDP `icl` 由 `100 → 500 mA`，静置净耗电由 `+704 mA` 降至 `+187..272 mA`；详见 [nuwa-stage2-wave2b-observation-20261218.md](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/docs/nuwa-stage2-wave2b-observation-20261218.md)。
+  - **2026-12-18 阶段 2 波次 2.2 实机通过（`1fa0f36`，Scheme B `PASS WITH CONDITIONS`）**：
+    - 移除旧 `.bk-cache/pinned-unixnu` 全面接入上游 `ArmCpu@d6063448` / `GopFramebuffer@85d0873` 3 级直扫 / `Adreno740@5c79c4f` / `ArmSmmu4K@07cc0d0`；启用 `corecrypto` ARMv8 硬件 SHA-256（242,806 次 UFS 校验 0 浮点异常）+ `ShengUfs` 50 µs 自旋 + `ios16-20H392.primelist`（137 个 `.metallib`）打包进 `kernel.macho.gpuaddon`；实机 `flips=298 dir=298 cpy=0 dpu=80000003 crashes=0`；详见 [nuwa-stage2-wave2-observation-20261218.md](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/docs/nuwa-stage2-wave2-observation-20261218.md)。
+  - **2026-12-18 阶段 2 波次 2.1b 实机通过（`2d50afb`，Scheme B `PASS`）**：
+    - 落地 DWC3 只读 PM8550B `PPID=0x729` VBUS/APSD 热拔插状态机（`NuwaUsbHotplugCore.h`），零写 PM8550B 寄存器；实机 `hp=2/1/1/4/1/0/0`，BC 1.2 CDP `4822mV/822mA` `-116 mA` 净充；详见 [nuwa-stage2-wave1b-observation-20261218.md](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/docs/nuwa-stage2-wave1b-observation-20261218.md)。
+  - **2026-12-18 阶段 2 波次 2.1 实机通过（`e40ac57`，Scheme B `PASS`，30/30 单测通过，`fe5ed56e slot b` `crashes=0`）**：
     - `UniXNU-sm8550-common@2dc650c` `Sm8550Gcc.c` + `AppsSmmuLock.h` 串行化 USB/ADSP/Wi-Fi `apps-smmu`、`armcpu-psci-idle=1` 启用、`NuwaBacklight.cpp` 落地 DSI `0x28+0x10` 真熄屏 / `0x11+0x29` 唤醒（COM3 `bl 0 -> bl=0/0`、`bl 512 -> bl=512/350` 均实机通过，`flips=28 crashes=0`）；详见 [nuwa-stage2-wave1-observation-20261218.md](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/docs/nuwa-stage2-wave1-observation-20261218.md) 与 [nuwa-stage2-overlap-ab-20261218.md](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/docs/nuwa-stage2-overlap-ab-20261218.md)。
   - **2026-12-18 阶段 0+1 实机通过（`uefi-nuwa@010768e` + `UniXNU-nuwa@d2f08c9`，Scheme B 复审 `PASS WITH CONDITIONS`，26/26 单测通过，`fe5ed56e slot b` 安全停在 `fastboot`）**：
     - 阶段 0 临时拉起模拟 `DarwinBoot` 失败自动回 `fastboot`（~30s 零触碰）+ 正常进锁屏过 90s 无看门狗误杀均实机通过，已刷入 `slot b`；
