@@ -6,6 +6,7 @@
 #include "NuwaBaseband.h"
 #include "../adsp/NuwaModemFat.h"
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -22,10 +23,14 @@ bool nuwa_adsp_lun4_done(void) __attribute__((weak_import));
 
 namespace {
 
-constexpr uint64_t kSmemPhys = 0x81D00000ULL;
-constexpr uint64_t kSmemSize = 0x00200000ULL;
-constexpr uint16_t kSmemHostApps = 0u;
-constexpr uint16_t kSmemHostMpss = 1u;
+constexpr uint64_t kSmemPhys        = 0x81D00000ULL;
+constexpr uint64_t kSmemSize        = 0x00200000ULL;
+constexpr uint16_t kSmemHostApps    = 0u;
+constexpr uint16_t kSmemHostMpss    = 1u;
+constexpr uint64_t kMpssDtbPhys     = 0x9B000000ULL; // q6_mpss_dtb_region@9b000000 (nuwa live.dts)
+constexpr uint64_t kMpssDtbSize     = 0x00080000ULL; // 512 KiB
+constexpr uint32_t kPasIdMpssDtb    = 0x26u;         // 38 (sm8550_mpss_resource.dtb_pas_id)
+constexpr uint32_t kPasIdMpss       = 4u;            // sm8550_mpss_resource.pas_id
 
 struct SmemTocEntry {
 	uint32_t offset, size, flags;
@@ -33,10 +38,58 @@ struct SmemTocEntry {
 	uint32_t sizeCacheline, reserved[7];
 };
 
-static volatile uint32_t gBbStage = 0; // 0=idle, 1=fat_ok, 2=fw_found, 3=smem_ok
+struct Elf32Ehdr {
+	uint8_t  e_ident[16];
+	uint16_t e_type, e_machine;
+	uint32_t e_version, e_entry, e_phoff, e_shoff, e_flags;
+	uint16_t e_ehsize, e_phentsize, e_phnum;
+};
+
+struct Elf32Phdr {
+	uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
+};
+
+struct ScmRes { int64_t a0; uint64_t a1; };
+
+static inline ScmRes bbScmSmc(uint32_t fid, uint32_t arginfo,
+                              uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+	uint64_t first = fid, a6 = 0;
+	for (unsigned resume = 0, busy = 0; resume < 10000u;) {
+		register uint64_t x0 __asm__("x0") = first;
+		register uint64_t x1 __asm__("x1") = arginfo;
+		register uint64_t x2 __asm__("x2") = a0;
+		register uint64_t x3 __asm__("x3") = a1;
+		register uint64_t x4 __asm__("x4") = a2;
+		register uint64_t x5 __asm__("x5") = a3;
+		register uint64_t x6 __asm__("x6") = a6;
+		register uint64_t x7 __asm__("x7") = 0;
+		__asm__ volatile("smc #0"
+		                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+		                 :
+		                 : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+		if (x0 == 1ULL) { first = 1ULL; a6 = x6; ++resume; continue; }
+		if (static_cast<int64_t>(x0) == -12 && busy++ < 20u) { first = fid; a6 = 0; IOSleep(30); continue; }
+		return {static_cast<int64_t>(x0), x1};
+	}
+	return {-1000, 0};
+}
+
+static inline int64_t bbScmErr(ScmRes r) { return r.a0 ? r.a0 : static_cast<int64_t>(r.a1); }
+
+static void bbCacheClean(const void *va, size_t len) {
+	uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~63ULL;
+	uintptr_t end = (reinterpret_cast<uintptr_t>(va) + len + 63ULL) & ~63ULL;
+	for (; p < end; p += 64u) __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static volatile uint32_t gBbStage = 0; // 0=idle, 1=fat, 2=fw, 3=smem, 4=dtb_pas, 5=mdm_init
 static volatile uint32_t gBbDtbSz = 0;
 static volatile uint32_t gBbMdmSz = 0;
 static volatile uint32_t gBbSmemPartSz = 0;
+static volatile int32_t  gBbDtbRc = -1;
+static volatile int32_t  gBbMdmInitRc = -1;
+static volatile uint32_t gBbMdmSpanMb = 0;
 static bool gBbStarted = false;
 static NuwaModemFat::Fs gBbFs;
 
@@ -60,6 +113,109 @@ uint32_t findSmemAppsMpssSize(const uint8_t *smemVa) {
 	return 0u;
 }
 
+int bootMpssDtbPas(NuwaModemFat::Fs &fs) {
+	IOBufferMemoryDescriptor *mdtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 16384u, 0xFFFFFFF000ULL);
+	if (!mdtDesc) return -10;
+	uint8_t *mdtBuf = static_cast<uint8_t *>(mdtDesc->getBytesNoCopy());
+	if (!mdtBuf) { mdtDesc->release(); return -11; }
+	const uint32_t mdtSz = fs.readFile("modem_dtb.mdt", mdtBuf, 16384u);
+	if (mdtSz < sizeof(Elf32Ehdr)) { mdtDesc->release(); return -13; }
+	IOByteCount segLen = 0;
+	const addr64_t mdtPhys = mdtDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+	if (!mdtPhys || segLen < mdtSz) { mdtDesc->release(); return -13; }
+	bbCacheClean(mdtBuf, mdtSz);
+
+	int64_t rc = bbScmErr(bbScmSmc(0x42000201u, 0x82u, kPasIdMpssDtb, mdtPhys, 0, 0));
+	if (rc != 0) { mdtDesc->release(); return static_cast<int>(rc); }
+
+	const auto *eh = reinterpret_cast<const Elf32Ehdr *>(mdtBuf);
+	if (eh->e_ident[0] != 0x7Fu || eh->e_ident[1] != 'E' || eh->e_phnum == 0u || eh->e_phnum > 64u ||
+	    eh->e_phentsize != sizeof(Elf32Phdr) || eh->e_phoff > mdtSz ||
+	    uint64_t(eh->e_phnum) * sizeof(Elf32Phdr) > mdtSz - eh->e_phoff) {
+		mdtDesc->release(); return -14;
+	}
+	uint64_t minPa = ~0ULL, maxPa = 0ULL;
+	const auto *ph = reinterpret_cast<const Elf32Phdr *>(mdtBuf + eh->e_phoff);
+	for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+		if (ph[i].p_type != 1u || ph[i].p_memsz == 0u) continue;
+		if ((ph[i].p_flags & (7u << 24)) == (2u << 24)) continue;
+		if (ph[i].p_paddr < minPa) minPa = ph[i].p_paddr;
+		const uint64_t end = uint64_t(ph[i].p_paddr) + ph[i].p_memsz;
+		if (end > maxPa) maxPa = end;
+	}
+	if (minPa >= maxPa || (maxPa - minPa) > kMpssDtbSize) { mdtDesc->release(); return -15; }
+	const uint64_t loadSpan = (maxPa - minPa + 0xFFFULL) & ~0xFFFULL;
+
+	rc = bbScmErr(bbScmSmc(0x42000202u, 0x03u, kPasIdMpssDtb, kMpssDtbPhys, loadSpan, 0));
+	if (rc != 0) { mdtDesc->release(); return static_cast<int>(rc); }
+
+	IODeviceMemory *pilMem = IODeviceMemory::withRange(kMpssDtbPhys, kMpssDtbSize);
+	IOMemoryMap *pilMap = pilMem ? pilMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+	if (pilMem) pilMem->release();
+	if (!pilMap) { mdtDesc->release(); return -16; }
+	uint8_t *pilVa = reinterpret_cast<uint8_t *>(pilMap->getVirtualAddress());
+	char name[32];
+	for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+		if (ph[i].p_type != 1u || ph[i].p_memsz == 0u) continue;
+		if ((ph[i].p_flags & (7u << 24)) == (2u << 24)) continue;
+		const uint64_t rel = uint64_t(ph[i].p_paddr) - minPa;
+		if (ph[i].p_filesz > ph[i].p_memsz || rel + ph[i].p_memsz > kMpssDtbSize) {
+			pilMap->release(); mdtDesc->release(); return -17;
+		}
+		if (ph[i].p_filesz > 0u) {
+			snprintf(name, sizeof(name), "modem_dtb.b%02u", static_cast<unsigned>(i));
+			if (fs.readFile(name, pilVa + rel, ph[i].p_filesz) != ph[i].p_filesz) {
+				pilMap->release(); mdtDesc->release(); return -100 - static_cast<int>(i);
+			}
+		}
+		if (ph[i].p_memsz > ph[i].p_filesz) {
+			memset(pilVa + rel + ph[i].p_filesz, 0, ph[i].p_memsz - ph[i].p_filesz);
+		}
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	pilMap->release();
+
+	rc = bbScmErr(bbScmSmc(0x42000205u, 0x01u, kPasIdMpssDtb, 0, 0, 0));
+	mdtDesc->release();
+	return static_cast<int>(rc);
+}
+
+int initMpssImageMetadata(NuwaModemFat::Fs &fs, uint32_t *outSpanMb) {
+	IOBufferMemoryDescriptor *mdtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 16384u, 0xFFFFFFF000ULL);
+	if (!mdtDesc) return -10;
+	uint8_t *mdtBuf = static_cast<uint8_t *>(mdtDesc->getBytesNoCopy());
+	if (!mdtBuf) { mdtDesc->release(); return -11; }
+	const uint32_t mdtSz = fs.readFile("modem.mdt", mdtBuf, 16384u);
+	if (mdtSz < sizeof(Elf32Ehdr)) { mdtDesc->release(); return -13; }
+	IOByteCount segLen = 0;
+	const addr64_t mdtPhys = mdtDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+	if (!mdtPhys || segLen < mdtSz) { mdtDesc->release(); return -13; }
+	bbCacheClean(mdtBuf, mdtSz);
+
+	const auto *eh = reinterpret_cast<const Elf32Ehdr *>(mdtBuf);
+	if (eh->e_ident[0] == 0x7Fu && eh->e_ident[1] == 'E' && eh->e_phnum > 0u && eh->e_phnum <= 96u &&
+	    eh->e_phentsize == sizeof(Elf32Phdr) && eh->e_phoff <= mdtSz &&
+	    uint64_t(eh->e_phnum) * sizeof(Elf32Phdr) <= mdtSz - eh->e_phoff) {
+		uint64_t minPa = ~0ULL, maxPa = 0ULL;
+		const auto *ph = reinterpret_cast<const Elf32Phdr *>(mdtBuf + eh->e_phoff);
+		for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+			if (ph[i].p_type != 1u || ph[i].p_memsz == 0u) continue;
+			if ((ph[i].p_flags & (7u << 24)) == (2u << 24)) continue;
+			if (ph[i].p_paddr < minPa) minPa = ph[i].p_paddr;
+			const uint64_t end = uint64_t(ph[i].p_paddr) + ph[i].p_memsz;
+			if (end > maxPa) maxPa = end;
+		}
+		if (minPa < maxPa && outSpanMb) {
+			*outSpanMb = static_cast<uint32_t>((maxPa - minPa) >> 20);
+		}
+	}
+	int64_t rc = bbScmErr(bbScmSmc(0x42000201u, 0x82u, kPasIdMpss, mdtPhys, 0, 0));
+	mdtDesc->release();
+	return static_cast<int>(rc);
+}
+
 void basebandProbeThread(void *, wait_result_t) {
 	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
 		IOSleep(500);
@@ -69,8 +225,8 @@ void basebandProbeThread(void *, wait_result_t) {
 			IOSleep(200);
 		}
 	}
-	// Stagger well behind ADSP, Speaker, Wi-Fi (3s), and Camera (8s) so LUN 4 is 100% idle
-	IOSleep(16000);
+	// Stagger cleanly behind ADSP & Wi-Fi LUN 4 reads
+	IOSleep(9000);
 
 	bool mounted = gBbFs.mountFromGpt(bbUfsLun4Read, nullptr, "modem_b");
 	if (!mounted) mounted = gBbFs.mountFromGpt(bbUfsLun4Read, nullptr, "modem_a");
@@ -93,6 +249,20 @@ void basebandProbeThread(void *, wait_result_t) {
 		if (psz > 0u) gBbStage = 3u;
 		smemMap->release();
 	}
+
+	// Stage 1b: Authenticate & boot modem_dtb (PAS 0x26 -> 0x9B000000) and verify modem.mdt TZ signature (PAS 4)
+	if (gBbDtbSz > 0u) {
+		const int dtbRc = bootMpssDtbPas(gBbFs);
+		__atomic_store_n(&gBbDtbRc, dtbRc, __ATOMIC_RELEASE);
+		if (dtbRc == 0) gBbStage = 4u;
+	}
+	if (gBbMdmSz > 0u) {
+		uint32_t spanMb = 0u;
+		const int mdmRc = initMpssImageMetadata(gBbFs, &spanMb);
+		__atomic_store_n(&gBbMdmSpanMb, spanMb, __ATOMIC_RELEASE);
+		__atomic_store_n(&gBbMdmInitRc, mdmRc, __ATOMIC_RELEASE);
+		if (mdmRc == 0 && gBbStage == 4u) gBbStage = 5u;
+	}
 }
 
 }  // namespace
@@ -111,9 +281,12 @@ extern "C" void nuwa_baseband_start(void) {
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
-	snprintf(buf, cap, "BB   st=%u dtb=%u mdm=%u smem01=%u",
+	snprintf(buf, cap, "BB   st=%u dtb=%u(rc=%d) mdm=%u(rc=%d,span=%uMB) smem01=%u",
 	         static_cast<unsigned>(gBbStage),
 	         static_cast<unsigned>(gBbDtbSz),
+	         static_cast<int>(__atomic_load_n(&gBbDtbRc, __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(gBbMdmSz),
+	         static_cast<int>(__atomic_load_n(&gBbMdmInitRc, __ATOMIC_RELAXED)),
+	         static_cast<unsigned>(__atomic_load_n(&gBbMdmSpanMb, __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(gBbSmemPartSz));
 }
