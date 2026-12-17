@@ -72,6 +72,7 @@ extern volatile uint32_t nuwa_dsp_offer_geom[3] __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_adsp_get_glink_ring(uint32_t out[4]) __attribute__((weak_import));
 void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_audio_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_camera_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_baseband_status_row(char *buf, size_t cap) __attribute__((weak_import));
@@ -1045,6 +1046,15 @@ static void dumpStatusToUsb() {
 			nuwa_speaker_status_row(srow, sizeof(srow));
 			if (srow[0]) {
 				logRingPush(srow, strlen(srow));
+				logRingPush("\r\n", 2);
+			}
+		}
+		if (&nuwa_audio_status_row != nullptr) {
+			char arow[180];
+			arow[0] = '\0';
+			nuwa_audio_status_row(arow, sizeof(arow));
+			if (arow[0]) {
+				logRingPush(arow, strlen(arow));
 				logRingPush("\r\n", 2);
 			}
 		}
