@@ -127,6 +127,11 @@ volatile uint32_t gToneMapH = 0;
 volatile uint32_t gToneSent = 0;
 volatile uint32_t gToneDone = 0;
 volatile uint32_t gToneErr = 0;
+volatile uint32_t gMicCapStage = 0;
+volatile uint32_t gMicCapDone = 0;
+volatile uint32_t gMicCapBytes = 0;
+volatile uint32_t gMicCapPeak = 0;
+volatile uint32_t gMicCapNz = 0;
 volatile uint32_t gChgBoostApplied = 0;
 volatile uint32_t gUsbSdpLimitMa = 900u;
 char gGlinkLastChan[24] = "";
@@ -622,6 +627,8 @@ struct GlinkRing {
 	uint32_t lastBasicTok = 0, lastBasicOp = 0, lastBasicSt = 0xFFFFFFFFu;
 	uint32_t lastMapHandle = 0;
 	uint32_t dataDoneCnt = 0;
+	uint32_t readDoneCnt = 0;
+	uint32_t lastRdAddrLsw = 0, lastRdBytes = 0, lastRdOffset = 0;
 	uint32_t nextLocalIid = 10u;
 	bool versionDone = false;
 	bool openSent = false;
@@ -816,7 +823,7 @@ struct GlinkRing {
 			}
 			// Always capture asynchronous AudioReach GPR responses arriving on adsp_apps (p1 == gprRemoteCid)
 			if (gprRemoteCid != 0u && p1 == gprRemoteCid && chunkSize >= 24u) {
-				uint8_t gbuf[32] = {};
+				uint8_t gbuf[64] = {};
 				const uint32_t clen = (chunkSize < sizeof(gbuf)) ? chunkSize : static_cast<uint32_t>(sizeof(gbuf));
 				rxCopy(gbuf, 16u, clen);
 				const uint32_t tok = NuwaModemFat::rdLe32(gbuf + 16u);
@@ -840,6 +847,11 @@ struct GlinkRing {
 					lastMapHandle = NuwaModemFat::rdLe32(gbuf + 24u);
 				} else if (op == 0x05001004u) { // DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2
 					dataDoneCnt++;
+				} else if (op == 0x05001005u && clen >= 48u) { // DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_DONE_V2
+					lastRdAddrLsw = NuwaModemFat::rdLe32(gbuf + 28u);
+					lastRdBytes   = NuwaModemFat::rdLe32(gbuf + 40u);
+					lastRdOffset  = NuwaModemFat::rdLe32(gbuf + 44u);
+					readDoneCnt++;
 				}
 			}
 			rxAdvance(16u + chunkSize);
@@ -1453,8 +1465,316 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 	(void)graphCmd(0x01001003u, kSgSpk,  0x10Cu, 0u);
 	(void)graphCmd(0x01001004u, kSgPlay, 0x10Du, 0u);
 	(void)graphCmd(0x01001004u, kSgSpk,  0x10Eu, 0u);
-	bmap->release();
 	__atomic_store_n(&gToneStage, 10u, __ATOMIC_RELEASE);
+
+	// 11. Stage 2 WCD938x 48 kHz Mono Microphone PCM Capture (100 periods = 1.0 s)
+	// Uses second half of 0xD0000000 (+32768) with existing mapH while WCD938x is enumerated.
+	const uint32_t slv = __atomic_load_n(&gWcdSlvSt, __ATOMIC_ACQUIRE);
+	if (slv & 0x3FFFCu) {
+		uint8_t dev = 1u;
+		while (dev < 11u && (((slv >> (2u * dev)) & 3u) == 0u)) ++dev;
+		IODeviceMemory *swrM = IODeviceMemory::withRange(0x06D30000ULL, 0x6000ULL);
+		IOMemoryMap *swrMap = swrM ? swrM->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (swrM) swrM->release();
+		IODeviceMemory *txM = IODeviceMemory::withRange(0x06AE0000ULL, 0x1000ULL);
+		IOMemoryMap *txMap = txM ? txM->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (txM) txM->release();
+		if (swrMap && txMap && dev < 11u) {
+			const uintptr_t m = static_cast<uintptr_t>(swrMap->getVirtualAddress());
+			const uintptr_t tx = static_cast<uintptr_t>(txMap->getVirtualAddress());
+			uint8_t cmdId = 0u;
+			auto swrRd32 = [&](uint32_t off) -> uint32_t {
+				uint32_t v = *reinterpret_cast<const volatile uint32_t *>(m + off);
+				__asm__ volatile("dmb ld" ::: "memory");
+				return v;
+			};
+			auto swrWr32 = [&](uint32_t off, uint32_t v) {
+				__asm__ volatile("dmb st" ::: "memory");
+				*reinterpret_cast<volatile uint32_t *>(m + off) = v;
+				__asm__ volatile("dsb sy" ::: "memory");
+			};
+			auto nextId = [&]() -> uint8_t { cmdId = (cmdId < 14u) ? (cmdId + 1u) : 0u; return cmdId; };
+			auto swrPack = [](uint8_t data, uint8_t d, uint8_t id, uint16_t reg) -> uint32_t {
+				return static_cast<uint32_t>(reg) | (static_cast<uint32_t>(id) << 16) |
+				       (static_cast<uint32_t>(d) << 20) | (static_cast<uint32_t>(data) << 24);
+			};
+			auto swrWrite = [&](uint16_t reg, uint8_t val) -> bool {
+				for (unsigned i = 0; i < 100u && ((swrRd32(0x5050u) >> 8) & 0x1Fu) >= 8u; ++i) IODelay(50);
+				swrWr32(0x5020u, swrPack(val, dev, nextId(), reg));
+				return true;
+			};
+			auto swrRead = [&](uint16_t reg, uint8_t *val) -> bool {
+				const uint8_t id = nextId();
+				swrWr32(0x5024u, swrPack(1u, dev, id, reg));
+				for (unsigned i = 0; i < 200u; ++i) {
+					if ((swrRd32(0x5050u) >> 16) & 0x1Fu) {
+						const uint32_t v = swrRd32(0x5040u);
+						if (((v >> 8) & 0xFu) == id) { *val = static_cast<uint8_t>(v); return true; }
+						swrWr32(0x0308u, 1u);
+						break;
+					}
+					IODelay(50);
+				}
+				return false;
+			};
+			auto swrUpd = [&](uint16_t reg, uint8_t mask, uint8_t val) -> bool {
+				uint8_t v = 0u;
+				if (!swrRead(reg, &v)) return false;
+				return swrWrite(reg, static_cast<uint8_t>((v & ~mask) | (val & mask)));
+			};
+
+			// WCD938x io_init + Micbias3 (2.75V) + ADC2/AMIC3 + gain 18 + Slave/Master data ports
+			__atomic_store_n(&gMicCapStage, 1u, __ATOMIC_RELEASE);
+			bool ok = swrUpd(0x3103u, 0x0Eu, 0x0Eu) && swrUpd(0x3103u, 0x80u, 0x80u);
+			IOSleep(1);
+			ok = ok && swrUpd(0x3103u, 0x40u, 0x40u);
+			IOSleep(1);
+			ok = ok && swrUpd(0x312Au, 0x10u, 0u) && swrUpd(0x3029u, 0xF0u, 0x80u) &&
+			     swrUpd(0x3001u, 0x80u, 0x80u) && swrUpd(0x3001u, 0x40u, 0x40u);
+			IOSleep(10);
+			ok = ok && swrUpd(0x3001u, 0x40u, 0u) && swrUpd(0x345Bu, 0x02u, 0x02u) &&
+			     swrUpd(0x31E1u, 0xFFu, 0x14u) && swrUpd(0x31DFu, 0x1Fu, 0x08u);
+			static constexpr uint8_t kFb[5] = { 0x55u, 0x44u, 0x11u, 0u, 0u };
+			for (unsigned i = 0; i < 5u && ok; ++i) ok = swrWrite(static_cast<uint16_t>(0x34D0u + i), kFb[i]);
+			static constexpr uint16_t kBiasRegs[4] = { 0x306Bu, 0x306Eu, 0x3071u, 0x3074u };
+			for (unsigned i = 0; i < 4u && ok; ++i) ok = swrUpd(kBiasRegs[i], 0xE0u, 0xE0u);
+			ok = ok && swrUpd(0x308Fu, 0x01u, 0u);
+			if (ok) {
+				__atomic_store_n(&gMicCapStage, 2u, __ATOMIC_RELEASE);
+				// Power MICBIAS1 (0x3022, bottom main mic on nuwa) + MICBIAS3 (0x3025, 2.75V) + ADC1 (AMIC1) & ADC2 (AMIC3)
+				ok = swrUpd(0x3022u, 0x3Fu, 0x23u) && swrUpd(0x3022u, 0xC0u, 0x40u) &&
+				     swrUpd(0x3025u, 0x3Fu, 0x23u) && swrUpd(0x3409u, 0xF0u, 0xF0u) &&
+				     swrUpd(0x3408u, 0x15u, 0x15u) && swrUpd(0x3417u, 0x01u, 0x01u) &&
+				     swrUpd(0x3025u, 0xC0u, 0x40u) && swrUpd(0x3127u, 0x80u, 0x80u) &&
+				     swrUpd(0x3408u, 0x1Du, 0x1Du) && swrUpd(0x3457u, 0x03u, 0x02u) &&
+				     swrUpd(0x300Eu, 0x20u, 0x20u) && swrUpd(0x300Fu, 0x20u, 0x20u) &&
+				     swrUpd(0x3410u, 0xFFu, 0x33u) && swrUpd(0x3409u, 0x30u, 0x30u) &&
+				     swrUpd(0x300Eu, 0x20u, 0u)    && swrUpd(0x300Eu, 0x1Fu, 18u)   &&
+				     swrUpd(0x300Fu, 0x20u, 0u)    && swrUpd(0x300Fu, 0x1Fu, 18u);
+			}
+			if (ok) {
+				__atomic_store_n(&gMicCapStage, 3u, __ATOMIC_RELEASE);
+				for (uint16_t bank = 0u; bank <= 0x10u && ok; bank += 0x10u) {
+					ok = swrWrite(static_cast<uint16_t>(0x122u + bank), 1u) &&
+					     swrWrite(static_cast<uint16_t>(0x123u + bank), 0u) &&
+					     swrWrite(static_cast<uint16_t>(0x124u + bank), 0u) &&
+					     swrWrite(static_cast<uint16_t>(0x125u + bank), 0u) &&
+					     swrWrite(static_cast<uint16_t>(0x126u + bank), 0xFFu) &&
+					     swrWrite(static_cast<uint16_t>(0x128u + bank), 2u);
+				}
+				// Enable Slave Data Port 1 ch1 (ADC1/AMIC1) & ch2 (ADC2/AMIC3)
+				ok = ok && swrWrite(0x102u, 0u) && swrWrite(0x103u, 0u) && swrWrite(0x105u, 0x03u);
+				for (uint16_t bank = 0u; bank <= 0x10u && ok; bank += 0x10u) {
+					ok = swrWrite(static_cast<uint16_t>(0x120u + bank), 0x03u);
+				}
+			}
+			if (ok) {
+				__atomic_store_n(&gMicCapStage, 4u, __ATOMIC_RELEASE);
+				for (uint32_t bank = 0u; bank < 2u; ++bank) {
+					swrWr32(0x1224u + 0x40u * bank, 0x01u | (0x02u << 24));
+					swrWr32(0x1228u + 0x40u * bank, 0x03u); // ch1 + ch2
+					swrWr32(0x1234u + 0x40u * bank, 0xF0u);
+				}
+				swrWr32(0x122Cu, 0u);
+				// TX macro decimator 0: SWR_MIC0 (ADC1/AMIC1 on nuwa), 48 kHz, 150 Hz HPF, clock on, muted during settle
+				auto txRm = [&](uint32_t off, uint32_t clr, uint32_t set) {
+					auto *p = reinterpret_cast<volatile uint32_t *>(tx + off);
+					*p = (*p & ~clr) | set;
+					__asm__ volatile("dsb sy" ::: "memory");
+				};
+				txRm(0x100u, 0xFu, 1u);
+				txRm(0x104u, 0x3u, 1u);
+				txRm(0x404u, (3u << 5) | (3u << 1), (2u << 5));
+				txRm(0x400u, 0x3Fu, 4u | 0x10u);
+				txRm(0x400u, 0u, 0x20u);
+
+				// AudioReach capture graphs: AR_SG_MIC (0x4007) + AR_SG_CAPTURE (0x4003)
+				constexpr uint32_t kSgMic = 0x4007u, kSgCap = 0x4003u;
+				constexpr uint32_t kIidDma = 0x6070u, kIidCapCnv = 0x6022u, kIidCapEnc = 0x6023u, kIidCapSh = 0x6024u;
+				__atomic_store_n(&gMicCapStage, 5u, __ATOMIC_RELEASE);
+				bool gOk = true;
+				// Open mic device graph
+				{
+					ArW w = { buf, 0u, sizeof(buf), false };
+					const uint32_t cmd = w.cmdStart();
+					uint32_t at = w.paramStart(1u, 0x08001001u);
+					w.put32(1); w.put32(kSgMic); w.put32(3);
+					w.put32(0x0800100Eu); w.put32(4); w.put32(2);
+					w.put32(0x0800100Fu); w.put32(4); w.put32(1); // DIR_TX
+					w.put32(0x08001010u); w.put32(4); w.put32(2); // SCENARIO_RECORD
+					w.paramEnd(at);
+					at = w.paramStart(1u, 0x08001000u);
+					w.put32(1); w.put32(kSgMic); w.put32(4);
+					w.put32(0x08001011u); w.put32(8); w.put32(1); w.put32(kContGc);
+					w.put32(0x08001012u); w.put32(4); w.put32(4); // POS_GLOBAL_DEV
+					w.put32(0x08001013u); w.put32(4); w.put32(8192);
+					w.put32(0x08001014u); w.put32(4); w.put32(2);
+					w.paramEnd(at);
+					at = w.paramStart(1u, 0x08001002u);
+					w.put32(1); w.put32(kSgMic); w.put32(kSgMic); w.put32(1);
+					w.put32(0x07001024u); w.put32(kIidDma);
+					w.paramEnd(at);
+					at = w.paramStart(1u, 0x08001003u);
+					w.put32(1);
+					w.put32(kIidDma); w.put32(1); w.put32(0x08001015u); w.put32(8); w.put32(0); w.put32(1);
+					w.paramEnd(at);
+					at = w.paramStart(1u, 0x08001004u);
+					w.put32(0);
+					w.paramEnd(at);
+					w.cmdEnd(cmd);
+					gOk = !w.bad && sendAndWait(1u, 0x301u, 0x01001000u, w.n, 0xE101u);
+				}
+				// Config mic device (48k/16b/1ch, fsf=1, LPAIF_RXTX=1, CODEC_TX3=4, ch_mask=1, pwr_mode=0)
+				if (gOk) {
+					ArW w = { buf, 0u, sizeof(buf), false };
+					const uint32_t cmd = w.cmdStart();
+					uint32_t at = w.paramStart(kIidDma, 0x08001017u);
+					w.put32(48000); w.put16(16); w.put16(1); w.put32(1);
+					w.paramEnd(at);
+					at = w.paramStart(kIidDma, 0x08001018u);
+					w.put32(1);
+					w.paramEnd(at);
+					at = w.paramStart(kIidDma, 0x08001063u);
+					w.put32(1); w.put32(4); w.put32(1);
+					w.paramEnd(at);
+					at = w.paramStart(kIidDma, 0x08001176u);
+					w.put32(0);
+					w.paramEnd(at);
+					w.cmdEnd(cmd);
+					gOk = !w.bad && sendAndWait(1u, 0x302u, 0x01001006u, w.n, 0xE102u);
+				}
+				// Open capture stream graph (DMA -> PCM_CNV -> PCM_ENC -> RD_SHMEM)
+				if (gOk) {
+					ArW w = { buf, 0u, sizeof(buf), false };
+					const uint32_t cmd = w.cmdStart();
+					uint32_t at = w.paramStart(1u, 0x08001001u);
+					w.put32(1); w.put32(kSgCap); w.put32(3);
+					w.put32(0x0800100Eu); w.put32(4); w.put32(2);
+					w.put32(0x0800100Fu); w.put32(4); w.put32(1);
+					w.put32(0x08001010u); w.put32(4); w.put32(2);
+					w.paramEnd(at);
+					at = w.paramStart(1u, 0x08001000u);
+					w.put32(1); w.put32(kSgCap); w.put32(4);
+					w.put32(0x08001011u); w.put32(8); w.put32(1); w.put32(kContGc);
+					w.put32(0x08001012u); w.put32(4); w.put32(4);
+					w.put32(0x08001013u); w.put32(4); w.put32(8192);
+					w.put32(0x08001014u); w.put32(4); w.put32(2);
+					w.paramEnd(at);
+					at = w.paramStart(1u, 0x08001002u);
+					w.put32(1); w.put32(kSgCap); w.put32(kSgCap); w.put32(3);
+					w.put32(0x07001003u); w.put32(kIidCapCnv);
+					w.put32(0x07001004u); w.put32(kIidCapEnc);
+					w.put32(0x07001001u); w.put32(kIidCapSh);
+					w.paramEnd(at);
+					at = w.paramStart(1u, 0x08001003u);
+					w.put32(3);
+					w.put32(kIidCapCnv); w.put32(1); w.put32(0x08001015u); w.put32(8); w.put32(1); w.put32(1);
+					w.put32(kIidCapEnc); w.put32(1); w.put32(0x08001015u); w.put32(8); w.put32(1); w.put32(1);
+					w.put32(kIidCapSh);  w.put32(1); w.put32(0x08001015u); w.put32(8); w.put32(1); w.put32(0);
+					w.paramEnd(at);
+					at = w.paramStart(1u, 0x08001004u);
+					w.put32(3);
+					w.put32(kIidDma);    w.put32(1); w.put32(kIidCapCnv); w.put32(2);
+					w.put32(kIidCapCnv); w.put32(1); w.put32(kIidCapEnc); w.put32(2);
+					w.put32(kIidCapEnc); w.put32(1); w.put32(kIidCapSh);  w.put32(2);
+					w.paramEnd(at);
+					w.cmdEnd(cmd);
+					gOk = !w.bad && sendAndWait(1u, 0x303u, 0x01001000u, w.n, 0xE103u);
+				}
+				// Config capture stream (PCM_CNV & PCM_ENC INTERLEAVED mono 16-bit)
+				if (gOk) {
+					ArW w = { buf, 0u, sizeof(buf), false };
+					const uint32_t cmd = w.cmdStart();
+					auto putCapOut = [&](uint32_t iid) {
+						const uint32_t at = w.paramStart(iid, 0x08001008u);
+						w.put32(1); w.put32(0x09001000u); w.put32(20u);
+						w.put16(16); w.put16(1); w.put16(16); w.put16(15); w.put16(1); w.put16(1); w.put16(0);
+						w.put16(1); w.put8(1);
+						w.paramEnd(at);
+					};
+					putCapOut(kIidCapCnv);
+					putCapOut(kIidCapEnc);
+					w.cmdEnd(cmd);
+					gOk = !w.bad && sendAndWait(1u, 0x304u, 0x01001006u, w.n, 0xE104u);
+				}
+				if (gOk) {
+					gOk = graphCmd(0x01001001u, kSgMic, 0x305u, 0xE105u) &&
+					      graphCmd(0x01001001u, kSgCap, 0x306u, 0xE106u) &&
+					      graphCmd(0x01001002u, kSgMic, 0x307u, 0xE107u) &&
+					      graphCmd(0x01001002u, kSgCap, 0x308u, 0xE108u);
+				}
+				if (gOk) {
+					__atomic_store_n(&gMicCapStage, 6u, __ATOMIC_RELEASE);
+					IOSleep(200);
+					txRm(0x400u, 0x10u, 0u); // unmute TX dec 0
+					constexpr uint32_t kCapOff = 32768u;
+					constexpr uint32_t kCapBytes = 960u; // 480 frames * 1 ch * 2 B
+					constexpr uint32_t kCapStride = 1024u;
+					constexpr uint32_t kCapPeriods = 100u; // 1.0 s
+					glink.readDoneCnt = 0u;
+					uint32_t asked = 0u, lastSeen = 0u;
+					uint32_t totBytes = 0u, peak = 0u, nz = 0u;
+					auto queueRead = [&](uint32_t idx) -> bool {
+						const uint32_t slot = idx & 3u;
+						ArW w = { buf, 0u, sizeof(buf), false };
+						w.put32(kBufPhys + kCapOff + slot * kCapStride); w.put32(1u); w.put32(mapH); w.put32(kCapBytes);
+						w.put32(0u); w.put32(0u); w.put32(0u); w.put32(0u);
+						return glink.sendGpr(kClientPort, kIidCapSh, 0x400u + idx, 0x0400100Bu, buf, w.n);
+					};
+					for (uint32_t i = 0; i < 4u; ++i) { if (queueRead(asked)) asked++; }
+					for (unsigned ms = 0; ms < 1600u && glink.readDoneCnt < kCapPeriods; ++ms) {
+						for (unsigned d = 0; d < 16u && glink.rxAvail() >= 8u; ++d) {
+							(void)glink.pollOnce(nullptr, 0, nullptr);
+						}
+						if (glink.readDoneCnt > lastSeen) {
+							lastSeen = glink.readDoneCnt;
+							const uint32_t rbytes = glink.lastRdBytes;
+							totBytes += rbytes;
+							if (glink.lastRdAddrLsw >= kBufPhys + kCapOff &&
+							    glink.lastRdAddrLsw + rbytes <= kBufPhys + kBufSize) {
+								const uint32_t rel = (glink.lastRdAddrLsw - kBufPhys) + glink.lastRdOffset;
+								const uint32_t nSamp = (rel + rbytes <= kBufSize) ? (rbytes / 2u) : 0u;
+								const int16_t *pcm = reinterpret_cast<const int16_t *>(bva + rel);
+								for (uint32_t s = 0; s < nSamp && s < 480u; ++s) {
+									const uint32_t v = static_cast<uint32_t>(pcm[s] < 0 ? -pcm[s] : pcm[s]);
+									if (v > peak) peak = v;
+									if (v != 0u) nz++;
+								}
+							}
+						}
+						while (asked < kCapPeriods && (asked - glink.readDoneCnt) < 4u) {
+							if (!queueRead(asked)) break;
+							asked++;
+						}
+						IOSleep(1);
+					}
+					// Also scan the 4 WC capture slots directly in case ADSP wrote non-zero samples
+					if (peak == 0u) {
+						for (uint32_t sl = 0; sl < 4u; ++sl) {
+							const int16_t *pcm = reinterpret_cast<const int16_t *>(bva + kCapOff + sl * kCapStride);
+							for (uint32_t s = 0; s < 480u; ++s) {
+								const uint32_t v = static_cast<uint32_t>(pcm[s] < 0 ? -pcm[s] : pcm[s]);
+								if (v > peak) peak = v;
+								if (v != 0u) nz++;
+							}
+						}
+					}
+					__atomic_store_n(&gMicCapDone, glink.readDoneCnt, __ATOMIC_RELEASE);
+					__atomic_store_n(&gMicCapBytes, totBytes, __ATOMIC_RELEASE);
+					__atomic_store_n(&gMicCapPeak, peak, __ATOMIC_RELEASE);
+					__atomic_store_n(&gMicCapNz, nz, __ATOMIC_RELEASE);
+					(void)graphCmd(0x01001003u, kSgCap, 0x309u, 0u);
+					(void)graphCmd(0x01001003u, kSgMic, 0x30Au, 0u);
+					(void)graphCmd(0x01001004u, kSgCap, 0x30Bu, 0u);
+					(void)graphCmd(0x01001004u, kSgMic, 0x30Cu, 0u);
+					__atomic_store_n(&gMicCapStage, 7u, __ATOMIC_RELEASE);
+				}
+			}
+		}
+		if (swrMap) swrMap->release();
+		if (txMap) txMap->release();
+	}
+	bmap->release();
 }
 
 static void adspThreadEntry(void *, wait_result_t) {
@@ -1657,9 +1977,9 @@ static void adspThreadEntry(void *, wait_result_t) {
 					const auto *cdb = reinterpret_cast<const volatile uint8_t *>(cmap->getVirtualAddress());
 					const uintptr_t rsc = static_cast<uintptr_t>(rmap->getVirtualAddress());
 					uint32_t addr = 0;
-					if (adspCmdDbFind(cdb, "ldob15", addr)) (void)adspRpmhSetVrm(rsc, addr, 1800u, 4u, 1u);
-					if (adspCmdDbFind(cdb, "bobb1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 0u, 1u);
-					else if (adspCmdDbFind(cdb, "bob1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 0u, 1u);
+					if (adspCmdDbFind(cdb, "ldob15", addr)) (void)adspRpmhSetVrm(rsc, addr, 1800u, 7u, 1u);
+					if (adspCmdDbFind(cdb, "bobb1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 2u, 1u);
+					else if (adspCmdDbFind(cdb, "bob1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 2u, 1u);
 					IOSleep(5);
 				}
 				if (cmap) cmap->release();
@@ -1903,7 +2223,7 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 	const uint32_t st = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
 	if (__atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE)) {
 		snprintf(buf, cap,
-		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC usb=%u/%umA(max%u/lim%u) spf=%u prm=%x swr=%x/%x wcd=%x/%x/%x tone=%u/%x/%u/%u/%x n=%u",
+		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC usb=%u/%umA(max%u/lim%u) spf=%u prm=%x swr=%x/%x wcd=%x/%x/%x tone=%u/%u/%u/%x mic=%u/%u/%u/%u/%u n=%u",
 		         st, gTelem.capacityPct, gTelem.voltageMv, gTelem.currentMa,
 		         gTelem.tempDeciC / 10, (gTelem.tempDeciC >= 0 ? gTelem.tempDeciC : -gTelem.tempDeciC) % 10,
 		         gTelem.usbOnline, gTelem.usbCurrMa,
@@ -1916,10 +2236,14 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 		         __atomic_load_n(&gWcdDevId1, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gWcdDevId2, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gToneStage, __ATOMIC_RELAXED),
-		         __atomic_load_n(&gToneMapH, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gToneSent, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gToneDone, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gToneErr, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gMicCapStage, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gMicCapDone, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gMicCapBytes, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gMicCapPeak, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gMicCapNz, __ATOMIC_RELAXED),
 		         gTelem.pollCount);
 	} else {
 		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d arc=%u smp2p=%x rc=%u/%u/%u(%s)",
