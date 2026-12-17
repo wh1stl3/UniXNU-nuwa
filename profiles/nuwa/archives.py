@@ -2011,14 +2011,28 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libNuwaSpeaker.a", [spk_o, aud_svc_late_o])
 
-    # 10b1c. NuwaWifi (SM8550 PCIe0 + WCN7850 17cb:1107 Stage 1 link-up & ECAM probe)
+    # 10b1c. NuwaWifi (SM8550 PCIe0 + WCN7850 17cb:1107 + Ath12kWifiLegacy MHI/QMI/WMI)
     wifi_dir = DEVICE / "package/wifi"
+    smmu4k_dir = BASE / "kits/ArmSmmu4K"
     wifi_o = replay_xnu_cpp(
         wifi_dir / "NuwaWifi.cpp",
         work / "obj/NuwaWifi.o",
         ["-I", str(wifi_dir)],
     )
-    make_archive("libNuwaWifi.a", [wifi_o])
+    wifi_mhi_o = replay_xnu_cpp(
+        wifi_dir / "NuwaWifiMhi.cpp",
+        work / "obj/NuwaWifiMhi.o",
+        ["-I", str(wifi_dir), "-I", str(smmu4k_dir)],
+    )
+    wifi_nw_o = replay_xnu_cpp(
+        wifi_dir / "NuwaWifiNw.cpp",
+        work / "obj/NuwaWifiNw.o",
+        ["-I", str(wifi_dir)],
+    )
+    # Bundle prefix-mapped Ath12kWifiLegacy arm64-apple-ios16.0 objects into libNuwaWifi.a
+    ath12k_dir = DEVICE / ".bk-cache/ath12k-ios16-obj"
+    ath12k_objs = sorted(ath12k_dir.glob("*.o")) if ath12k_dir.is_dir() else []
+    make_archive("libNuwaWifi.a", [wifi_o, wifi_mhi_o, wifi_nw_o] + ath12k_objs)
 
     # 10b1d. NuwaCamera (SM8550 CAM_CC + CCI0/1 read-only Front/Rear Sensor Chip ID probe)
     cam_dir = DEVICE / "package/camera"
