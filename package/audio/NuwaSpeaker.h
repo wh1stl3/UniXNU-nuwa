@@ -17,6 +17,7 @@ void nuwa_speaker_start(void);
 void nuwa_speaker_status_row(char *buf, size_t cap);
 bool nuwa_speaker_ready(void);
 int  nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t *outIrq1);
+void nuwa_speaker_poll_diag(void);
 
 #ifdef __cplusplus
 }

@@ -972,9 +972,9 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (gMdpVa) {
-			char geom[360];
+			char geom[420];
 			snprintf(geom, sizeof(geom),
-			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x xy=%08x/%08x fmt=%08x/%08x fsr=%08x off=%ux%u/%u wp=%d/%d au=%d/%d sa=%d/%d/%d/%d map=%u/%u lat_us=%u iova=%08x/%08x str=%x/%x slen=%u sfmt=%08x/%u\r\n",
+			         "DPU  v0=%08x/%08x/%08x v1=%08x/%08x/%08x xy=%08x/%08x fmt=%08x/%08x fsr=%08x off=%ux%u/%u wp=%d/%d au=%d/%d sa=%d/%d/%d/%d map=%u/%u lat_us=%u iova=%08x/%08x str=%x/%x slen=%u sfmt=%08x/%u ext=%08x/%08x/%08x/%08x\r\n",
 			         gMdpVa[0x4000 / 4], gMdpVa[0x4004 / 4], gMdpVa[0x400c / 4],
 			         gMdpVa[0x6000 / 4], gMdpVa[0x6004 / 4], gMdpVa[0x600c / 4],
 			         gMdpVa[0x4008 / 4], gMdpVa[0x6008 / 4],
@@ -998,7 +998,8 @@ static void dumpStatusToUsb() {
 			         gMdpVa[0x4024 / 4], gMdpVa[0x6024 / 4],
 			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[2]) : 0u),
 			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[0]) : 0u),
-			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[1]) : 0u));
+			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[1]) : 0u),
+			         gMdpVa[0x4100 / 4], gMdpVa[0x4104 / 4], gMdpVa[0x4108 / 4], gMdpVa[0x6104 / 4]);
 			logRingPush(geom, strlen(geom));
 		}
 		if (&native_adreno_fence_wait[0] != nullptr) {

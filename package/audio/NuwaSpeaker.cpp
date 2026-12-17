@@ -92,14 +92,21 @@ constexpr uint8_t  kAmpAddrLeft          = 0x42u;
 constexpr uint32_t kCsRegDevId           = 0x00000000u;
 constexpr uint32_t kCsRegRevId           = 0x00000004u;
 constexpr uint32_t kCsRegSftReset        = 0x00000020u;
+constexpr uint32_t kCsRegTestKey         = 0x00000040u;
 constexpr uint32_t kCsRegPwrCtrl1        = 0x00002014u;
 constexpr uint32_t kCsRegPwrCtrl2        = 0x00002018u;
+constexpr uint32_t kCsRegPupPatch        = 0x00002084u;
+constexpr uint32_t kCsRegGpioPadCtrl     = 0x0000242Cu;
+constexpr uint32_t kCsRegPwrmgtSts       = 0x00002908u;
 constexpr uint32_t kCsRegPllClkCtrl      = 0x00002C04u;
 constexpr uint32_t kCsRegDspClkCtrl      = 0x00002C08u;
 constexpr uint32_t kCsRegGlobalClkCtrl   = 0x00002C0Cu;
-constexpr uint32_t kCsRegDtempWarnThld   = 0x00003018u;
+constexpr uint32_t kCsRegTstFsMon0       = 0x00002D10u;
 constexpr uint32_t kCsRegBstVctrl1       = 0x00003800u;
 constexpr uint32_t kCsRegBstPeakCur      = 0x00003808u;
+constexpr uint32_t kCsRegBstCoeff        = 0x00003810u;
+constexpr uint32_t kCsRegBstSlope        = 0x00003814u;
+constexpr uint32_t kCsRegBstDcmCtrl      = 0x0000381Cu;
 constexpr uint32_t kCsRegAspEnables1     = 0x00004800u;
 constexpr uint32_t kCsRegAspCtrl1        = 0x00004804u;
 constexpr uint32_t kCsRegAspCtrl2        = 0x00004808u;
@@ -111,15 +118,14 @@ constexpr uint32_t kCsRegAspDataCtrl5    = 0x00004840u;
 constexpr uint32_t kCsRegDacPcm1Src      = 0x00004C00u;
 constexpr uint32_t kCsRegAmpDigVolCtrl   = 0x00006000u;
 constexpr uint32_t kCsRegAmpGainCtrl     = 0x00006C04u;
-constexpr uint32_t kCsRegGpioPadCtrl     = 0x0000C004u;
-constexpr uint32_t kCsRegGpio2Ctrl1      = 0x0000C018u;
 constexpr uint32_t kCsRegIrq1Status1     = 0x00010010u;
+constexpr uint32_t kCsRegIrq1Status3     = 0x00010018u;
 constexpr uint32_t kCsRegIrq1Status4     = 0x0001001Cu;
 constexpr uint32_t kCsRegIrq1Mask1       = 0x00010110u;
 
 constexpr uint32_t kCsChipIdMask         = 0x00FFFFFFu;
 constexpr uint32_t kCsChipIdExpected     = 0x00035A40u;
-constexpr uint32_t kCsSftResetVal        = 0x0000005Au;
+constexpr uint32_t kCsSftResetVal        = 0x5A000000u;
 constexpr uint32_t kCsOtpBootDoneBit     = (1u << 1);
 constexpr uint32_t kCsVolMuteRaw         = (0x400u << 3);
 constexpr uint32_t kCsVolNeg12DbRaw      = ((static_cast<uint32_t>(-96) & 0x7FFu) << 3); // -12.0 dB (0x3D00)
@@ -160,6 +166,7 @@ static AmpState gAmps[2] = {
 static Region gSePersist;
 static volatile uint32_t gSpkActive = 0;
 static volatile uint32_t gSpkActiveIrq[2] = { 0u, 0u };
+static volatile uint32_t gSpkMidDiag[2] = { 0u, 0u };
 static bool gStarted = false;
 
 bool mapRegion(uint64_t phys, uint64_t len, Region &r) {
@@ -375,35 +382,56 @@ int probeAndConfigAmp(uintptr_t se, AmpState &a) {
 	if (!otpOk) { a.rc = -110; return -110; }
 	a.otpOk = 1u;
 
-	// Baseline board config (live.dts): boost 4000mA ((4000-1600)/50 = 48 = 0x30),
-	// 5.0V headroom (0x28), GPIO2 output src=4, ASP SDOUT Hi-Z=3, temp-warn=3.
-	rc = csUpdateBits(se, a.addr7, kCsRegBstPeakCur, 0x3Fu, 0x30u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegBstVctrl1, 0xFFu, 0x28u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegGpioPadCtrl, (1u << 1), (1u << 1));
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegGpio2Ctrl1, 0x1Fu, 0x04u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspCtrl3, 0x3u, 0x3u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegDtempWarnThld, 0x7u, 0x3u);
-	if (rc == 0) rc = csWrite32(se, a.addr7, kCsRegIrq1Status1, 0x800000C6u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegIrq1Mask1, 0x800000C6u, 0u);
+	// Exact CS35L41 Rev B2 errata patch & DSP core hold-off (Linux cs35l41_lib.c / FuxiCs35l41.c:25-37)
+	rc = csWrite32(se, a.addr7, kCsRegTestKey, 0x55u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, kCsRegTestKey, 0xAAu);
+	if (rc == 0) rc = csWrite32(se, a.addr7, 0x00004100u, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, 0x00004310u, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, 0x00004400u, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, kCsRegBstDcmCtrl, 0x00000051u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, 0x02BC20E0u, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, 0x02BC2020u, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, kCsRegPwrCtrl2, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, kCsRegAmpGainCtrl, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, 0x00004C28u, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, 0x00004C2Cu, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, 0x02BC1000u, 0u);
+	if (rc == 0) rc = csWrite32(se, a.addr7, kCsRegTestKey, 0xCCu);
+	if (rc == 0) rc = csWrite32(se, a.addr7, kCsRegTestKey, 0x33u);
 
-	// Stereo 16-bit I2S @ 48 kHz (BCLK = 1.536 MHz, slot 0 left / slot 1 right), kept muted & off.
-	// Matches Secondary MI2S AudioReach playback (PARAM_ID_I2S_INTF_CFG + PRM 0x102 @ 1536000 Hz).
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspCtrl1, 0x3Fu, 0x09u); // 1.536 MHz BCLK
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspCtrl2, 0xFFFF0700u | (1u << 13),
-	                               (16u << 24) | (16u << 16) | (2u << 8));     // 16b I2S, FSYNC_INV=0
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspDataCtrl1, 0x3Fu, 15u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspDataCtrl5, 0x3Fu, 15u);
+	// Boost converter (nuwa live.dts: 1000 nH / 15 uF / 4000 mA -> K1=K2=0x24, slope=0x75, peak=0x40)
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegBstCoeff,   0xFFFFu, (0x24u << 8) | 0x24u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegBstSlope,   0xFF03u, 0x75u << 8);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegBstPeakCur, 0x7Fu,   0x40u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl2,   0x30u,   2u << 4); // BST_EN = 2
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegGpioPadCtrl, 0x07000000u, 4u << 24);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspCtrl3,   0x3u, 0x3u);
+	for (uint32_t m = 0u; m < 4u && rc == 0; ++m) {
+		rc = csWrite32(se, a.addr7, kCsRegIrq1Mask1 + m * 4u, 0xFFFFFFFFu);
+	}
+
+	// Stereo 16-bit I2S slave @ 48 kHz (BCLK = 1.536 MHz, slot 0 left / slot 1 right), kept off until playback.
+	// Exact Linux cs35l41_set_sysclk / FuxiCs35l41.c:52-67 sequence.
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegGlobalClkCtrl, 0x1Fu, 0x03u); // GLOBAL_FS = 48 kHz
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPllClkCtrl, 0x800u, 0x800u);  // PLL_FORCE_EN = 1
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPllClkCtrl, 0x7E0u, 0x1Bu << 5); // 1.536 MHz
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPllClkCtrl, 0x010u, 0x000u);  // PLL_REFCLK_EN = 0
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPllClkCtrl, 0x007u, 0x000u);  // PLL_REFCLK_SEL = SCLK
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPllClkCtrl, 0x800u, 0x000u);  // PLL_FORCE_EN = 0
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPllClkCtrl, 0x010u, 0x010u);  // PLL_REFCLK_EN = 1
+	if (rc == 0) rc = csWrite32   (se, a.addr7, kCsRegTstFsMon0,  52u | (84u << 12));
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspCtrl2,   0xFF000755u, (16u << 24) | (2u << 8));
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspDataCtrl5, 0x3Fu, 16u);    // SP_RX_WL = 16
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspFrameCtrl5, 0x3Fu, a.rxSlot);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspFrameCtrl1, 0x3Fu, a.rxSlot);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPllClkCtrl, 0x0FFFu, (1u << 10) | (0x09u << 3));
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegDspClkCtrl, 0x3u, 0x0u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegGlobalClkCtrl, 0x031Fu, 0x0Cu); // 48 kHz
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspEnables1, (1u << 16), (1u << 16)); // ASP_RX1_EN
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegDacPcm1Src, 0x3Fu, 0x08u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAmpGainCtrl, 0x3FFu, (0x0Eu << 5) | 1u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegDacPcm1Src, 0x7Fu, 0x08u);    // ASPRX1
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAmpGainCtrl, 0x3E0u, 17u << 5); // 17.5 dB
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolMuteRaw);
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl1, 1u, 0u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl2, 0x31u, 0u);
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl2, 1u, 0u);
+	if (rc == 0) {
+		(void)csWrite32(se, a.addr7, kCsRegIrq1Status1, 0xFFFFFFFFu);
+		(void)csWrite32(se, a.addr7, kCsRegIrq1Status3, 0xFFFFFFFFu);
+	}
 
 	a.rc = rc;
 	if (rc == 0) a.cfgOk = 1u;
@@ -541,29 +569,52 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 	if (enable) {
 		for (unsigned i = 0; i < 2u; ++i) {
 			const uint8_t a = gAmps[i].addr7;
-			(void)csWrite32(se, a, kCsRegIrq1Status1, 0x800000C6u);
-			int r = csUpdateBits(se, a, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolNeg12DbRaw);
-			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x31u, 0x21u); // BST_EN=2<<4 | AMP_EN=1
-			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl1, 0x01u, 0x01u); // GLOBAL_EN=1
+			int r = csUpdateBits(se, a, kCsRegAspEnables1, 1u << 16, 1u << 16); // ASP_RX1_EN = 1
+			if (r == 0) r = csWrite32(se, a, kCsRegTestKey, 0x55u);
+			if (r == 0) r = csWrite32(se, a, kCsRegTestKey, 0xAAu);
+			if (r == 0) r = csWrite32(se, a, kCsRegPupPatch, 0x002F1AA0u);      // cs35l41_pup_patch
+			if (r == 0) r = csWrite32(se, a, kCsRegTestKey, 0xCCu);
+			if (r == 0) r = csWrite32(se, a, kCsRegTestKey, 0x33u);
+			if (r == 0) r = csUpdateBits(se, a, kCsRegAmpDigVolCtrl, (0x7FFu << 3), 0u); // 0 dB (matching FuxiCs35l41.c:67)
+			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl1, 0x01u, 0x01u);  // GLOBAL_EN = 1
 			if (r != 0 && rc == 0) rc = r;
 		}
 		IOSleep(5);
 		for (unsigned i = 0; i < 2u; ++i) {
-			uint32_t st = 0u;
-			(void)csRead32(se, gAmps[i].addr7, kCsRegIrq1Status1, st);
-			__atomic_store_n(&gSpkActiveIrq[i], st, __ATOMIC_RELEASE);
+			const uint8_t a = gAmps[i].addr7;
+			uint32_t st1 = 0u, st3 = 0u;
+			(void)csRead32(se, a, kCsRegIrq1Status1, st1);
+			(void)csRead32(se, a, kCsRegIrq1Status3, st3);
+			(void)csWrite32(se, a, kCsRegIrq1Status1, 0x01000000u); // ack PUP_DONE
+			int r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x01u, 0x01u); // AMP_EN = 1 AFTER GLOBAL_EN!
+			if (r != 0 && rc == 0) rc = r;
+			__atomic_store_n(&gSpkActiveIrq[i], (st1 & 0xFFFF0000u) | (st3 & 0xFFFFu), __ATOMIC_RELEASE);
 		}
 		__atomic_store_n(&gSpkActive, 1u, __ATOMIC_RELEASE);
 	} else {
 		for (unsigned i = 0; i < 2u; ++i) {
-			uint32_t st = 0u;
-			(void)csRead32(se, gAmps[i].addr7, kCsRegIrq1Status1, st);
-			__atomic_store_n(&gSpkActiveIrq[i], st, __ATOMIC_RELEASE);
 			const uint8_t a = gAmps[i].addr7;
+			uint32_t st1 = 0u, st3 = 0u, pms = 0u;
+			(void)csRead32(se, a, kCsRegIrq1Status1, st1);
+			(void)csRead32(se, a, kCsRegIrq1Status3, st3);
+			(void)csRead32(se, a, kCsRegPwrmgtSts,   pms);
+			if (i == 0u) __atomic_store_n(&gSpkActiveIrq[0], st1, __ATOMIC_RELEASE);
+			if (i == 0u) __atomic_store_n(&gSpkActiveIrq[1], (pms << 16) | (st3 & 0xFFFFu), __ATOMIC_RELEASE);
 			int r = csUpdateBits(se, a, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolMuteRaw);
-			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl1, 0x01u, 0x00u);
-			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x31u, 0x00u);
+			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x01u, 0x00u); // AMP_EN = 0
+			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl1, 0x01u, 0x00u); // GLOBAL_EN = 0
 			if (r != 0 && rc == 0) rc = r;
+		}
+		IOSleep(5);
+		for (unsigned i = 0; i < 2u; ++i) {
+			const uint8_t a = gAmps[i].addr7;
+			(void)csWrite32(se, a, kCsRegIrq1Status1, 0x00800000u); // ack PDN_DONE
+			(void)csWrite32(se, a, kCsRegTestKey, 0x55u);
+			(void)csWrite32(se, a, kCsRegTestKey, 0xAAu);
+			(void)csWrite32(se, a, kCsRegPupPatch, 0x002F1AA3u);    // cs35l41_pdn_patch
+			(void)csWrite32(se, a, kCsRegTestKey, 0xCCu);
+			(void)csWrite32(se, a, kCsRegTestKey, 0x33u);
+			(void)csUpdateBits(se, a, kCsRegAspEnables1, 1u << 16, 0u);
 		}
 		__atomic_store_n(&gSpkActive, 0u, __ATOMIC_RELEASE);
 	}
@@ -572,10 +623,24 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 	return rc;
 }
 
+extern "C" void nuwa_speaker_poll_diag(void) {
+	if (!nuwa_speaker_ready()) return;
+	const uintptr_t se = gSePersist.va;
+	for (unsigned i = 0; i < 2u; ++i) {
+		const uint8_t a = gAmps[i].addr7;
+		uint32_t st1 = 0u, st3 = 0u, pms = 0u;
+		(void)csRead32(se, a, kCsRegIrq1Status1, st1);
+		(void)csRead32(se, a, kCsRegIrq1Status3, st3);
+		(void)csRead32(se, a, kCsRegPwrmgtSts,   pms);
+		const uint32_t packed = (st1 & 0xFF000000u) | ((pms & 0xFFu) << 16) | (st3 & 0xFFFFu);
+		__atomic_store_n(&gSpkMidDiag[i], packed, __ATOMIC_RELEASE);
+	}
+}
+
 extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d act=%u irq=%x/%x pin=%x",
+	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d act=%u irq=%x/%x mid=%x/%x pin=%x",
 	         static_cast<unsigned>(gSpkStage),
 	         static_cast<unsigned>(gSpkFwRev),
 	         static_cast<unsigned>(gAmps[0].devId),
@@ -587,5 +652,7 @@ extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(__atomic_load_n(&gSpkActive, __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(__atomic_load_n(&gSpkActiveIrq[0], __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(__atomic_load_n(&gSpkActiveIrq[1], __ATOMIC_RELAXED)),
+	         static_cast<unsigned>(__atomic_load_n(&gSpkMidDiag[0], __ATOMIC_RELAXED)),
+	         static_cast<unsigned>(__atomic_load_n(&gSpkMidDiag[1], __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(gSpkPin));
 }
