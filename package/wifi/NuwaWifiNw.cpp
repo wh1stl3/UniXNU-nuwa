@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Board glue for Ath12kWifiLegacy (WCN7850) on nuwa (SM8550, iOS 16.7.16).
+// Adapted from arm64e-fuxi FuxiWifiNw21.cpp: DMA arena + cached packet slab, PCIe0 DWC iMSI
+// (GIC SPI 141), LUN 4 /image/kiwi/ firmware loader, and nw_wifi_start/step runtime.
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IORegistryEntry.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <libkern/c++/OSData.h>
+#include <pexpert/pexpert.h>
+#include <stdarg.h>
+#include <string.h>
+
+#include "nw_abi.h"
+
+extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int nuwa_wifi_firmware_get(const char *name, const uint8_t **data, size_t *size);
+extern "C" uint8_t *nuwa_wifi_dma_cached_alias(const uint8_t *wc);
+
+namespace {
+
+volatile uint32_t *gCfg = nullptr, *gDbi = nullptr, *gBar = nullptr;
+volatile uint32_t *gFault = nullptr;
+volatile uint64_t *gFar = nullptr;
+unsigned gLogLevel = 6u;
+uint32_t gLogRepeats = 0, gDebugLines = 0;
+
+bool has(const char *s, const char *w) {
+	for (; *s; ++s) {
+		size_t k = 0;
+		while (w[k] && s[k] == w[k]) ++k;
+		if (!w[k]) return true;
+	}
+	return false;
+}
+
+uint64_t pNow() {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000ULL;
+}
+
+void pLog(int level, const char *line) {
+	if (level > static_cast<int>(gLogLevel)) return;
+	if (level >= 7 && ++gDebugLines > 4000u) return;
+	if (has(line, "chan scan list") || has(line, "mac channel [")) { ++gLogRepeats; return; }
+	static uint32_t recent[16];
+	static uint64_t first = 0;
+	uint32_t h = 2166136261u;
+	for (const char *c = line; *c; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 16777619u;
+	h ^= static_cast<uint32_t>(level);
+	for (uint32_t r : recent) if (r == h) { ++gLogRepeats; return; }
+	memmove(&recent[1], &recent[0], sizeof(recent) - sizeof(recent[0]));
+	recent[0] = h;
+	const uint64_t now = pNow();
+	if (!first) first = now;
+	IOLog("[NuwaNw] %u %d %.150s\n", static_cast<unsigned>(now - first), level, line);
+}
+
+void nwLog(int level, const char *fmt, ...) {
+	char line[180];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	pLog(level, line);
+}
+
+// ---- DMA arena (first 4 KiB page reserved as MSI target; buffers >= 4 KiB power-of-2 aligned) ----
+constexpr unsigned kArenaBlocks = 16384u;
+struct Arena {
+	uint8_t *va;
+	uint64_t iova;
+	size_t bytes;
+	struct Block { uint32_t off, size; bool used; } *blocks;
+	unsigned count;
+	size_t used, peak;
+	unsigned failures;
+} gArena;
+
+bool arenaInit(uint8_t *va, uint64_t iova, size_t bytes) {
+	if (!va || bytes < (1u << 20)) return false;
+	if (!gArena.blocks) gArena.blocks = static_cast<Arena::Block *>(IOMallocData(kArenaBlocks * sizeof(Arena::Block)));
+	if (!gArena.blocks) return false;
+	gArena.va = va;
+	gArena.iova = iova;
+	gArena.bytes = bytes;
+	gArena.blocks[0] = { 4096u, static_cast<uint32_t>(bytes - 4096u), false };
+	gArena.count = 1u;
+	gArena.used = gArena.peak = 4096u;
+	gArena.failures = 0u;
+	return true;
+}
+
+void *arenaAlloc(size_t n, uint64_t *bus) {
+	n = (n + 63u) & ~static_cast<size_t>(63u);
+	if (n >= 4096u) n = (n + 4095u) & ~static_cast<size_t>(4095u);
+	uint32_t align = 64u;
+	if (n >= 4096u) { align = 4096u; while (align < n) align <<= 1; }
+	for (unsigned i = 0; i < gArena.count; ++i) {
+		Arena::Block &b = gArena.blocks[i];
+		if (b.used) continue;
+		const uint32_t start = (b.off + align - 1u) & ~(align - 1u);
+		const uint32_t pad = start - b.off;
+		if (b.size < pad + n) continue;
+		const bool tail = b.size > pad + n;
+		const unsigned extra = (pad ? 1u : 0u) + (tail ? 1u : 0u);
+		if (gArena.count + extra > kArenaBlocks) continue;
+		const Arena::Block whole = b;
+		memmove(&gArena.blocks[i + extra], &gArena.blocks[i], (gArena.count - i) * sizeof(Arena::Block));
+		gArena.count += extra;
+		unsigned at = i;
+		if (pad) { gArena.blocks[at] = { whole.off, pad, false }; ++at; }
+		gArena.blocks[at] = { start, static_cast<uint32_t>(n), true };
+		if (tail) gArena.blocks[at + 1] = { start + static_cast<uint32_t>(n), whole.size - pad - static_cast<uint32_t>(n), false };
+		uint8_t *p = gArena.va + start;
+		gArena.used += n;
+		if (gArena.used > gArena.peak) gArena.peak = gArena.used;
+		bzero(p, n);
+		if (bus) *bus = gArena.iova + start;
+		return p;
+	}
+	++gArena.failures;
+	return nullptr;
+}
+
+void arenaFree(void *p) {
+	if (!p || static_cast<uint8_t *>(p) < gArena.va || static_cast<uint8_t *>(p) >= gArena.va + gArena.bytes) return;
+	const uint32_t off = static_cast<uint32_t>(static_cast<uint8_t *>(p) - gArena.va);
+	for (unsigned i = 0; i < gArena.count; ++i) {
+		if (gArena.blocks[i].off != off || !gArena.blocks[i].used) continue;
+		gArena.used -= gArena.blocks[i].size;
+		gArena.blocks[i].used = false;
+		if (i + 1 < gArena.count && !gArena.blocks[i + 1].used) {
+			gArena.blocks[i].size += gArena.blocks[i + 1].size;
+			memmove(&gArena.blocks[i + 1], &gArena.blocks[i + 2], (gArena.count - i - 2u) * sizeof(Arena::Block));
+			--gArena.count;
+		}
+		if (i > 0 && !gArena.blocks[i - 1].used) {
+			gArena.blocks[i - 1].size += gArena.blocks[i].size;
+			memmove(&gArena.blocks[i], &gArena.blocks[i + 1], (gArena.count - i - 1u) * sizeof(Arena::Block));
+			--gArena.count;
+		}
+		return;
+	}
+}
+
+// ---- Cached packet slab (top 64 MiB of DMA window via cached alias) ----
+constexpr size_t kStreamBytes = 64u << 20;
+constexpr unsigned kStreamClasses = 8u;
+struct Stream {
+	uint8_t *va;
+	uint64_t iova;
+	size_t bytes, next;
+	void *free[kStreamClasses];
+	unsigned live, failures;
+} gStream;
+bool gStreamOn = false;
+IOSimpleLock *gStreamLock = nullptr;
+
+inline bool inStream(const void *p) { return gStreamOn && static_cast<const uint8_t *>(p) >= gStream.va && static_cast<const uint8_t *>(p) < gStream.va + gStream.bytes; }
+inline bool busInStream(uint64_t bus) { return gStreamOn && bus >= gStream.iova && bus < gStream.iova + gStream.bytes; }
+
+void cacheLines(const uint8_t *p, size_t n, bool invalidate) {
+	uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(63u);
+	const uintptr_t end = reinterpret_cast<uintptr_t>(p) + n;
+	if (invalidate) {
+		for (; a < end; a += 64u) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+	} else {
+		for (; a < end; a += 64u) __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+void *streamAlloc(size_t n, uint64_t *bus) {
+	unsigned c = 0;
+	while (c < kStreamClasses && (512u << c) < n) ++c;
+	if (c == kStreamClasses) return nullptr;
+	const size_t block = 64u + (512u << c);
+	IOSimpleLockLock(gStreamLock);
+	uint8_t *h = static_cast<uint8_t *>(gStream.free[c]);
+	if (h) gStream.free[c] = *reinterpret_cast<void **>(h + 8);
+	else if (gStream.next + block <= gStream.bytes) { h = gStream.va + gStream.next; gStream.next += block; }
+	if (h) ++gStream.live; else ++gStream.failures;
+	IOSimpleLockUnlock(gStreamLock);
+	if (!h) return nullptr;
+	*reinterpret_cast<uint32_t *>(h) = c;
+	if (bus) *bus = gStream.iova + static_cast<uint64_t>(h + 64 - gStream.va);
+	return h + 64;
+}
+
+void streamFree(void *p) {
+	uint8_t *h = static_cast<uint8_t *>(p) - 64;
+	const uint32_t c = *reinterpret_cast<uint32_t *>(h);
+	if (c >= kStreamClasses) return;
+	IOSimpleLockLock(gStreamLock);
+	*reinterpret_cast<void **>(h + 8) = gStream.free[c];
+	gStream.free[c] = h;
+	--gStream.live;
+	IOSimpleLockUnlock(gStreamLock);
+}
+
+size_t streamInit(uint8_t *va, uint64_t iova, size_t bytes) {
+	uint8_t *cached = nuwa_wifi_dma_cached_alias(va);
+	if (cached && bytes >= 2u * kStreamBytes && (gStreamLock = IOSimpleLockAlloc())) {
+		gStream.va = cached + (bytes - kStreamBytes);
+		gStream.iova = iova + (bytes - kStreamBytes);
+		gStream.bytes = kStreamBytes;
+		gStream.next = 0;
+		gStreamOn = true;
+		bytes -= kStreamBytes;
+	}
+	return bytes;
+}
+
+void *pDmaAlloc(size_t n, uint64_t *bus) { return arenaAlloc(n, bus); }
+void pDmaFree(size_t, void *p, uint64_t) { if (inStream(p)) streamFree(p); else arenaFree(p); }
+uint64_t pDmaMap(void *p, size_t n, int dir) {
+	if (inStream(p)) {
+		cacheLines(static_cast<const uint8_t *>(p), n, dir != 1);
+		return gStream.iova + static_cast<uint64_t>(static_cast<uint8_t *>(p) - gStream.va);
+	}
+	if (static_cast<uint8_t *>(p) < gArena.va || static_cast<uint8_t *>(p) >= gArena.va + gArena.bytes) return 0;
+	return gArena.iova + static_cast<uint64_t>(static_cast<uint8_t *>(p) - gArena.va);
+}
+void pDmaSync(uint64_t bus, size_t n, int dir) {
+	if (busInStream(bus)) { cacheLines(gStream.va + (bus - gStream.iova), n, dir != 1); return; }
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+void pSleep(unsigned ms) { IOSleep(ms); }
+void pPoll() {}
+void pHalt() { for (;;) IOSleep(1000); }
+void *hAlloc(size_t n) {
+	uint8_t *p = static_cast<uint8_t *>(IOMallocData(n + 16u));
+	if (!p) return nullptr;
+	*reinterpret_cast<size_t *>(p) = n + 16u;
+	return p + 16;
+}
+void hFree(void *q) {
+	if (!q) return;
+	uint8_t *p = static_cast<uint8_t *>(q) - 16;
+	IOFreeData(p, *reinterpret_cast<size_t *>(p));
+}
+
+bool boardMac(uint8_t m[6]) {
+	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
+	uint64_t seed = 0;
+	if (id && id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+	OSSafeReleaseNULL(chosen);
+	if (!seed) seed = 0x4ACAB8DB00000001ULL;
+	uint64_t h = 0xCBF29CE484222325ULL;
+	for (unsigned i = 0; i < 8u; ++i) h = (h ^ ((seed >> (8u * i)) & 0xFFu)) * 0x100000001B3ULL;
+	for (unsigned i = 0; i < 6u; ++i) m[i] = static_cast<uint8_t>(h >> (8u * i));
+	m[0] = static_cast<uint8_t>((m[0] & 0xFEu) | 0x02u);
+	return true;
+}
+
+void publishMac() {
+	uint8_t m[6];
+	if (!boardMac(m)) return;
+	if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+		if (!chosen->getProperty("mac-address-wifi0")) chosen->setProperty("mac-address-wifi0", m, sizeof(m));
+		chosen->release();
+	}
+	if (IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane)) {
+		if (!wlan->getProperty("local-mac-address")) wlan->setProperty("local-mac-address", m, sizeof(m));
+		wlan->release();
+	}
+}
+
+int pFwGet(const char *path, const uint8_t **data, size_t *size) {
+	const char *base = path;
+	for (const char *c = path; *c; ++c) if (*c == '/') base = c + 1;
+	if (strcmp(base, "wlan_mac.bin") == 0) {
+		static char text[40];
+		static size_t len = 0;
+		if (!len) {
+			uint8_t m[6];
+			boardMac(m);
+			len = static_cast<size_t>(snprintf(text, sizeof(text), "address=%02x%02x%02x%02x%02x%02x\n",
+			                                   m[0], m[1], m[2], m[3], m[4], m[5]));
+		}
+		*data = reinterpret_cast<const uint8_t *>(text);
+		*size = len;
+		return 0;
+	}
+	return nuwa_wifi_firmware_get(base, data, size);
+}
+
+uint32_t gPcieCap = 0, gMsiCap = 0;
+bool findCaps() {
+	uint8_t cap = static_cast<uint8_t>(gCfg[0x34 / 4] & 0xFFu);
+	for (unsigned guard = 0; cap >= 0x40u && guard < 48u; ++guard) {
+		const uint32_t w = gCfg[cap / 4];
+		if (static_cast<uint8_t>(w) == 0x10u) gPcieCap = cap;
+		if (static_cast<uint8_t>(w) == 0x05u) gMsiCap = cap;
+		cap = static_cast<uint8_t>(w >> 8);
+	}
+	return gPcieCap && gMsiCap;
+}
+
+int pCfgRead(int off, int size, uint32_t *v) {
+	uint32_t o = static_cast<uint32_t>(off);
+	if (o & 0x80000000u) o = gPcieCap + (o & 0x7FFFFFFFu);
+	const uint32_t w = gCfg[(o & ~3u) / 4];
+	*v = (size == 4) ? w : (size == 2 ? ((w >> ((o & 2u) * 8u)) & 0xFFFFu) : ((w >> ((o & 3u) * 8u)) & 0xFFu));
+	return 0;
+}
+
+int pCfgWrite(int off, int size, uint32_t v) {
+	uint32_t o = static_cast<uint32_t>(off);
+	if (o & 0x80000000u) o = gPcieCap + (o & 0x7FFFFFFFu);
+	if (size == 4) { gCfg[o / 4] = v; return 0; }
+	const unsigned shift = ((size == 2) ? (o & 2u) : (o & 3u)) * 8u;
+	const uint32_t mask = ((size == 2) ? 0xFFFFu : 0xFFu) << shift;
+	gCfg[(o & ~3u) / 4] = (gCfg[(o & ~3u) / 4] & ~mask) | ((v << shift) & mask);
+	return 0;
+}
+
+int pMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data) {
+	*lo = static_cast<uint32_t>(gArena.iova);
+	*hi = static_cast<uint32_t>(gArena.iova >> 32);
+	*data = 0u;
+	return 0;
+}
+
+constexpr uint32_t kMsiAddrLo = 0x820u, kMsiAddrHi = 0x824u, kMsiEnable0 = 0x828u, kMsiMask0 = 0x82Cu, kMsiStatus0 = 0x830u, kMsiSpi = 141u;
+volatile uint32_t gMsiCount = 0, gWake = 0, gStartDone = 0;
+volatile int32_t gStartRc = -99;
+bool gMsiAttached = false;
+
+void wakeWorker() {
+	__atomic_store_n(&gWake, 1u, __ATOMIC_RELEASE);
+	thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWake)));
+}
+
+void msiIrq(void *) {
+	const uint32_t status = gDbi[kMsiStatus0 / 4];
+	if (status) gDbi[kMsiStatus0 / 4] = status;
+	gMsiCount = gMsiCount + 1u;
+	static uint32_t empty = 0;
+	empty = status ? 0u : (empty + 1u);
+	if (empty > 100000u) { gDbi[kMsiEnable0 / 4] = 0u; gMsiAttached = false; }
+	wakeWorker();
+}
+
+int msiAttach() {
+	if (!armcpu_spi_attach) return -78;
+	gDbi[kMsiAddrLo / 4] = static_cast<uint32_t>(gArena.iova);
+	gDbi[kMsiAddrHi / 4] = static_cast<uint32_t>(gArena.iova >> 32);
+	gDbi[kMsiMask0 / 4] = 0u;
+	gDbi[kMsiEnable0 / 4] = 0xFFFFFFFFu;
+	const int rc = armcpu_spi_attach(32u + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
+	gMsiAttached = (rc == 0);
+	return rc;
+}
+
+void workerWait(unsigned ms) {
+	if (__atomic_exchange_n(&gWake, 0u, __ATOMIC_ACQ_REL)) return;
+	uint64_t deadline = 0;
+	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+	assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWake)), THREAD_UNINT, deadline);
+	if (__atomic_exchange_n(&gWake, 0u, __ATOMIC_ACQ_REL)) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return;
+	}
+	(void)thread_block(THREAD_CONTINUE_NULL);
+	__atomic_store_n(&gWake, 0u, __ATOMIC_RELEASE);
+}
+
+}  // namespace
+
+// Required by Ath12kWifiLegacy nw_net.c alloc_skb()
+extern "C" void *fuxi_wifi_dma_alloc_stream(size_t n, uint64_t *bus) {
+	if (gStreamOn) {
+		if (void *p = streamAlloc(n, bus)) return p;
+	}
+	return arenaAlloc(n, bus);
+}
+
+extern "C" void nuwa_wifi_publish_mac(void) { publishMac(); }
+
+extern "C" void nuwa_wifi_nw_status(uint32_t *outStart, int32_t *outRc, uint32_t *outStage,
+                                    uint32_t *outScans, uint32_t *outBss, uint32_t *outMsi, int32_t *outErr) {
+	if (outStart) *outStart = __atomic_load_n(&gStartDone, __ATOMIC_RELAXED);
+	if (outRc)    *outRc    = __atomic_load_n(&gStartRc, __ATOMIC_RELAXED);
+	if (outStage) *outStage = nw_wifi_stats.stage;
+	if (outScans) *outScans = nw_wifi_stats.scans;
+	if (outBss)   *outBss   = nw_wifi_stats.bss_seen;
+	if (outMsi)   *outMsi   = __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED);
+	if (outErr)   *outErr   = nw_wifi_stats.last_err;
+}
+
+extern "C" void nuwa_wifi_nw_run(volatile uint32_t *bar, size_t barBytes,
+                                 volatile uint32_t *cfg, volatile uint32_t *dbi,
+                                 uint8_t *va, uint64_t iova, size_t bytes,
+                                 volatile uint32_t *fault, volatile uint64_t *far) {
+	gCfg = cfg; gDbi = dbi; gBar = bar; gFault = fault; gFar = far;
+	if (!arenaInit(va, iova, streamInit(va, iova, bytes))) { gStartRc = -20; return; }
+	if (!findCaps()) { gStartRc = -21; return; }
+	publishMac();
+	static const struct lx_platform plat = { pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree, pDmaAlloc, pDmaFree, pDmaMap, pDmaSync, pFwGet };
+	static struct nw_board board;
+	board.bar = const_cast<uint32_t *>(bar);
+	board.bar_len = barBytes;
+	board.device_id = static_cast<uint16_t>(gCfg[0] >> 16);
+	board.msi_cap = static_cast<uint16_t>(gMsiCap);
+	board.irq_base = 1000;
+	board.cfg_read = pCfgRead;
+	board.cfg_write = pCfgWrite;
+	board.msi_target = pMsiTarget;
+	board.map_phys = nullptr;
+
+	const int r = nw_wifi_start(&plat, &board);
+	__atomic_store_n(&gStartRc, r, __ATOMIC_RELEASE);
+	__atomic_store_n(&gStartDone, 1u, __ATOMIC_RELEASE);
+	nwLog(r ? 3 : 5, "wifi: nw_wifi_start rc=%d stage=%u", r, nw_wifi_stats.stage);
+	if (r) for (;;) IOSleep(1000);
+
+	(void)msiAttach();
+	bool scanKicked = false;
+	for (;;) {
+		const int busy = nw_wifi_step();
+		if (!scanKicked && nw_wifi_stats.stage >= 4u) {
+			scanKicked = true;
+			(void)nw_wifi_scan(nullptr, 0u);
+		}
+		if (!busy) {
+			if (gMsiAttached) workerWait(10u);
+			else IOSleep(1);
+		}
+	}
+}

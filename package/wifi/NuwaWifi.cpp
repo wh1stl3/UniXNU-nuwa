@@ -24,6 +24,14 @@ int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void 
 bool nuwa_adsp_lun4_done(void) __attribute__((weak_import));
 void nuwa_spmi_lock(void) __attribute__((weak_import));
 void nuwa_spmi_unlock(void) __attribute__((weak_import));
+void nuwa_wifi_dma_reserve(void) __attribute__((weak_import));
+void nuwa_wifi_publish_mac(void) __attribute__((weak_import));
+void nuwa_wifi_mhi_start(volatile uint32_t *atu, volatile uint32_t *cfg,
+                         volatile uint32_t *dbi, volatile uint32_t *parf,
+                         bool coldReset) __attribute__((weak_import));
+int32_t nuwa_wifi_mhi_prep_rc(void) __attribute__((weak_import));
+void nuwa_wifi_nw_status(uint32_t *outStart, int32_t *outRc, uint32_t *outStage,
+                         uint32_t *outScans, uint32_t *outBss, uint32_t *outMsi, int32_t *outErr) __attribute__((weak_import));
 }
 
 namespace {
@@ -699,6 +707,28 @@ void wifiBringupThread(void *, wait_result_t) {
 	}
 	gWifiStage = 5u;
 
+	// Stage 2/3 handoff to Ath12kWifiLegacy (NuwaWifiMhi.cpp + NuwaWifiNw.cpp):
+	// Wait for NuwaAdsp LUN 4 reads to finish, mount modem_b/modem_a FAT16 once for
+	// nuwa_wifi_firmware_get(), then hand off BAR0/SID/SMMU(0x80000000)/MHI/QMI/WMI.
+	if (&nuwa_wifi_mhi_start != nullptr) {
+		if (&nuwa_adsp_lun4_done != nullptr) {
+			for (unsigned w = 0; w < 200u && !nuwa_adsp_lun4_done(); ++w) {
+				IOSleep(200);
+			}
+		}
+		if (!gWifiModemFs.mountFromGpt(wifiUfsLun4Read, nullptr, "modem_b")) {
+			(void)gWifiModemFs.mountFromGpt(wifiUfsLun4Read, nullptr, "modem_a");
+		}
+		gWifiStage = 12u;
+		nuwa_wifi_mhi_start(
+		    reinterpret_cast<volatile uint32_t *>(iatu),
+		    reinterpret_cast<volatile uint32_t *>(ecam.va),
+		    reinterpret_cast<volatile uint32_t *>(dbi.va),
+		    reinterpret_cast<volatile uint32_t *>(parf.va),
+		    true);
+		return;
+	}
+
 	// 6. Stage 2a: Probe EP BAR0 size mask cleanly via ECAM, program RC/EP MEM BAR0 (0x60400000 inside
 	// sm8550.dtsi MEM window 0x60300000..0x64000000), iATU Region 1 (MEM), and read MHI/BHI registers.
 	constexpr uint64_t kBar0Phys = 0x60400000ULL;
@@ -1143,6 +1173,68 @@ void wifiBringupThread(void *, wait_result_t) {
 
 }  // namespace
 
+extern "C" int nuwa_wifi_firmware_get(const char *name, const uint8_t **data, size_t *size) {
+	if (!name || !data || !size) return -1;
+	struct FwCache { char name[32]; uint8_t *buf; size_t len; };
+	static FwCache cache[8] = {};
+	for (unsigned i = 0; i < 8u; ++i) {
+		if (cache[i].buf && strcmp(cache[i].name, name) == 0) {
+			*data = cache[i].buf;
+			*size = cache[i].len;
+			return 0;
+		}
+	}
+	const char *cands[5] = { name, nullptr, nullptr, nullptr, nullptr };
+	if (strcmp(name, "board.bin") == 0) {
+		cands[1] = "bdwlan.elf";
+		cands[2] = "bdwlan.e01";
+		cands[3] = "bdwlan.bin";
+	}
+	uint16_t clus = 0;
+	uint32_t sz = 0;
+	bool found = false;
+	for (unsigned c = 0; c < 4u && cands[c]; ++c) {
+		if (gWifiModemFs.findInSubdir("kiwi", cands[c], &clus, &sz) && sz > 0u && sz <= (12u << 20)) {
+			found = true;
+			break;
+		}
+	}
+	if (!found) return -1;
+	uint8_t *buf = static_cast<uint8_t *>(IOMallocData(sz));
+	if (!buf) return -1;
+	uint32_t rem = sz, off = 0u;
+	unsigned guard = 0u;
+	while (rem > 0u && clus >= 2u && clus < 0xFFF8u && ++guard < 8192u) {
+		const uint32_t baseLba = gWifiModemFs.dataStart + (static_cast<uint32_t>(clus - 2u) * gWifiModemFs.spc);
+		for (uint32_t s = 0; s < gWifiModemFs.spc && rem > 0u; ++s) {
+			if (!gWifiModemFs.readPartBlock(baseLba + s, gWifiModemFs.secBuf)) {
+				IOFreeData(buf, sz);
+				return -1;
+			}
+			const uint32_t take = (rem < 4096u) ? rem : 4096u;
+			memcpy(buf + off, gWifiModemFs.secBuf, take);
+			off += take;
+			rem -= take;
+		}
+		if (rem > 0u) clus = gWifiModemFs.nextCluster(clus);
+	}
+	if (rem != 0u) {
+		IOFreeData(buf, sz);
+		return -1;
+	}
+	for (unsigned i = 0; i < 8u; ++i) {
+		if (!cache[i].buf) {
+			strlcpy(cache[i].name, name, sizeof(cache[i].name));
+			cache[i].buf = buf;
+			cache[i].len = sz;
+			break;
+		}
+	}
+	*data = buf;
+	*size = sz;
+	return 0;
+}
+
 extern "C" void nuwa_wifi_start(void) {
 	if (gStarted) return;
 	gStarted = true;
@@ -1151,6 +1243,8 @@ extern "C" void nuwa_wifi_start(void) {
 	if (en == 0u) {
 		return;
 	}
+	if (&nuwa_wifi_publish_mac != nullptr) nuwa_wifi_publish_mac();
+	if (&nuwa_wifi_dma_reserve != nullptr) nuwa_wifi_dma_reserve();
 	thread_t th = nullptr;
 	if (kernel_thread_start(wifiBringupThread, nullptr, &th) == KERN_SUCCESS && th) {
 		thread_deallocate(th);
@@ -1159,8 +1253,14 @@ extern "C" void nuwa_wifi_start(void) {
 
 extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
+	uint32_t nwStart = 0, nwSt = 0, nwScans = 0, nwBss = 0, nwMsi = 0;
+	int32_t nwRc = -99, nwErr = 0;
+	int32_t prepRc = (&nuwa_wifi_mhi_prep_rc != nullptr) ? nuwa_wifi_mhi_prep_rc() : -99;
+	if (&nuwa_wifi_nw_status != nullptr) {
+		nuwa_wifi_nw_status(&nwStart, &nwRc, &nwSt, &nwScans, &nwBss, &nwMsi, &nwErr);
+	}
 	snprintf(buf, cap,
-	         "WIFI st=%u rails=%u/8 sn7=%u phy=%u ltssm=%02x lnk=%x id=%08x mhi=%x/%x bhi=%x/%x ee=%x bhist=%x err=%x/%x/%x/%x dbg=%x/%x mag=%08x",
+	         "WIFI st=%u rails=%u/8 sn7=%u phy=%u ltssm=%02x lnk=%x id=%08x nw=%d/%u/%d/%u/%u/%u/%u/%d",
 	         static_cast<unsigned>(gWifiStage),
 	         static_cast<unsigned>(gWifiRailsOk),
 	         static_cast<unsigned>(gWifiSn7Ok),
@@ -1168,17 +1268,12 @@ extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(gWifiLtssm),
 	         static_cast<unsigned>(gWifiLinkSts),
 	         static_cast<unsigned>(gWifiVidDid),
-	         static_cast<unsigned>(gWifiMhiVer),
-	         static_cast<unsigned>(gWifiMhiSt),
-	         static_cast<unsigned>(gWifiBhiOff),
-	         static_cast<unsigned>(gWifiBhieOff),
-	         static_cast<unsigned>(gWifiBhiEe),
-	         static_cast<unsigned>(gWifiBhiSt),
-	         static_cast<unsigned>(gWifiBhiErr),
-	         static_cast<unsigned>(gWifiBhiDbg1),
-	         static_cast<unsigned>(gWifiSmmuGfsr),
-	         static_cast<unsigned>(gWifiSmmuGlobal),
-	         static_cast<unsigned>(gWifiBhiDbg2),
-	         static_cast<unsigned>(gWifiBhiDbg3),
-	         static_cast<unsigned>(gWifiSblMagic));
+	         static_cast<int>(prepRc),
+	         static_cast<unsigned>(nwStart),
+	         static_cast<int>(nwRc),
+	         static_cast<unsigned>(nwSt),
+	         static_cast<unsigned>(nwScans),
+	         static_cast<unsigned>(nwBss),
+	         static_cast<unsigned>(nwMsi),
+	         static_cast<int>(nwErr));
 }
