@@ -84,3 +84,4 @@ arch:../../../patches/xnu/source-pthread-bootstrap.patch
 8796-nuwa-dev-hotspots-trim.patch
 8796-nuwa-panic-fastboot.patch
 8796-nuwa-union-lower-directory.patch
+8796-nuwa-union-getattrlistbulk.patch
