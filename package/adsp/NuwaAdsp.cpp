@@ -154,6 +154,7 @@ int16_t *gAudioInRing = nullptr;
 volatile uint32_t gAudioServing = 0;
 volatile uint32_t gAudioWant = 0;
 volatile uint32_t gAudioServedPeriods = 0;
+volatile uint32_t gAudioServedInPeriods = 0;
 char gGlinkLastChan[24] = "";
 NuwaBattmgrTelemetry gTelem = {};
 
@@ -2088,6 +2089,211 @@ static void serveAudioOutputSession(GlinkRing &glink) {
 	(void)graphCmd(0x01001004u, kSgSpk,  0x50Du);
 }
 
+static void serveAudioInputSession(GlinkRing &glink) {
+	if (!gAudioCtl || !gAudioInRing || !gDspBufVa || gDspMapH == 0u ||
+	    __atomic_load_n(&gMicCapStage, __ATOMIC_ACQUIRE) < 7u) {
+		return;
+	}
+	constexpr uint32_t kClientPort = 0x2001u;
+	constexpr uint32_t kContGc     = 0x0B001001u;
+	constexpr uint32_t kSgMic      = 0x4007u, kSgCap = 0x4003u;
+	constexpr uint32_t kIidDma     = 0x6070u, kIidCapCnv = 0x6022u, kIidCapEnc = 0x6023u, kIidCapSh = 0x6024u;
+	constexpr uint32_t kBufPhys    = 0xD0000000u;
+	constexpr uint32_t kBufSize    = 65536u;
+	constexpr uint32_t kCapOff     = 32768u;
+	constexpr uint32_t kCapBytes   = 960u; // 480 frames * 1 ch * 2 B
+	constexpr uint32_t kCapStride  = 1024u;
+
+	uint8_t buf[512];
+	uint32_t st = 0xFFFFFFFFu;
+	auto sendAndWait = [&](uint32_t dst, uint32_t tok, uint32_t op, uint32_t len) -> bool {
+		return glink.sendGpr(kClientPort, dst, tok, op, buf, len) &&
+		       glink.waitBasicRsp(tok, &st) && st == 0u;
+	};
+	auto graphCmd = [&](uint32_t op, uint32_t sg, uint32_t tok) -> bool {
+		ArW w = { buf, 0u, sizeof(buf), false };
+		const uint32_t cmd = w.cmdStart();
+		const uint32_t at = w.paramStart(1u, 0x08001005u);
+		w.put32(1); w.put32(sg);
+		w.paramEnd(at);
+		w.cmdEnd(cmd);
+		return !w.bad && sendAndWait(1u, tok, op, w.n);
+	};
+
+	bool ok = true;
+	{
+		ArW w = { buf, 0u, sizeof(buf), false };
+		const uint32_t cmd = w.cmdStart();
+		uint32_t at = w.paramStart(1u, 0x08001001u);
+		w.put32(1); w.put32(kSgMic); w.put32(3);
+		w.put32(0x0800100Eu); w.put32(4); w.put32(2);
+		w.put32(0x0800100Fu); w.put32(4); w.put32(1);
+		w.put32(0x08001010u); w.put32(4); w.put32(2);
+		w.paramEnd(at);
+		at = w.paramStart(1u, 0x08001000u);
+		w.put32(1); w.put32(kSgMic); w.put32(4);
+		w.put32(0x08001011u); w.put32(8); w.put32(1); w.put32(kContGc);
+		w.put32(0x08001012u); w.put32(4); w.put32(4);
+		w.put32(0x08001013u); w.put32(4); w.put32(8192);
+		w.put32(0x08001014u); w.put32(4); w.put32(2);
+		w.paramEnd(at);
+		at = w.paramStart(1u, 0x08001002u);
+		w.put32(1); w.put32(kSgMic); w.put32(kSgMic); w.put32(1);
+		w.put32(0x07001024u); w.put32(kIidDma);
+		w.paramEnd(at);
+		at = w.paramStart(1u, 0x08001003u);
+		w.put32(1);
+		w.put32(kIidDma); w.put32(1); w.put32(0x08001015u); w.put32(8); w.put32(0); w.put32(1);
+		w.paramEnd(at);
+		at = w.paramStart(1u, 0x08001004u);
+		w.put32(0);
+		w.paramEnd(at);
+		w.cmdEnd(cmd);
+		ok = !w.bad && sendAndWait(1u, 0x701u, 0x01001000u, w.n);
+	}
+	if (ok) {
+		ArW w = { buf, 0u, sizeof(buf), false };
+		const uint32_t cmd = w.cmdStart();
+		uint32_t at = w.paramStart(kIidDma, 0x08001017u);
+		w.put32(48000); w.put16(16); w.put16(1); w.put32(1);
+		w.paramEnd(at);
+		at = w.paramStart(kIidDma, 0x08001018u);
+		w.put32(1);
+		w.paramEnd(at);
+		at = w.paramStart(kIidDma, 0x08001063u);
+		w.put32(1); w.put32(4); w.put32(1);
+		w.paramEnd(at);
+		at = w.paramStart(kIidDma, 0x08001176u);
+		w.put32(0);
+		w.paramEnd(at);
+		w.cmdEnd(cmd);
+		ok = !w.bad && sendAndWait(1u, 0x702u, 0x01001006u, w.n);
+	}
+	if (ok) {
+		ArW w = { buf, 0u, sizeof(buf), false };
+		const uint32_t cmd = w.cmdStart();
+		uint32_t at = w.paramStart(1u, 0x08001001u);
+		w.put32(1); w.put32(kSgCap); w.put32(3);
+		w.put32(0x0800100Eu); w.put32(4); w.put32(2);
+		w.put32(0x0800100Fu); w.put32(4); w.put32(1);
+		w.put32(0x08001010u); w.put32(4); w.put32(2);
+		w.paramEnd(at);
+		at = w.paramStart(1u, 0x08001000u);
+		w.put32(1); w.put32(kSgCap); w.put32(4);
+		w.put32(0x08001011u); w.put32(8); w.put32(1); w.put32(kContGc);
+		w.put32(0x08001012u); w.put32(4); w.put32(4);
+		w.put32(0x08001013u); w.put32(4); w.put32(8192);
+		w.put32(0x08001014u); w.put32(4); w.put32(2);
+		w.paramEnd(at);
+		at = w.paramStart(1u, 0x08001002u);
+		w.put32(1); w.put32(kSgCap); w.put32(kSgCap); w.put32(3);
+		w.put32(0x07001003u); w.put32(kIidCapCnv);
+		w.put32(0x07001004u); w.put32(kIidCapEnc);
+		w.put32(0x07001001u); w.put32(kIidCapSh);
+		w.paramEnd(at);
+		at = w.paramStart(1u, 0x08001003u);
+		w.put32(3);
+		w.put32(kIidCapCnv); w.put32(1); w.put32(0x08001015u); w.put32(8); w.put32(1); w.put32(1);
+		w.put32(kIidCapEnc); w.put32(1); w.put32(0x08001015u); w.put32(8); w.put32(1); w.put32(1);
+		w.put32(kIidCapSh);  w.put32(1); w.put32(0x08001015u); w.put32(8); w.put32(1); w.put32(0);
+		w.paramEnd(at);
+		at = w.paramStart(1u, 0x08001004u);
+		w.put32(3);
+		w.put32(kIidDma);    w.put32(1); w.put32(kIidCapCnv); w.put32(2);
+		w.put32(kIidCapCnv); w.put32(1); w.put32(kIidCapEnc); w.put32(2);
+		w.put32(kIidCapEnc); w.put32(1); w.put32(kIidCapSh);  w.put32(2);
+		w.paramEnd(at);
+		w.cmdEnd(cmd);
+		ok = !w.bad && sendAndWait(1u, 0x703u, 0x01001000u, w.n);
+	}
+	if (ok) {
+		ArW w = { buf, 0u, sizeof(buf), false };
+		const uint32_t cmd = w.cmdStart();
+		auto putCapOut = [&](uint32_t iid) {
+			const uint32_t at = w.paramStart(iid, 0x08001008u);
+			w.put32(1); w.put32(0x09001000u); w.put32(20u);
+			w.put16(16); w.put16(1); w.put16(16); w.put16(15); w.put16(1); w.put16(1); w.put16(0);
+			w.put16(1); w.put8(1);
+			w.paramEnd(at);
+		};
+		putCapOut(kIidCapCnv);
+		putCapOut(kIidCapEnc);
+		w.cmdEnd(cmd);
+		ok = !w.bad && sendAndWait(1u, 0x704u, 0x01001006u, w.n);
+	}
+	if (ok) {
+		ok = graphCmd(0x01001001u, kSgMic, 0x705u) &&
+		     graphCmd(0x01001001u, kSgCap, 0x706u) &&
+		     graphCmd(0x01001002u, kSgMic, 0x707u) &&
+		     graphCmd(0x01001002u, kSgCap, 0x708u);
+	}
+	if (!ok) {
+		(void)graphCmd(0x01001004u, kSgCap, 0x70Eu);
+		(void)graphCmd(0x01001004u, kSgMic, 0x70Fu);
+		return;
+	}
+
+	__atomic_or_fetch(&gAudioCtl->state, NuwaAudioInputRunning, __ATOMIC_ACQ_REL);
+	const uint64_t nowHost = mach_absolute_time();
+	const uint64_t anchor  = gAudioCtl->in_anchor_host;
+	const uint64_t tpf16   = gAudioCtl->ticks_per_frame_q32 >> 16;
+	uint64_t capFrame = (nowHost > anchor && tpf16 > 0u)
+	                        ? (((nowHost - anchor) << 16) / tpf16)
+	                        : 0ULL;
+	glink.readDoneCnt = 0u;
+	uint32_t asked = 0u, lastSeen = 0u;
+	auto queueRead = [&](uint32_t idx) -> bool {
+		const uint32_t slot = idx & 3u;
+		ArW w = { buf, 0u, sizeof(buf), false };
+		w.put32(kBufPhys + kCapOff + slot * kCapStride); w.put32(1u); w.put32(gDspMapH); w.put32(kCapBytes);
+		w.put32(0u); w.put32(0u); w.put32(0u); w.put32(0u);
+		return glink.sendGpr(kClientPort, kIidCapSh, 0x800u + (idx & 0x3FFu), 0x0400100Bu, buf, w.n);
+	};
+	for (uint32_t i = 0; i < 4u; ++i) {
+		if (queueRead(asked)) asked++;
+	}
+	uint32_t idleMs = 0u;
+	while (idleMs < 500u) {
+		for (unsigned d = 0; d < 16u && glink.rxAvail() >= 8u; ++d) {
+			(void)glink.pollOnce(nullptr, 0, nullptr);
+		}
+		if (glink.readDoneCnt > lastSeen) {
+			lastSeen = glink.readDoneCnt;
+			const uint32_t rbytes = glink.lastRdBytes;
+			if (rbytes <= kCapBytes && glink.lastRdOffset <= kBufSize &&
+			    glink.lastRdAddrLsw >= kBufPhys + kCapOff &&
+			    glink.lastRdAddrLsw <= kBufPhys + kBufSize - rbytes) {
+				const uint32_t rel = (glink.lastRdAddrLsw - kBufPhys) + glink.lastRdOffset;
+				uint32_t nSamp = (rel <= kBufSize - rbytes) ? (rbytes / 2u) : 0u;
+				if (nSamp > NUWA_AUDIO_PERIOD_FRAMES) nSamp = NUWA_AUDIO_PERIOD_FRAMES;
+				const int16_t *pcm = reinterpret_cast<const int16_t *>(gDspBufVa + rel);
+				for (uint32_t s = 0; s < nSamp; ++s) {
+					const uint32_t pos = static_cast<uint32_t>((capFrame + s) & (NUWA_AUDIO_RING_FRAMES - 1u));
+					gAudioInRing[pos] = pcm[s];
+				}
+				__asm__ volatile("dsb sy" ::: "memory");
+				capFrame += nSamp;
+				gAudioCtl->in_frames += nSamp;
+				__atomic_fetch_add(&gAudioServedInPeriods, 1u, __ATOMIC_RELAXED);
+			}
+		}
+		while ((asked - glink.readDoneCnt) < 4u) {
+			if (!queueRead(asked)) break;
+			asked++;
+		}
+		const uint32_t want = __atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE);
+		if (want & NuwaAudioOutputRunning) break;
+		if (want & NuwaAudioInputRunning) idleMs = 0u;
+		else idleMs++;
+		IOSleep(1);
+	}
+	__atomic_and_fetch(&gAudioCtl->state, ~NuwaAudioInputRunning, __ATOMIC_ACQ_REL);
+	(void)graphCmd(0x01001003u, kSgCap, 0x70Au);
+	(void)graphCmd(0x01001003u, kSgMic, 0x70Bu);
+	(void)graphCmd(0x01001004u, kSgCap, 0x70Cu);
+	(void)graphCmd(0x01001004u, kSgMic, 0x70Du);
+}
+
 static void adspThreadEntry(void *, wait_result_t) {
 	// Publish IOService "NuwaAudio" immediately at boot BEFORE launchd spawns mediaserverd,
 	// so NuwaAudio.driver maps shared memory on first drvInitialize() before VirtualAudio.plugin runs.
@@ -2491,8 +2697,13 @@ static void adspThreadEntry(void *, wait_result_t) {
 		}
 		glink.saveRingSnap();
 		for (unsigned slice = 0; slice < 40u; ++slice) {
-			if (__atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE) & NuwaAudioOutputRunning) {
+			const uint32_t want = __atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE);
+			if (want & NuwaAudioOutputRunning) {
 				serveAudioOutputSession(glink);
+				break;
+			}
+			if (want & NuwaAudioInputRunning) {
+				serveAudioInputSession(glink);
 				break;
 			}
 			IOSleep(50);
@@ -2639,9 +2850,10 @@ extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
 	}
 	va[vo] = '\0';
 	snprintf(buf, cap,
-	         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u unk=%u(%s) va=[%s]",
+	         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u/%u unk=%u(%s) va=[%s]",
 	         s0, s1, s3, s5, dg->loads, dg->volume_milli, dg->volume_sets, dg->muted,
 	         dg->start_io_calls, dg->stop_io_calls, dg->writes, dg->frames_total,
 	         dg->mix_peak, dg->host_clock, dg->host_clock_result,
-	         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED), dg->count, unk, va);
+	         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED),
+	         __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED), dg->count, unk, va);
 }
