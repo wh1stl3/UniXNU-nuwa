@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Host C++ behavioral unit tests for Wave 2.1b DWC3 hot-plug VBUS/APSD state machine."""
+
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+DEVICE = Path(__file__).resolve().parents[1]
+HEADER = DEVICE / "package/nuwa-usb-debug/NuwaUsbHotplugCore.h"
+
+HARNESS = r"""
+#include <assert.h>
+#include <stdio.h>
+#include "NuwaUsbHotplugCore.h"
+
+int main(void) {
+    NuwaUsbHpMachine m = {};
+
+    // 1. Unplugged stays idle
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 100000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpUnplugged);
+
+    // 2. Plug-in VBUS=1 while APSD not done -> stays WaitApsd, no D+ pull-up yet
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x00, 0x00, 200000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpWaitApsd);
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x00, 0x00, 500000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpWaitApsd);
+
+    // 3. APSD_DONE=1 with CDP (0x04) -> Connect!
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x04, 600000000ULL) == kNuwaHpActConnect);
+    assert(m.state == kNuwaHpHostData);
+    assert(m.attachCnt == 1u);
+
+    // 4. Steady connected -> no-op
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x04, 700000000ULL) == kNuwaHpActNone);
+
+    // 5. Unplug VBUS=0 -> Disconnect immediately!
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 800000000ULL) == kNuwaHpActDisconnect);
+    assert(m.state == kNuwaHpUnplugged);
+    assert(m.unplugCnt == 1u);
+
+    // 6. Plug-in pure DCP wall charger (0x08) -> stays WallDcp, NEVER pulls D+ up
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x00, 0x00, 1000000000ULL) == kNuwaHpActNone);
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x08, 1200000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpWallDcp);
+    assert(m.dcpCnt == 1u);
+
+    // 7. Unplug DCP -> no disconnect action needed since D+ was never pulled up
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 1300000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpUnplugged);
+
+    // 8. Plug-in APSD hangs past 800 ms -> timeout fallback connects COM3
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x00, 0x00, 2000000000ULL) == kNuwaHpActNone);
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x00, 0x00, 2799999999ULL) == kNuwaHpActNone);
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x00, 0x00, 2800000000ULL) == kNuwaHpActConnect);
+    assert(m.state == kNuwaHpHostData);
+    assert(m.attachCnt == 2u);
+
+    // 9. Unplug -> Plug-in SDP (0x01) -> Connect
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 2900000000ULL) == kNuwaHpActDisconnect);
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x01, 3000000000ULL) == kNuwaHpActConnect);
+    assert(m.state == kNuwaHpHostData);
+    assert(m.attachCnt == 3u);
+
+    // 10. Unplug -> Plug-in mixed DCP|CDP (0x0C) -> NOT pure DCP -> Connect
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3100000000ULL) == kNuwaHpActDisconnect);
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x0C, 3200000000ULL) == kNuwaHpActConnect);
+    assert(m.state == kNuwaHpHostData);
+    assert(m.attachCnt == 4u);
+
+    // 11. Rapid unplug during WaitApsd before APSD_DONE -> returns to Unplugged with no disconnect
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3300000000ULL) == kNuwaHpActDisconnect);
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x00, 0x00, 3400000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpWaitApsd);
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3500000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpUnplugged);
+
+    // 12. Null pointer safety
+    assert(nuwa_usb_hp_step(nullptr, 0x02, 0x01, 0x04, 3600000000ULL) == kNuwaHpActNone);
+
+    printf("ALL_USB_HOTPLUG_TESTS_OK\n");
+    return 0;
+}
+"""
+
+
+class TestNuwaUsbHotplug(unittest.TestCase):
+    def test_hotplug_state_machine_cpp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "test_hp.cpp"
+            exe = Path(tmp) / "test_hp"
+            src.write_text(HARNESS, encoding="utf-8")
+            subprocess.run(
+                ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(HEADER.parent), str(src), "-o", str(exe)],
+                check=True,
+            )
+            out = subprocess.check_output([str(exe)], text=True)
+            self.assertIn("ALL_USB_HOTPLUG_TESTS_OK", out)
+
+    def test_no_pmic_scpq_writes_in_usb_debug(self):
+        txt = (DEVICE / "package/nuwa-usb-debug/NuwaUsbDebug.cpp").read_text(encoding="utf-8")
+        self.assertIn("NuwaUsbHotplugCore.h", txt)
+        self.assertIn("nuwa-usb-hotplug", txt)
+        self.assertNotIn("0x2945", txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

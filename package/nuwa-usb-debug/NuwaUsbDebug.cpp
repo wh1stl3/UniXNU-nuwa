@@ -34,6 +34,7 @@
 #include "../nuwa-touch/BootResetCore.h"
 #include "../nuwa-touch/SmmuBypass.h"
 #include "../common/AppsSmmuLock.h"
+#include "NuwaUsbHotplugCore.h"
 #include "NuwaAutotestCore.h"
 
 extern "C" {
@@ -1965,6 +1966,137 @@ static volatile uint32_t *gPanicSpmiObs  = nullptr;
 static volatile uint32_t *gPanicSpmiChn  = nullptr;
 static int gPanicSpmiApid = -1;
 
+/* Persistent read-only PM8550B PPID=0x729 SPMI Observer + QSCRATCH mappings for hot-plug state machine. */
+static IOMemoryMap *gQscratchMap = nullptr;
+static volatile uint8_t *gQscratchVa = nullptr;
+static IOMemoryMap *gPmicUsbObsMap = nullptr;
+static volatile uint8_t *gPmicUsbObsChVa = nullptr;
+static int gPmicUsbApid = -1;
+static bool gHpEnabled = true;
+static NuwaUsbHpMachine gHp = {};
+
+static void initPmicUsbObserver(void) {
+	if (gPmicUsbApid >= 0) return;
+	IODeviceMemory *mCore = IODeviceMemory::withRange(kSpmiCoreBase, 0x3000u);
+	IODeviceMemory *mCnfg = IODeviceMemory::withRange(kSpmiCnfgBase, 0x4000u);
+	IOMemoryMap *pCore = mCore ? mCore->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	IOMemoryMap *pCnfg = mCnfg ? mCnfg->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (mCore) mCore->release();
+	if (mCnfg) mCnfg->release();
+	int foundApid = -1;
+	if (pCore && pCnfg && pCore->getLength() >= 0x3000u && pCnfg->getLength() >= 0x4000u &&
+	    pCore->getVirtualAddress() != 0 && pCnfg->getVirtualAddress() != 0) {
+		volatile uint8_t *vCore = reinterpret_cast<volatile uint8_t *>(pCore->getVirtualAddress());
+		volatile uint8_t *vCnfg = reinterpret_cast<volatile uint8_t *>(pCnfg->getVirtualAddress());
+		const uint32_t ver = rd32(vCore, 0x0u);
+		const uint32_t apids = rd32(vCore, 0x4u) & 0x7FFu;
+		if (ver >= 0x70000000u && ver < 0x80000000u && apids > 0u && apids <= 1024u) {
+			for (uint32_t i = 0; i < apids; ++i) {
+				const uint32_t ppid = (rd32(vCore, 0x2000u + 4u * i) >> 8) & 0xFFFu;
+				if (ppid != 0x729u) continue;
+				const uint32_t owner = rd32(vCnfg, 4u * i) & 0x7u;
+				if (foundApid < 0 || owner == 0u) {
+					foundApid = static_cast<int>(i);
+				}
+			}
+		}
+	}
+	if (pCore) pCore->release();
+	if (pCnfg) pCnfg->release();
+	if (foundApid < 0) return;
+
+	const uint64_t chOff = static_cast<uint64_t>(foundApid) * 0x20ULL;
+	const uint64_t pagePa = (kSpmiObsBase + chOff) & ~0xFFFULL;
+	const uint64_t inPage = (kSpmiObsBase + chOff) & 0xFFFULL;
+	IODeviceMemory *mObs = IODeviceMemory::withRange(pagePa, 0x1000u);
+	IOMemoryMap *pObs = mObs ? mObs->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (mObs) mObs->release();
+	if (!pObs || pObs->getLength() < 0x1000u || pObs->getVirtualAddress() == 0 || inPage + 0x20ULL > 0x1000ULL) {
+		if (pObs) pObs->release();
+		return;
+	}
+	gPmicUsbObsMap = pObs;
+	gPmicUsbObsChVa = reinterpret_cast<volatile uint8_t *>(pObs->getVirtualAddress()) + inPage;
+	gPmicUsbApid = foundApid;
+}
+
+static bool obsReadByte729(uint8_t regOff, uint8_t *out) {
+	if (!gPmicUsbObsChVa || !out) return false;
+	const uint32_t cmd = (0x1u << 27) | (static_cast<uint32_t>(regOff) << 4);
+	wr32(gPmicUsbObsChVa, 0x00u, cmd);
+	for (unsigned t = 0; t < 2000u; ++t) {
+		const uint32_t st = rd32(gPmicUsbObsChVa, 0x08u);
+		if (st & 0x0Eu) return false;
+		if (st & 0x01u) {
+			*out = static_cast<uint8_t>(rd32(gPmicUsbObsChVa, 0x18u) & 0xFFu);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool readPmicUsbRegs(uint8_t *r6, uint8_t *rA, uint8_t *rB) {
+	if (gPmicUsbApid < 0 || !gPmicUsbObsChVa) return false;
+	bool ok = false;
+	if (&nuwa_spmi_lock != nullptr) nuwa_spmi_lock();
+	ok = obsReadByte729(0x06u, r6) && obsReadByte729(0x0Au, rA) && obsReadByte729(0x0Bu, rB);
+	if (&nuwa_spmi_unlock != nullptr) nuwa_spmi_unlock();
+	return ok;
+}
+
+static void setDwc3Pullup(bool enable) {
+	if (!gDwc3) return;
+	if (!enable) {
+		if (gBulkOutArmed && gBulkOutRsc) {
+			(void)depCmd(2u, kCmdEndTransfer | (1u << 11) | (gBulkOutRsc << 16), 0u, 0u, 0u);
+		}
+		if (gBulkInBusy && gBulkInRsc) {
+			(void)depCmd(3u, kCmdEndTransfer | (1u << 11) | (gBulkInRsc << 16), 0u, 0u, 0u);
+		}
+		stopEp0();
+		wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) & ~(1u << 31)); /* RunStop = 0 */
+		for (unsigned i = 0; i < 30u; ++i) {
+			if (rd32(gDwc3, kDsts) & (1u << 22)) break; /* DEVCTRLHLT */
+			IOSleep(1);
+		}
+		gConfigVal = 0u;
+		gDtr = false;
+		gBulkInBusy = false;
+		gBulkOutArmed = false;
+		gBulkInRsc = 0u;
+		gBulkOutRsc = 0u;
+		gCmdLen = 0u;
+		uint32_t dcfg = rd32(gDwc3, kDcfg);
+		wr32(gDwc3, kDcfg, dcfg & ~(0x7fu << 3));
+		wr32(gDwc3, kDalepena, 0x3u);
+		/* Drain any stale pre-disconnect events from the ring without re-arming EPs. */
+		const uint32_t staleCnt = rd32(gDwc3, kGevntCount) & 0xfffcu;
+		if (staleCnt > 0u) {
+			gEvtOff = (gEvtOff + staleCnt) & (kEvtRingBytes - 1u);
+			wr32(gDwc3, kGevntCount, staleCnt);
+		}
+		if (gQscratchVa) {
+			/* Clear UTMI_OTG_VBUS_VALID (bit 20), keep SW_SESSVLD_SEL (bit 28) so D+ goes clean Hi-Z. */
+			uint32_t hpc = rd32(gQscratchVa, kQscratchHsPhyCtrl);
+			hpc = (hpc & ~(1u << 20)) | (1u << 28);
+			wr32(gQscratchVa, kQscratchHsPhyCtrl, hpc);
+		}
+	} else {
+		if (gQscratchVa) {
+			uint32_t hpc = rd32(gQscratchVa, kQscratchHsPhyCtrl);
+			hpc |= (1u << 20) | (1u << 28);
+			wr32(gQscratchVa, kQscratchHsPhyCtrl, hpc);
+			IOSleep(20); /* Let QSCRATCH UTMI_OTG_VBUS_VALID settle into eUSB2 PHY before RunStop=1. */
+		}
+		gEp0Configured = false;
+		gEp0OutArmed = false;
+		configureEp0(false);
+		queueEp0Setup();
+		wr32(gDwc3, kDevten, (1u << 0) | (1u << 1) | (1u << 2));
+		wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) | (1u << 31)); /* RunStop = 1 */
+	}
+}
+
 static void premapPanicSpmi(void) {
 	if (gPanicSpmiApid >= 0) return;
 	vm_offset_t vaCore = ml_io_map(kSpmiCoreBase, 0x3000u);
@@ -2069,11 +2201,32 @@ static void usbDebugThread(void *, wait_result_t) {
 	uint32_t fpsHistCnt = 0;
 	uint32_t uncfgTicks = 0;
 	uint32_t reenumCount = 0;
+	uint64_t lastHpNs = 0;
 	for (;;) {
 		const uint32_t act = __atomic_load_n(&gRebootAction, __ATOMIC_ACQUIRE);
 		if (act != 0u) {
 			executeReboot(act);
 			__atomic_store_n(&gRebootAction, 0u, __ATOMIC_RELEASE);
+		}
+		if (gHpEnabled && gPmicUsbApid >= 0 && gDwc3) {
+			uint64_t nowHpNs = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowHpNs);
+			if (nowHpNs >= lastHpNs + 120000000ULL) {
+				lastHpNs = nowHpNs;
+				uint8_t r6 = 0, rA = 0, rB = 0;
+				if (readPmicUsbRegs(&r6, &rA, &rB)) {
+					const NuwaUsbHpAction hpAct = nuwa_usb_hp_step(&gHp, r6, rA, rB, nowHpNs);
+					if (hpAct == kNuwaHpActDisconnect) {
+						setDwc3Pullup(false);
+						uncfgTicks = 0;
+						reenumCount = 0;
+					} else if (hpAct == kNuwaHpActConnect) {
+						setDwc3Pullup(true);
+						uncfgTicks = 0;
+						reenumCount = 0;
+					}
+				}
+			}
 		}
 		processEvents();
 		tickInject();
@@ -2082,19 +2235,14 @@ static void usbDebugThread(void *, wait_result_t) {
 			uncfgTicks = 0;
 			armBulkOut();
 			kickBulkIn();
-		} else if (gDwc3 && reenumCount < 3u && ++uncfgTicks >= 500u) {
+		} else if (gDwc3 && (!gHpEnabled || gHp.state == kNuwaHpHostData) &&
+		           reenumCount < 3u && ++uncfgTicks >= 500u) {
 			/* Soft-reconnect once every ~10s (up to 3x) if host missed initial RunStop. */
 			uncfgTicks = 0;
 			++reenumCount;
-			wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) & ~(1u << 31));
-			for (unsigned i = 0; i < 50u; ++i) {
-				if (rd32(gDwc3, kDsts) & (1u << 22)) break;
-				IOSleep(1);
-			}
-			stopEp0();
-			IOSleep(100);
-			queueEp0Setup();
-			wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) | (1u << 31));
+			setDwc3Pullup(false);
+			IOSleep(150);
+			setDwc3Pullup(true);
 		}
 		if ((++tick & 0x3fu) == 0u) {
 			uint64_t nowNs = 0;
@@ -2133,8 +2281,11 @@ static void usbDebugThread(void *, wait_result_t) {
 			}
 			const uint32_t dsts = gDwc3 ? rd32(gDwc3, kDsts) : 0u;
 			snprintf(nuwa_usb_debug_row, sizeof(nuwa_usb_debug_row),
-			         "USB cfg=%u dtr=%u ev=%u tx=%u rx=%u ds=%x",
-			         gConfigVal, gDtr ? 1u : 0u, gEvtTotal, gTxBytes, gRxBytes, dsts & 0xffffffu);
+			         "USB cfg=%u dtr=%u ev=%u tx=%u rx=%u ds=%x hp=%u/%u/%x/%x/%u/%u/%u",
+			         gConfigVal, gDtr ? 1u : 0u, gEvtTotal, gTxBytes, gRxBytes, dsts & 0xffffffu,
+			         gHp.state, static_cast<unsigned>(gHp.lastVbus),
+			         static_cast<unsigned>(gHp.lastApsdSts), static_cast<unsigned>(gHp.lastApsdRes),
+			         gHp.attachCnt, gHp.unplugCnt, gHp.dcpCnt);
 		}
 		IOSleep((gConfigVal && gDtr) ? 4 : 20);
 	}
@@ -2326,31 +2477,38 @@ extern "C" void nuwa_usb_debug_install(void) {
 		return;
 	}
 
-	/* 6. Release D+ pull-up cleanly for ~500 ms (nuwa-usb-cdp-delay-ms, default 500)
-	 * so PM8550B BC 1.2 APSD primary/secondary D+ detection completes and classifies CDP
-	 * (t1,3/b3,0) reliably on every boot before DWC3 pulls D+ up for HS CDC-ACM. */
-	unsigned cdpDelayMs = 500u;
-	(void)PE_parse_boot_argn("nuwa-usb-cdp-delay-ms", &cdpDelayMs, sizeof(cdpDelayMs));
-	if (cdpDelayMs > 2000u) cdpDelayMs = 2000u;
-	if (cdpDelayMs > 0u) {
-		wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) & ~(1u << 31)); /* RunStop = 0 (release D+) */
-		IOSleep(cdpDelayMs);
-	}
-
-	/* Assert Qualcomm QSCRATCH VBUS override (UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL)
-	 * so DWC3 pulls D+ up reliably in peripheral mode without external extcon/PMIC VBUS IRQ. */
+	/* 6. Map QSCRATCH persistently and discover read-only PM8550B PPID=0x729 SPMI Observer
+	 * for the DWC3 hot-plug VBUS/APSD state machine (zero PM8550B register writes). */
 	if (IODeviceMemory *qm = IODeviceMemory::withRange(kQscratchBase, kQscratchSize)) {
-		if (IOMemoryMap *qmp = qm->map(kIOMapAnywhere | kIOMapInhibitCache)) {
-			volatile uint8_t *qb = reinterpret_cast<volatile uint8_t *>(qmp->getVirtualAddress());
-			if (qb && qmp->getLength() >= kQscratchSize) {
-				uint32_t hpc = rd32(qb, kQscratchHsPhyCtrl);
-				hpc |= (1u << 20) | (1u << 28);
-				wr32(qb, kQscratchHsPhyCtrl, hpc);
-			}
+		IOMemoryMap *qmp = qm->map(kIOMapAnywhere | kIOMapInhibitCache);
+		qm->release();
+		if (qmp && qmp->getVirtualAddress() && qmp->getLength() >= kQscratchSize) {
+			gQscratchMap = qmp;
+			gQscratchVa = reinterpret_cast<volatile uint8_t *>(qmp->getVirtualAddress());
+		} else if (qmp) {
 			qmp->release();
 		}
-		qm->release();
 	}
+	unsigned hpArg = 1u;
+	(void)PE_parse_boot_argn("nuwa-usb-hotplug", &hpArg, sizeof(hpArg));
+	gHpEnabled = (hpArg != 0u);
+	if (gHpEnabled) {
+		initPmicUsbObserver();
+	}
+
+	/* Keep D+ released (RunStop=0, wait DEVCTRLHLT, VBUS_VALID=0) until APSD completes on initial boot. */
+	wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) & ~(1u << 31));
+	for (unsigned i = 0; i < 30u; ++i) {
+		if (rd32(gDwc3, kDsts) & (1u << 22)) break; /* DEVCTRLHLT */
+		IOSleep(1);
+	}
+	if (gQscratchVa) {
+		uint32_t hpc = rd32(gQscratchVa, kQscratchHsPhyCtrl);
+		hpc = (hpc & ~(1u << 20)) | (1u << 28);
+		wr32(gQscratchVa, kQscratchHsPhyCtrl, hpc);
+	}
+	/* Minimum clean SE0 disconnect window (150 ms) so host xHCI detaches cleanly even if APSD_DONE is already 1. */
+	IOSleep(150);
 
 	/* 7. Initialize DWC3 High-Speed Device Mode (preserving UEFI eUSB2 PHY & PM8550B repeater). */
 	uint32_t gctl = rd32(gDwc3, kGctl);
@@ -2374,14 +2532,47 @@ extern "C" void nuwa_usb_debug_install(void) {
 	wr32(gDwc3, kGevntSiz, kEvtRingBytes | (1u << 31));
 	wr32(gDwc3, kGevntCount, 0u);
 
-	gEp0Configured = false;
-	gEp0OutArmed = false;
-	configureEp0(false);
-	queueEp0Setup();
-
-	/* Enable Reset, ConnectDone, Disconnect events (polled). */
-	wr32(gDwc3, kDevten, (1u << 0) | (1u << 1) | (1u << 2));
-	wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) | (1u << 31)); /* RunStop = 1 */
+	/* Wait for PM8550B APSD_DONE (max 800 ms) before pulling D+ up on SDP/CDP; skip pull-up on DCP/unplugged. */
+	bool startConnect = true;
+	if (gHpEnabled && gPmicUsbApid >= 0) {
+		startConnect = false;
+		uint64_t t0Ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &t0Ns);
+		for (unsigned w = 0; w < 45u; ++w) {
+			uint64_t nowNs = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+			uint8_t r6 = 0, rA = 0, rB = 0;
+			if (!readPmicUsbRegs(&r6, &rA, &rB)) {
+				startConnect = true;
+				gHp.state = kNuwaHpHostData;
+				gHp.attachCnt++;
+				break;
+			}
+			const NuwaUsbHpAction act = nuwa_usb_hp_step(&gHp, r6, rA, rB, nowNs);
+			if (act == kNuwaHpActConnect) {
+				startConnect = true;
+				break;
+			}
+			if (gHp.state == kNuwaHpUnplugged || gHp.state == kNuwaHpWallDcp) {
+				break;
+			}
+			if (nowNs >= t0Ns + kNuwaApsdTimeoutNs) {
+				startConnect = true;
+				gHp.state = kNuwaHpHostData;
+				gHp.attachCnt++;
+				break;
+			}
+			IOSleep(20);
+		}
+	} else {
+		unsigned cdpDelayMs = 500u;
+		(void)PE_parse_boot_argn("nuwa-usb-cdp-delay-ms", &cdpDelayMs, sizeof(cdpDelayMs));
+		if (cdpDelayMs > 2000u) cdpDelayMs = 2000u;
+		if (cdpDelayMs > 0u) IOSleep(cdpDelayMs);
+	}
+	if (startConnect) {
+		setDwc3Pullup(true);
+	}
 
 	premapPanicSpmi();
 	const char *hello = "\r\n[nuwa-usb-debug] DWC3 HS CDC-ACM ready (cmds: ping|status|reboot|reboot-fastboot)\r\n";
