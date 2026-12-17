@@ -6,6 +6,7 @@
 
 #include "NuwaAdsp.h"
 #include "NuwaModemFat.h"
+#include "../common/AppsSmmuLock.h"
 #include "NuwaAudioAbi.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -1201,10 +1202,13 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 		IOMemoryMap *smap = sm ? sm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
 		if (sm) sm->release();
 		if (smap) {
-			const uintptr_t sva = static_cast<uintptr_t>(smap->getVirtualAddress());
-			static constexpr uint16_t kStreams[3] = { 0x1001u, 0x1081u, 0x1061u };
-			for (unsigned i = 0; i < 3u; ++i) {
-				adspSmmuEnableBypass(sva, kStreams[i]);
+			{
+				AppsSmmuLock smmuLock;
+				const uintptr_t sva = static_cast<uintptr_t>(smap->getVirtualAddress());
+				static constexpr uint16_t kStreams[3] = { 0x1001u, 0x1081u, 0x1061u };
+				for (unsigned i = 0; i < 3u; ++i) {
+					adspSmmuEnableBypass(sva, kStreams[i]);
+				}
 			}
 			smap->release();
 		}

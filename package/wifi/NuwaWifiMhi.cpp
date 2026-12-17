@@ -14,6 +14,7 @@
 #include "ArmSmmu4KProgram.h"
 #include "ArmSmmu4KStreams.h"
 #include "NuwaWifiSid.h"
+#include "../common/AppsSmmuLock.h"
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" void nuwa_wifi_nw_run(volatile uint32_t *bar, size_t barBytes,
@@ -178,6 +179,7 @@ bool dmaPrepare() {
 		gMhiPrepRc = -102;
 		return false;
 	}
+	AppsSmmuLock smmuLock;
 	volatile uint32_t *s = g.smmu.va;
 	const uint32_t id0 = s[0x20 / 4], id1 = s[0x24 / 4], id2 = s[0x28 / 4];
 	const unsigned slots = id0 & 255u, banks = id1 & 255u, pages = 1u << (((id1 >> 28) & 7u) + 1u);

@@ -2196,7 +2196,7 @@ def build(headers_archive, xnu_dir, output):
         ]
         plat_objs = [
             compile_obj(CLANG, sm8550_plat / name, work / f"obj/gpu-plat/{Path(name).stem}.o", plat_flags)
-            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c")
+            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c", "Sm8550Gcc.c")
         ]
         plat_objs.append(
             compile_obj(CLANG, gpu_dir / "NuwaGmuVotes.c", work / "obj/gpu-plat/NuwaGmuVotes.o", plat_flags)

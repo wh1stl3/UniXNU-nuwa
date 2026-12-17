@@ -33,6 +33,7 @@
 
 #include "../nuwa-touch/BootResetCore.h"
 #include "../nuwa-touch/SmmuBypass.h"
+#include "../common/AppsSmmuLock.h"
 #include "NuwaAutotestCore.h"
 
 extern "C" {
@@ -2253,6 +2254,7 @@ extern "C" void nuwa_usb_debug_install(void) {
 	if (IODeviceMemory *sm = IODeviceMemory::withRange(kAppsSmmuBase, kAppsSmmuSize)) {
 		if (IOMemoryMap *smp = sm->map(kIOMapAnywhere | kIOMapInhibitCache)) {
 			if (smp->getVirtualAddress() && smp->getLength() >= kAppsSmmuSize) {
+				AppsSmmuLock smmuLock;
 				struct smmu_io sio = {
 					reinterpret_cast<void *>(smp->getVirtualAddress()),
 					smmuRd,

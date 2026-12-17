@@ -365,11 +365,11 @@ static void cpuFreqThread(void *, wait_result_t) {
 		ringIdx = (ringIdx + 1u) % kRingLen;
 		if (ringIdx == 0u) ringWarm = true;
 
-		uint32_t maxDomUtilAll = 0u;
-		for (unsigned int c = 0; c < ncpu; ++c) {
-			if (cpuUtilPm[c] > maxDomUtilAll) maxDomUtilAll = cpuUtilPm[c];
+		uint32_t maxBigUtil = 0u;
+		for (unsigned int c = 3u; c < ncpu; ++c) {
+			if (cpuUtilPm[c] > maxBigUtil) maxBigUtil = cpuUtilPm[c];
 		}
-		if (idleSave && uiReady && !bootBoost && !touchBoost && !gpuFloor && maxDomUtilAll < 120u) {
+		if (idleSave && uiReady && !bootBoost && !touchBoost && !gpuFloor && maxBigUtil < 120u) {
 			if (quietTicks < 16u) ++quietTicks;
 			quietIdle = (quietTicks >= 16u);
 		} else {

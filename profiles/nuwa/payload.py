@@ -90,6 +90,8 @@ def build_boot_args(variant):
         tokens.append(f"nuwa-touch={variant['touch_stage']}")
     if variant.get("smp_cpus"):
         tokens.extend(["sheng-smp=1", "armcpu-spi-ipi=1", f"cpus={variant['smp_cpus']}"])
+        if not variant.get("diag_sb") and not variant.get("data_reset"):
+            tokens.append("armcpu-psci-idle=1")
     if variant.get("gpu"):
         tokens.extend(["nuwa-gpu-probe=5", "nuwa-gpu-addon=1", "nuwa-no-lc=1", "sheng-fb-gpu=1", "sheng-vsync=120"])
         if not variant.get("diag_banner", True):
