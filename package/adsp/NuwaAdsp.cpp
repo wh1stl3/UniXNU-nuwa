@@ -2736,17 +2736,19 @@ static void adspThreadEntry(void *, wait_result_t) {
 			__atomic_store_n(&gXmScanReq, 2u, __ATOMIC_RELEASE);
 		}
 		glink.saveRingSnap();
-		for (unsigned slice = 0; slice < 40u; ++slice) {
+		for (unsigned slice = 0; slice < 600u; ++slice) {
 			const uint32_t want = __atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE);
 			if (want & NuwaAudioOutputRunning) {
 				serveAudioOutputSession(glink);
+				/* Stay responsive for rapid follow-up UI key-clicks before blocking on battmgr RPCs. */
+				if (slice < 560u) { slice = 560u; continue; }
 				break;
 			}
 			if (want & NuwaAudioInputRunning) {
 				serveAudioInputSession(glink);
 				break;
 			}
-			IOSleep(50);
+			IOSleep(5);
 		}
 	}
 }

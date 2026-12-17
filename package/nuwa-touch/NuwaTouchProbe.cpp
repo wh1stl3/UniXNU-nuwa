@@ -515,7 +515,7 @@ void stage4PollLoop(Session &s) {
                         if (dx < 0) dx = -dx;
                         if (dx < 240 && inCurvedEdge) {
                             publishRow(s);
-                            IOSleep(8);
+                            IOSleep(2);
                             continue;
                         }
                         palmSuppressed = false;
@@ -561,7 +561,7 @@ void stage4PollLoop(Session &s) {
             }
             publishRow(s);
         }
-        IOSleep(8);
+        IOSleep(s.hidDown ? 2 : 4);
     }
 }
 
