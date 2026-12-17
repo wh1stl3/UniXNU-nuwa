@@ -269,7 +269,7 @@ static fn_IOConnectCallScalarMethod   pIOConnectCallScalarMethod;
 static pthread_mutex_t gStateLock = PTHREAD_MUTEX_INITIALIZER;
 static Float32  gVolumeScalar = 0.75f;
 static UInt32   gMuted = 0u;
-static UInt32   gStreamActive = 1u;
+static UInt32   gStreamActive[kNumDevices][2] = { { 1u, 1u }, { 1u, 1u }, { 1u, 1u }, { 1u, 1u } };
 static UInt32   gDevIoClients[kNumDevices] = { 0u, 0u, 0u, 0u };
 static UInt64   gDevZeroOrigin[kNumDevices] = { 0u, 0u, 0u, 0u };
 static UInt64   gDevZeroSeed[kNumDevices] = { 1u, 1u, 1u, 1u };
@@ -530,21 +530,6 @@ static HRESULT drvQueryInterface(void *inDriver, CFUUIDBytes inUUID, LPVOID *out
 static ULONG drvAddRef(void *d) { (void)d; return 1; }
 static ULONG drvRelease(void *d) { (void)d; return 1; }
 
-static void *notifyPlugInReadyThread(void *arg) {
-	(void)arg;
-	struct timespec ts = { 3, 0 };
-	nanosleep(&ts, NULL);
-	pthread_mutex_lock(&gStateLock);
-	const AudioServerPlugInHostInterface *host = gHost;
-	const UInt32 io = gDevIoClients[kDevIdxSpeaker];
-	pthread_mutex_unlock(&gStateLock);
-	if (host && host->PropertiesChanged && io == 0u) {
-		AudioObjectPropertyAddress devAddr = { 'dev#', kScopeGlobal, 0u };
-		host->PropertiesChanged(host, kObjPlugIn, 1u, &devAddr);
-	}
-	return NULL;
-}
-
 static OSStatus drvInitialize(void *inDriver, void *inHost) {
 	(void)inDriver;
 	pthread_mutex_lock(&gStateLock);
@@ -558,10 +543,6 @@ static OSStatus drvInitialize(void *inDriver, void *inHost) {
 		if (pthread_create(&th, NULL, connectRetryThread, NULL) == 0) {
 			pthread_detach(th);
 		}
-	}
-	pthread_t nth;
-	if (pthread_create(&nth, NULL, notifyPlugInReadyThread, NULL) == 0) {
-		pthread_detach(nth);
 	}
 	return kAudioHardwareNoError;
 }
@@ -699,8 +680,8 @@ static OSStatus getPropDataInternal(AudioObjectID oid, const AudioObjectProperty
 		if (s == 'dflt' || s == 'sflt') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
 			UInt32 v = 0u;
-			if (addr->mScope == kScopeInput) v = (dev->inCh > 0u) ? 1u : 0u;
-			else v = (dev->outCh > 0u) ? 1u : 0u;
+			if (addr->mScope == kScopeInput) v = (idx == kDevIdxCodec) ? 1u : 0u;
+			else v = (idx == kDevIdxSpeaker) ? 1u : 0u;
 			*(UInt32 *)out = v;
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
@@ -819,7 +800,7 @@ static OSStatus getPropDataInternal(AudioObjectID oid, const AudioObjectProperty
 		}
 		if (s == 'sact') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = gStreamActive ? 1u : 0u;
+			*(UInt32 *)out = gStreamActive[idx][(sub == kSubStreamIn) ? 1u : 0u] ? 1u : 0u;
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
@@ -1043,7 +1024,7 @@ static OSStatus drvSetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 		return (sr == NUWA_SAMPLE_RATE) ? kAudioHardwareNoError : kAudioDeviceUnsupportedFormatError;
 	} else if ((sub == kSubStreamOut || sub == kSubStreamIn) && addr->mSelector == 'sact') {
 		if (inSz < sizeof(UInt32)) { pthread_mutex_unlock(&gStateLock); return kAudioHardwareBadPropertySizeError; }
-		gStreamActive = (*(const UInt32 *)inData) ? 1u : 0u;
+		gStreamActive[idx][(sub == kSubStreamIn) ? 1u : 0u] = (*(const UInt32 *)inData) ? 1u : 0u;
 		changed[0] = (AudioObjectPropertyAddress){ 'sact', kScopeGlobal, 0u };
 		numChanged = 1u;
 	} else {
@@ -1256,7 +1237,6 @@ static int (*gRealFeature)(const char *, const char *);
 static OSStatus (*gRealGet)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *);
 static OSStatus (*gRealGetSize)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *);
 static Boolean (*gRealHas)(AudioObjectID, const AudioObjectPropertyAddress *);
-static void (*gRealThrow)(void *, void *, void (*)(void *));
 static void *(*gRealFopen)(const char *, const char *);
 static uint32_t (*gRealIorPath)(mach_port_t, const char *);
 static uintptr_t gVaBase;
@@ -1327,25 +1307,6 @@ static Boolean hookHas(AudioObjectID o, const AudioObjectPropertyAddress *a) {
 	return gRealHas ? gRealHas(o, a) : 0;
 }
 
-static void hookThrow(void *thrown, void *type, void (*destroy)(void *)) {
-	const uintptr_t at = (uintptr_t)__builtin_return_address(0) - gVaBase;
-	recordVaDiag((UInt32)at, 0xEE000000u);
-	if (thrown) {
-		const uint32_t code = *(const uint32_t *)((const uint8_t *)thrown + 8);
-		char cc[5];
-		cc[0] = (char)((code >> 24) & 0xFFu);
-		cc[1] = (char)((code >> 16) & 0xFFu);
-		cc[2] = (char)((code >> 8) & 0xFFu);
-		cc[3] = (char)(code & 0xFFu);
-		cc[4] = '\0';
-		if (cc[0] >= 32 && cc[0] < 127 && cc[1] >= 32 && cc[1] < 127 &&
-		    cc[2] >= 32 && cc[2] < 127 && cc[3] >= 32 && cc[3] < 127) {
-			recordVaPath('E', cc);
-		}
-	}
-	if (gRealThrow) gRealThrow(thrown, type, destroy);
-}
-
 static void *hookFopen(const char *path, const char *mode) {
 	void *f = gRealFopen ? gRealFopen(path, mode) : NULL;
 	if (!f && path) recordVaPath('F', path);
@@ -1373,17 +1334,17 @@ static void rebindVa(const struct nuwa_mh64 *h, intptr_t slide) {
 	const struct nuwa_nlist64 *syms = (const struct nuwa_nlist64 *)(base + symtab->symoff);
 	const char *strs = (const char *)(base + symtab->stroff);
 	const uint32_t *indirect = (const uint32_t *)(base + dysym->indirectsymoff);
-	static const char *const names[7] = {
+	static const char *const names[6] = {
 		"__os_feature_enabled_impl", "_AudioObjectGetPropertyData", "_AudioObjectGetPropertyDataSize",
-		"_AudioObjectHasProperty", "___cxa_throw", "_fopen", "_IORegistryEntryFromPath"
+		"_AudioObjectHasProperty", "_fopen", "_IORegistryEntryFromPath"
 	};
-	void *const hooks[7] = {
+	void *const hooks[6] = {
 		(void *)hookFeature, (void *)hookGet, (void *)hookGetSize,
-		(void *)hookHas, (void *)hookThrow, (void *)hookFopen, (void *)hookIorPath
+		(void *)hookHas, (void *)hookFopen, (void *)hookIorPath
 	};
-	void **const reals[7] = {
+	void **const reals[6] = {
 		(void **)&gRealFeature, (void **)&gRealGet, (void **)&gRealGetSize,
-		(void **)&gRealHas, (void **)&gRealThrow, (void **)&gRealFopen, (void **)&gRealIorPath
+		(void **)&gRealHas, (void **)&gRealFopen, (void **)&gRealIorPath
 	};
 	const size_t pgsz = (size_t)getpagesize();
 	lc = (const struct nuwa_lc *)(h + 1);
@@ -1399,7 +1360,7 @@ static void rebindVa(const struct nuwa_mh64 *h, intptr_t slide) {
 				const uint32_t idx = indirect[sect->reserved1 + k];
 				if (idx & 0xC0000000u) continue;
 				const char *name = strs + syms[idx].n_strx;
-				for (unsigned n = 0; n < 7u; ++n) {
+				for (unsigned n = 0; n < 6u; ++n) {
 					if (strcmp(name, names[n]) != 0 || slots[k] == hooks[n]) continue;
 					const uintptr_t page = (uintptr_t)&slots[k] & ~(pgsz - 1u);
 					if (mprotect((void *)page, pgsz, 3) != 0 &&
