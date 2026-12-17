@@ -16,9 +16,13 @@
 #include <sys/vnode_internal.h>
 #include <sys/dirent.h>
 #include <sys/uio.h>
+#include <sys/mount.h>
 #include <libkern/libkern.h>
 
+extern volatile int native_bindfs_boot_mount;
 volatile uint32_t nuwa_boot_prefs_diag = 0;
+volatile int nuwa_cryptex_os_stage = 0;
+volatile int nuwa_cryptex_os_status = -1;
 
 static int
 bp_copy_path(user_addr_t dst, const char *path, size_t max_len)
@@ -594,6 +598,73 @@ bp_clear_stale_mg_cache(struct proc *p, user_addr_t scratch,
 	}
 }
 
+static int
+bp_cryptex_os_bind(struct proc *p, user_addr_t scratch, const char *source, const char *point, int flags)
+{
+	struct mount_args request = {
+		.type = scratch + 0xa00,
+		.path = scratch + 0xa20,
+		.flags = MNT_RDONLY | flags,
+		.data = scratch + 0xb00,
+	};
+	int32_t result = 0;
+	int error;
+	if ((error = copyout("bindfs", request.type, 7)) ||
+	    (error = copyout(point, request.path, strlen(point) + 1)) ||
+	    (error = copyout(source, request.data, strlen(source) + 1))) {
+		return error;
+	}
+	native_bindfs_boot_mount = 1;
+	error = mount(p, &request, &result);
+	native_bindfs_boot_mount = 0;
+	return error;
+}
+
+/*
+ * Mount /private/preboot/Cryptexes/OS/{System,usr} via read-only bindfs so
+ * /System/Cryptexes/OS -> ../../private/preboot/Cryptexes/OS resolves to the
+ * SystemOS volume (unblocking WebKit.framework / JavaScriptCore.framework /
+ * SafariServices.framework CFBundle lookups in WebKit.WebContent & Networking).
+ */
+static void
+bp_mount_cryptex_os_view(struct proc *p, user_addr_t scratch)
+{
+	vnode_t probe = NULLVP;
+	int error;
+
+	error = bp_mkdir_p(p, scratch, "/private/var/ngpu/preboot/Cryptexes/OS/System", 0755);
+	if (!error) {
+		error = bp_mkdir_p(p, scratch, "/private/var/ngpu/preboot/Cryptexes/OS/usr", 0755);
+	}
+	if (error) {
+		nuwa_cryptex_os_status = error;
+		return;
+	}
+	nuwa_cryptex_os_stage = 1;
+	if ((error = bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/private/preboot", MNT_UNION))) {
+		nuwa_cryptex_os_status = error;
+		return;
+	}
+	nuwa_cryptex_os_stage = 2;
+	if ((error = bp_cryptex_os_bind(p, scratch, "/System", "/private/preboot/Cryptexes/OS/System", 0))) {
+		nuwa_cryptex_os_status = error;
+		return;
+	}
+	nuwa_cryptex_os_stage = 3;
+	if ((error = bp_cryptex_os_bind(p, scratch, "/usr", "/private/preboot/Cryptexes/OS/usr", 0))) {
+		nuwa_cryptex_os_status = error;
+		return;
+	}
+	nuwa_cryptex_os_stage = 4;
+	error = vnode_lookup("/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Info.plist",
+	    0, &probe, vfs_context_current());
+	if (!error) {
+		vnode_put(probe);
+		nuwa_cryptex_os_stage = 5;
+	}
+	nuwa_cryptex_os_status = error;
+}
+
 void
 nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 {
@@ -610,6 +681,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	 * in package/nuwa-watchdog/nuwa_watchdog_policy.c.
 	 */
 	/* Keep skip_setup seed's native Apple com.apple.purplebuddy.plist intact. */
+	bp_mount_cryptex_os_view(p, scratch);
 	bp_clear_stale_wallpaper_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_icons_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_posterboard_cache(p, scratch, &written, &skipped, &failed);

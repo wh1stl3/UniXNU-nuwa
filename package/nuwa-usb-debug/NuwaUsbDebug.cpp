@@ -94,6 +94,8 @@ extern volatile int32_t nuwa_aes_init_rc __attribute__((weak_import));
 extern volatile uint32_t native_aes_kat_status __attribute__((weak_import));
 extern volatile uint32_t native_aes_registered __attribute__((weak_import));
 extern volatile uint32_t native_aes_completed __attribute__((weak_import));
+extern volatile int nuwa_cryptex_os_stage __attribute__((weak_import));
+extern volatile int nuwa_cryptex_os_status __attribute__((weak_import));
 extern void bsd_log_lock_safe(void);
 extern void bsd_log_unlock(void);
 extern vnode_t rootvnode;
@@ -1155,11 +1157,13 @@ static void dumpStatusToUsb() {
 	}
 	{
 		char arow[96];
-		snprintf(arow, sizeof(arow), "AES  rc=%d kat=%u reg=%u done=%u\r\n",
+		snprintf(arow, sizeof(arow), "AES  rc=%d kat=%u reg=%u done=%u cx=%d/%d\r\n",
 		         (&nuwa_aes_init_rc != nullptr ? __atomic_load_n(&nuwa_aes_init_rc, __ATOMIC_RELAXED) : -99),
 		         (&native_aes_kat_status != nullptr ? __atomic_load_n(&native_aes_kat_status, __ATOMIC_RELAXED) : 0u),
 		         (&native_aes_registered != nullptr ? __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) : 0u),
-		         (&native_aes_completed != nullptr ? __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED) : 0u));
+		         (&native_aes_completed != nullptr ? __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_cryptex_os_stage != nullptr ? __atomic_load_n(&nuwa_cryptex_os_stage, __ATOMIC_RELAXED) : -1),
+		         (&nuwa_cryptex_os_status != nullptr ? __atomic_load_n(&nuwa_cryptex_os_status, __ATOMIC_RELAXED) : -1));
 		logRingPush(arow, strlen(arow));
 		if (nuwa_iokit_busy_row) {
 			char brow[256] = {};
