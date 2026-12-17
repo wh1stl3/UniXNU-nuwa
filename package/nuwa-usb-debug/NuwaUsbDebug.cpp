@@ -2492,6 +2492,9 @@ extern "C" void nuwa_usb_debug_install(void) {
 	unsigned hpArg = 1u;
 	(void)PE_parse_boot_argn("nuwa-usb-hotplug", &hpArg, sizeof(hpArg));
 	gHpEnabled = (hpArg != 0u);
+	unsigned forceArg = 0u;
+	(void)PE_parse_boot_argn("nuwa-usb-force", &forceArg, sizeof(forceArg));
+	gHp.forcePullup = (forceArg != 0u) ? 1u : 0u;
 	if (gHpEnabled) {
 		initPmicUsbObserver();
 	}
