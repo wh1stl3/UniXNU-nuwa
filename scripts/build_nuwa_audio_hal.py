@@ -26,14 +26,18 @@ exports:
   - targets: [ arm64-ios ]
     symbols:
       - dyld_stub_binder
+      - __dyld_register_func_for_add_image
+      - _dladdr
       - _dlopen
       - _dlsym
+      - _getpagesize
       - _mach_absolute_time
       - _mach_task_self_
       - _mach_timebase_info
       - _memcmp
       - _memcpy
       - _memset
+      - _mprotect
       - _nanosleep
       - _powf
       - _pthread_create
@@ -41,6 +45,9 @@ exports:
       - _pthread_mutex_lock
       - _pthread_mutex_unlock
       - _sqrtf
+      - _strcmp
+      - _strstr
+      - _vm_protect
 ...
 """
 

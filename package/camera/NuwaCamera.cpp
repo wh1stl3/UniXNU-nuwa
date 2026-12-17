@@ -149,15 +149,17 @@ bool rpmhSetVrm(uintptr_t rsc, uint32_t resAddr, uint32_t mv, uint32_t mode, uin
 	wr32(t, 0x24u, control & ~(1u << 24));
 	wr32(t, 0x24u, control & ~((1u << 24) | (1u << 16)));
 	const uint32_t msgId = 8u | (1u << 16) | (1u << 8);
-	const uint32_t addrs[3] = { resAddr, resAddr + 8u, resAddr + 4u };
-	const uint32_t datas[3] = { mv, mode, en };
-	for (unsigned i = 0; i < 3u; ++i) {
+	const uint32_t nCmds = (mode != 0u) ? 3u : 2u;
+	const uint32_t addrs[3] = { resAddr, (mode != 0u) ? (resAddr + 8u) : (resAddr + 4u), resAddr + 4u };
+	const uint32_t datas[3] = { mv, (mode != 0u) ? mode : en, en };
+	for (unsigned i = 0; i < nCmds; ++i) {
 		wr32(t, 0x34u + i * 24u, msgId);
 		wr32(t, 0x38u + i * 24u, addrs[i]);
 		wr32(t, 0x3Cu + i * 24u, datas[i]);
 	}
-	wr32(t, 0x20u, 7u);
-	wr32(t, 0x2Cu, 7u);
+	const uint32_t mask = (nCmds == 3u) ? 7u : 3u;
+	wr32(t, 0x20u, mask);
+	wr32(t, 0x2Cu, mask);
 	wr32(tb, 0x00u, rd32(tb, 0x00u) | (1u << tcs));
 	wr32(tb, 0x08u, 1u << tcs);
 	wr32(t, 0x24u, 1u << 16);
@@ -378,9 +380,11 @@ void cameraProbeThread(void *, wait_result_t) {
 	IOSleep(5);
 
 	// 4a. Probe Front OV32C (CCI1 M1, MCLK4 gpio104, reset gpio120 EGPIO, L1M 1104mV + L3M 2800mV)
+	// Per live.dts:2223-2235, ldom3 has no qcom,supported-modes -> pass mode=0 (omit mode write);
+	// gpio208/209 are strictly func=1 (aon_cci) with EGPIO bit12=1 (qcom,apps).
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, false, true);
 	railOn("ldom1", 1104u, 4u);
-	railOn("ldom3", 2800u, 4u);
+	railOn("ldom3", 2800u, 0u);
 	tlmmConfigPin(tlmm.va, 104u, 1u, 0u, 1u, false, false, false);
 	setRcgXo(camcc.va, kCamMclk4Rcg);
 	(void)enableCbcr(camcc.va, kCamMclk4Cbcr, true);
@@ -393,13 +397,14 @@ void cameraProbeThread(void *, wait_result_t) {
 	    cciScanReg16(cci1.va, 1u, 0x0000u, &hitAddr, &id)) {
 		gCamFrontId = (static_cast<uint32_t>(hitAddr) << 16) | id;
 	} else {
-		// Try alt func=2 on gpio208/209 (aon_cci) in case pinmux index differs
-		tlmmConfigPin(tlmm.va, 208u, 2u, 3u, 0u, false, false, true);
-		tlmmConfigPin(tlmm.va, 209u, 2u, 3u, 0u, false, false, true);
-		IOSleep(2);
-		if (cciScanReg16(cci1.va, 1u, 0x300Au, &hitAddr, &id) ||
-		    cciScanReg16(cci1.va, 1u, 0x0000u, &hitAddr, &id)) {
-			gCamFrontId = (static_cast<uint32_t>(hitAddr) << 16) | id;
+		// Probe OV32C alternate 7-bit addrs (0x21/0x22) and co-located qcom,eeprom1 (0x50..0x57) to isolate bus vs sensor
+		static constexpr uint8_t kFrontExtra[] = { 0x21u, 0x22u, 0x50u, 0x51u, 0x52u, 0x53u, 0x54u, 0x55u, 0x56u, 0x57u };
+		for (unsigned i = 0; i < sizeof(kFrontExtra); ++i) {
+			const uint16_t reg = (kFrontExtra[i] < 0x50u) ? 0x300Au : 0x0000u;
+			if (cciReadReg16(cci1.va, 1u, kFrontExtra[i], reg, &id)) {
+				gCamFrontId = (static_cast<uint32_t>(kFrontExtra[i]) << 16) | id;
+				break;
+			}
 		}
 	}
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, false, true);

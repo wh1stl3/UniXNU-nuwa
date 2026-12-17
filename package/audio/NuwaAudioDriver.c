@@ -36,6 +36,15 @@ extern void *dlsym(void *handle, const char *symbol);
 extern void *memset(void *b, int c, size_t len);
 extern void *memcpy(void *dst, const void *src, size_t n);
 extern int   memcmp(const void *s1, const void *s2, size_t n);
+extern int   strcmp(const char *s1, const char *s2);
+extern char *strstr(const char *haystack, const char *needle);
+extern int   getpagesize(void);
+extern int   mprotect(void *addr, size_t len, int prot);
+extern kern_return_t vm_protect(task_port_t target, mach_vm_address_t addr, mach_vm_size_t size, int set_max, int new_prot);
+typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;
+extern int dladdr(const void *addr, Dl_info *info);
+struct mach_header;
+extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *mh, intptr_t vmaddr_slide));
 extern float powf(float x, float y);
 extern float sqrtf(float x);
 static inline float fabsf(float x) { return __builtin_fabsf(x); }
@@ -317,19 +326,37 @@ static void loadIOKitSymbols(void) {
 static void patchHostClockLocked(void) {
 	NuwaAudioDiag *dg = getDiag();
 	if (!dg || !gConnect || !pIOConnectCallScalarMethod) return;
-	void *sym = dlsym(RTLD_DEFAULT, "AudioGetHostClockFrequency");
+	void *ca = dlopen("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", RTLD_LAZY);
+	void *sym = ca ? dlsym(ca, "AudioGetHostClockFrequency") : dlsym(RTLD_DEFAULT, "AudioGetHostClockFrequency");
+	if (!sym) sym = dlsym(RTLD_DEFAULT, "AudioGetHostClockFrequency");
 	uintptr_t addr = (uintptr_t)sym & (((uintptr_t)1 << 47) - 1);
 	if (!addr) { dg->host_clock_result = -1; return; }
 	const uint32_t *code = (const uint32_t *)addr;
-	const uint32_t adrp = code[0], ldr = code[1];
-	if ((adrp & 0x9F000000u) != 0x90000000u || (ldr & 0xFFC00000u) != 0xFD400000u ||
-	    ((ldr >> 5) & 31u) != (adrp & 31u)) {
-		dg->host_clock_result = -1;
-		return;
+	uint64_t target = 0;
+	// Scan first 6 insns (tolerating optional bti/pacibsp prologue) for adrp + ldr d0
+	for (unsigned i = 0; i < 5u; ++i) {
+		const uint32_t adrp = code[i];
+		if ((adrp & 0x9F000000u) != 0x90000000u) continue;
+		const uint32_t rd = adrp & 31u;
+		int64_t page = (int64_t)(((adrp >> 5) & 0x7FFFFu) << 2 | ((adrp >> 29) & 3u));
+		if (page & (1 << 20)) page -= (1 << 21);
+		const uint64_t pageBase = (((uintptr_t)&code[i]) & ~(uintptr_t)0xFFF) + (uint64_t)(page << 12);
+		const uint32_t next = code[i + 1u];
+		if ((next & 0xFFC00000u) == 0xFD400000u && ((next >> 5) & 31u) == rd) {
+			target = pageBase + ((next >> 10) & 0xFFFu) * 8u;
+			break;
+		}
+		if ((next & 0xFFC00000u) == 0x91000000u && ((next >> 5) & 31u) == rd) {
+			const uint32_t imm12 = (next >> 10) & 0xFFFu;
+			const uint32_t addRd = next & 31u;
+			const uint32_t ldr = code[i + 2u];
+			if ((ldr & 0xFFC00000u) == 0xFD400000u && ((ldr >> 5) & 31u) == addRd) {
+				target = pageBase + imm12 + ((ldr >> 10) & 0xFFFu) * 8u;
+				break;
+			}
+		}
 	}
-	int64_t page = (int64_t)(((adrp >> 5) & 0x7FFFFu) << 2 | ((adrp >> 29) & 3u));
-	if (page & (1 << 20)) page -= (1 << 21);
-	const uint64_t target = ((uintptr_t)code & ~(uintptr_t)0xFFF) + (uint64_t)(page << 12) + ((ldr >> 10) & 0xFFFu) * 8u;
+	if (!target) { dg->host_clock_result = -2; dg->host_clock = code[0]; return; }
 	kern_return_t kr = pIOConnectCallScalarMethod(gConnect, NuwaAudioSetHostClock, &target, 1u, NULL, NULL);
 	dg->host_clock_result = (int32_t)kr;
 	Float64 (*fn)(void) = (Float64 (*)(void))addr;
@@ -925,6 +952,7 @@ static OSStatus drvStartIO(void *d, AudioObjectID id, UInt32 cid) {
 		if (connectServiceLocked(1) == 0 && gControl) {
 			patchHostClockLocked();
 			if (callServiceLocked(NuwaAudioStartOutput) == KERN_SUCCESS) {
+				(void)callServiceLocked(NuwaAudioStartInput);
 				const uint64_t host = mach_absolute_time();
 				const uint64_t anchor = gControl->out_anchor_host;
 				gZeroOrigin = (host > anchor) ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0u;
@@ -952,6 +980,7 @@ static OSStatus drvStopIO(void *d, AudioObjectID id, UInt32 cid) {
 	if (gIoClients > 0u && --gIoClients == 0u) {
 		if (gControl) {
 			(void)callServiceLocked(NuwaAudioStopOutput);
+			(void)callServiceLocked(NuwaAudioStopInput);
 			NuwaAudioDiag *dg = getDiag();
 			if (dg) dg->stop_io_calls += 1u;
 		}
@@ -1025,7 +1054,12 @@ static OSStatus drvDoIO(void *d, AudioObjectID id, AudioObjectID sid, UInt32 cid
 			if (p > dg->mix_peak) dg->mix_peak = p;
 		}
 	} else if (op == 'rdin' && sid == kObjStreamIn) {
-		memset(m, 0, nf * sizeof(Float32));
+		Float32 *dst = (Float32 *)m;
+		uint64_t t = (uint64_t)ci->mInputTime.mSampleTime;
+		const uint64_t written = gControl->in_written;
+		for (UInt32 i = 0; i < nf; ++i, ++t) {
+			dst[i] = (gInRing && t < written) ? (gInRing[t & (NUWA_AUDIO_RING_FRAMES - 1u)] / 32768.0f) : 0.0f;
+		}
 	}
 	return kAudioHardwareNoError;
 }
@@ -1061,4 +1095,134 @@ void *NuwaAudioPlugInCreate(CFAllocatorRef alloc, CFUUIDRef requestedTypeUUID) {
 	gDriverVtbl.DoIOOperation = drvDoIO;
 	gDriverVtbl.EndIOOperation = drvEndIO;
 	return &gDriverPtr;
+}
+
+// ---- VirtualAudio.plugin non-PAC arm64 dyld rebind (port of ShengAudioPlugIn.c:538-595,748-756) ----
+// Disables VirtualAudio's "siri_ducking_for_speaker" gate (which rejects speaker routes without FDR
+// Thiele-Small calibration) and logs any failing AudioObject* call or C++ throw offset into NuwaAudioDiag.
+struct nuwa_mh64 { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; };
+struct nuwa_lc   { uint32_t cmd, cmdsize; };
+struct nuwa_seg64 {
+	uint32_t cmd, cmdsize; char segname[16];
+	uint64_t vmaddr, vmsize, fileoff, filesize;
+	uint32_t maxprot, initprot, nsects, flags;
+};
+struct nuwa_sect64 {
+	char sectname[16], segname[16];
+	uint64_t addr, size;
+	uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3;
+};
+struct nuwa_symtab  { uint32_t cmd, cmdsize, symoff, nsyms, stroff, strsize; };
+struct nuwa_dysym   { uint32_t cmd, cmdsize, r[12], indirectsymoff, nindirectsyms, r2[4]; };
+struct nuwa_nlist64 { uint32_t n_strx; uint8_t n_type, n_sect; uint16_t n_desc; uint64_t n_value; };
+
+static int (*gRealFeature)(const char *, const char *);
+static OSStatus (*gRealGet)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *);
+static Boolean (*gRealHas)(AudioObjectID, const AudioObjectPropertyAddress *);
+static void (*gRealThrow)(void *, void *, void (*)(void *));
+static uintptr_t gVaBase;
+
+static void recordVaDiag(UInt32 sel, UInt32 wh) {
+	NuwaAudioDiag *dg = getDiag();
+	if (!dg) return;
+	UInt32 n = dg->count;
+	for (UInt32 i = 0; i < n && i < NUWA_AUDIO_DIAG_SLOTS; ++i) {
+		if (dg->selector[i] == sel && dg->where[i] == wh) return;
+	}
+	if (n < NUWA_AUDIO_DIAG_SLOTS) {
+		dg->selector[n] = sel;
+		dg->where[n] = wh;
+		dg->count = n + 1u;
+	}
+}
+
+static int hookFeature(const char *domain, const char *feature) {
+	if (domain && feature && strcmp(domain, "VirtualAudio") == 0 &&
+	    strcmp(feature, "siri_ducking_for_speaker") == 0) {
+		return 0;
+	}
+	return gRealFeature ? gRealFeature(domain, feature) : 0;
+}
+
+static OSStatus hookGet(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 *sz, void *data) {
+	OSStatus r = gRealGet ? gRealGet(o, a, qs, q, sz, data) : kAudioHardwareUnknownPropertyError;
+	if (r && o && a) recordVaDiag(a->mSelector, (0x80u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
+	return r;
+}
+
+static Boolean hookHas(AudioObjectID o, const AudioObjectPropertyAddress *a) {
+	Boolean r = gRealHas ? gRealHas(o, a) : 0;
+	if (!r && o && a) recordVaDiag(a->mSelector, (0x40u << 24) | ((o & 0xFFu) << 16) | (a->mScope >> 24));
+	return r;
+}
+
+static void hookThrow(void *thrown, void *type, void (*destroy)(void *)) {
+	const uintptr_t at = (uintptr_t)__builtin_return_address(0) - gVaBase;
+	recordVaDiag((UInt32)at, 0xEE000000u);
+	if (gRealThrow) gRealThrow(thrown, type, destroy);
+}
+
+static void rebindVa(const struct nuwa_mh64 *h, intptr_t slide) {
+	const struct nuwa_lc *lc = (const struct nuwa_lc *)(h + 1);
+	const struct nuwa_seg64 *linkedit = NULL;
+	const struct nuwa_symtab *symtab = NULL;
+	const struct nuwa_dysym *dysym = NULL;
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const struct nuwa_lc *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd == 0x19u && strcmp(((const struct nuwa_seg64 *)lc)->segname, "__LINKEDIT") == 0) linkedit = (const struct nuwa_seg64 *)lc;
+		else if (lc->cmd == 0x2u) symtab = (const struct nuwa_symtab *)lc;
+		else if (lc->cmd == 0xBu) dysym = (const struct nuwa_dysym *)lc;
+	}
+	if (!linkedit || !symtab || !dysym) return;
+	const uintptr_t base = (uintptr_t)slide + (uintptr_t)linkedit->vmaddr - (uintptr_t)linkedit->fileoff;
+	const struct nuwa_nlist64 *syms = (const struct nuwa_nlist64 *)(base + symtab->symoff);
+	const char *strs = (const char *)(base + symtab->stroff);
+	const uint32_t *indirect = (const uint32_t *)(base + dysym->indirectsymoff);
+	static const char *const names[4] = {
+		"__os_feature_enabled_impl", "_AudioObjectGetPropertyData", "_AudioObjectHasProperty", "___cxa_throw"
+	};
+	void *const hooks[4] = { (void *)hookFeature, (void *)hookGet, (void *)hookHas, (void *)hookThrow };
+	void **const reals[4] = { (void **)&gRealFeature, (void **)&gRealGet, (void **)&gRealHas, (void **)&gRealThrow };
+	const size_t pgsz = (size_t)getpagesize();
+	lc = (const struct nuwa_lc *)(h + 1);
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const struct nuwa_lc *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd != 0x19u) continue;
+		const struct nuwa_seg64 *seg = (const struct nuwa_seg64 *)lc;
+		const struct nuwa_sect64 *sect = (const struct nuwa_sect64 *)(seg + 1);
+		for (uint32_t s = 0; s < seg->nsects; ++s, ++sect) {
+			const uint32_t stype = sect->flags & 0xFFu;
+			if (stype != 0x6u && stype != 0x7u) continue; // S_NON_LAZY / S_LAZY_SYMBOL_POINTERS
+			void **slots = (void **)((uintptr_t)slide + (uintptr_t)sect->addr);
+			for (uint64_t k = 0; k < sect->size / sizeof(void *); ++k) {
+				const uint32_t idx = indirect[sect->reserved1 + k];
+				if (idx & 0xC0000000u) continue;
+				const char *name = strs + syms[idx].n_strx;
+				for (unsigned n = 0; n < 4u; ++n) {
+					if (strcmp(name, names[n]) != 0 || slots[k] == hooks[n]) continue;
+					const uintptr_t page = (uintptr_t)&slots[k] & ~(pgsz - 1u);
+					if (mprotect((void *)page, pgsz, 3) != 0 &&
+					    vm_protect(mach_task_self(), page, pgsz, 0, 0x13) != KERN_SUCCESS) {
+						continue;
+					}
+					if (!*reals[n]) *reals[n] = slots[k];
+					slots[k] = hooks[n];
+				}
+			}
+		}
+	}
+}
+
+static void nuwaImageAdded(const struct mach_header *h, intptr_t slide) {
+	const struct nuwa_mh64 *mh = (const struct nuwa_mh64 *)h;
+	Dl_info info;
+	if (!mh || mh->magic != 0xFEEDFACFu || !dladdr(h, &info) || !info.dli_fname ||
+	    !strstr(info.dli_fname, "VirtualAudio.plugin/")) {
+		return;
+	}
+	gVaBase = (uintptr_t)h;
+	rebindVa(mh, slide);
+}
+
+__attribute__((constructor))
+static void nuwaWatchVirtualAudio(void) {
+	_dyld_register_func_for_add_image(nuwaImageAdded);
 }
