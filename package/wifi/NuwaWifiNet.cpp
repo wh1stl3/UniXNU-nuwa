@@ -53,6 +53,8 @@ extern "C" int nuwa_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 static int boot_kthread_report(const char *, char *out, unsigned size) { if (size) out[0] = 0; return 1; }
 static unsigned boot_cpu_kick(char *out, unsigned size) { if (size) snprintf(out, size, "not available on nuwa"); return 0; }
 
+extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
+
 namespace {
 
 struct apple80211req {
@@ -388,6 +390,11 @@ errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
   case SIOCGA80211: case SIOCSA80211: {
     apple80211req *rq = static_cast<apple80211req *>(data);
     const uint32_t len = rq->req_len; const int32_t val = rq->req_val;
+    __atomic_fetch_add(&nuwa_wifi_net_stats[1], 1u, __ATOMIC_RELAXED);
+    if (rq->req_type == kScanReq || rq->req_type == kScanReqMultiple || rq->req_type == kScanResult) {
+      __atomic_fetch_add(&nuwa_wifi_net_stats[2], 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&nuwa_wifi_net_stats[3], static_cast<uint32_t>(rq->req_type), __ATOMIC_RELAXED);
     int e = apple80211(cmd == SIOCSA80211, *rq);
     // every request with its answer, for the first few hundred; then a type's first one only
     static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
@@ -458,6 +465,8 @@ class IONetworkStack : public IOService {
 };
 OSDefineMetaClassAndStructors(IONetworkStack, IOService);
 
+extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
+
 namespace {
 
 IOService *publish(IOService *service, IOService *provider, const char *name) {
@@ -468,21 +477,31 @@ IOService *publish(IOService *service, IOService *provider, const char *name) {
   return service;
 }
 void publish_registry(const char *ifname) {
+  static const char kWifiGrant[] = "wifid,airportd,symptomsd,configd,Preferences,SpringBoard,UserEventAgent";
   IOService *platform = IOService::getPlatform();
   if (IONetworkStack *stack = OSTypeAlloc(IONetworkStack)) {
-    if (!stack->init() || !publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else stack->release(); }
+    if (!stack->init()) { stack->release(); log(3, "wifi-net: the network stack service did not init"); }
+    else {
+      stack->setProperty("NativeSandboxGrantProcess", kWifiGrant);
+      if (!publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else stack->release();
+    }
+  }
   IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
   IO80211Interface *wlan = OSTypeAlloc(IO80211Interface);
   if (!platform || !controller || !wlan || !controller->init() || !wlan->init()) { OSSafeReleaseNULL(controller); OSSafeReleaseNULL(wlan); log(3, "wifi-net: registry objects not made"); return; }
   if (OSData *mac = OSData::withBytes(gMac, 6)) { controller->setProperty("IOMACAddress", mac); mac->release(); }
   controller->setProperty("IOBuiltin", true);
+  controller->setProperty("NativeSandboxGrantProcess", kWifiGrant);
   controller = static_cast<IO80211Controller *>(publish(controller, platform, "NuwaWLANController"));
   if (!controller) { wlan->release(); log(3, "wifi-net: the controller did not start"); return; }
   wlan->setProperty("IOInterfaceName", ifname); wlan->setProperty("BSD Name", ifname); wlan->setProperty("IOInterfaceNamePrefix", "en");
   if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
   if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
   wlan->setProperty("IOBuiltin", true); wlan->setProperty("IOPrimaryInterface", true); wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
-  if (!publish(wlan, controller, "NuwaWLAN")) log(3, "wifi-net: the interface service did not start"); else wlan->release();
+  wlan->setProperty("IO80211HardwareVersion", "WCN7850"); wlan->setProperty("IO80211DriverVersion", "nuwa-1.0");
+  wlan->setProperty("NativeSandboxGrantProcess", kWifiGrant);
+  if (!publish(wlan, controller, "NuwaWLAN")) log(3, "wifi-net: the interface service did not start");
+  else { __atomic_store_n(&nuwa_wifi_net_stats[0], 3u, __ATOMIC_RELEASE); wlan->release(); }
   controller->release();
 }
 
@@ -599,9 +618,12 @@ void autoJoin(void *, wait_result_t) {
 
 }  // namespace
 
+extern "C" volatile uint32_t nuwa_wifi_net_stats[4] = { 0, 0, 0, 0 };
+
 // Called once the module has a station interface and a hardware address.
 extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]) {
   if (gIf) return;
+  __atomic_store_n(&nuwa_wifi_net_stats[0], 1u, __ATOMIC_RELEASE);
   memcpy(gMac, mac, 6);
   gGrp = lck_grp_alloc_init("nuwa-wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
   struct ifnet_init_eparams p; memset(&p, 0, sizeof p);
@@ -620,6 +642,7 @@ extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]) {
   // A driver of its own interface attaches the packet filter itself: the DHCP client sends through it while the interface has no address.
   e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+  __atomic_store_n(&nuwa_wifi_net_stats[0], 2u, __ATOMIC_RELEASE);
   nw_wifi_set_events(&gEvents);
   publish_registry("en0");
   // nuwa-wifi-aj=0 leaves joining to Settings even when the container holds join.txt.
