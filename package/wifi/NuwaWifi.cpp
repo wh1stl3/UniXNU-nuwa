@@ -505,9 +505,11 @@ void wifiBringupThread(void *, wait_result_t) {
 	gWifiStage = 1;
 	IOSleep(5);
 
-	// Assert WLAN_EN HIGH (16mA drive)
+	// Cold-cycle WLAN_EN (LOW 150 ms -> HIGH 60 ms, matching pwrseq-qcom-wcn / FuxiWifiLink.cpp:163)
+	tlmmConfigPin(tlmm.va, kGpioWlanEn, 0u, 0u, 7u, true, false);
+	IOSleep(150);
 	tlmmConfigPin(tlmm.va, kGpioWlanEn, 0u, 3u, 7u, true, true);
-	IOSleep(10);
+	IOSleep(60);
 
 	// 2. Enable PCIe0 core & PHY GDSCs (clear SW_COLLAPSE bit 0 on GDSCR + collapse vote)
 	wr32(gcc.va, kGccCollapseVote, rd32(gcc.va, kGccCollapseVote) & ~((1u << 0) | (1u << 3)));
@@ -708,22 +710,25 @@ void wifiBringupThread(void *, wait_result_t) {
 			uint32_t fwSz = 0;
 			if (mounted && fs.findInSubdir("kiwi", "amss.bin", &clus, &fwSz) && fwSz >= 0x80000u) {
 				gWifiFwSz = fwSz;
-				constexpr uint32_t kSblBytes   = 0x80000u;     // 512 KiB SBL segment
-				constexpr uint32_t kSblLowPhys = 0xD0100000u;  // Low 32-bit DRAM (unallocated gap)
-				constexpr uint32_t kCtxOff     = 0x80000u;     // +512 KiB: 32 KiB MHI contexts + ER0/ER1/CR rings
-				constexpr uint32_t kSinkOff    = 0x88000u;     // +544 KiB: 4 KiB MSI sink page
-				constexpr uint32_t kMapTotal   = 0x90000u;     // 576 KiB total WC window
+				constexpr uint32_t kSblBytes   = 0x80000u;     // 512 KiB SBL segment (head of amss.bin)
+				constexpr uint32_t kSblLowPhys = 0xD0100000u;  // Low 32-bit DRAM (unallocated gap 0xD0100000..0xD4D00000)
+				constexpr uint32_t kMaxFwBytes = 0x780000u;    // 7.5 MiB max full amss.bin
+				constexpr uint32_t kTableOff   = 0x780000u;    // +7.5 MiB: 4 KiB BHIe vector table
+				constexpr uint32_t kCtxOff     = 0x781000u;    // +7.5 MiB + 4 KiB: 32 KiB MHI contexts + ER0/ER1/CR rings
+				constexpr uint32_t kSinkOff    = 0x789000u;    // +7.5 MiB + 36 KiB: 4 KiB MSI sink page
+				constexpr uint32_t kMapTotal   = 0x790000u;    // ~7.56 MiB total WC window
+				const uint32_t fullFwBytes = (fwSz <= kMaxFwBytes) ? ((fwSz + 4095u) & ~4095u) : kSblBytes;
 				IODeviceMemory *sblMem = IODeviceMemory::withRange(kSblLowPhys, kMapTotal);
 				IOMemoryMap *sblMap = sblMem ? sblMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
 				if (sblMem) sblMem->release();
 				if (sblMap) {
 					uint8_t *sblVa = reinterpret_cast<uint8_t *>(sblMap->getVirtualAddress());
-					// Read first 512 KiB of amss.bin cluster-by-cluster directly into WC low DRAM
-					uint32_t rem = kSblBytes, off = 0;
+					// Read full amss.bin cluster-by-cluster directly into WC low DRAM
+					uint32_t rem = fullFwBytes, off = 0;
 					uint16_t cur = clus;
 					bool readOk = (sblVa != nullptr);
 					unsigned guard = 0;
-					while (readOk && rem > 0u && cur >= 2u && cur < 0xFFF8u && ++guard < 256u) {
+					while (readOk && rem > 0u && cur >= 2u && cur < 0xFFF8u && ++guard < 4096u) {
 						const uint32_t baseLba = fs.dataStart + (static_cast<uint32_t>(cur - 2u) * fs.spc);
 						for (uint32_t s = 0; s < fs.spc && rem >= 4096u; ++s) {
 							if (!fs.readPartBlock(baseLba + s, sblVa + off)) { readOk = false; break; }
@@ -858,14 +863,20 @@ void wifiBringupThread(void *, wait_result_t) {
 							}
 							wr32(bar0.va, 0x310Cu, 0x40000000u | (curWin == 0xFFFFFFFFu ? 0u : curWin));
 							(void)rd32(bar0.va, 0x310Cu);
+							// Exact FuxiWifiMhi.cpp:142: MHICTRL reset clears SYSERR left by PCIE_SOC_GLOBAL_RESET (0x3008)
+							wr32(bar0.va, 0x38u, 2u);
+							__asm__ volatile("dsb sy" ::: "memory");
+							IOSleep(10);
 							// Wait for MHI BHI/BHIE offsets valid & 200 ms settle (required by WCN7850 PBL)
 							uint32_t curBhiOff = bhiOff;
+							uint32_t curBhieOff = bhieOff;
 							for (unsigned w = 0; w < 200u; ++w) {
 								const uint32_t bo = rd32(bar0.va, 0x28u);
 								const uint32_t be = rd32(bar0.va, 0x2Cu);
 								if (bo >= 0x100u && bo < 0x200000u && (bo & 3u) == 0u &&
 								    be >= 0x100u && be < 0x200000u && (be & 3u) == 0u) {
 									curBhiOff = bo;
+									curBhieOff = be;
 									break;
 								}
 								IOSleep(5);
@@ -926,9 +937,31 @@ void wifiBringupThread(void *, wait_result_t) {
 								wrBar64(0xA0u, 0xFFFFFFFFULL);    // MHIDATALIMIT
 								wr32(bar0.va, 0x10u, (rd32(bar0.va, 0x10u) & 0x0000FFFFu) | (2u << 16)); // MHICFG NER=2
 								const uint32_t erdb = rd32(bar0.va, 0x20u);
-								if (erdb >= 0x100u && erdb < 0x4000u) {
+								if (erdb >= 0x100u && (erdb & 7u) == 0u && erdb <= 0x200000u - 16u) {
 									wrBar64(erdb + 0u, evBase0 + evLen0 - 16u);
 									wrBar64(erdb + 8u, evBase1 + evLen1 - 16u);
+								}
+							};
+							// Drain ER0/ER1 and advance ERDB (matching FuxiWifiMhi.cpp:173-192)
+							uint64_t evAcked[2] = { 0ULL, 0ULL };
+							auto eventAck = [&]() {
+								const uint32_t erdb = rd32(bar0.va, 0x20u);
+								if (erdb < 0x100u || (erdb & 7u) != 0u || erdb > 0x200000u - 16u) return;
+								constexpr uint32_t kEvBaseOff = 128u * 44u;
+								for (unsigned r = 0; r < 2u; ++r) {
+									uint8_t *ectx = ctxVa + kEvBaseOff + r * 44u;
+									uint64_t base = 0, len = 0, rp = 0;
+									memcpy(&base, ectx + 12u, 8u);
+									memcpy(&len,  ectx + 20u, 8u);
+									memcpy(&rp,   ectx + 28u, 8u);
+									if (!len || len > 4096u || (len & 15u) || (rp & 15u) ||
+									    rp == evAcked[r] || rp < base || (rp - base) >= len) continue;
+									evAcked[r] = rp;
+									const uint64_t wp = (rp == base) ? (base + len - 16u) : (rp - 16u);
+									memcpy(ectx + 36u, &wp, 8u);
+									__asm__ volatile("dsb sy" ::: "memory");
+									wr32(bar0.va, erdb + 8u * r, static_cast<uint32_t>(wp));
+									wr32(bar0.va, erdb + 8u * r + 4u, static_cast<uint32_t>(wp >> 32));
 								}
 							};
 
@@ -955,23 +988,27 @@ void wifiBringupThread(void *, wait_result_t) {
 							for (unsigned w = 0; w < 600u; ++w) {
 								st = rd32(bar0.va, curBhiOff + 0x2Cu);
 								ee = rd32(bar0.va, curBhiOff + 0x28u);
-								if (ee == 1u) break;
 								if (st != 0xFFFFFFFFu && ((st >> 30) == 2u || (st >> 30) == 3u)) break;
 								IOSleep(5);
 							}
 							if (st != 0xFFFFFFFFu && (st >> 30) == 2u) {
-								// BHI transfer succeeded -> wait for MHI READY, reprogram contexts, request M0 -> EE=1 (SBL)
+								// BHI transfer succeeded -> wait for MHI READY (bit 0), reprogram contexts, request M0 -> EE=1 (SBL)
 								for (unsigned w = 0; w < 400u; ++w) {
-									if ((rd32(bar0.va, 0x38u) & 2u) == 0u && (rd32(bar0.va, 0x48u) & 1u) != 0u) break;
+									const uint32_t ms = rd32(bar0.va, 0x48u);
+									if (ms != 0xFFFFFFFFu && (rd32(bar0.va, 0x38u) & 2u) == 0u && (ms & 1u) != 0u) break;
 									IOSleep(5);
 								}
+								gWifiMhiSt = rd32(bar0.va, 0x48u);
 								programMhiContexts();
 								wr32(bar0.va, 0x38u, (rd32(bar0.va, 0x38u) & ~0xFF02u) | (2u << 8)); // MHI_STATE_M0
-								for (unsigned w = 0; w < 400u; ++w) {
+								for (unsigned w = 0; w < 600u; ++w) {
+									eventAck();
+									const uint32_t ms = rd32(bar0.va, 0x48u);
 									ee = rd32(bar0.va, curBhiOff + 0x28u);
-									if (ee == 1u) break;
+									if (ms != 0xFFFFFFFFu && (((ms >> 8) & 0xFFu) == 2u) && (ee == 1u || ee == 2u)) break;
 									IOSleep(5);
 								}
+								gWifiMhiSt = rd32(bar0.va, 0x48u);
 							}
 							gWifiBhiSt = st;
 							gWifiBhiEe = ee;
@@ -984,6 +1021,52 @@ void wifiBringupThread(void *, wait_result_t) {
 							if (ee == 1u) {
 								gWifiMhiVer = rd32(bar0.va, 0x08u);
 								gWifiStage = 14u; // SBL reached!
+								// Stage 2b: Offer full amss.bin via BHIe vector table -> EE=2 (AMSS Mission Mode)
+								if (fwSz > kSblBytes && fwSz <= kMaxFwBytes && curBhieOff >= 0x100u && curBhieOff < 0x200000u) {
+									struct BhieEntry { uint64_t addr; uint64_t size; };
+									BhieEntry *tbl = reinterpret_cast<BhieEntry *>(sblVa + kTableOff);
+									uint32_t entries = 0u;
+									uint32_t pos = 0u;
+									while (pos < fwSz && entries < 256u) {
+										const uint32_t chunk = (fwSz - pos > 0x20000u) ? 0x20000u : (fwSz - pos);
+										tbl[entries].addr = static_cast<uint64_t>(kSblLowPhys + pos);
+										tbl[entries].size = static_cast<uint64_t>(chunk);
+										entries++;
+										pos += chunk;
+									}
+									__asm__ volatile("dsb sy" ::: "memory");
+									const uint32_t tablePa = kSblLowPhys + kTableOff;
+									constexpr uint32_t kBhieSeq = 0x5EEEu;
+									wr32(bar0.va, curBhieOff + 0x30u, 0u);              // BHIE_TXVECADDR_HIGH
+									wr32(bar0.va, curBhieOff + 0x2Cu, tablePa);         // BHIE_TXVECADDR_LOW
+									wr32(bar0.va, curBhieOff + 0x34u, entries * 16u);   // BHIE_TXVECSIZE
+									__asm__ volatile("dsb sy" ::: "memory");
+									wr32(bar0.va, curBhieOff + 0x3Cu, kBhieSeq);        // BHIE_TXVECDB
+									uint32_t txSt = 0u;
+									for (unsigned w = 0; w < 1000u; ++w) {
+										eventAck();
+										txSt = rd32(bar0.va, curBhieOff + 0x44u);       // BHIE_TXVECSTATUS
+										if (txSt != 0xFFFFFFFFu && (txSt & 0x3FFFFFFFu) == kBhieSeq &&
+										    ((txSt >> 30) == 2u || (txSt >> 30) == 3u)) {
+											break;
+										}
+										IOSleep(5);
+									}
+									gWifiBhiSt = txSt;
+									if (txSt != 0xFFFFFFFFu && (txSt >> 30) == 2u) {
+										for (unsigned w = 0; w < 1000u; ++w) {
+											eventAck();
+											ee = rd32(bar0.va, curBhiOff + 0x28u);
+											if (ee == 2u) break;
+											IOSleep(5);
+										}
+										gWifiBhiEe = ee;
+										gWifiMhiSt = rd32(bar0.va, 0x48u);
+										if (ee == 2u) {
+											gWifiStage = 15u; // AMSS Mission Mode reached!
+										}
+									}
+								}
 							}
 							}
 						}
