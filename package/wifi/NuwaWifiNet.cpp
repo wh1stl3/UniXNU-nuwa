@@ -459,8 +459,12 @@ errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
     struct ifmediareq *m = static_cast<struct ifmediareq *>(data);
     nw_wifi_status st; nw_wifi_status_get(&st);
     // the framework lists wireless interfaces by this media type
-    m->ifm_current = IFM_IEEE80211 | IFM_AUTO; m->ifm_mask = 0; m->ifm_status = IFM_AVALID | (st.state == NW_STA_UP ? IFM_ACTIVE : 0);
-    m->ifm_active = IFM_IEEE80211 | IFM_AUTO; m->ifm_count = 1;
+    const int media = IFM_IEEE80211 | IFM_AUTO;
+    if (m->ifm_ulist && m->ifm_count >= 1) {
+      (void)copyout(&media, CAST_USER_ADDR_T(m->ifm_ulist), sizeof(media));
+    }
+    m->ifm_current = media; m->ifm_mask = 0; m->ifm_status = IFM_AVALID | (st.state == NW_STA_UP ? IFM_ACTIVE : 0);
+    m->ifm_active = media; m->ifm_count = 1;
     return 0;
   }
   case SIOCSIFFLAGS: case SIOCSIFMTU: case SIOCADDMULTI: case SIOCDELMULTI: case SIOCSIFADDR: case SIOCSIFMEDIA: return 0;
