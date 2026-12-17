@@ -116,6 +116,9 @@ volatile uint32_t gSpfState = 0;
 volatile uint32_t gSpfRspOp = 0;
 volatile uint32_t gPrmAckMask = 0;
 volatile uint32_t gSwrHwVer = 0;
+volatile uint32_t gWcdSlvSt = 0;
+volatile uint32_t gWcdDevId1 = 0;
+volatile uint32_t gWcdDevId2 = 0;
 volatile uint32_t gChgBoostApplied = 0;
 volatile uint32_t gUsbSdpLimitMa = 900u;
 char gGlinkLastChan[24] = "";
@@ -495,6 +498,54 @@ static bool adspRpmhVoteArc(uintptr_t rsc, uint32_t resAddr, uint32_t level) {
 	wr(t, 0x3Cu, level);
 	wr(t, 0x20u, 1u);
 	wr(t, 0x2Cu, 1u);
+	wr(tb, 0x00u, rd(tb, 0x00u) | (1u << tcs));
+	wr(tb, 0x08u, 1u << tcs);
+	wr(t, 0x24u, 1u << 16);
+	wr(t, 0x24u, (1u << 16) | (1u << 24));
+	bool ok = false;
+	for (unsigned i = 0; i < 5000u; ++i) {
+		if (rd(tb, 0x04u) & (1u << tcs)) { ok = true; break; }
+		IODelay(100);
+	}
+	wr(tb, 0x08u, 1u << tcs);
+	return ok;
+}
+
+static bool adspRpmhSetVrm(uintptr_t rsc, uint32_t resAddr, uint32_t mv, uint32_t mode, uint32_t en) {
+	if (!resAddr || resAddr == 0xFFFFFFFFu || resAddr >= 0x80000u || (resAddr & 3u)) return false;
+	auto rd = [&](uintptr_t p, uint32_t off) -> uint32_t {
+		uint32_t v = *reinterpret_cast<volatile uint32_t *>(p + off);
+		__asm__ volatile("dmb ld" ::: "memory");
+		return v;
+	};
+	auto wr = [&](uintptr_t p, uint32_t off, uint32_t v) {
+		__asm__ volatile("dmb st" ::: "memory");
+		*reinterpret_cast<volatile uint32_t *>(p + off) = v;
+		__asm__ volatile("dsb sy" ::: "memory");
+	};
+	const uintptr_t tb = rsc + 0x0D00u;
+	uintptr_t t = 0;
+	unsigned tcs = 3u;
+	for (unsigned i = 0; i < 3u; ++i) {
+		uintptr_t cand = tb + i * 672u;
+		if (rd(cand, 0x28u) & 1u) { tcs = i; t = cand; break; }
+	}
+	if (tcs >= 3u) return false;
+	wr(t, 0x2Cu, 0u);
+	wr(t, 0x20u, 0u);
+	uint32_t ctrl = rd(t, 0x24u);
+	wr(t, 0x24u, ctrl & ~(1u << 24));
+	wr(t, 0x24u, ctrl & ~((1u << 24) | (1u << 16)));
+	const uint32_t msgId = 8u | (1u << 16) | (1u << 8);
+	const uint32_t addrs[3] = { resAddr, resAddr + 8u, resAddr + 4u };
+	const uint32_t datas[3] = { mv, mode, en };
+	for (unsigned i = 0; i < 3u; ++i) {
+		wr(t, 0x34u + i * 24u, msgId);
+		wr(t, 0x38u + i * 24u, addrs[i]);
+		wr(t, 0x3Cu + i * 24u, datas[i]);
+	}
+	wr(t, 0x20u, 7u);
+	wr(t, 0x2Cu, 7u);
 	wr(tb, 0x00u, rd(tb, 0x00u) | (1u << tcs));
 	wr(tb, 0x08u, 1u << tcs);
 	wr(t, 0x24u, 1u << 16);
@@ -1106,13 +1157,96 @@ static void adspThreadEntry(void *, wait_result_t) {
 			(void)glink.sendPrmVote(2u, 0x08001032u, &coreMacro, 1u);    // PARAM_ID_RSC_HW_CORE (1)
 			(void)glink.sendPrmVote(3u, 0x08001032u, &coreDcodec, 1u);   // PARAM_ID_RSC_HW_CORE (2)
 			(void)glink.sendPrmVote(4u, 0x0800102Cu, txClk, 5u);         // PARAM_ID_RSC_AUDIO_HW_CLK (0x30c)
-			if (__atomic_load_n(&gPrmAckMask, __ATOMIC_ACQUIRE) != 0u) {
+			if (__atomic_load_n(&gPrmAckMask, __ATOMIC_ACQUIRE) == 0xFu) {
+				// 0. Vote WCD938x power rails ON: ldob15 (1.8V IO) + bobb1 (3.3V buck/rxtx)
+				IODeviceMemory *cm = IODeviceMemory::withRange(kCmdDbPhys, kCmdDbSize);
+				IOMemoryMap *cmap = cm ? cm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+				if (cm) cm->release();
+				IODeviceMemory *rm = IODeviceMemory::withRange(kRscDrv2Phys, kRscDrv2Size);
+				IOMemoryMap *rmap = rm ? rm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+				if (rm) rm->release();
+				if (cmap && rmap) {
+					const auto *cdb = reinterpret_cast<const volatile uint8_t *>(cmap->getVirtualAddress());
+					const uintptr_t rsc = static_cast<uintptr_t>(rmap->getVirtualAddress());
+					uint32_t addr = 0;
+					if (adspCmdDbFind(cdb, "ldob15", addr)) (void)adspRpmhSetVrm(rsc, addr, 1800u, 4u, 1u);
+					if (adspCmdDbFind(cdb, "bobb1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 0u, 1u);
+					else if (adspCmdDbFind(cdb, "bob1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 0u, 1u);
+					IOSleep(5);
+				}
+				if (cmap) cmap->release();
+				if (rmap) rmap->release();
+
+				// 1. Pulse WCD938x reset (APSS TLMM gpio108, drv=7, LOW 2ms -> HIGH 20ms)
+				IODeviceMemory *tlmmM = IODeviceMemory::withRange(0x0F100000ULL, 0x00080000ULL);
+				IOMemoryMap *tlmmMap = tlmmM ? tlmmM->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+				if (tlmmM) tlmmM->release();
+				if (tlmmMap) {
+					const uintptr_t tva = static_cast<uintptr_t>(tlmmMap->getVirtualAddress());
+					const uint32_t off = 108u * 0x1000u;
+					const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(tva + off);
+					const uint32_t eg = (cur & (1u << 11)) ? (1u << 12) : 0u;
+					*reinterpret_cast<volatile uint32_t *>(tva + off + 4u) = 0u;
+					*reinterpret_cast<volatile uint32_t *>(tva + off) = (7u << 6) | (1u << 9) | eg;
+					__asm__ volatile("dsb sy" ::: "memory");
+					IOSleep(2);
+					*reinterpret_cast<volatile uint32_t *>(tva + off + 4u) = (1u << 1);
+					__asm__ volatile("dsb sy" ::: "memory");
+					IOSleep(20);
+					tlmmMap->release();
+				}
+				// 2. Configure LPI TLMM (0x06E80000) pins 0, 1, 2, 14 for TX/VA SoundWire (func=1)
+				IODeviceMemory *lpiM = IODeviceMemory::withRange(0x06E80000ULL, 0x00010000ULL);
+				IOMemoryMap *lpiMap = lpiM ? lpiM->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+				if (lpiM) lpiM->release();
+				if (lpiMap) {
+					const uintptr_t lva = static_cast<uintptr_t>(lpiMap->getVirtualAddress());
+					static constexpr uint32_t kPins[4] = { 0u, 1u, 2u, 14u };
+					for (unsigned p = 0; p < 4u; ++p) {
+						*reinterpret_cast<volatile uint32_t *>(lva + kPins[p] * 0x1000u) = (1u << 2) | (1u << 6);
+					}
+					__asm__ volatile("dsb sy" ::: "memory");
+					lpiMap->release();
+				}
+				// 3. Enable TX macro (0x06AE0000) + VA macro (0x06D44000) MCLK & SWR clock gates
+				static constexpr uint64_t kMacros[2] = { 0x06AE0000ULL, 0x06D44000ULL };
+				for (unsigned m = 0; m < 2u; ++m) {
+					IODeviceMemory *mm = IODeviceMemory::withRange(kMacros[m], 0x1000ULL);
+					IOMemoryMap *mp = mm ? mm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+					if (mm) mm->release();
+					if (mp) {
+						const uintptr_t mva = static_cast<uintptr_t>(mp->getVirtualAddress());
+						*reinterpret_cast<volatile uint32_t *>(mva + 0x0000u) |= 1u;
+						*reinterpret_cast<volatile uint32_t *>(mva + 0x0008u) |= 1u;
+						__asm__ volatile("dsb sy" ::: "memory");
+						mp->release();
+					}
+				}
+				// 4. Enable va_swr_master@0x06D30000 auto-enumeration & read WCD938x Slave Dev ID
 				IODeviceMemory *swrMem = IODeviceMemory::withRange(0x06D30000ULL, 0x2000ULL);
 				IOMemoryMap *swrMap = swrMem ? swrMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
 				if (swrMem) swrMem->release();
 				if (swrMap) {
-					const uint32_t ver = *reinterpret_cast<const volatile uint32_t *>(swrMap->getVirtualAddress());
+					const uintptr_t sva = static_cast<uintptr_t>(swrMap->getVirtualAddress());
+					const uint32_t ver = *reinterpret_cast<const volatile uint32_t *>(sva + 0x0000u);
 					__atomic_store_n(&gSwrHwVer, ver, __ATOMIC_RELEASE);
+					*reinterpret_cast<volatile uint32_t *>(sva + 0x0004u) |= 0x3u;       // SWRM_COMP_CFG enable
+					*reinterpret_cast<volatile uint32_t *>(sva + 0x1048u) = (0x1Fu << 24); // SWRM_MCP_CFG_ADDR
+					*reinterpret_cast<volatile uint32_t *>(sva + 0x1044u) = 0u;          // SWRM_MCP_BUS_CTRL unpause
+					*reinterpret_cast<volatile uint32_t *>(sva + 0x101Cu) = (0x3u << 3); // SWRM_MCP_FRAME_CTRL_BANK (48x2)
+					*reinterpret_cast<volatile uint32_t *>(sva + 0x0500u) = 1u;          // SWRM_ENUMERATOR_CFG enable
+					__asm__ volatile("dsb sy" ::: "memory");
+					IOSleep(100);
+					const uint32_t slvSt = *reinterpret_cast<const volatile uint32_t *>(sva + 0x1090u);
+					uint32_t id1 = *reinterpret_cast<const volatile uint32_t *>(sva + 0x0530u);
+					uint32_t id2 = *reinterpret_cast<const volatile uint32_t *>(sva + 0x0534u);
+					if (id1 == 0u && id2 == 0u) {
+						id1 = *reinterpret_cast<const volatile uint32_t *>(sva + 0x0538u);
+						id2 = *reinterpret_cast<const volatile uint32_t *>(sva + 0x053Cu);
+					}
+					__atomic_store_n(&gWcdSlvSt,  slvSt, __ATOMIC_RELEASE);
+					__atomic_store_n(&gWcdDevId1, id1,   __ATOMIC_RELEASE);
+					__atomic_store_n(&gWcdDevId2, id2,   __ATOMIC_RELEASE);
 					swrMap->release();
 				}
 			}
@@ -1231,7 +1365,7 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 	const uint32_t st = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
 	if (__atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE)) {
 		snprintf(buf, cap,
-		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u/lim%u) gpr=%u/%u spf=%u prm=%x swr=%x n=%u",
+		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC bst=%u usb=%u/%umV/%umA(max%u/lim%u) gpr=%u/%u spf=%u prm=%x swr=%x wcd=%x/%x/%x n=%u",
 		         st, gTelem.capacityPct, gTelem.voltageMv, gTelem.currentMa,
 		         gTelem.tempDeciC / 10, (gTelem.tempDeciC >= 0 ? gTelem.tempDeciC : -gTelem.tempDeciC) % 10,
 		         gTelem.battStatus, gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
@@ -1241,6 +1375,9 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 		         __atomic_load_n(&gSpfState, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gPrmAckMask, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gSwrHwVer, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gWcdSlvSt, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gWcdDevId1, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gWcdDevId2, __ATOMIC_RELAXED),
 		         gTelem.pollCount);
 	} else {
 		snprintf(buf, cap, "ADSP st=%u dtb=%d qmp=%d adsp=%d glink=%d arc=%u smp2p=%x rc=%u/%u/%u(%s)",
