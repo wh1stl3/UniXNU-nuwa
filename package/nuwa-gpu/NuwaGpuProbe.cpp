@@ -1643,6 +1643,7 @@ extern "C" void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t
 }
 
 extern "C" void nuwa_usb_debug_install(void) __attribute__((weak_import));
+extern "C" void nuwa_aes_install(void) __attribute__((weak_import));
 
 extern "C" void nuwa_gpu_probe_install(void) {
 	uint32_t mode = 0;
@@ -1656,5 +1657,8 @@ extern "C" void nuwa_gpu_probe_install(void) {
 	nuwa_cpufreq_install();
 	if (nuwa_usb_debug_install) {
 		nuwa_usb_debug_install();
+	}
+	if (nuwa_aes_install) {
+		nuwa_aes_install();
 	}
 }

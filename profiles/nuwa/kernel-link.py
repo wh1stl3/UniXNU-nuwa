@@ -136,6 +136,7 @@ def build(xnu_dir, archives_dir, output):
         "libNuwaBaseband.a",
         "libNuwaBacklight.a",
         "libNuwaTouch.a",
+        "libNuwaSoftwareAES.a",
     ]
     if archives_manifest.get("variant", {}).get("gpu"):
         force_load_archives.extend([

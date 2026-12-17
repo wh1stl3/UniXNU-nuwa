@@ -2310,6 +2310,31 @@ def build(headers_archive, xnu_dir, output):
             gpu_probe_objs.append(usb_o)
         make_archive("libNuwaGpuProbe.a", gpu_probe_objs)
 
+    # 10b. SoftwareAES (pure-integer -mgeneral-regs-only IOAESAccelerator for 20H392 —
+    # avoids 20H392 corecrypto NEON/aese FP traps in kernel mode; unblocks AppleImage4 / wifid)
+    aes_src_dir = pinned_base("drivers/SoftwareAES")
+    aes_pkg_dir = DEVICE / "package/nuwa-aes"
+    aes_o = replay_xnu_cpp(
+        aes_pkg_dir / "NuwaNativeAES.cpp",
+        work / "obj/nuwa-aes/NuwaNativeAES.o",
+        ["-mgeneral-regs-only", "-I", str(aes_src_dir), "-I", str(sdk / "usr/local/include")],
+    )
+    aes_late_o = late_transform(
+        aes_o,
+        work / "obj/nuwa-aes/NuwaNativeAES.late.o",
+        "__GLOBAL__sub_I_NuwaNativeAES.cpp",
+    )
+    aes_init_o = replay_xnu_cpp(
+        aes_pkg_dir / "NuwaAesInit.cpp",
+        work / "obj/nuwa-aes/NuwaAesInit.o",
+        ["-I", str(sdk / "usr/local/include")],
+    )
+    aes_bind_o = compile_asm(
+        aes_pkg_dir / "nuwa_aes_bindings_20h392.S",
+        work / "obj/nuwa-aes/nuwa_aes_bindings_20h392.o",
+    )
+    make_archive("libNuwaSoftwareAES.a", [aes_late_o, aes_init_o, aes_bind_o])
+
     # 11. firehose_kernel
     ldisp = work / "src/libdispatch"
     ldisp.mkdir(parents=True)

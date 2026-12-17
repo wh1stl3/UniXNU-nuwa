@@ -453,6 +453,10 @@
           "kind": "source"
         },
         {
+          "path": "package/nuwa-aes",
+          "kind": "source"
+        },
+        {
           "path": "../../UniXNU/drivers/QcomGeniSpi",
           "kind": "source"
         },
