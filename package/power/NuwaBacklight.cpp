@@ -3,6 +3,7 @@
 // adapted from UniXNU fuxi AppleARMBacklight.cpp (DSI0 TPG command-DMA FIFO DCS 0x51).
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -23,6 +24,8 @@ void nuwa_backlight_static_init(void) __asm__("__GLOBAL__sub_I_NuwaBacklight.cpp
 void nuwa_backlight_install(void);
 void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 void nuwa_backlight_force(uint32_t level);
+void sheng_display_standby_notify(bool off);
+void sheng_display_standby_wait_awake(void);
 }
 
 namespace {
@@ -72,8 +75,12 @@ volatile uint64_t gRequest = 0;
 volatile uint32_t gLastReq = kInitLevel;
 volatile uint32_t gLastWr = kInitLevel;
 volatile int32_t gHz120Rc = -1;
-bool gDsiHalt = false;
+volatile uint32_t gDsiHalt = 0;
 bool gMetaRegistered = false;
+bool gDsiSleepEnabled = true;
+IOLock *gDsiLock = nullptr;
+volatile uint32_t gPanelSleeping = 0;
+volatile int32_t gLastWrittenDbv = -1;
 
 static inline uint32_t rd(uint32_t reg) {
 	uint32_t v = gDsiVa[reg / 4u];
@@ -130,6 +137,10 @@ static int dsiSendWords(const uint32_t *words, unsigned count) {
 static int dsiSendDcs(uint8_t dt, const uint8_t *bytes, unsigned len) {
 	if (!bytes || len == 0u || len > 16u) return 7;
 	uint32_t w[5] = {};
+	if (dt == 0x05u && len == 1u) {
+		w[0] = (0x80u << 24) | (0x05u << 16) | bytes[0];
+		return dsiSendWords(w, 1u);
+	}
 	if (dt == 0x15u && len == 2u) {
 		w[0] = (0x80u << 24) | (0x15u << 16) | (static_cast<uint32_t>(bytes[1]) << 8) | bytes[0];
 		return dsiSendWords(w, 1u);
@@ -156,6 +167,67 @@ static int dsiSetBrightness(uint32_t level) {
 		static_cast<uint8_t>(level & 0xffu),
 	};
 	return dsiSendDcs(0x39u, cmd, 3u);
+}
+
+static int dsiSendDcsRetry(uint8_t dt, const uint8_t *bytes, unsigned len) {
+	int rc = 7;
+	for (unsigned attempt = 0; attempt < 10u; ++attempt) {
+		rc = dsiSendDcs(dt, bytes, len);
+		if (rc != 2 && rc != 3) break; // retry only transient DMA/TPG busy
+		IOSleep(2);
+	}
+	return rc;
+}
+
+// True Samsung E6 AMOLED standby: DCS 0x28 (Display OFF) + 0x10 (Sleep IN)
+// Prevents OLED burn-in and cuts panel + DPU VBlank power while screen is off.
+static int dsiEnterSleepLocked() {
+	if (__atomic_load_n(&gDsiHalt, __ATOMIC_ACQUIRE) || !gDsiVa) return -1;
+	if (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0u) return 0;
+	(void)dsiSetBrightness(0u);
+	IOSleep(10);
+	const uint8_t cmdOff = 0x28u;
+	const uint8_t cmdSlp = 0x10u;
+	int rc = dsiSendDcsRetry(0x05u, &cmdOff, 1u);
+	if (rc != 0) {
+		IOLog("nuwa-backlight: DSI 0x28 failed rc=%d\n", rc);
+		return rc;
+	}
+	IOSleep(20);
+	rc = dsiSendDcsRetry(0x05u, &cmdSlp, 1u);
+	if (rc != 0) {
+		IOLog("nuwa-backlight: DSI 0x10 failed rc=%d\n", rc);
+		return rc;
+	}
+	IOSleep(120);
+	__atomic_store_n(&gPanelSleeping, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gLastWrittenDbv, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&gLastWr, 0u, __ATOMIC_RELEASE);
+	IOLog("nuwa-backlight: DSI 0x28+0x10 standby enter rc=0\n");
+	return 0;
+}
+
+static int dsiExitSleepLocked() {
+	if (__atomic_load_n(&gDsiHalt, __ATOMIC_ACQUIRE) || !gDsiVa) return -1;
+	if (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) == 0u) return 0;
+	const uint8_t cmdOut = 0x11u;
+	const uint8_t cmdOn  = 0x29u;
+	int rc = dsiSendDcsRetry(0x05u, &cmdOut, 1u);
+	if (rc != 0) {
+		IOLog("nuwa-backlight: DSI 0x11 failed rc=%d\n", rc);
+		return rc;
+	}
+	IOSleep(120);
+	rc = dsiSendDcsRetry(0x05u, &cmdOn, 1u);
+	if (rc != 0) {
+		IOLog("nuwa-backlight: DSI 0x29 failed rc=%d\n", rc);
+		return rc;
+	}
+	IOSleep(20);
+	__atomic_store_n(&gPanelSleeping, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gLastWrittenDbv, -1, __ATOMIC_RELEASE);
+	IOLog("nuwa-backlight: DSI 0x11+0x29 standby exit rc=0\n");
+	return 0;
 }
 
 // Exact 32-packet timing@wqhd_120hz_index_01 DCS sequence from nuwa live.dts (L34826).
@@ -227,22 +299,36 @@ class NuwaBacklight : public IOService {
 	static uint64_t now() { return mach_absolute_time(); }
 
 	void writeHw(uint32_t goal) {
-		if (gDsiHalt || !published_) return;
+		if (__atomic_load_n(&gDsiHalt, __ATOMIC_ACQUIRE) || !published_) return;
+		if (gDsiLock) IOLockLock(gDsiLock);
+		if (goal == 0u && gDsiSleepEnabled) {
+			(void)dsiEnterSleepLocked();
+			if (gDsiLock) IOLockUnlock(gDsiLock);
+			return;
+		}
+		if (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0u) {
+			if (dsiExitSleepLocked() != 0) {
+				if (gDsiLock) IOLockUnlock(gDsiLock);
+				return;
+			}
+		}
 		const uint32_t flips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
 		const uint32_t floorLvl = (flips > 3u) ? kMinLevel : kBootMinLevel;
 		const uint32_t mapped = uiToDbv(goal);
 		const uint32_t clamped =
 		    mapped > kMaxLevel ? kMaxLevel : (mapped < floorLvl ? floorLvl : mapped);
-		if (written_ == static_cast<int32_t>(clamped)) return;
-		const int rc = dsiSetBrightness(clamped);
-		if (rc == 0) {
-			written_ = static_cast<int32_t>(clamped);
-			__atomic_store_n(&gLastWr, clamped, __ATOMIC_RELAXED);
-		} else if (rc >= 5) {
-			written_ = static_cast<int32_t>(clamped);
-			gDsiHalt = true;
-			IOLog("nuwa-backlight: DSI write halt lvl=%u rc=%d\n", clamped, rc);
+		if (__atomic_load_n(&gLastWrittenDbv, __ATOMIC_ACQUIRE) != static_cast<int32_t>(clamped)) {
+			const int rc = dsiSetBrightness(clamped);
+			if (rc == 0) {
+				__atomic_store_n(&gLastWrittenDbv, static_cast<int32_t>(clamped), __ATOMIC_RELEASE);
+				__atomic_store_n(&gLastWr, clamped, __ATOMIC_RELAXED);
+			} else if (rc >= 5) {
+				__atomic_store_n(&gLastWrittenDbv, static_cast<int32_t>(clamped), __ATOMIC_RELEASE);
+				__atomic_store_n(&gDsiHalt, 1u, __ATOMIC_RELEASE);
+				IOLog("nuwa-backlight: DSI write halt lvl=%u rc=%d\n", clamped, rc);
+			}
 		}
+		if (gDsiLock) IOLockUnlock(gDsiLock);
 	}
 
 	static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
@@ -256,7 +342,8 @@ class NuwaBacklight : public IOService {
 			    (static_cast<int64_t>(self->to_) - static_cast<int64_t>(self->from_)) *
 			        static_cast<int64_t>(elapsed) / static_cast<int64_t>(self->period_));
 		}
-		if (next != self->level_) {
+		const bool wakeNeeded = (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0u) && (next > 0u);
+		if (next != self->level_ || wakeNeeded) {
 			self->writeHw(next);
 			self->level_ = next;
 		}
@@ -293,7 +380,7 @@ class NuwaBacklight : public IOService {
 		if (!self || !self->bootDimmed_) return;
 		if (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) > 3u) {
 			self->bootDimmed_ = false;
-			if (self->written_ == static_cast<int32_t>(kBootDimLevel)) {
+			if (__atomic_load_n(&gLastWrittenDbv, __ATOMIC_ACQUIRE) == static_cast<int32_t>(kBootDimLevel)) {
 				self->level_ = kBootDimUi;
 			}
 			const uint32_t target = __atomic_load_n(&gLastReq, __ATOMIC_RELAXED);
@@ -354,20 +441,24 @@ public:
 		unsigned hz120 = 0u; // R66 A/B: skip 120Hz DCS switch to isolate bottom ~12px rainbow/black strip
 		(void)PE_parse_boot_argn("nuwa-120hz", &hz120, sizeof(hz120));
 		if (hz120) {
+			if (gDsiLock) IOLockLock(gDsiLock);
 			const int rc120 = dsiSwitch120Hz();
+			if (gDsiLock) IOLockUnlock(gDsiLock);
 			__atomic_store_n(&gHz120Rc, rc120, __ATOMIC_RELAXED);
 			IOLog("nuwa-backlight: 120Hz DCS switch rc=%d\n", rc120);
 		}
 		if (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
+			if (gDsiLock) IOLockLock(gDsiLock);
 			const int rcDim = dsiSetBrightness(kBootDimLevel);
 			if (rcDim == 0) {
-				written_ = static_cast<int32_t>(kBootDimLevel);
+				__atomic_store_n(&gLastWrittenDbv, static_cast<int32_t>(kBootDimLevel), __ATOMIC_RELEASE);
 				level_ = kBootDimUi;
 				from_ = kBootDimUi;
 				to_ = kBootDimUi;
 				bootDimmed_ = true;
 				__atomic_store_n(&gLastWr, kBootDimLevel, __ATOMIC_RELAXED);
 			}
+			if (gDsiLock) IOLockUnlock(gDsiLock);
 			IOLog("nuwa-backlight: pre-UI boot dim lvl=%u rc=%d\n", kBootDimLevel, rcDim);
 		}
 		published_ = true;
@@ -433,6 +524,34 @@ extern "C" void nuwa_backlight_force(uint32_t level) {
 	}
 }
 
+extern "C" void sheng_display_standby_notify(bool off) {
+	if (!gDsiSleepEnabled || !gDsiVa || __atomic_load_n(&gDsiHalt, __ATOMIC_ACQUIRE)) return;
+	if (gDsiLock) IOLockLock(gDsiLock);
+	if (off) {
+		(void)dsiEnterSleepLocked();
+	} else if (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0u) {
+		if (dsiExitSleepLocked() == 0) {
+			const uint32_t req = __atomic_load_n(&gLastReq, __ATOMIC_RELAXED);
+			if (req > 0u) {
+				const uint32_t mapped = uiToDbv(req);
+				const uint32_t clamped =
+				    mapped > kMaxLevel ? kMaxLevel : (mapped < kMinLevel ? kMinLevel : mapped);
+				if (dsiSetBrightness(clamped) == 0) {
+					__atomic_store_n(&gLastWrittenDbv, static_cast<int32_t>(clamped), __ATOMIC_RELEASE);
+					__atomic_store_n(&gLastWr, clamped, __ATOMIC_RELAXED);
+				}
+			}
+		}
+	}
+	if (gDsiLock) IOLockUnlock(gDsiLock);
+}
+
+extern "C" void sheng_display_standby_wait_awake(void) {
+	if (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0u) {
+		sheng_display_standby_notify(false);
+	}
+}
+
 extern "C" void nuwa_backlight_install(void) {
 	if (gDsiVa) {
 		return;
@@ -441,6 +560,12 @@ extern "C" void nuwa_backlight_install(void) {
 	(void)PE_parse_boot_argn("nuwa-backlight", &enabled, sizeof(enabled));
 	if (enabled == 0u) {
 		return;
+	}
+	unsigned dsiSleep = 1u;
+	(void)PE_parse_boot_argn("nuwa-dsi-sleep", &dsiSleep, sizeof(dsiSleep));
+	gDsiSleepEnabled = (dsiSleep != 0u);
+	if (!gDsiLock) {
+		gDsiLock = IOLockAlloc();
 	}
 	IODeviceMemory *mem = IODeviceMemory::withRange(kDsi0Base, kDsi0Size);
 	if (!mem) {
