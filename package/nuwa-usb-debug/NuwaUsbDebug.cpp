@@ -87,6 +87,12 @@ extern IOReturn nuwa_hid_send_buttons(uint8_t mask) __attribute__((weak_import))
 extern volatile uint32_t nuwa_hid_stage __attribute__((weak_import));
 extern void native_legacy_direct_snapshot_sync(void) __attribute__((weak_import));
 extern void nuwa_boot_progress_copy_crashes(char *out, size_t cap) __attribute__((weak_import));
+extern void nuwa_aes_install(void) __attribute__((weak_import));
+extern void nuwa_aes_probe_row(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile int32_t nuwa_aes_init_rc __attribute__((weak_import));
+extern volatile uint32_t native_aes_kat_status __attribute__((weak_import));
+extern volatile uint32_t native_aes_registered __attribute__((weak_import));
+extern volatile uint32_t native_aes_completed __attribute__((weak_import));
 extern void bsd_log_lock_safe(void);
 extern void bsd_log_unlock(void);
 extern vnode_t rootvnode;
@@ -1146,6 +1152,15 @@ static void dumpStatusToUsb() {
 			logRingPush(trow, strlen(trow));
 		}
 	}
+	{
+		char arow[96];
+		snprintf(arow, sizeof(arow), "AES  rc=%d kat=%u reg=%u done=%u\r\n",
+		         (&nuwa_aes_init_rc != nullptr ? __atomic_load_n(&nuwa_aes_init_rc, __ATOMIC_RELAXED) : -99),
+		         (&native_aes_kat_status != nullptr ? __atomic_load_n(&native_aes_kat_status, __ATOMIC_RELAXED) : 0u),
+		         (&native_aes_registered != nullptr ? __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) : 0u),
+		         (&native_aes_completed != nullptr ? __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED) : 0u));
+		logRingPush(arow, strlen(arow));
+	}
 	const char *ftr = "=== END STATUS ===\r\n";
 	logRingPush(ftr, strlen(ftr));
 }
@@ -1375,6 +1390,17 @@ static void handleBulkCmd(const char *cmd) {
 		char r[64]; snprintf(r, sizeof(r), "OK trace-stop count=%u\r\n", nuwa_trace_count()); logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "trace-dump") == 0) {
 		__atomic_store_n(&gPendOp, kPendTraceDump, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "aes-probe") == 0) {
+		char row[200] = "ERR nuwa_aes_probe_row missing\r\n";
+		if (nuwa_aes_probe_row) nuwa_aes_probe_row(row, sizeof(row));
+		logRingPush(row, strlen(row));
+	} else if (strcmp(cmd, "aes-start") == 0) {
+		if (nuwa_aes_install) {
+			nuwa_aes_install();
+			const char *r = "OK aes-start queued\r\n"; logRingPush(r, strlen(r));
+		} else {
+			const char *r = "ERR nuwa_aes_install missing\r\n"; logRingPush(r, strlen(r));
+		}
 	} else if (strcmp(cmd, "reboot-fastboot") == 0 || strcmp(cmd, "fastboot") == 0) {
 		const char *r = "OK reboot-fastboot\r\n";
 		logRingPush(r, strlen(r));
