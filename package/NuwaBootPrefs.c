@@ -330,7 +330,7 @@ bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v2";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v3";
 	static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
@@ -378,7 +378,7 @@ bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
 					if (!ent->d_ino || name[0] == '.') continue;
 					char src[256], dst[256];
 					snprintf(src, sizeof(src), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore", apps_dir, name);
-					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale", apps_dir, name);
+					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale-v3", apps_dir, name);
 					if (bp_copy_path(scratch, src, 0x200) == 0 &&
 					    bp_copy_path(scratch + 0x200, dst, 0x200) == 0) {
 						struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
@@ -476,6 +476,65 @@ bp_ensure_no_surface_flush(proc_t p, user_addr_t scratch,
 	}
 }
 
+/*
+ * Restore any /private/var/db/lsd/*.csstore.stale-w2 back to *.csstore (R72 proved
+ * removing iOS 16 20H392's csstore causes SpringBoard sig=6 on boot). Keep the
+ * bindfs /Applications union-mount (sau=5/0) and chronod/IconsCache/PosterBoard reset.
+ */
+static void
+bp_clear_stale_widgets_and_ls_cache(struct proc *p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	static const char lsd_dir[] = "/private/var/db/lsd";
+	static const char suffix[] = ".csstore.stale-w2";
+	const size_t suflen = sizeof(suffix) - 1;
+	(void)failed;
+
+	vfs_context_t ctx = vfs_context_current();
+	vnode_t dvp = NULLVP;
+	int restored = 0;
+	if (vnode_lookup(lsd_dir, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx) == 0 && dvp != NULLVP) {
+		if (VNOP_OPEN(dvp, FREAD, ctx) == 0) {
+			static uint8_t entries[4096];
+			off_t offset = 0;
+			for (int eof = 0; !eof;) {
+				uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
+				if (!uio) break;
+				uio_addiov(uio, CAST_USER_ADDR_T(entries), sizeof(entries));
+				int count = 0;
+				int err = vnode_readdir64(dvp, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx);
+				uint32_t filled = (uint32_t)sizeof(entries) - (uint32_t)uio_resid(uio);
+				offset = uio_offset(uio);
+				uio_free(uio);
+				if (err || !filled) break;
+				for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
+					struct direntry *ent = (struct direntry *)(entries + at);
+					if (!ent->d_reclen || at + ent->d_reclen > filled) break;
+					at += ent->d_reclen;
+					const char *name = ent->d_name;
+					size_t nlen = strlen(name);
+					if (!ent->d_ino || nlen <= suflen || strcmp(name + nlen - suflen, suffix) != 0) continue;
+					char src[256], dst[256];
+					size_t keep = nlen - (sizeof(".stale-w2") - 1);
+					if (keep >= 200) continue;
+					snprintf(src, sizeof(src), "%s/%s", lsd_dir, name);
+					snprintf(dst, sizeof(dst), "%s/%.*s", lsd_dir, (int)keep, name);
+					if (bp_copy_path(scratch, src, 0x200) == 0 &&
+					    bp_copy_path(scratch + 0x200, dst, 0x200) == 0) {
+						struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
+						int32_t rres = 0;
+						if (rename(p, &ra, &rres) == 0) restored++;
+					}
+				}
+			}
+			VNOP_CLOSE(dvp, FREAD, ctx);
+		}
+		vnode_put(dvp);
+	}
+	if (restored) (*written)++;
+	else (*skipped)++;
+}
+
 void
 nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 {
@@ -496,6 +555,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	bp_clear_stale_icons_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_posterboard_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_posterboard_container_store(p, scratch, &written, &skipped, &failed);
+	bp_clear_stale_widgets_and_ls_cache(p, scratch, &written, &skipped, &failed);
 	bp_ensure_no_surface_flush(p, scratch, &written, &skipped, &failed);
 
 	nuwa_boot_prefs_diag = (failed << 16) | (skipped << 8) | written;
