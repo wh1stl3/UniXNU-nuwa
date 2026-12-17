@@ -18,9 +18,12 @@
 #include "../nuwa-touch/SmmuBypass.h"
 
 extern "C" {
+#include "../nuwa-touch/BootResetCore.h"
 extern volatile uint32_t native_legacy_swapstat[16];
 int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
 bool nuwa_adsp_lun4_done(void) __attribute__((weak_import));
+void nuwa_spmi_lock(void) __attribute__((weak_import));
+void nuwa_spmi_unlock(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -453,6 +456,64 @@ bool enableVotedClk(uintptr_t gcc, const VotedClkSpec &c) {
 	return false;
 }
 
+// Configure PMK8550 GPIO3 (PPID 0x0ba, WCN7850 32 kHz sleep clock) under shared SPMI lock
+// matching FuxiWifiLink.cpp:77-112 + FuxiWifiClock.h (EE0 ownership check + masked RMW).
+void prepareWifiSleepClock() {
+	if (!&nuwa_spmi_lock || !&nuwa_spmi_unlock) return;
+	Region core, cnfg, obs, chn;
+	if (!mapRegion(0x0C400000ULL, 0x3000ULL, core) ||
+	    !mapRegion(0x0C42D000ULL, 0x4000ULL, cnfg)) {
+		return;
+	}
+	const uint32_t ver = rd32(core.va, 0u);
+	const uint32_t count = rd32(core.va, BR_FEATURES) & BR_FEATURES_APIDS_MASK;
+	if (ver < BR_VERSION_V7_MIN || ver >= BR_VERSION_V8_MIN || !count || count > 1024u) return;
+	const uint64_t obsSz = ((static_cast<uint64_t>(count) * BR_OBS_APID_STRIDE) + 4095ULL) & ~4095ULL;
+	const uint64_t chnSz = static_cast<uint64_t>(count) * BR_CHNL_APID_STRIDE;
+	if (!mapRegion(0x0C440000ULL, obsSz, obs) || !mapRegion(0x0C500000ULL, chnSz, chn)) return;
+	int apid = -1;
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint32_t m = rd32(core.va, BR_APID_MAP + 4u * i);
+		if (m && ((m >> 8) & 0xFFFu) == 0x0BAu && (rd32(cnfg.va, 4u * i) & 7u) == 0u) {
+			apid = static_cast<int>(i);
+			break;
+		}
+	}
+	if (apid < 0) return;
+	volatile uint32_t *coreP = reinterpret_cast<volatile uint32_t *>(core.va);
+	volatile uint32_t *cnfgP = reinterpret_cast<volatile uint32_t *>(cnfg.va);
+	volatile uint32_t *obsP  = reinterpret_cast<volatile uint32_t *>(obs.va);
+	volatile uint32_t *chnP  = reinterpret_cast<volatile uint32_t *>(chn.va);
+	br_arbiter arb = { coreP, cnfgP, 0 };
+	nuwa_spmi_lock();
+	uint8_t sub = 0, mode = 0, src = 0, en = 0;
+	if (br_read8(obsP, &arb, apid, 0x05u, &sub) == 0 && sub >= 0x10u && sub <= 0x13u &&
+	    br_read8(obsP, &arb, apid, 0x40u, &mode) == 0 &&
+	    br_read8(obsP, &arb, apid, 0x44u, &src) == 0 &&
+	    br_read8(obsP, &arb, apid, 0x46u, &en) == 0) {
+		if (!((en & 0x80u) && (mode & 3u) == 1u && (src & 0x0Fu) == 2u)) {
+			static constexpr uint8_t kRegs[5] = { 0x42u, 0x41u, 0x44u, 0x40u, 0x46u };
+			static constexpr uint8_t kVals[5] = { 0x05u, 0x00u, 0x02u, 0x01u, 0x80u };
+			static constexpr uint8_t kMsks[5] = { 0x07u, 0x07u, 0x8Fu, 0x03u, 0x80u };
+			volatile uint32_t *ch = chnP + (BR_CHNL_APID_STRIDE * static_cast<uint32_t>(apid)) / 4u;
+			for (unsigned r = 0; r < 5u; ++r) {
+				uint8_t cur = 0;
+				if (br_read8(obsP, &arb, apid, kRegs[r], &cur) != 0) break;
+				const uint8_t want = static_cast<uint8_t>((cur & ~kMsks[r]) | (kVals[r] & kMsks[r]));
+				if (cur != want) {
+					ch[BR_WDATA0 / 4u] = want;
+					__asm__ volatile("dsb sy" ::: "memory");
+					ch[BR_CMD / 4u] = br_cmd(BR_OP_EXT_WRITEL, kRegs[r], 0u);
+					__asm__ volatile("dsb sy" ::: "memory");
+					if (br_wait(ch) != 0) break;
+					if (ch[BR_STATUS / 4u] & (1u << 2)) break;
+				}
+			}
+		}
+	}
+	nuwa_spmi_unlock();
+}
+
 void wifiBringupThread(void *, wait_result_t) {
 	// Wait until lock screen is settled (dispFlips >= 15), then wait until NuwaAdsp finishes
 	// its LUN 4 read & PAS_AUTH_AND_RESET (+ 3s settle) so WCN7850 8-rail VRM power-on
@@ -505,6 +566,7 @@ void wifiBringupThread(void *, wait_result_t) {
 	gWifiStage = 1;
 	IOSleep(5);
 
+	prepareWifiSleepClock();
 	// Cold-cycle WLAN_EN (LOW 150 ms -> HIGH 60 ms, matching pwrseq-qcom-wcn / FuxiWifiLink.cpp:163)
 	tlmmConfigPin(tlmm.va, kGpioWlanEn, 0u, 0u, 7u, true, false);
 	IOSleep(150);
@@ -1043,7 +1105,7 @@ void wifiBringupThread(void *, wait_result_t) {
 									__asm__ volatile("dsb sy" ::: "memory");
 									wr32(bar0.va, curBhieOff + 0x3Cu, kBhieSeq);        // BHIE_TXVECDB
 									uint32_t txSt = 0u;
-									for (unsigned w = 0; w < 1000u; ++w) {
+									for (unsigned w = 0; w < 2400u; ++w) {
 										eventAck();
 										txSt = rd32(bar0.va, curBhieOff + 0x44u);       // BHIE_TXVECSTATUS
 										if (txSt != 0xFFFFFFFFu && (txSt & 0x3FFFFFFFu) == kBhieSeq &&

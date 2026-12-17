@@ -508,11 +508,20 @@ bool NuwaBattery::resolveApid(uint16_t ppid, uint16_t *outApid) {
   return false;
 }
 
+extern "C" {
+void nuwa_spmi_lock(void) __attribute__((weak_import));
+void nuwa_spmi_unlock(void) __attribute__((weak_import));
+}
+
 bool NuwaBattery::spmiObserverReadByte(uint8_t sid, uint16_t addr,
                                        uint8_t *outByte) {
   if (!outByte || !transport_.mmioRead32 || !transport_.mmioWrite32) {
     return false;
   }
+  struct SpmiGuard {
+    SpmiGuard() { if (&nuwa_spmi_lock) nuwa_spmi_lock(); }
+    ~SpmiGuard() { if (&nuwa_spmi_unlock) nuwa_spmi_unlock(); }
+  } spmiGuard;
   const uint16_t ppid = NuwaPower::spmiMakePpid(sid, addr);
   uint16_t apid = 0U;
   if (!resolveApid(ppid, &apid)) {

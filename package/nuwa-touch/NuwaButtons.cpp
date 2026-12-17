@@ -11,8 +11,11 @@
 
 extern "C" {
 #include "BootResetCore.h"
+#include <IOKit/IOLocks.h>
 IOReturn nuwa_hid_send_buttons(uint8_t mask) __attribute__((weak_import));
 extern uint32_t nuwa_hid_stage __attribute__((weak_import));
+void nuwa_spmi_lock(void);
+void nuwa_spmi_unlock(void);
 volatile uint32_t nuwa_btn_mask;
 volatile uint32_t nuwa_btn_events;
 volatile int32_t nuwa_btn_state;
@@ -87,8 +90,10 @@ void buttonsWorker(void *, wait_result_t) {
 
     for (;;) {
         uint8_t pon = 0, gpio = 1;
+        nuwa_spmi_lock();
         bool ok = (br_read8(obs.va, &arb, ponApid, kRegRtSts, &pon) == 0) &&
                   (br_read8(obs.va, &arb, volApid, kRegRtSts, &gpio) == 0);
+        nuwa_spmi_unlock();
         uint32_t raw = ok ? fuxi_buttons_decode(pon, gpio) : 0u;
         uint32_t stable = fuxi_buttons_sample(&st, raw, ok, 0u);
         if (stable != lastSent) {
@@ -105,10 +110,21 @@ void buttonsWorker(void *, wait_result_t) {
 }
 }  // namespace
 
+static IOLock *gSpmiLock = nullptr;
+
+extern "C" void nuwa_spmi_lock(void) {
+    if (gSpmiLock) IOLockLock(gSpmiLock);
+}
+
+extern "C" void nuwa_spmi_unlock(void) {
+    if (gSpmiLock) IOLockUnlock(gSpmiLock);
+}
+
 extern "C" void nuwa_buttons_install(void) {
     static int started = 0;
     if (started) return;
     started = 1;
+    if (!gSpmiLock) gSpmiLock = IOLockAlloc();
     thread_t thread = THREAD_NULL;
     kern_return_t kr = kernel_thread_start(buttonsWorker, nullptr, &thread);
     if (kr == KERN_SUCCESS && thread != THREAD_NULL) {
