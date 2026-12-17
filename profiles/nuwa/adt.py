@@ -112,6 +112,24 @@ def build(output):
     manifest = launch_ctx.find(tree, "/chosen/manifest-properties")
     manifest["properties"] = [p for p in manifest["properties"] if p[0] != "BNCH"]
     manifest["properties"].append(("BNCH", 0, bytes(48)))
+    # Donor d22ap /product/audio + builtin-mics for VirtualAudio routing
+    prod_node = launch_ctx.find(tree, "/product")
+    if prod_node is not None:
+        prod_node["properties"] = [p for p in prod_node["properties"] if p[0] != "builtin-mics"]
+        prod_node["properties"].append(("builtin-mics", 0, struct.pack("<I", 4)))
+        has_audio = any(
+            any(k == "name" and v == b"audio\x00" for k, _, v in c.get("properties", []))
+            for c in prod_node.get("children", [])
+        )
+        if not has_audio:
+            prod_node.setdefault("children", []).append({
+                "properties": [
+                    ("name", 0, b"audio\x00"),
+                    ("wireless-splitter", 0, struct.pack("<I", 1)),
+                    ("supports-always-listening", 0, struct.pack("<I", 1)),
+                ],
+                "children": [],
+            })
     # Emit AMP cluster-type ('E' for cpu0..2, 'P' for cpu3..7) directly into ADT
     # so sched_amp_cpu_init_completed() sees 2 clusters (ecore_set + pcore_set).
     cpus_node = launch_ctx.find(tree, "/cpus")
