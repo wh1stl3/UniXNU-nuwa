@@ -28,10 +28,11 @@ constexpr uint64_t kSmemPhys        = 0x81D00000ULL;
 constexpr uint64_t kSmemSize        = 0x00200000ULL;
 constexpr uint16_t kSmemHostApps    = 0u;
 constexpr uint16_t kSmemHostMpss    = 1u;
-constexpr uint64_t kMpssDtbPhys     = 0x9B000000ULL; // q6_mpss_dtb_region@9b000000 (nuwa live.dts)
-constexpr uint64_t kMpssDtbSize     = 0x00080000ULL; // 512 KiB
-constexpr uint32_t kPasIdMpssDtb    = 0x26u;         // 38 (sm8550_mpss_resource.dtb_pas_id)
-constexpr uint32_t kPasIdMpss       = 4u;            // sm8550_mpss_resource.pas_id
+constexpr uint64_t kMpssDtbPhys        = 0x9B000000ULL; // q6_mpss_dtb_region@9b000000 (nuwa live.dts)
+constexpr uint64_t kMpssDtbSize        = 0x00080000ULL; // 512 KiB
+constexpr uint64_t kMpssScratchSize    = 0x00010000ULL; // 64 KiB metadata scratch
+constexpr uint32_t kPasIdMpssDtb       = 0x26u;         // 38 (sm8550_mpss_resource.dtb_pas_id)
+constexpr uint32_t kPasIdMpss          = 4u;            // sm8550_mpss_resource.pas_id
 
 struct SmemTocEntry {
 	uint32_t offset, size, flags;
@@ -156,14 +157,41 @@ uint32_t findSmemAppsMpssSize(const uint8_t *smemVa) {
 	return 0u;
 }
 
+// Load <prefix>.mdt and, if split (no embedded hash segment), append the hash phdr (<prefix>.bNN)
+// matching Linux drivers/soc/qcom/mdt_loader.c qcom_mdt_read_metadata().
+uint32_t loadMdtWithHash(NuwaModemFat::Fs &fs, const char *prefix, uint8_t *buf, uint32_t maxSz) {
+	char name[32];
+	snprintf(name, sizeof(name), "%s.mdt", prefix);
+	memset(buf, 0, maxSz);
+	const uint32_t mdtSz = fs.readFile(name, buf, maxSz);
+	if (mdtSz < sizeof(Elf32Ehdr)) return 0u;
+	const auto *eh = reinterpret_cast<const Elf32Ehdr *>(buf);
+	if (eh->e_ident[0] != 0x7Fu || eh->e_ident[1] != 'E' || eh->e_phnum == 0u || eh->e_phnum > 96u ||
+	    eh->e_phentsize != sizeof(Elf32Phdr) || eh->e_phoff > mdtSz ||
+	    uint64_t(eh->e_phnum) * sizeof(Elf32Phdr) > mdtSz - eh->e_phoff) {
+		return mdtSz;
+	}
+	const uint32_t ehdrPhdrSz = eh->e_ehsize + static_cast<uint32_t>(eh->e_phnum) * eh->e_phentsize;
+	if (mdtSz > ehdrPhdrSz) return mdtSz; // Hash segment already embedded in .mdt
+	const auto *ph = reinterpret_cast<const Elf32Phdr *>(buf + eh->e_phoff);
+	for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+		if ((ph[i].p_flags & (7u << 24)) == (2u << 24) && ph[i].p_filesz > 0u) {
+			if (ehdrPhdrSz + ph[i].p_filesz > maxSz) return 0u;
+			snprintf(name, sizeof(name), "%s.b%02u", prefix, static_cast<unsigned>(i));
+			if (fs.readFile(name, buf + ehdrPhdrSz, ph[i].p_filesz) != ph[i].p_filesz) return 0u;
+			return ehdrPhdrSz + ph[i].p_filesz;
+		}
+	}
+	return mdtSz;
+}
+
 int bootMpssDtbPas(NuwaModemFat::Fs &fs) {
 	IOBufferMemoryDescriptor *mdtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 16384u, 0xFFFFFFF000ULL);
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kMpssScratchSize, 0xFFFFFFF000ULL);
 	if (!mdtDesc) return -10;
 	uint8_t *mdtBuf = static_cast<uint8_t *>(mdtDesc->getBytesNoCopy());
 	if (!mdtBuf) { mdtDesc->release(); return -11; }
-	memset(mdtBuf, 0, 16384u);
-	const uint32_t mdtSz = fs.readFile("modem_dtb.mdt", mdtBuf, 16384u);
+	const uint32_t mdtSz = loadMdtWithHash(fs, "modem_dtb", mdtBuf, static_cast<uint32_t>(kMpssScratchSize));
 	if (mdtSz < sizeof(Elf32Ehdr)) { mdtDesc->release(); return -13; }
 	IOByteCount segLen = 0;
 	const addr64_t mdtPhys = mdtDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
@@ -228,12 +256,11 @@ int bootMpssDtbPas(NuwaModemFat::Fs &fs) {
 
 int initMpssImageMetadata(NuwaModemFat::Fs &fs, uint32_t *outSpanMb) {
 	IOBufferMemoryDescriptor *mdtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 16384u, 0xFFFFFFF000ULL);
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kMpssScratchSize, 0xFFFFFFF000ULL);
 	if (!mdtDesc) return -10;
 	uint8_t *mdtBuf = static_cast<uint8_t *>(mdtDesc->getBytesNoCopy());
 	if (!mdtBuf) { mdtDesc->release(); return -11; }
-	memset(mdtBuf, 0, 16384u);
-	const uint32_t mdtSz = fs.readFile("modem.mdt", mdtBuf, 16384u);
+	const uint32_t mdtSz = loadMdtWithHash(fs, "modem", mdtBuf, static_cast<uint32_t>(kMpssScratchSize));
 	if (mdtSz < sizeof(Elf32Ehdr)) { mdtDesc->release(); return -13; }
 	IOByteCount segLen = 0;
 	const addr64_t mdtPhys = mdtDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);

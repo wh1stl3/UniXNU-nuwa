@@ -379,18 +379,22 @@ void cameraProbeThread(void *, wait_result_t) {
 	if (!railOn("bobb2", 3104u, 0u)) (void)railOn("bob2", 3104u, 0u);
 	IOSleep(5);
 
-	// 4a. Probe Front OV32C (CCI1 M1, MCLK4 gpio104, reset gpio120 EGPIO, L1M 1104mV + L3M 2800mV)
+	// 4a. Probe Front OV32C (CCI1 M1, MCLK4 gpio104, reset gpio120 EGPIO, L3M 2800mV -> L5M 1800mV -> L1M 1104mV)
 	// Per live.dts:2223-2235, ldom3 has no qcom,supported-modes -> pass mode=0 (omit mode write);
 	// gpio208/209 are strictly func=1 (aon_cci) with EGPIO bit12=1 (qcom,apps).
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, false, true);
-	railOn("ldom1", 1104u, 4u);
 	railOn("ldom3", 2800u, 0u);
+	IOSleep(2);
+	railOn("ldom5", 1800u, 0u);
+	IOSleep(2);
+	railOn("ldom1", 1104u, 4u);
 	tlmmConfigPin(tlmm.va, 104u, 2u, 0u, 1u, false, false, false); // func=2: cam_aon_mclk4 (pinctrl-sm8550.c)
 	setRcgXo(camcc.va, kCamMclk4Rcg);
 	(void)enableCbcr(camcc.va, kCamMclk4Cbcr, true);
 	IOSleep(5);
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, true, true);
-	IOSleep(10);
+	IOSleep(15);
+	gCamLastIrq = 0u;
 	uint16_t id = 0;
 	uint8_t hitAddr = 0;
 	if (cciScanReg16(cci1.va, 1u, 0x300Au, &hitAddr, &id) ||
@@ -405,6 +409,12 @@ void cameraProbeThread(void *, wait_result_t) {
 				gCamFrontId = (static_cast<uint32_t>(kFrontExtra[i]) << 16) | id;
 				break;
 			}
+		}
+		if (gCamFrontId == 0u) {
+			// Record CCI1 M1 outcome before rear probes overwrite gCamLastIrq:
+			// bit 8 = timeout (0x80000000), bit 9 = NACK/err (0xFE000000)
+			if (gCamLastIrq & 0x80000000u) gCamErrMask |= 0x100u;
+			if (gCamLastIrq & 0x7E000000u) gCamErrMask |= 0x200u;
 		}
 	}
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, false, true);
