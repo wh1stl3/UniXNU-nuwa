@@ -1546,7 +1546,7 @@ static void handleBulkCmd(const char *cmd) {
 				if (!((periph >= 0x10u && periph <= 0x3Fu) || periph == 0xFDu)) continue;
 				const uint32_t owner = rd32(vCnfg, apid * 4u) & 0x7u;
 				uint8_t pt = 0, ps = 0, r6 = 0, r7 = 0, r8 = 0, r9 = 0, ra = 0, rb = 0;
-				uint8_t c40 = 0, c41 = 0, c42 = 0, c65 = 0, c80 = 0;
+				uint8_t c40 = 0, c45 = 0, c50 = 0, c51 = 0, c52 = 0, c60 = 0, c68 = 0, c80 = 0;
 				bool ok = false;
 				if (&nuwa_spmi_lock) nuwa_spmi_lock();
 				ok = obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x04u, &pt) &&
@@ -1558,19 +1558,22 @@ static void handleBulkCmd(const char *cmd) {
 					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x09u, &r9);
 					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x0Au, &ra);
 					(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x0Bu, &rb);
-					if (periph == 0x27u || periph == 0x29u) {
+					if (periph == 0x29u) {
 						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x40u, &c40);
-						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x41u, &c41);
-						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x42u, &c42);
-						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x65u, &c65);
+						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x45u, &c45);
+						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x50u, &c50);
+						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x51u, &c51);
+						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x52u, &c52);
+						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x60u, &c60);
+						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x68u, &c68);
 						(void)obsRd(apid, static_cast<uint16_t>(periph << 8) | 0x80u, &c80);
 					}
 				}
 				if (&nuwa_spmi_unlock) nuwa_spmi_unlock();
-				char row[160];
-				if (periph == 0x27u || periph == 0x29u) {
-					snprintf(row, sizeof(row), "PPID=%03x apid=%u ee=%u type=%02x/%02x r6..b=%02x %02x %02x %02x %02x %02x c40..42=%02x %02x %02x c65=%02x c80=%02x\r\n",
-					         ppid, apid, owner, pt, ps, r6, r7, r8, r9, ra, rb, c40, c41, c42, c65, c80);
+				char row[180];
+				if (periph == 0x29u) {
+					snprintf(row, sizeof(row), "PPID=%03x apid=%u ee=%u type=%02x/%02x r6..b=%02x %02x %02x %02x %02x %02x c40=%02x c45=%02x c50..52=%02x %02x %02x c60=%02x c68=%02x c80=%02x\r\n",
+					         ppid, apid, owner, pt, ps, r6, r7, r8, r9, ra, rb, c40, c45, c50, c51, c52, c60, c68, c80);
 				} else {
 					snprintf(row, sizeof(row), "PPID=%03x apid=%u ee=%u type=%02x/%02x r6..b=%02x %02x %02x %02x %02x %02x\r\n",
 					         ppid, apid, owner, pt, ps, r6, r7, r8, r9, ra, rb);

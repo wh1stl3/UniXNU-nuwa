@@ -1,0 +1,18 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10371,6 +10371,14 @@ pmap_batch_set_cache_attributes_internal(
+ 			}
+ 
+ 			pvh_unlock(pai);
++
++			/* UniXNU: as pmap_set_cache_attributes() does, a page leaving write-back loses its lines
++			 * (pmap_sync_page_attributes_phys). Non-Apple SoCs (SM8550) do not keep cache lines coherent
++			 * across attribute changes: a page made write-combined keeps dirty lines of its cacheable
++			 * zero-fill, causing 64-byte black blotches on newly allocated WC IOSurfaces/transitions. */
++			if (wimg_bits_new != wimg_bits_prev && wimg_bits_new != VM_WIMG_RT) {
++				pmap_sync_wimg(pn, wimg_bits_prev, wimg_bits_new);
++			}
+ 
+ 			page_index++;
+ 

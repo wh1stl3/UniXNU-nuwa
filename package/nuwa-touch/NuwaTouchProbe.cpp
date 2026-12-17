@@ -500,11 +500,11 @@ void stage4PollLoop(Session &s) {
             static bool palmSuppressed = false;
             static int palmStartX = 0;
             if (n > 0) {
-                /* Curved-screen edge palm rejection (outer 28px on left/right curved edges,
-                 * excluding bottom 200px Home bar): suppress static palm touches until inward swipe >= 24px. */
+                /* Curved-screen edge palm rejection (outer 16px on left/right curved edges,
+                 * above the keyboard/bottom area ry < 21000 so '123'/shift/enter keys work). */
                 const int rx = pts[0].x;
                 const int ry = pts[0].y;
-                const bool inCurvedEdge = (ry < 30000) && (rx < 280 || rx > 14120);
+                const bool inCurvedEdge = (ry < 21000) && (rx < 160 || rx > 14240);
                 if (!s.hidDown) {
                     if (inCurvedEdge && !palmSuppressed) {
                         palmSuppressed = true;
