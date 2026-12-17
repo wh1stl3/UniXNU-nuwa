@@ -1466,7 +1466,13 @@ def build(headers_archive, xnu_dir, output):
             else:
                 argv.append(a)
             i += 1
-        argv.extend(["-Wno-error", "-w", *extra])
+        bk_cache = str(DEVICE / ".bk-cache")
+        argv.extend([
+            f"-ffile-prefix-map={bk_cache}=/__nuwa_cache__",
+            f"-fmacro-prefix-map={bk_cache}=/__nuwa_cache__",
+            f"-fdebug-prefix-map={bk_cache}=/__nuwa_cache__",
+            "-Wno-error", "-w", *extra,
+        ])
         if cc_wrapper:
             argv = [cc_wrapper, *argv]
         subprocess.run(argv, env=env, cwd=str(work), check=True)
@@ -1483,11 +1489,16 @@ def build(headers_archive, xnu_dir, output):
 
     variant = load_variant()
 
+    def pinned_base(rel):
+        cand = DEVICE / ".bk-cache/pinned-unixnu" / rel
+        return cand if cand.exists() else BASE / rel
+
     # 1. ArmDTPlatform & ArmCpu (must replay IOPlatformExpert.cpo.json for XNU IOKit ABI/meta_features.h)
     armdt_o = replay_xnu_cpp(BASE / "drivers/ArmDTPlatform/ArmDTPlatform.cpp", work / "obj/ArmDTPlatform.o")
     make_archive("libArmDTPlatform.a", [armdt_o])
 
-    armcpu_o = replay_xnu_cpp(BASE / "drivers/ArmCpu/ArmCpu.cpp", work / "obj/ArmCpu.o")
+    armcpu_src = pinned_base("drivers/ArmCpu/ArmCpu.cpp")
+    armcpu_o = replay_xnu_cpp(armcpu_src, work / "obj/ArmCpu.o")
     make_archive("libArmCpu.a", [armcpu_o])
 
     # 2. BootProgress (r12 renderer with boot-progress-scale=3 + r13 stubs + post-event/sync-draw hooks)
@@ -1527,7 +1538,7 @@ def build(headers_archive, xnu_dir, output):
 
     # 3. NativeLegacyDisplay (+ GopFramebuffer/NativeLegacyDisplay.cpp adapted with --cpu-only --no-software-vsync + NuwaDisplayRefresh)
     verify_abi = load_mod("verify_nuwa_display_host_abi", DEVICE / "scripts/verify-nuwa-display-host-abi.py")
-    gfb_src_path = BASE / "drivers/GopFramebuffer/NativeLegacyDisplay.cpp"
+    gfb_src_path = pinned_base("drivers/GopFramebuffer/NativeLegacyDisplay.cpp")
     gfb_src_text = gfb_src_path.read_text()
     gfb_src_text = verify_abi.adapt_source(gfb_src_text, gfb_src_path)
     if not variant["gpu"]:
@@ -1589,7 +1600,7 @@ def build(headers_archive, xnu_dir, output):
     gfb_o = replay_xnu_cpp(
         gfb_staged,
         work / "obj/NativeLegacyDisplay.o",
-        ["-I", str(derived), "-I", str(BASE / "drivers/GopFramebuffer"), "-iquote", str(DEVICE / "scripts/host")],
+        ["-I", str(derived), "-I", str(pinned_base("drivers/GopFramebuffer")), "-iquote", str(DEVICE / "scripts/host")],
     )
     gfb_late_o = late_transform(gfb_o, work / "obj/NativeLegacyDisplay.late.o", "__GLOBAL__sub_I_NativeLegacyDisplay.cpp")
     verify_abi.inspect_initializers(BASE, gfb_o.read_bytes(), gfb_late_o.read_bytes())
@@ -2013,7 +2024,7 @@ def build(headers_archive, xnu_dir, output):
 
     # 10b1c. NuwaWifi (SM8550 PCIe0 + WCN7850 17cb:1107 + Ath12kWifiLegacy MHI/QMI/WMI)
     wifi_dir = DEVICE / "package/wifi"
-    smmu4k_dir = BASE / "kits/ArmSmmu4K"
+    smmu4k_dir = pinned_base("kits/ArmSmmu4K")
     wifi_o = replay_xnu_cpp(
         wifi_dir / "NuwaWifi.cpp",
         work / "obj/NuwaWifi.o",
@@ -2125,13 +2136,13 @@ def build(headers_archive, xnu_dir, output):
     if variant["gpu"]:
         gpu_dir = DEVICE / "package/nuwa-gpu"
         gpu_inputs_dir = gpu_dir / "include"
-        smmu_kit = BASE / "kits/ArmSmmu4K"
+        smmu_kit = pinned_base("kits/ArmSmmu4K")
         pm4_kit = BASE / "kits/AdrenoPM4"
         fw_kit = BASE / "kits/AdrenoFirmware"
         sm8550_plat = WORKSPACE / "UniXNU-sm8550-common/kits/Sm8550Platform"
-        adreno_drv = BASE / "drivers/Adreno740"
+        adreno_drv = pinned_base("drivers/Adreno740")
         adreno_metal = BASE / "drivers/AdrenoMetal"
-        gfb_dir = BASE / "drivers/GopFramebuffer"
+        gfb_dir = pinned_base("drivers/GopFramebuffer")
 
         compat_inc = work / "src/nuwa-gpu-compat"
         compat_inc.mkdir(parents=True, exist_ok=True)
