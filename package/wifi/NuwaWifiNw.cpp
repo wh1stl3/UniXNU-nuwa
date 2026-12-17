@@ -352,6 +352,46 @@ int pMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data) {
 }
 
 constexpr uint32_t kMsiAddrLo = 0x820u, kMsiAddrHi = 0x824u, kMsiEnable0 = 0x828u, kMsiMask0 = 0x82Cu, kMsiStatus0 = 0x830u, kMsiSpi = 141u;
+// PCIe ASPM L1 (from UniXNU-sheng/package/ShengPowerBus.h & WifiProbe.cpp, BSD-2-Clause-Patent)
+constexpr uint32_t kRcLinkCap  = 0x7Cu;
+constexpr uint32_t kRcLinkCtl  = 0x80u;
+constexpr uint32_t kAspmL1Cap  = (1u << 11);
+constexpr uint32_t kAspmMask   = 0x3u;
+constexpr uint32_t kAspmL1Bit  = 0x2u;
+volatile uint32_t gAspmSup = 0, gAspmEn = 0, gAspmCtl = 0;
+
+static inline uint32_t aspmL1Word(uint32_t cur, bool enable) {
+	return (cur & ~kAspmMask) | (enable ? kAspmL1Bit : 0u);
+}
+
+static int applyWifiAspm(bool enable) {
+	if (!gCfg || !gDbi || !gPcieCap) return -1;
+	const uint32_t rcCap = gDbi[kRcLinkCap / 4];
+	const uint32_t epCap = gCfg[(gPcieCap + 0x0Cu) / 4];
+	const bool sup = ((rcCap & kAspmL1Cap) != 0u) && ((epCap & kAspmL1Cap) != 0u);
+	__atomic_store_n(&gAspmSup, sup ? 1u : 0u, __ATOMIC_RELEASE);
+	if (enable && !sup) return -3;
+	if (enable) {
+		// PCIe Base Spec: enable upstream (Root Port) first, then downstream (Endpoint).
+		gDbi[kRcLinkCtl / 4] = aspmL1Word(gDbi[kRcLinkCtl / 4], true);
+		__asm__ volatile("dsb sy" ::: "memory");
+		gCfg[(gPcieCap + 0x10u) / 4] = aspmL1Word(gCfg[(gPcieCap + 0x10u) / 4], true);
+		__asm__ volatile("dsb sy" ::: "memory");
+	} else {
+		// Disable downstream (Endpoint) first, then upstream (Root Port).
+		gCfg[(gPcieCap + 0x10u) / 4] = aspmL1Word(gCfg[(gPcieCap + 0x10u) / 4], false);
+		__asm__ volatile("dsb sy" ::: "memory");
+		gDbi[kRcLinkCtl / 4] = aspmL1Word(gDbi[kRcLinkCtl / 4], false);
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+	const uint32_t rcCtl = gDbi[kRcLinkCtl / 4] & 0xFFFFu;
+	const uint32_t epCtl = gCfg[(gPcieCap + 0x10u) / 4] & 0xFFFFu;
+	__atomic_store_n(&gAspmCtl, (rcCtl << 16) | epCtl, __ATOMIC_RELEASE);
+	const bool nowOn = ((rcCtl & kAspmL1Bit) != 0u) && ((epCtl & kAspmL1Bit) != 0u);
+	__atomic_store_n(&gAspmEn, nowOn ? 1u : 0u, __ATOMIC_RELEASE);
+	return 0;
+}
+
 volatile uint32_t gMsiCount = 0, gWake = 0, gStartDone = 0;
 volatile int32_t gStartRc = -99;
 bool gMsiAttached = false;
@@ -455,8 +495,11 @@ extern "C" void nuwa_wifi_nw_diag(char *buf, size_t cap) {
 	const uint32_t dpDi = (&nuwa_wifi_dp_stats != nullptr) ? __atomic_load_n(&nuwa_wifi_dp_stats[3], __ATOMIC_RELAXED) : 0u;
 	const uint32_t ip4 = (&nuwa_wifi_ip4_be != nullptr) ? __atomic_load_n(&nuwa_wifi_ip4_be, __ATOMIC_ACQUIRE) : 0u;
 	const uint8_t *ipb = reinterpret_cast<const uint8_t *>(&ip4);
-	snprintf(buf, cap, "mhi=%x ee=%x flt=%x dp=%u/%u/%u/%u ip=%u.%u.%u.%u net=%u/%u/%u/%u[%s] log=[%.40s]",
+	snprintf(buf, cap, "mhi=%x ee=%x flt=%x aspm=%u/%u/%x dp=%u/%u/%u/%u ip=%u.%u.%u.%u net=%u/%u/%u/%u[%s] log=[%.32s]",
 	         mhiSt, ee, gFault ? static_cast<unsigned>(*gFault) : 0u,
+	         __atomic_load_n(&gAspmEn, __ATOMIC_RELAXED),
+	         __atomic_load_n(&gAspmSup, __ATOMIC_RELAXED),
+	         __atomic_load_n(&gAspmCtl, __ATOMIC_RELAXED),
 	         dpTx, dpRx, dpDo, dpDi, ipb[0], ipb[1], ipb[2], ipb[3],
 	         __atomic_load_n(&nuwa_wifi_net_stats[0], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[1], __ATOMIC_RELAXED),
@@ -510,6 +553,13 @@ extern "C" void nuwa_wifi_nw_run(volatile uint32_t *bar, size_t barBytes,
 		if (netDone) nuwa_wifi_net_flush_rx();
 		if (!netDone && nw_wifi_stats.stage >= 4u) {
 			netDone = true;
+			unsigned aspmArg = 1u;
+			(void)PE_parse_boot_argn("wifi-aspm", &aspmArg, sizeof(aspmArg));
+			if (aspmArg != 0u) {
+				const int arc = applyWifiAspm(true);
+				nwLog(5, "wifi: ASPM L1 enable rc=%d en=%u sup=%u ctl=%08x",
+				      arc, gAspmEn, gAspmSup, gAspmCtl);
+			}
 			nwLog(5, "wifi: network side %s", netStart() ? "started" : "failed");
 		}
 		if (!busy) {

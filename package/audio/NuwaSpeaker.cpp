@@ -91,10 +91,12 @@ constexpr uint8_t  kAmpAddrRight         = 0x40u;
 constexpr uint8_t  kAmpAddrLeft          = 0x42u;
 constexpr uint32_t kCsRegDevId           = 0x00000000u;
 constexpr uint32_t kCsRegRevId           = 0x00000004u;
+constexpr uint32_t kCsRegOtpId           = 0x00000008u; // Factory OTP map ID (0x01/0x08 -> map 1)
 constexpr uint32_t kCsRegSftReset        = 0x00000020u;
 constexpr uint32_t kCsRegTestKey         = 0x00000040u;
 constexpr uint32_t kCsRegPwrCtrl1        = 0x00002014u;
 constexpr uint32_t kCsRegPwrCtrl2        = 0x00002018u;
+constexpr uint32_t kCsRegTrimOsc         = 0x00002030u; // bit 7: TRIM_OSC_TRIM_DONE (pdx203/Cs35l41Otp.h)
 constexpr uint32_t kCsRegPupPatch        = 0x00002084u;
 constexpr uint32_t kCsRegGpioPadCtrl     = 0x0000242Cu;
 constexpr uint32_t kCsRegPwrmgtSts       = 0x00002908u;
@@ -141,6 +143,8 @@ struct AmpState {
 	uint32_t devId;
 	uint32_t revId;
 	uint32_t otpOk;
+	uint32_t otpId;
+	uint32_t otpTrimDone;
 	uint32_t cfgOk;
 	int32_t  rc;
 };
@@ -160,11 +164,13 @@ static volatile uint32_t gSpkFunc = 0;
 static volatile uint32_t gSpkAckCount = 0;
 static volatile uint32_t gSpkFirstAck = 0;
 static AmpState gAmps[2] = {
-	{ kAmpAddrRight, 1u, 0u, 0u, 0u, 0u, 0 },
-	{ kAmpAddrLeft,  0u, 0u, 0u, 0u, 0u, 0 },
+	{ kAmpAddrRight, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0 },
+	{ kAmpAddrLeft,  0u, 0u, 0u, 0u, 0u, 0u, 0u, 0 },
 };
 static Region gSePersist;
 static volatile uint32_t gSpkActive = 0;
+static volatile uint32_t gSpkPwrOnCnt = 0;
+static volatile uint32_t gSpkPwrOffCnt = 0;
 static volatile uint32_t gSpkActiveIrq[2] = { 0u, 0u };
 static volatile uint32_t gSpkMidDiag[2] = { 0u, 0u };
 static bool gStarted = false;
@@ -403,7 +409,14 @@ int probeAndConfigAmp(uintptr_t se, AmpState &a) {
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegBstCoeff,   0xFFFFu, (0x24u << 8) | 0x24u);
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegBstSlope,   0xFF03u, 0x75u << 8);
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegBstPeakCur, 0x7Fu,   0x40u);
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl2,   0x30u,   2u << 4); // BST_EN = 2
+	// Keep boost converter (BST_EN bits [5:4]) OFF while idle; enabled on-demand in StartIO.
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl2,   0x30u,   0u);
+	// Factory OTP calibration readback check (OTPID + TRIM_OSC_TRIM_DONE, ref pdx203/Cs35l41Otp.h)
+	{
+		uint32_t otpId = 0u, trimOsc = 0u;
+		if (csRead32(se, a.addr7, kCsRegOtpId, otpId) == 0) a.otpId = otpId & 0xFFu;
+		if (csRead32(se, a.addr7, kCsRegTrimOsc, trimOsc) == 0) a.otpTrimDone = (trimOsc >> 7) & 1u;
+	}
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegGpioPadCtrl, 0x07000000u, 4u << 24);
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspCtrl3,   0x3u, 0x3u);
 	for (uint32_t m = 0u; m < 4u && rc == 0; ++m) {
@@ -582,6 +595,7 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 			// -6.0 dB digital headroom (-48 * 0.125 dB, 11-bit two's complement << 3)
 			constexpr uint32_t kCsVolNeg6DbRaw = (static_cast<uint32_t>(-48) & 0x7FFu) << 3;
 			if (r == 0) r = csUpdateBits(se, a, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolNeg6DbRaw);
+			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x30u, 2u << 4); // BST_EN = 2 on-demand
 			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl1, 0x01u, 0x01u);  // GLOBAL_EN = 1
 			if (r != 0 && rc == 0) rc = r;
 		}
@@ -597,6 +611,7 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 			__atomic_store_n(&gSpkActiveIrq[i], (st1 & 0xFFFF0000u) | (st3 & 0xFFFFu), __ATOMIC_RELEASE);
 		}
 		__atomic_store_n(&gSpkActive, 1u, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&gSpkPwrOnCnt, 1u, __ATOMIC_RELAXED);
 	} else {
 		for (unsigned i = 0; i < 2u; ++i) {
 			const uint8_t a = gAmps[i].addr7;
@@ -607,7 +622,7 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 			if (i == 0u) __atomic_store_n(&gSpkActiveIrq[0], st1, __ATOMIC_RELEASE);
 			if (i == 0u) __atomic_store_n(&gSpkActiveIrq[1], (pms << 16) | (st3 & 0xFFFFu), __ATOMIC_RELEASE);
 			int r = csUpdateBits(se, a, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolMuteRaw);
-			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x01u, 0x00u); // AMP_EN = 0
+			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x31u, 0x00u); // AMP_EN = 0, BST_EN = 0 (zero idle boost leak)
 			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl1, 0x01u, 0x00u); // GLOBAL_EN = 0
 			if (r != 0 && rc == 0) rc = r;
 		}
@@ -623,6 +638,7 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 			(void)csUpdateBits(se, a, kCsRegAspEnables1, 1u << 16, 0u);
 		}
 		__atomic_store_n(&gSpkActive, 0u, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&gSpkPwrOffCnt, 1u, __ATOMIC_RELAXED);
 	}
 	if (outIrq0) *outIrq0 = __atomic_load_n(&gSpkActiveIrq[0], __ATOMIC_RELAXED);
 	if (outIrq1) *outIrq1 = __atomic_load_n(&gSpkActiveIrq[1], __ATOMIC_RELAXED);
@@ -646,7 +662,7 @@ extern "C" void nuwa_speaker_poll_diag(void) {
 extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d act=%u irq=%x/%x mid=%x/%x pin=%x",
+	         "SPK st=%u fw=%x id0=%08x/%02x id1=%08x/%02x rc=%d/%d act=%u pwr=%u/%u otp=%02x/%u:%02x/%u irq=%x/%x mid=%x/%x pin=%x",
 	         static_cast<unsigned>(gSpkStage),
 	         static_cast<unsigned>(gSpkFwRev),
 	         static_cast<unsigned>(gAmps[0].devId),
@@ -656,6 +672,12 @@ extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 	         static_cast<int>(gAmps[0].rc),
 	         static_cast<int>(gAmps[1].rc),
 	         static_cast<unsigned>(__atomic_load_n(&gSpkActive, __ATOMIC_RELAXED)),
+	         static_cast<unsigned>(__atomic_load_n(&gSpkPwrOnCnt, __ATOMIC_RELAXED)),
+	         static_cast<unsigned>(__atomic_load_n(&gSpkPwrOffCnt, __ATOMIC_RELAXED)),
+	         static_cast<unsigned>(gAmps[0].otpId),
+	         static_cast<unsigned>(gAmps[0].otpTrimDone),
+	         static_cast<unsigned>(gAmps[1].otpId),
+	         static_cast<unsigned>(gAmps[1].otpTrimDone),
 	         static_cast<unsigned>(__atomic_load_n(&gSpkActiveIrq[0], __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(__atomic_load_n(&gSpkActiveIrq[1], __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(__atomic_load_n(&gSpkMidDiag[0], __ATOMIC_RELAXED)),

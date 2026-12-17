@@ -2704,14 +2704,20 @@ static void adspThreadEntry(void *, wait_result_t) {
 			const uint32_t sdpMa = __atomic_load_n(&gUsbSdpLimitMa, __ATOMIC_RELAXED);
 			if (uOn != 0u && sdpMa > 0u) {
 				const uint32_t curMaxMa = gTelem.usbCurrMaxMa;
+				const uint32_t curIclMa = __atomic_load_n(&gUsbIclMa, __ATOMIC_RELAXED);
 				uint32_t wantMa = 0u;
 				if (screenOff) {
-					// Screen off: boost SDP to 1500mA or non-SDP to 3000mA if currently lower
+					// Screen off: boost SDP to 1500mA or non-SDP/CDP to 3000mA if currently lower
 					wantMa = (curMaxMa <= 1000u) ? 1500u : 3000u;
-				} else if (curMaxMa > 0u && curMaxMa < sdpMa) {
+				} else if ((curMaxMa > 0u && curMaxMa < sdpMa) ||
+				           (curIclMa > 0u && curIclMa < sdpMa)) {
+					// Bright screen: request up to sdpMa (default 1500 mA) via ADSP pmic_glink
+					// (ADSP hardware AICL backs off automatically if VBUS sags; never touch APPS SCPQ).
 					wantMa = sdpMa;
 				}
-				if (wantMa > 0u && (wantMa != lastAppliedLimitMa || screenOff != lastScreenOff)) {
+				const bool iclDropped = (wantMa > 0u && curIclMa > 0u && curIclMa + 100u < wantMa &&
+				                         (gTelem.pollCount % 3u) == 0u);
+				if (wantMa > 0u && (wantMa != lastAppliedLimitMa || screenOff != lastScreenOff || iclDropped)) {
 					const bool ok5 = glink.setBattmgrProp(kOpUsbPropSet, kUsbPropInputCurrLim, wantMa * 1000u);
 					const bool ok4 = glink.setBattmgrProp(kOpUsbPropSet, kUsbPropCurrMax, wantMa * 1000u);
 					__atomic_store_n(&gUsbSetMask, (ok4 ? 1u : 0u) | (ok5 ? 2u : 0u), __ATOMIC_RELEASE);

@@ -273,7 +273,9 @@ static void gpuDcvsThread(void *, wait_result_t) {
 	gmuWr(0x1f841u, (sel0 & ~0xffu) | 5u);
 	gmuWr(0x1f840u, 1u);
 
-	unsigned floor = 3u, boostMs = 1000u;
+	// Wave B1 bright-screen idle floor: allow quiet desktop to drop to L1 (220 MHz)
+	// while keeping instant bounce-back on touch (kGpuTop) or GPU wake (>=578 MHz).
+	unsigned floor = 1u, boostMs = 1000u;
 	(void)PE_parse_boot_argn("nuwa-gpu-dcvs-min", &floor, sizeof(floor));
 	if (floor < 1u) floor = 1u;
 	if (floor > kGpuTop) floor = kGpuTop;
@@ -313,8 +315,9 @@ static void gpuDcvsThread(void *, wait_result_t) {
 	native_gpu_dcvs[0] = 1u;
 	voteLevel(floor);
 
+	bool quietAtFloor = false;
 	for (;;) {
-		IOSleep(8);
+		IOSleep(quietAtFloor ? 40u : 8u);
 		const uint64_t t = mach_absolute_time();
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(t - lastT, &ns);
@@ -408,6 +411,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
 		if (touchActive) {
 			want = kGpuTop;
 		}
+		quietAtFloor = !active && !touchActive && (want <= floor) &&
+		               ((t - idleSince) >= idleDropAbs);
 		if (&nuwa_therm_gpu_max_lvl != nullptr) {
 			const unsigned capLvl = __atomic_load_n(&nuwa_therm_gpu_max_lvl, __ATOMIC_RELAXED);
 			if (capLvl >= 1u && want > capLvl) want = capLvl;

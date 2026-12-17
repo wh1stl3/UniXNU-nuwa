@@ -233,6 +233,11 @@ static void cpuFreqThread(void *, wait_result_t) {
 	}
 	uint32_t thermTick = 0u;
 	uint32_t thermLvl = 0u;
+	unsigned idleSaveArg = 1u;
+	(void)PE_parse_boot_argn("nuwa-cpufreq-idle-save", &idleSaveArg, sizeof(idleSaveArg));
+	const bool idleSave = (idleSaveArg != 0u);
+	bool quietIdle = false;
+	uint32_t quietTicks = 0u;
 
 	for (;;) {
 		if ((thermTick++ & 0xfu) == 0u) {
@@ -295,7 +300,7 @@ static void cpuFreqThread(void *, wait_result_t) {
 			__atomic_store_n(&nuwa_therm_gpu_max_lvl, gpuCap, __ATOMIC_RELAXED);
 		}
 		const uint32_t rawThermCapPct = __atomic_load_n(&nuwa_therm_cpu_cap_pct, __ATOMIC_RELAXED);
-		IOSleep(16);
+		IOSleep(quietIdle ? 32u : 16u);
 		uint64_t nowNs = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
 
@@ -360,6 +365,19 @@ static void cpuFreqThread(void *, wait_result_t) {
 		ringIdx = (ringIdx + 1u) % kRingLen;
 		if (ringIdx == 0u) ringWarm = true;
 
+		uint32_t maxDomUtilAll = 0u;
+		for (unsigned int c = 0; c < ncpu; ++c) {
+			if (cpuUtilPm[c] > maxDomUtilAll) maxDomUtilAll = cpuUtilPm[c];
+		}
+		if (idleSave && uiReady && !bootBoost && !touchBoost && !gpuFloor && maxDomUtilAll < 120u) {
+			if (quietTicks < 16u) ++quietTicks;
+			quietIdle = (quietTicks >= 16u);
+		} else {
+			quietTicks = 0u;
+			quietIdle = false;
+		}
+		const uint32_t downStreakLimit = quietIdle ? 1u : 6u;
+
 		uint32_t maxRatioPm = 0u;
 		for (unsigned d = 0; d < 3u; ++d) {
 			if (!gDom[d].enabled) continue;
@@ -374,6 +392,11 @@ static void cpuFreqThread(void *, wait_result_t) {
 					if (c < 8u && cpuUtilPm[c] > domUtilPm) domUtilPm = cpuUtilPm[c];
 				}
 				needKhz = (maxKhz * domUtilPm * 5u) / 4000u; /* 1.25x headroom on busiest CPU */
+				if (quietIdle) {
+					/* Wave B1 bright-screen idle floor: Gold (d1) -> 499 MHz, Prime (d2) -> 595 MHz */
+					if (d == 1u && needKhz > 499200u) needKhz = 499200u;
+					if (d == 2u && needKhz > 595200u) needKhz = 595200u;
+				}
 				if (touchBoost) {
 					if (d == 1u) {
 						needKhz = (maxKhz * 90u) / 100u;
@@ -397,8 +420,9 @@ static void cpuFreqThread(void *, wait_result_t) {
 				writeLevel(gDom[d], want, false);
 				gDom[d].lowStreak = 0u;
 			} else if (!bootBoost && gDom[d].cur > 0u &&
-			           needKhz <= (gDom[d].khz[gDom[d].cur - 1u] * 85u) / 100u) {
-				if (++gDom[d].lowStreak >= 6u) {
+			           (quietIdle ? (want < gDom[d].cur)
+			                      : (needKhz <= (gDom[d].khz[gDom[d].cur - 1u] * 85u) / 100u))) {
+				if (++gDom[d].lowStreak >= downStreakLimit) {
 					writeLevel(gDom[d], gDom[d].cur - 1u, false);
 					gDom[d].lowStreak = 0u;
 				}
@@ -414,6 +438,8 @@ static void cpuFreqThread(void *, wait_result_t) {
 				l3RatioPm = 1000u;
 			} else if (gpuFloor && l3RatioPm < 700u) {
 				l3RatioPm = 700u;
+			} else if (quietIdle) {
+				l3RatioPm = 0u;
 			}
 			if (l3RatioPm > thermCapPct * 10u) l3RatioPm = thermCapPct * 10u;
 			const uint32_t l3Need = (gL3.khz[gL3.rows - 1u] * l3RatioPm) / 1000u;
@@ -425,7 +451,7 @@ static void cpuFreqThread(void *, wait_result_t) {
 				writeLevel(gL3, l3Want, true);
 				gL3.lowStreak = 0u;
 			} else if (!bootBoost && gL3.cur > 0u && l3Want < gL3.cur) {
-				if (++gL3.lowStreak >= 6u) {
+				if (++gL3.lowStreak >= downStreakLimit) {
 					writeLevel(gL3, gL3.cur - 1u, true);
 					gL3.lowStreak = 0u;
 				}
