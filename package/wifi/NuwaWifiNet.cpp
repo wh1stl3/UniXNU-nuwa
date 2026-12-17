@@ -55,6 +55,7 @@ static int boot_kthread_report(const char *, char *out, unsigned size) { if (siz
 static unsigned boot_cpu_kick(char *out, unsigned size) { if (size) snprintf(out, size, "not available on nuwa"); return 0; }
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
+extern "C" volatile uint32_t nuwa_wifi_dp_stats[4];
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
 
@@ -243,7 +244,8 @@ void on_rx(const uint8_t *eth, size_t length) {
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc); inc.packets_in = 1; inc.bytes_in = static_cast<uint32_t>(length);
   const errno_t e = ifnet_input(gIf, m, &inc);
-  if (e) { gRxErrors++; gRxLastError = e; } else gRxFrames++;
+  if (e) { gRxErrors++; gRxLastError = e; } else { gRxFrames++; __atomic_fetch_add(&nuwa_wifi_dp_stats[1], 1u, __ATOMIC_RELAXED); }
+  __atomic_store_n(&nuwa_wifi_dp_stats[3], gKindsIn.dhcp, __ATOMIC_RELAXED);
 }
 const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx };
 
@@ -254,7 +256,7 @@ errno_t if_output(ifnet_t, mbuf_t m) {
     uint8_t frame[2000]; mbuf_copydata(m, 0, length, frame);
     note_frame(frame, length, true);
     if (nw_wifi_tx(frame, length)) log(6, "wifi-net: a frame was dropped (queue full)");
-    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); nuwa_wifi_wake();}
+    else { __atomic_fetch_add(&nuwa_wifi_dp_stats[0], 1u, __ATOMIC_RELAXED); __atomic_store_n(&nuwa_wifi_dp_stats[2], gKindsOut.dhcp, __ATOMIC_RELAXED); ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); nuwa_wifi_wake(); }
   }
   mbuf_freem(m);
   return 0;
@@ -529,6 +531,7 @@ class IONetworkStack : public IOService {
 OSDefineMetaClassAndStructors(IONetworkStack, IOService);
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
+extern "C" volatile uint32_t nuwa_wifi_dp_stats[4];
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
 
@@ -733,6 +736,7 @@ extern "C" void nuwa_iokit_busy_row(char *buf, size_t cap) {
 }
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4] = { 0, 0, 0, 0 };
+extern "C" volatile uint32_t nuwa_wifi_dp_stats[4] = { 0, 0, 0, 0 };
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8] = { 0 };
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos = 0;
 
