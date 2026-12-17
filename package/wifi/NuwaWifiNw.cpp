@@ -25,6 +25,7 @@ extern "C" int nuwa_wifi_firmware_get(const char *name, const uint8_t **data, si
 extern "C" uint8_t *nuwa_wifi_dma_cached_alias(const uint8_t *wc);
 extern "C" void nuwa_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_NuwaWifiNet.cpp");
 extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]);
+extern "C" volatile uint32_t nuwa_wifi_net_stats[4];
 
 namespace {
 
@@ -432,13 +433,15 @@ extern "C" void nuwa_wifi_nw_diag(char *buf, size_t cap) {
 			ee = gBar[(bhi + 0x28u) / 4];
 		}
 	}
-	snprintf(buf, cap, "mhi=%x ee=%x flt=%x fw=%s(%d,%u) w=%llu/%llx log=[%.64s]",
+	snprintf(buf, cap, "mhi=%x ee=%x flt=%x net=%u/%u/%u/%u fw=%s(%d,%u) log=[%.64s]",
 	         mhiSt, ee, gFault ? static_cast<unsigned>(*gFault) : 0u,
+	         __atomic_load_n(&nuwa_wifi_net_stats[0], __ATOMIC_RELAXED),
+	         __atomic_load_n(&nuwa_wifi_net_stats[1], __ATOMIC_RELAXED),
+	         __atomic_load_n(&nuwa_wifi_net_stats[2], __ATOMIC_RELAXED),
+	         __atomic_load_n(&nuwa_wifi_net_stats[3], __ATOMIC_RELAXED),
 	         gLastFwName,
 	         static_cast<int>(__atomic_load_n(&gLastFwRc, __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(__atomic_load_n(&gLastFwSz, __ATOMIC_RELAXED)),
-	         static_cast<unsigned long long>(nw_wifi_where[0]),
-	         static_cast<unsigned long long>(nw_wifi_where[1]),
 	         gLastNwLog);
 }
 

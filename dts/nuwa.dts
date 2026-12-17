@@ -14,6 +14,13 @@
 	chosen {
 	};
 
+	wlan {
+		compatible = "qcom,wcn7850";
+		device_type = "wlan";
+		unixnu,adt-name = "wlan";
+		status = "okay";
+	};
+
 	/*
 	 * 单一连续 DRAM 范围是硬要求（UniXNU scripts/unixnu/devicetree.py 的 ADT 交接只接受一个
 	 * 连续 /memory 区间），所以不拆分实机 FDT 的多段 reg。此处保留 R-012 批准 A（2026-10-24）
