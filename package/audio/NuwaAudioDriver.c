@@ -1,14 +1,55 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Minimal iOS AudioServerPlugIn (NuwaAudio.driver) for nuwa (SM8550).
-// Exposes a single stereo 48kHz output device ('thun' transport) with Volume + Mute controls
-// so mediaserverd / SpringBoard Volume HUD and Control Center volume slider operate cleanly.
+// iOS AudioServerPlugIn (NuwaAudio.driver) for nuwa (Xiaomi 13 Pro, SM8550, iOS 16.7.16).
+// Bridges mediaserverd/audiomxd to kernel IOService "NuwaAudio" (NuwaAudioService.cpp / NuwaAdsp.cpp)
+// over shared memory rings (NuwaAudioAbi.h) and impersonates the built-in iPhone "Codec" speaker device
+// so VirtualAudio creates the built-in speaker route, Control Center volume slider works, and real audio
+// streams to the Dual CS35L41 AudioReach speaker graph.
 #include <stddef.h>
 #include <stdint.h>
+#ifdef NUWA_NO_SDK
+/* Self-contained Darwin arm64 ABI declarations (exact XNU / libSystem.B.dylib layout) */
+typedef uint32_t mach_port_t;
+typedef uint32_t task_port_t;
+typedef int32_t  kern_return_t;
+typedef uint64_t mach_vm_address_t;
+typedef uint64_t mach_vm_size_t;
+#define KERN_SUCCESS 0
+#define KERN_FAILURE 5
+#define RTLD_LAZY    0x1
+#define RTLD_DEFAULT ((void *)-2)
+typedef struct { uint32_t numer; uint32_t denom; } mach_timebase_info_data_t;
+typedef struct { long __sig; char __opaque[56]; } pthread_mutex_t;
+#define PTHREAD_MUTEX_INITIALIZER { 0x32AAABA7L, { 0 } }
+typedef void *pthread_t;
+struct timespec { long tv_sec; long tv_nsec; };
+extern mach_port_t mach_task_self_;
+#define mach_task_self() mach_task_self_
+extern uint64_t mach_absolute_time(void);
+extern kern_return_t mach_timebase_info(mach_timebase_info_data_t *info);
+extern int pthread_mutex_lock(pthread_mutex_t *m);
+extern int pthread_mutex_unlock(pthread_mutex_t *m);
+extern int pthread_create(pthread_t *th, const void *attr, void *(*fn)(void *), void *arg);
+extern int pthread_detach(pthread_t th);
+extern int nanosleep(const struct timespec *rqtp, struct timespec *rmtp);
+extern void *dlopen(const char *path, int mode);
+extern void *dlsym(void *handle, const char *symbol);
+extern void *memset(void *b, int c, size_t len);
+extern void *memcpy(void *dst, const void *src, size_t n);
+extern int   memcmp(const void *s1, const void *s2, size_t n);
+extern float powf(float x, float y);
+extern float sqrtf(float x);
+static inline float fabsf(float x) { return __builtin_fabsf(x); }
+static inline float fminf(float a, float b) { return a < b ? a : b; }
+#else
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <dlfcn.h>
 #include <pthread.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#endif
+#include "NuwaAudioAbi.h"
 
 typedef int32_t  OSStatus;
 typedef uint32_t UInt32;
@@ -26,6 +67,7 @@ typedef const void *CFTypeRef;
 typedef const void *CFStringRef;
 typedef const void *CFUUIDRef;
 typedef const void *CFAllocatorRef;
+typedef const void *CFDictionaryRef;
 typedef void *LPVOID;
 typedef uint32_t ULONG;
 typedef int32_t  HRESULT;
@@ -54,14 +96,14 @@ typedef struct {
 } AudioStreamBasicDescription;
 
 typedef struct {
+	AudioStreamBasicDescription mFormat;
+	struct { Float64 mMinimum; Float64 mMaximum; } mSampleRateRange;
+} AudioStreamRangedDescription;
+
+typedef struct {
 	Float64 mMinimum;
 	Float64 mMaximum;
 } AudioValueRange;
-
-typedef struct {
-	AudioStreamBasicDescription mFormat;
-	AudioValueRange             mSampleRateRange;
-} AudioStreamRangedDescription;
 
 typedef struct {
 	UInt32  mChannelLabel;
@@ -73,8 +115,8 @@ typedef struct {
 	UInt32                  mChannelLayoutTag;
 	UInt32                  mChannelBitmap;
 	UInt32                  mNumberChannelDescriptions;
-	AudioChannelDescription mChannelDescriptions[1];
-} AudioChannelLayout;
+	AudioChannelDescription mChannelDescriptions[8];
+} AudioChannelLayout8;
 
 typedef struct {
 	UInt32      mClientID;
@@ -84,17 +126,26 @@ typedef struct {
 } AudioServerPlugInClientInfo;
 
 typedef struct {
-	UInt32  mFlags;
-	UInt32  mNumberFrames;
 	Float64 mSampleTime;
 	UInt64  mHostTime;
-	UInt64  mRateScalar;
+	Float64 mRateScalar;
+	UInt64  mWordClockTime;
+	struct { UInt64 a; UInt64 b; UInt64 c; } mSMPTETime;
+	UInt32  mFlags;
+	UInt32  mReserved;
+} AudioTimeStamp;
+
+typedef struct {
+	UInt64         mIOCycleCounter;
+	UInt32         mNominalIOBufferFrameSize;
+	AudioTimeStamp mCurrentTime;
+	AudioTimeStamp mInputTime;
+	AudioTimeStamp mOutputTime;
+	Float64        mMasterHostTicksPerFrame;
+	Float64        mDeviceHostTicksPerFrame;
 } AudioServerPlugInIOCycleInfo;
 
 extern CFStringRef CFStringCreateWithCString(CFAllocatorRef alloc, const char *cStr, UInt32 encoding);
-extern CFUUIDRef CFUUIDGetConstantUUIDWithBytes(CFAllocatorRef alloc,
-    uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5, uint8_t b6, uint8_t b7,
-    uint8_t b8, uint8_t b9, uint8_t b10, uint8_t b11, uint8_t b12, uint8_t b13, uint8_t b14, uint8_t b15);
 extern Boolean CFEqual(CFTypeRef cf1, CFTypeRef cf2);
 extern void CFRelease(CFTypeRef cf);
 
@@ -104,17 +155,21 @@ extern void CFRelease(CFTypeRef cf);
 #define kAudioHardwareBadPropertySizeError '!siz'
 #define kAudioHardwareBadObjectError       '!obj'
 #define kAudioHardwareUnsupportedOperationError 'unop'
+#define kAudioHardwareNotRunningError      'stop'
+#define kAudioDeviceUnsupportedFormatError '!dat'
 
-// Object IDs
+// Object IDs (matching iPhone "Codec" built-in speaker topology)
 enum {
-	kObjPlugIn = 1,
-	kObjDevice = 2,
+	kObjPlugIn    = 1,
+	kObjDevice    = 2,
 	kObjStreamOut = 3,
-	kObjVolumeOut = 4,
-	kObjMuteOut = 5,
+	kObjStreamIn  = 4,
+	kObjVolumeOut = 5,
+	kObjMute4     = 6,
+	kObjVolume4   = 7,
+	kLastObject   = kObjVolume4,
 };
 
-// FourCCs
 #define kScopeGlobal 'glob'
 #define kScopeOutput 'outp'
 #define kScopeInput  'inpt'
@@ -129,19 +184,49 @@ enum {
 #define kClassBoolControl   'togl'
 #define kClassMuteControl   'mute'
 
-#define NUWA_SAMPLE_RATE    48000.0
-#define NUWA_RING_FRAMES    1024u
-#define NUWA_VOL_MIN_DB     (-64.0f)
-#define NUWA_VOL_MAX_DB     (0.0f)
+#define kDeviceUID          "Codec"
+#define kModelUID           "NuwaAudioModel"
+#define kOutCh              8u
+#define NUWA_SAMPLE_RATE    ((Float64)NUWA_AUDIO_RATE)
+#define NUWA_VOL_MIN_DB     (-36.0f)
+
+// Dynamic IOKit bindings (no compile-time IOKit SDK tbd required)
+typedef mach_port_t io_service_t;
+typedef mach_port_t io_connect_t;
+typedef CFDictionaryRef (*fn_IOServiceMatching)(const char *name);
+typedef io_service_t (*fn_IOServiceGetMatchingService)(mach_port_t mainPort, CFDictionaryRef matching);
+typedef kern_return_t (*fn_IOServiceOpen)(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect);
+typedef kern_return_t (*fn_IOServiceClose)(io_connect_t connect);
+typedef kern_return_t (*fn_IOObjectRelease)(io_service_t object);
+typedef kern_return_t (*fn_IOConnectMapMemory64)(io_connect_t connect, uint32_t memoryType, task_port_t intoTask,
+                                                 mach_vm_address_t *atAddress, mach_vm_size_t *ofSize, uint32_t options);
+typedef kern_return_t (*fn_IOConnectCallScalarMethod)(mach_port_t connection, uint32_t selector,
+                                                      const uint64_t *input, uint32_t inputCnt,
+                                                      uint64_t *output, uint32_t *outputCnt);
+
+static fn_IOServiceMatching           pIOServiceMatching;
+static fn_IOServiceGetMatchingService pIOServiceGetMatchingService;
+static fn_IOServiceOpen               pIOServiceOpen;
+static fn_IOServiceClose              pIOServiceClose;
+static fn_IOObjectRelease             pIOObjectRelease;
+static fn_IOConnectMapMemory64        pIOConnectMapMemory64;
+static fn_IOConnectCallScalarMethod   pIOConnectCallScalarMethod;
 
 static pthread_mutex_t gStateLock = PTHREAD_MUTEX_INITIALIZER;
 static Float32  gVolumeScalar = 0.75f;
 static UInt32   gMuted = 0u;
 static UInt32   gStreamActive = 1u;
 static UInt32   gIoClients = 0u;
-static UInt64   gZeroTimeHost = 0u;
-static UInt64   gTimestampSeed = 1u;
+static UInt64   gZeroOrigin = 0u;
+static UInt64   gZeroSeed = 1u;
 static Float64  gHostTicksPerFrame = 0.0;
+static io_connect_t      gConnect = 0;
+static NuwaAudioControl *gControl = NULL;
+static int16_t          *gOutRing = NULL;
+static int16_t          *gInRing  = NULL;
+static UInt64            gLastConnTry = 0u;
+static UInt32            gLoadCount = 0u;
+static UInt32            gPendingVolSets = 0u;
 
 typedef struct AudioServerPlugInHostInterface {
 	OSStatus (*PropertiesChanged)(const struct AudioServerPlugInHostInterface *inHost,
@@ -186,58 +271,197 @@ typedef struct AudioServerPlugInDriverInterface {
 static AudioServerPlugInDriverInterface gDriverVtbl;
 static AudioServerPlugInDriverInterface *gDriverPtr = &gDriverVtbl;
 
+static inline NuwaAudioDiag *getDiag(void) {
+	return gControl ? (NuwaAudioDiag *)((uint8_t *)gControl + NUWA_AUDIO_DIAG_OFFSET) : NULL;
+}
+
 static Float32 nuwaScalarToDb(Float32 scalar) {
 	if (scalar < 0.0f) scalar = 0.0f;
 	if (scalar > 1.0f) scalar = 1.0f;
-	return NUWA_VOL_MIN_DB + scalar * (NUWA_VOL_MAX_DB - NUWA_VOL_MIN_DB);
+	Float32 r = 1.0f - scalar;
+	return NUWA_VOL_MIN_DB * r * r;
 }
 
 static Float32 nuwaDbToScalar(Float32 db) {
 	if (db <= NUWA_VOL_MIN_DB) return 0.0f;
-	if (db >= NUWA_VOL_MAX_DB) return 1.0f;
-	return (db - NUWA_VOL_MIN_DB) / (NUWA_VOL_MAX_DB - NUWA_VOL_MIN_DB);
+	if (db >= 0.0f) return 1.0f;
+	return 1.0f - sqrtf(db / NUWA_VOL_MIN_DB);
+}
+
+static Float32 nuwaGain(void) {
+	if (gMuted || gVolumeScalar <= 0.0f) return 0.0f;
+	return powf(10.0f, nuwaScalarToDb(gVolumeScalar) / 20.0f);
 }
 
 static void nuwaInitTimebaseLocked(void) {
 	mach_timebase_info_data_t tb = { 1u, 1u };
 	(void)mach_timebase_info(&tb);
-	if (tb.numer == 0u || tb.denom == 0u) {
-		tb.numer = 1u;
-		tb.denom = 1u;
-	}
+	if (tb.numer == 0u || tb.denom == 0u) { tb.numer = 1u; tb.denom = 1u; }
 	Float64 ticksPerSec = 1000000000.0 * ((Float64)tb.denom / (Float64)tb.numer);
 	gHostTicksPerFrame = ticksPerSec / NUWA_SAMPLE_RATE;
 }
 
+static void loadIOKitSymbols(void) {
+	if (pIOServiceMatching) return;
+	void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+	if (!h) return;
+	pIOServiceMatching           = (fn_IOServiceMatching)dlsym(h, "IOServiceMatching");
+	pIOServiceGetMatchingService = (fn_IOServiceGetMatchingService)dlsym(h, "IOServiceGetMatchingService");
+	pIOServiceOpen               = (fn_IOServiceOpen)dlsym(h, "IOServiceOpen");
+	pIOServiceClose              = (fn_IOServiceClose)dlsym(h, "IOServiceClose");
+	pIOObjectRelease             = (fn_IOObjectRelease)dlsym(h, "IOObjectRelease");
+	pIOConnectMapMemory64        = (fn_IOConnectMapMemory64)dlsym(h, "IOConnectMapMemory64");
+	pIOConnectCallScalarMethod   = (fn_IOConnectCallScalarMethod)dlsym(h, "IOConnectCallScalarMethod");
+}
+
+static void patchHostClockLocked(void) {
+	NuwaAudioDiag *dg = getDiag();
+	if (!dg || !gConnect || !pIOConnectCallScalarMethod) return;
+	void *sym = dlsym(RTLD_DEFAULT, "AudioGetHostClockFrequency");
+	uintptr_t addr = (uintptr_t)sym & (((uintptr_t)1 << 47) - 1);
+	if (!addr) { dg->host_clock_result = -1; return; }
+	const uint32_t *code = (const uint32_t *)addr;
+	const uint32_t adrp = code[0], ldr = code[1];
+	if ((adrp & 0x9F000000u) != 0x90000000u || (ldr & 0xFFC00000u) != 0xFD400000u ||
+	    ((ldr >> 5) & 31u) != (adrp & 31u)) {
+		dg->host_clock_result = -1;
+		return;
+	}
+	int64_t page = (int64_t)(((adrp >> 5) & 0x7FFFFu) << 2 | ((adrp >> 29) & 3u));
+	if (page & (1 << 20)) page -= (1 << 21);
+	const uint64_t target = ((uintptr_t)code & ~(uintptr_t)0xFFF) + (uint64_t)(page << 12) + ((ldr >> 10) & 0xFFFu) * 8u;
+	kern_return_t kr = pIOConnectCallScalarMethod(gConnect, NuwaAudioSetHostClock, &target, 1u, NULL, NULL);
+	dg->host_clock_result = (int32_t)kr;
+	Float64 (*fn)(void) = (Float64 (*)(void))addr;
+	dg->host_clock = (uint32_t)fn();
+}
+
+static int connectServiceLocked(int force) {
+	if (gControl) return 0;
+	const uint64_t now = mach_absolute_time();
+	if (!force && gLastConnTry && (now - gLastConnTry) < 38400000ULL) return -1; // ~2s throttle
+	gLastConnTry = now;
+	loadIOKitSymbols();
+	if (!pIOServiceMatching || !pIOServiceGetMatchingService || !pIOServiceOpen ||
+	    !pIOConnectMapMemory64 || !pIOConnectCallScalarMethod) {
+		return -1;
+	}
+	io_service_t svc = pIOServiceGetMatchingService(0, pIOServiceMatching(NUWA_AUDIO_CLASS));
+	if (!svc) return -1;
+	kern_return_t kr = pIOServiceOpen(svc, mach_task_self(), 0, &gConnect);
+	if (pIOObjectRelease) pIOObjectRelease(svc);
+	if (kr != KERN_SUCCESS || !gConnect) { gConnect = 0; return -1; }
+
+	mach_vm_address_t aCtl = 0, aOut = 0, aIn = 0;
+	mach_vm_size_t sCtl = 0, sOut = 0, sIn = 0;
+	if (pIOConnectMapMemory64(gConnect, NuwaAudioMemoryControl, mach_task_self(), &aCtl, &sCtl, 1u) != KERN_SUCCESS ||
+	    pIOConnectMapMemory64(gConnect, NuwaAudioMemoryOutput,  mach_task_self(), &aOut, &sOut, 1u) != KERN_SUCCESS ||
+	    pIOConnectMapMemory64(gConnect, NuwaAudioMemoryInput,   mach_task_self(), &aIn,  &sIn,  1u) != KERN_SUCCESS) {
+		if (pIOServiceClose) pIOServiceClose(gConnect);
+		gConnect = 0;
+		return -1;
+	}
+	NuwaAudioControl *c = (NuwaAudioControl *)(uintptr_t)aCtl;
+	if (c->magic != NUWA_AUDIO_MAGIC || c->version != NUWA_AUDIO_VERSION) {
+		if (pIOServiceClose) pIOServiceClose(gConnect);
+		gConnect = 0;
+		return -1;
+	}
+	gControl = c;
+	gOutRing = (int16_t *)(uintptr_t)aOut;
+	gInRing  = (int16_t *)(uintptr_t)aIn;
+	if (c->ticks_per_frame_q32) {
+		gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
+	}
+	NuwaAudioDiag *dg = getDiag();
+	if (dg) {
+		dg->loads += (gLoadCount ? gLoadCount : 1u);
+		dg->volume_milli = (UInt32)(gVolumeScalar * 1000.0f);
+		dg->volume_sets += gPendingVolSets;
+		dg->muted = gMuted;
+		gPendingVolSets = 0u;
+	}
+	patchHostClockLocked();
+	return 0;
+}
+
+static void *connectRetryThread(void *arg) {
+	(void)arg;
+	for (unsigned i = 0; i < 40u; ++i) {
+		pthread_mutex_lock(&gStateLock);
+		int ok = (connectServiceLocked(1) == 0);
+		pthread_mutex_unlock(&gStateLock);
+		if (ok) break;
+		struct timespec ts = { 2, 0 };
+		nanosleep(&ts, NULL);
+	}
+	return NULL;
+}
+
+static kern_return_t callServiceLocked(uint32_t selector) {
+	if (!gConnect || !pIOConnectCallScalarMethod) return KERN_FAILURE;
+	return pIOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL);
+}
+
+static AudioStreamBasicDescription makeAsbd(UInt32 ch) {
+	AudioStreamBasicDescription f;
+	memset(&f, 0, sizeof(f));
+	f.mSampleRate = NUWA_SAMPLE_RATE;
+	f.mFormatID = 'lpcm';
+	f.mFormatFlags = 0x09u; // Float | Packed
+	f.mBytesPerPacket = 4u * ch;
+	f.mFramesPerPacket = 1u;
+	f.mBytesPerFrame = 4u * ch;
+	f.mChannelsPerFrame = ch;
+	f.mBitsPerChannel = 32u;
+	return f;
+}
+
+static int isControl(AudioObjectID oid) {
+	return oid == kObjVolumeOut || oid == kObjMute4 || oid == kObjVolume4;
+}
+
+static UInt32 latencyFrames(void) {
+	return gControl ? gControl->lead_frames : (30u * NUWA_AUDIO_PERIOD_FRAMES);
+}
+
 static HRESULT drvQueryInterface(void *inDriver, CFUUIDBytes inUUID, LPVOID *outInterface) {
 	(void)inDriver;
-	if (!outInterface) return (HRESULT)0x80000005u; // Apple CFPlugInCOM E_POINTER
+	if (!outInterface) return (HRESULT)0x80000005u;
 	*outInterface = NULL;
 	static const CFUUIDBytes kIUnknownUUID = {
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+		0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46
 	};
 	static const CFUUIDBytes kDriverV1UUID = {
-		0xEE, 0xA5, 0x77, 0x3D, 0xCC, 0x43, 0x49, 0xF1,
-		0x8E, 0x00, 0x8F, 0x96, 0xE7, 0xD2, 0x3B, 0x17
+		0xEE,0xA5,0x77,0x3D,0xCC,0x43,0x49,0xF1,0x8E,0x00,0x8F,0x96,0xE7,0xD2,0x3B,0x17
 	};
 	if (memcmp(&inUUID, &kIUnknownUUID, sizeof(CFUUIDBytes)) == 0 ||
 	    memcmp(&inUUID, &kDriverV1UUID, sizeof(CFUUIDBytes)) == 0) {
 		*outInterface = &gDriverPtr;
-		return 0; // S_OK
+		return 0;
 	}
-	return (HRESULT)0x80000004u; // Apple CFPlugInCOM E_NOINTERFACE
+	return (HRESULT)0x80000004u;
 }
-static ULONG drvAddRef(void *inDriver) { (void)inDriver; return 1; }
-static ULONG drvRelease(void *inDriver) { (void)inDriver; return 1; }
+static ULONG drvAddRef(void *d) { (void)d; return 1; }
+static ULONG drvRelease(void *d) { (void)d; return 1; }
+
 static OSStatus drvInitialize(void *inDriver, void *inHost) {
 	(void)inDriver;
 	pthread_mutex_lock(&gStateLock);
 	gHost = (const AudioServerPlugInHostInterface *)inHost;
+	gLoadCount++;
 	nuwaInitTimebaseLocked();
+	int rc = connectServiceLocked(1);
 	pthread_mutex_unlock(&gStateLock);
+	if (rc != 0) {
+		pthread_t th;
+		if (pthread_create(&th, NULL, connectRetryThread, NULL) == 0) {
+			pthread_detach(th);
+		}
+	}
 	return kAudioHardwareNoError;
 }
+
 static OSStatus drvCreateDevice(void *d, CFTypeRef desc, const AudioServerPlugInClientInfo *c, AudioObjectID *o) { (void)d;(void)desc;(void)c;(void)o; return kAudioHardwareUnsupportedOperationError; }
 static OSStatus drvDestroyDevice(void *d, AudioObjectID id) { (void)d;(void)id; return kAudioHardwareUnsupportedOperationError; }
 static OSStatus drvAddClient(void *d, AudioObjectID id, const AudioServerPlugInClientInfo *c) { (void)d;(void)id;(void)c; return kAudioHardwareNoError; }
@@ -245,227 +469,28 @@ static OSStatus drvRemoveClient(void *d, AudioObjectID id, const AudioServerPlug
 static OSStatus drvPerformCfg(void *d, AudioObjectID id, UInt64 a, void *i) { (void)d;(void)id;(void)a;(void)i; return kAudioHardwareNoError; }
 static OSStatus drvAbortCfg(void *d, AudioObjectID id, UInt64 a, void *i) { (void)d;(void)id;(void)a;(void)i; return kAudioHardwareNoError; }
 
-static AudioStreamBasicDescription makeAsbd(void) {
-	AudioStreamBasicDescription f;
-	memset(&f, 0, sizeof(f));
-	f.mSampleRate = NUWA_SAMPLE_RATE;
-	f.mFormatID = 'lpcm';
-	f.mFormatFlags = 0x09u; // Float | Packed
-	f.mBytesPerPacket = 8;
-	f.mFramesPerPacket = 1;
-	f.mBytesPerFrame = 8;
-	f.mChannelsPerFrame = 2;
-	f.mBitsPerChannel = 32;
-	return f;
-}
-
-static Boolean drvHasProperty(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr) {
-	(void)d; (void)pid;
-	if (!addr) return 0;
+static OSStatus getPropDataInternal(AudioObjectID oid, const AudioObjectPropertyAddress *addr,
+                                    UInt32 qsz, const void *q, UInt32 inSz, UInt32 *outSz, void *out) {
 	const UInt32 s = addr->mSelector;
-	if (oid == kObjPlugIn) {
-		switch (s) {
-		case 'bcls':
-		case 'clas':
-		case 'stdv':
-		case 'lmak':
-		case 'ownd':
-		case 'dev#':
-		case 'rsrc':
-		case 'box#':
-		case 'clk#':
-		case 'uidd':
-		case 'cust':
-			return 1;
-		default:
-			return 0;
-		}
-	}
-	if (oid == kObjDevice) {
-		switch (s) {
-		case 'bcls':
-		case 'clas':
-		case 'stdv':
-		case 'lnam':
-		case 'lmak':
-		case 'ownd':
-		case 'ctrl':
-		case 'cust':
-		case 'uid ':
-		case 'muid':
-		case 'tran':
-		case 'livn':
-		case 'hidn':
-		case 'stm#':
-		case 'nsrt':
-		case 'nsr#':
-		case 'ring':
-		case 'goin':
-		case 'akin':
-		case 'clkd':
-		case 'clka':
-		case 'cstb':
-		case 'accs':
-		case 'auto':
-			return 1;
-		case 'dflt':
-		case 'sflt':
-		case 'ltnc':
-		case 'saft':
-		case 'dch2':
-		case 'srnd':
-			return (addr->mScope != kScopeInput) ? 1 : 0;
-		default:
-			return 0;
-		}
-	}
-	if (oid == kObjStreamOut) {
-		switch (s) {
-		case 'bcls':
-		case 'clas':
-		case 'stdv':
-		case 'sdir':
-		case 'term':
-		case 'schn':
-		case 'ltnc':
-		case 'sfmt':
-		case 'sfma':
-		case 'pft ':
-		case 'pfta':
-		case 'sact':
-			return 1;
-		default:
-			return 0;
-		}
-	}
-	if (oid == kObjVolumeOut) {
-		switch (s) {
-		case 'bcls':
-		case 'clas':
-		case 'stdv':
-		case 'cscp':
-		case 'celm':
-		case 'lcsv':
-		case 'lcdv':
-		case 'lcdr':
-		case 'lcsd':
-		case 'lcds':
-			return 1;
-		default:
-			return 0;
-		}
-	}
-	if (oid == kObjMuteOut) {
-		switch (s) {
-		case 'bcls':
-		case 'clas':
-		case 'stdv':
-		case 'cscp':
-		case 'celm':
-		case 'bcvl':
-			return 1;
-		default:
-			return 0;
-		}
-	}
-	return 0;
-}
-
-static OSStatus drvIsSettable(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr, Boolean *out) {
-	if (!addr || !out) return kAudioHardwareBadPropertySizeError;
-	if (!drvHasProperty(d, oid, pid, addr)) return kAudioHardwareUnknownPropertyError;
-	*out = 0;
-	if (oid == kObjVolumeOut && (addr->mSelector == 'lcsv' || addr->mSelector == 'lcdv')) *out = 1;
-	if (oid == kObjMuteOut && addr->mSelector == 'bcvl') *out = 1;
-	if (oid == kObjStreamOut && addr->mSelector == 'sact') *out = 1;
-	return kAudioHardwareNoError;
-}
-
-static OSStatus drvGetSize(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr,
-                           UInt32 qsz, const void *q, UInt32 *outSz) {
-	(void)qsz; (void)q;
-	if (!addr || !outSz) return kAudioHardwareBadPropertySizeError;
-	if (!drvHasProperty(d, oid, pid, addr)) return kAudioHardwareUnknownPropertyError;
-	const UInt32 s = addr->mSelector;
-	if (s == 'lnam' || s == 'lmak' || s == 'uid ' || s == 'muid' || s == 'rsrc') {
-		*outSz = sizeof(CFStringRef);
-		return kAudioHardwareNoError;
-	}
-	if (s == 'nsrt') {
-		*outSz = sizeof(Float64);
-		return kAudioHardwareNoError;
-	}
-	if (s == 'nsr#' || s == 'lcdr') {
-		*outSz = sizeof(AudioValueRange);
-		return kAudioHardwareNoError;
-	}
-	if (s == 'sfmt' || s == 'pft ') {
-		*outSz = sizeof(AudioStreamBasicDescription);
-		return kAudioHardwareNoError;
-	}
-	if (s == 'sfma' || s == 'pfta') {
-		*outSz = sizeof(AudioStreamRangedDescription);
-		return kAudioHardwareNoError;
-	}
-	if (oid == kObjPlugIn && (s == 'box#' || s == 'clk#' || s == 'cust')) {
+	if (oid <= kLastObject &&
+	    (s == 'cust' || ((s == 'box#' || s == 'clk#') && oid == kObjPlugIn) ||
+	     (s == 'taps' && (oid == kObjStreamOut || oid == kObjStreamIn)))) {
 		*outSz = 0u;
 		return kAudioHardwareNoError;
 	}
-	if (oid == kObjPlugIn && (s == 'dev#' || s == 'ownd' || s == 'uidd')) {
-		*outSz = sizeof(AudioObjectID);
-		return kAudioHardwareNoError;
-	}
-	if (oid == kObjDevice && s == 'cust') {
-		*outSz = 0u;
-		return kAudioHardwareNoError;
-	}
-	if (oid == kObjDevice && s == 'akin') {
-		*outSz = sizeof(AudioObjectID);
-		return kAudioHardwareNoError;
-	}
-	if (oid == kObjDevice && s == 'srnd') {
-		*outSz = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions);
-		return kAudioHardwareNoError;
-	}
-	if (oid == kObjDevice && s == 'ownd') {
-		*outSz = (addr->mScope == kScopeInput) ? 0u : (3u * sizeof(AudioObjectID));
-		return kAudioHardwareNoError;
-	}
-	if (oid == kObjDevice && s == 'stm#') {
-		*outSz = (addr->mScope == kScopeInput) ? 0u : sizeof(AudioObjectID);
-		return kAudioHardwareNoError;
-	}
-	if (oid == kObjDevice && s == 'dch2') {
-		*outSz = 2u * sizeof(UInt32);
-		return kAudioHardwareNoError;
-	}
-	if (oid == kObjDevice && s == 'ctrl') {
-		*outSz = (addr->mScope == kScopeInput) ? 0u : (2u * sizeof(AudioObjectID));
-		return kAudioHardwareNoError;
-	}
-	*outSz = sizeof(UInt32);
-	return kAudioHardwareNoError;
-}
-
-static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr,
-                           UInt32 qsz, const void *q, UInt32 inSz, UInt32 *outSz, void *out) {
-	if (!addr || !outSz || (inSz > 0u && !out)) return kAudioHardwareBadPropertySizeError;
-	if (!drvHasProperty(d, oid, pid, addr)) return kAudioHardwareUnknownPropertyError;
-	const UInt32 s = addr->mSelector;
-
 	if (s == 'bcls') {
 		if (inSz < sizeof(AudioClassID)) return kAudioHardwareBadPropertySizeError;
-		UInt32 v = (oid == kObjPlugIn) ? kClassObject : (oid == kObjDevice) ? kClassObject :
-		           (oid == kObjStreamOut) ? kClassObject : (oid == kObjVolumeOut) ? kClassLevelControl : kClassBoolControl;
-		*(AudioClassID *)out = v;
+		*(AudioClassID *)out = (oid == kObjVolumeOut || oid == kObjVolume4) ? kClassLevelControl :
+		                       (oid == kObjMute4) ? kClassBoolControl : kClassObject;
 		*outSz = sizeof(AudioClassID);
 		return kAudioHardwareNoError;
 	}
 	if (s == 'clas') {
 		if (inSz < sizeof(AudioClassID)) return kAudioHardwareBadPropertySizeError;
-		UInt32 v = (oid == kObjPlugIn) ? kClassPlugIn : (oid == kObjDevice) ? kClassDevice :
-		           (oid == kObjStreamOut) ? kClassStream : (oid == kObjVolumeOut) ? kClassVolumeControl : kClassMuteControl;
-		*(AudioClassID *)out = v;
+		*(AudioClassID *)out = (oid == kObjPlugIn) ? kClassPlugIn :
+		                       (oid == kObjDevice) ? kClassDevice :
+		                       (oid == kObjStreamOut || oid == kObjStreamIn) ? kClassStream :
+		                       (oid == kObjMute4) ? kClassMuteControl : kClassVolumeControl;
 		*outSz = sizeof(AudioClassID);
 		return kAudioHardwareNoError;
 	}
@@ -477,10 +502,6 @@ static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 	}
 
 	if (oid == kObjPlugIn) {
-		if (s == 'box#' || s == 'clk#' || s == 'cust') {
-			*outSz = 0u;
-			return kAudioHardwareNoError;
-		}
 		if (s == 'lmak') {
 			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
 			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "UniXNU", kCFStringEncodingUTF8);
@@ -488,22 +509,19 @@ static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 			return kAudioHardwareNoError;
 		}
 		if (s == 'dev#' || s == 'ownd') {
-			UInt32 n = inSz / sizeof(AudioObjectID);
-			if (n > 1u) n = 1u;
-			if (n > 0u) *(AudioObjectID *)out = kObjDevice;
-			*outSz = n * sizeof(AudioObjectID);
+			if (inSz < sizeof(AudioObjectID)) { *outSz = 0u; return kAudioHardwareNoError; }
+			*(AudioObjectID *)out = kObjDevice;
+			*outSz = sizeof(AudioObjectID);
 			return kAudioHardwareNoError;
 		}
 		if (s == 'uidd') {
 			if (inSz < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
 			AudioObjectID dev = 0u;
-			if (qsz == sizeof(CFStringRef) && q) {
+			if (qsz >= sizeof(CFStringRef) && q) {
 				CFStringRef qs = *(const CFStringRef *)q;
-				CFStringRef expected = CFStringCreateWithCString(NULL, "NuwaAudioDevice_UID", kCFStringEncodingUTF8);
-				if (qs && expected && CFEqual(qs, expected)) {
-					dev = kObjDevice;
-				}
-				if (expected) CFRelease(expected);
+				CFStringRef exp = CFStringCreateWithCString(NULL, kDeviceUID, kCFStringEncodingUTF8);
+				if (qs && exp && CFEqual(qs, exp)) dev = kObjDevice;
+				if (exp) CFRelease(exp);
 			}
 			*(AudioObjectID *)out = dev;
 			*outSz = sizeof(AudioObjectID);
@@ -515,16 +533,13 @@ static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 			*outSz = sizeof(CFStringRef);
 			return kAudioHardwareNoError;
 		}
+		return kAudioHardwareUnknownPropertyError;
 	}
 
 	if (oid == kObjDevice) {
-		if (s == 'cust') {
-			*outSz = 0u;
-			return kAudioHardwareNoError;
-		}
-		if (s == 'lnam') {
+		if (s == 'lnam' || s == 'lmod') {
 			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
-			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "Nuwa Speaker", kCFStringEncodingUTF8);
+			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "Speaker", kCFStringEncodingUTF8);
 			*outSz = sizeof(CFStringRef);
 			return kAudioHardwareNoError;
 		}
@@ -534,27 +549,51 @@ static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 			*outSz = sizeof(CFStringRef);
 			return kAudioHardwareNoError;
 		}
+		if (s == 'uid ') {
+			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+			*(CFStringRef *)out = CFStringCreateWithCString(NULL, kDeviceUID, kCFStringEncodingUTF8);
+			*outSz = sizeof(CFStringRef);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'muid') {
+			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+			*(CFStringRef *)out = CFStringCreateWithCString(NULL, kModelUID, kCFStringEncodingUTF8);
+			*outSz = sizeof(CFStringRef);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'snum') {
+			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "0001", kCFStringEncodingUTF8);
+			*outSz = sizeof(CFStringRef);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'fwvn') {
+			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "1.0", kCFStringEncodingUTF8);
+			*outSz = sizeof(CFStringRef);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'lchn') {
+			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "", kCFStringEncodingUTF8);
+			*outSz = sizeof(CFStringRef);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'capp') {
+			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "com.apple.Preferences", kCFStringEncodingUTF8);
+			*outSz = sizeof(CFStringRef);
+			return kAudioHardwareNoError;
+		}
 		if (s == 'akin') {
 			if (inSz < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
 			*(AudioObjectID *)out = kObjDevice;
 			*outSz = sizeof(AudioObjectID);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'uid ') {
-			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
-			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "NuwaAudioDevice_UID", kCFStringEncodingUTF8);
-			*outSz = sizeof(CFStringRef);
-			return kAudioHardwareNoError;
-		}
-		if (s == 'muid') {
-			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
-			*(CFStringRef *)out = CFStringCreateWithCString(NULL, "NuwaAudioDevice_ModelUID", kCFStringEncodingUTF8);
-			*outSz = sizeof(CFStringRef);
-			return kAudioHardwareNoError;
-		}
 		if (s == 'tran') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = 'thun';
+			*(UInt32 *)out = 'bltn';
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
@@ -564,53 +603,52 @@ static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'livn' || s == 'cstb' || s == 'accs' || s == 'auto') {
+		if (s == 'livn' || s == 'cstb' || s == 'dflt' || s == 'sflt' || s == 'dpel' || s == 'spac') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
 			*(UInt32 *)out = 1u;
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'dflt' || s == 'sflt') {
+		if (s == 'cfsz') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = (addr->mScope == kScopeInput) ? 0u : 1u;
+			*(UInt32 *)out = NUWA_AUDIO_PERIOD_FRAMES;
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'hidn' || s == 'ltnc' || s == 'saft' || s == 'clkd') {
+		if (s == 'hidn' || s == 'clkd' || s == 'iden' || s == 'accs' || s == 'auto') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
 			*(UInt32 *)out = 0u;
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'goin') {
+		if (s == 'mute') {
+			if (addr->mScope != kScopeOutput) return kAudioHardwareUnknownPropertyError;
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			pthread_mutex_lock(&gStateLock);
-			*(UInt32 *)out = (gIoClients > 0u) ? 1u : 0u;
-			pthread_mutex_unlock(&gStateLock);
+			*(UInt32 *)out = gMuted ? 1u : 0u;
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'srnd') {
-			const UInt32 sz = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions);
-			if (inSz < sz) return kAudioHardwareBadPropertySizeError;
-			AudioChannelLayout *cl = (AudioChannelLayout *)out;
-			cl->mChannelLayoutTag = (101u << 16) | 2u;
-			cl->mChannelBitmap = 0u;
-			cl->mNumberChannelDescriptions = 0u;
-			*outSz = sz;
+		if (s == 'ltnc') {
+			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+			*(UInt32 *)out = latencyFrames();
+			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'dch2') {
-			if (inSz < 2u * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			UInt32 *ch = (UInt32 *)out;
-			ch[0] = 1u;
-			ch[1] = 2u;
-			*outSz = 2u * sizeof(UInt32);
+		if (s == 'saft') {
+			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+			*(UInt32 *)out = latencyFrames() + 2u * NUWA_AUDIO_PERIOD_FRAMES;
+			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
 		if (s == 'ring') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = NUWA_RING_FRAMES;
+			*(UInt32 *)out = NUWA_AUDIO_RING_FRAMES;
+			*outSz = sizeof(UInt32);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'goin') {
+			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+			*(UInt32 *)out = (gIoClients > 0u) ? 1u : 0u;
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
@@ -620,53 +658,79 @@ static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 			*outSz = sizeof(Float64);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'nsr#') {
+		if (s == 'nsra') {
 			if (inSz < sizeof(AudioValueRange)) return kAudioHardwareBadPropertySizeError;
 			AudioValueRange r = { NUWA_SAMPLE_RATE, NUWA_SAMPLE_RATE };
 			*(AudioValueRange *)out = r;
 			*outSz = sizeof(r);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'stm#') {
-			if (addr->mScope == kScopeInput) {
-				*outSz = 0u;
-				return kAudioHardwareNoError;
-			}
-			if (inSz < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
-			*(AudioObjectID *)out = kObjStreamOut;
-			*outSz = sizeof(AudioObjectID);
+		if (s == 'dch2') {
+			if (inSz < 2u * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+			UInt32 *ch = (UInt32 *)out;
+			ch[0] = 1u;
+			ch[1] = (addr->mScope == kScopeInput) ? 1u : 2u;
+			*outSz = 2u * sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'ctrl') {
-			if (addr->mScope == kScopeInput) {
-				*outSz = 0u;
-				return kAudioHardwareNoError;
-			}
-			const AudioObjectID ctrls[2] = { kObjVolumeOut, kObjMuteOut };
-			UInt32 n = inSz / sizeof(AudioObjectID);
-			if (n > 2u) n = 2u;
-			if (n > 0u) memcpy(out, ctrls, n * sizeof(AudioObjectID));
-			*outSz = n * sizeof(AudioObjectID);
+		if (s == 'srnd') {
+			const UInt32 channels = (addr->mScope == kScopeInput) ? 1u : kOutCh;
+			const UInt32 bytes = (UInt32)(offsetof(AudioChannelLayout8, mChannelDescriptions) +
+			                              channels * sizeof(AudioChannelDescription));
+			if (inSz < bytes) return kAudioHardwareBadPropertySizeError;
+			AudioChannelLayout8 *cl = (AudioChannelLayout8 *)out;
+			memset(cl, 0, bytes);
+			cl->mChannelLayoutTag = 0u; // UseChannelDescriptions
+			cl->mNumberChannelDescriptions = channels;
+			cl->mChannelDescriptions[0].mChannelLabel = (channels == 1u) ? 42u : 1u; // Mono / Left
+			if (channels > 1u) cl->mChannelDescriptions[1].mChannelLabel = 2u;       // Right
+			for (UInt32 c = 2u; c < channels; ++c) cl->mChannelDescriptions[c].mChannelLabel = (1u << 16) + c;
+			*outSz = bytes;
 			return kAudioHardwareNoError;
 		}
-		if (s == 'ownd') {
-			if (addr->mScope == kScopeInput) {
-				*outSz = 0u;
-				return kAudioHardwareNoError;
+		if (s == 'ownd' || s == 'stm#' || s == 'ctrl') {
+			AudioObjectID list[6];
+			UInt32 n = 0u;
+			if (addr->mScope != kScopeInput)  list[n++] = kObjStreamOut;
+			if (addr->mScope != kScopeOutput) list[n++] = kObjStreamIn;
+			if (addr->mScope != kScopeInput)  { list[n++] = kObjVolumeOut; list[n++] = kObjMute4; list[n++] = kObjVolume4; }
+			UInt32 o = 0u;
+			for (UInt32 i = 0u; i < n; ++i) {
+				if (s == 'stm#' && isControl(list[i])) continue;
+				if (s == 'ctrl' && !isControl(list[i])) continue;
+				if ((o + 1u) * sizeof(AudioObjectID) > inSz) break;
+				((AudioObjectID *)out)[o++] = list[i];
 			}
-			const AudioObjectID objs[3] = { kObjStreamOut, kObjVolumeOut, kObjMuteOut };
-			UInt32 n = inSz / sizeof(AudioObjectID);
-			if (n > 3u) n = 3u;
-			if (n > 0u) memcpy(out, objs, n * sizeof(AudioObjectID));
-			*outSz = n * sizeof(AudioObjectID);
+			*outSz = o * (UInt32)sizeof(AudioObjectID);
 			return kAudioHardwareNoError;
 		}
+		return kAudioHardwareUnknownPropertyError;
 	}
 
-	if (oid == kObjStreamOut) {
-		if (s == 'sdir' || s == 'ltnc') {
+	if (oid == kObjStreamOut || oid == kObjStreamIn) {
+		const UInt32 ch = (oid == kObjStreamOut) ? kOutCh : 1u;
+		if (s == 'ownd') { *outSz = 0u; return kAudioHardwareNoError; }
+		if (s == 'lnam') {
+			if (inSz < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+			*(CFStringRef *)out = CFStringCreateWithCString(NULL, (oid == kObjStreamOut) ? "Speaker" : "Microphone", kCFStringEncodingUTF8);
+			*outSz = sizeof(CFStringRef);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'sact') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = 0u;
+			*(UInt32 *)out = gStreamActive ? 1u : 0u;
+			*outSz = sizeof(UInt32);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'sdir') {
+			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+			*(UInt32 *)out = (oid == kObjStreamIn) ? 1u : 0u;
+			*outSz = sizeof(UInt32);
+			return kAudioHardwareNoError;
+		}
+		if (s == 'term') {
+			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+			*(UInt32 *)out = (oid == kObjStreamOut) ? 'spkr' : 'micr';
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
@@ -676,112 +740,110 @@ static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
-		if (s == 'sact') {
+		if (s == 'ltnc') {
 			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			pthread_mutex_lock(&gStateLock);
-			*(UInt32 *)out = gStreamActive ? 1u : 0u;
-			pthread_mutex_unlock(&gStateLock);
-			*outSz = sizeof(UInt32);
-			return kAudioHardwareNoError;
-		}
-		if (s == 'term') {
-			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = 'spkr';
+			*(UInt32 *)out = 0u;
 			*outSz = sizeof(UInt32);
 			return kAudioHardwareNoError;
 		}
 		if (s == 'sfmt' || s == 'pft ') {
 			if (inSz < sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
-			*(AudioStreamBasicDescription *)out = makeAsbd();
+			*(AudioStreamBasicDescription *)out = makeAsbd(ch);
 			*outSz = sizeof(AudioStreamBasicDescription);
 			return kAudioHardwareNoError;
 		}
 		if (s == 'sfma' || s == 'pfta') {
 			if (inSz < sizeof(AudioStreamRangedDescription)) return kAudioHardwareBadPropertySizeError;
 			AudioStreamRangedDescription rd;
-			rd.mFormat = makeAsbd();
+			rd.mFormat = makeAsbd(ch);
 			rd.mSampleRateRange.mMinimum = NUWA_SAMPLE_RATE;
 			rd.mSampleRateRange.mMaximum = NUWA_SAMPLE_RATE;
 			*(AudioStreamRangedDescription *)out = rd;
 			*outSz = sizeof(rd);
 			return kAudioHardwareNoError;
 		}
+		return kAudioHardwareUnknownPropertyError;
 	}
 
-	if (oid == kObjVolumeOut) {
-		if (s == 'cscp') {
-			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = kScopeOutput;
-			*outSz = sizeof(UInt32);
-			return kAudioHardwareNoError;
-		}
-		if (s == 'celm') {
-			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = 0u;
-			*outSz = sizeof(UInt32);
-			return kAudioHardwareNoError;
-		}
-		if (s == 'lcsv') {
-			if (inSz < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-			pthread_mutex_lock(&gStateLock);
-			*(Float32 *)out = gVolumeScalar;
-			pthread_mutex_unlock(&gStateLock);
-			*outSz = sizeof(Float32);
-			return kAudioHardwareNoError;
-		}
-		if (s == 'lcdv') {
-			if (inSz < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-			pthread_mutex_lock(&gStateLock);
-			*(Float32 *)out = nuwaScalarToDb(gVolumeScalar);
-			pthread_mutex_unlock(&gStateLock);
-			*outSz = sizeof(Float32);
-			return kAudioHardwareNoError;
-		}
+	if (oid == kObjMute4) {
+		if (s == 'ownd') { *outSz = 0u; return kAudioHardwareNoError; }
+		if (s == 'cscp') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(UInt32 *)out = kScopeOutput; *outSz = 4u; return 0; }
+		if (s == 'celm') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(UInt32 *)out = 4u; *outSz = 4u; return 0; }
+		if (s == 'bcvl') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(UInt32 *)out = gMuted ? 1u : 0u; *outSz = 4u; return 0; }
+		return kAudioHardwareUnknownPropertyError;
+	}
+
+	if (oid == kObjVolumeOut || oid == kObjVolume4) {
+		if (s == 'ownd') { *outSz = 0u; return kAudioHardwareNoError; }
+		if (s == 'cscp') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(UInt32 *)out = kScopeOutput; *outSz = 4u; return 0; }
+		if (s == 'celm') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(UInt32 *)out = (oid == kObjVolume4) ? 4u : 0u; *outSz = 4u; return 0; }
+		if (s == 'lcsv') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(Float32 *)out = gVolumeScalar; *outSz = 4u; return 0; }
+		if (s == 'lcdv') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(Float32 *)out = nuwaScalarToDb(gVolumeScalar); *outSz = 4u; return 0; }
 		if (s == 'lcdr') {
 			if (inSz < sizeof(AudioValueRange)) return kAudioHardwareBadPropertySizeError;
-			AudioValueRange r = { (Float64)NUWA_VOL_MIN_DB, (Float64)NUWA_VOL_MAX_DB };
-			*(AudioValueRange *)out = r;
-			*outSz = sizeof(r);
-			return kAudioHardwareNoError;
+			AudioValueRange r = { (Float64)NUWA_VOL_MIN_DB, 0.0 };
+			*(AudioValueRange *)out = r; *outSz = sizeof(r); return 0;
 		}
-		if (s == 'lcsd') {
-			if (inSz < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-			*(Float32 *)out = nuwaScalarToDb(*(Float32 *)out);
-			*outSz = sizeof(Float32);
-			return kAudioHardwareNoError;
-		}
-		if (s == 'lcds') {
-			if (inSz < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-			*(Float32 *)out = nuwaDbToScalar(*(Float32 *)out);
-			*outSz = sizeof(Float32);
-			return kAudioHardwareNoError;
-		}
+		if (s == 'lcsd') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(Float32 *)out = nuwaScalarToDb(*(Float32 *)out); *outSz = 4u; return 0; }
+		if (s == 'lcds') { if (inSz < 4u) return kAudioHardwareBadPropertySizeError; *(Float32 *)out = nuwaDbToScalar(*(Float32 *)out); *outSz = 4u; return 0; }
+		return kAudioHardwareUnknownPropertyError;
 	}
 
-	if (oid == kObjMuteOut) {
-		if (s == 'cscp') {
-			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = kScopeOutput;
-			*outSz = sizeof(UInt32);
-			return kAudioHardwareNoError;
-		}
-		if (s == 'celm') {
-			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			*(UInt32 *)out = 0u;
-			*outSz = sizeof(UInt32);
-			return kAudioHardwareNoError;
-		}
-		if (s == 'bcvl') {
-			if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-			pthread_mutex_lock(&gStateLock);
-			*(UInt32 *)out = gMuted ? 1u : 0u;
-			pthread_mutex_unlock(&gStateLock);
-			*outSz = sizeof(UInt32);
-			return kAudioHardwareNoError;
+	return kAudioHardwareBadObjectError;
+}
+
+static OSStatus drvGetData(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr,
+                           UInt32 qsz, const void *q, UInt32 inSz, UInt32 *outSz, void *out) {
+	(void)d; (void)pid;
+	if (!addr || !outSz || (!out && inSz > 0u)) return kAudioHardwareBadPropertySizeError;
+	pthread_mutex_lock(&gStateLock);
+	if (!gControl) (void)connectServiceLocked(0);
+	OSStatus r = getPropDataInternal(oid, addr, qsz, q, inSz, outSz, out);
+	if (r == kAudioHardwareUnknownPropertyError) {
+		NuwaAudioDiag *dg = getDiag();
+		if (dg) {
+			const UInt32 sel = addr->mSelector;
+			const UInt32 wh  = ((UInt32)oid << 24) | (addr->mScope >> 24);
+			UInt32 n = dg->count;
+			int dup = 0;
+			for (UInt32 i = 0; i < n && i < NUWA_AUDIO_DIAG_SLOTS; ++i) {
+				if (dg->selector[i] == sel && dg->where[i] == wh) { dup = 1; break; }
+			}
+			if (!dup && n < NUWA_AUDIO_DIAG_SLOTS) {
+				dg->selector[n] = sel;
+				dg->where[n] = wh;
+				dg->count = n + 1u;
+			}
 		}
 	}
+	pthread_mutex_unlock(&gStateLock);
+	return r;
+}
 
-	return kAudioHardwareUnknownPropertyError;
+static OSStatus drvGetSize(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr,
+                           UInt32 qsz, const void *q, UInt32 *outSz) {
+	if (!addr || !outSz) return kAudioHardwareBadPropertySizeError;
+	uint8_t scratch[512];
+	UInt32 written = 0u;
+	OSStatus r = drvGetData(d, oid, pid, addr, qsz, q, sizeof(scratch), &written, scratch);
+	if (r == kAudioHardwareNoError) *outSz = written;
+	return r;
+}
+
+static Boolean drvHasProperty(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr) {
+	UInt32 sz = 0u;
+	return drvGetSize(d, oid, pid, addr, 0u, NULL, &sz) == kAudioHardwareNoError ? 1 : 0;
+}
+
+static OSStatus drvIsSettable(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr, Boolean *outSet) {
+	if (!addr || !outSet) return kAudioHardwareBadPropertySizeError;
+	const UInt32 s = addr->mSelector;
+	*outSet = (((oid == kObjVolumeOut || oid == kObjVolume4) && (s == 'lcsv' || s == 'lcdv')) ||
+	           (oid == kObjMute4 && s == 'bcvl') ||
+	           ((oid == kObjStreamOut || oid == kObjStreamIn) && (s == 'sfmt' || s == 'pft ' || s == 'sact')) ||
+	           (oid == kObjDevice && s == 'nsrt') ||
+	           (oid == kObjDevice && s == 'mute' && addr->mScope == kScopeOutput)) ? 1 : 0;
+	return drvHasProperty(d, oid, pid, addr) ? kAudioHardwareNoError : kAudioHardwareUnknownPropertyError;
 }
 
 static OSStatus drvSetData(void *d, AudioObjectID oid, int32_t pid, const AudioObjectPropertyAddress *addr,
@@ -792,51 +854,63 @@ static OSStatus drvSetData(void *d, AudioObjectID oid, int32_t pid, const AudioO
 	const AudioServerPlugInHostInterface *host = NULL;
 	AudioObjectPropertyAddress changed[2];
 	UInt32 numChanged = 0u;
+	int notifyBothVol = 0;
 
-	if (oid == kObjVolumeOut && (addr->mSelector == 'lcsv' || addr->mSelector == 'lcdv')) {
-		if (inSz < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-		Float32 v;
-		if (addr->mSelector == 'lcsv') {
-			v = *(const Float32 *)inData;
-			if (v < 0.0f) v = 0.0f;
-			if (v > 1.0f) v = 1.0f;
-		} else {
-			v = nuwaDbToScalar(*(const Float32 *)inData);
-		}
-		pthread_mutex_lock(&gStateLock);
+	pthread_mutex_lock(&gStateLock);
+	if (!gControl) (void)connectServiceLocked(0);
+	host = gHost;
+	if ((oid == kObjVolumeOut || oid == kObjVolume4) && (addr->mSelector == 'lcsv' || addr->mSelector == 'lcdv')) {
+		if (inSz < sizeof(Float32)) { pthread_mutex_unlock(&gStateLock); return kAudioHardwareBadPropertySizeError; }
+		Float32 v = *(const Float32 *)inData;
+		if (addr->mSelector == 'lcdv') v = nuwaDbToScalar(v);
+		if (v < 0.0f) v = 0.0f;
+		if (v > 1.0f) v = 1.0f;
 		gVolumeScalar = v;
-		host = gHost;
-		pthread_mutex_unlock(&gStateLock);
-
+		NuwaAudioDiag *dg = getDiag();
+		if (dg) { dg->volume_milli = (UInt32)(v * 1000.0f); dg->volume_sets += 1u; }
+		else { gPendingVolSets += 1u; }
 		changed[0] = (AudioObjectPropertyAddress){ 'lcsv', kScopeGlobal, 0u };
 		changed[1] = (AudioObjectPropertyAddress){ 'lcdv', kScopeGlobal, 0u };
 		numChanged = 2u;
-	} else if (oid == kObjMuteOut && addr->mSelector == 'bcvl') {
-		if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-		UInt32 muted = (*(const UInt32 *)inData) ? 1u : 0u;
-		pthread_mutex_lock(&gStateLock);
-		gMuted = muted;
-		host = gHost;
-		pthread_mutex_unlock(&gStateLock);
-
-		changed[0] = (AudioObjectPropertyAddress){ 'bcvl', kScopeGlobal, 0u };
+		notifyBothVol = 1;
+	} else if ((oid == kObjMute4 && addr->mSelector == 'bcvl') ||
+	           (oid == kObjDevice && addr->mSelector == 'mute' && addr->mScope == kScopeOutput)) {
+		if (inSz < sizeof(UInt32)) { pthread_mutex_unlock(&gStateLock); return kAudioHardwareBadPropertySizeError; }
+		gMuted = (*(const UInt32 *)inData) ? 1u : 0u;
+		NuwaAudioDiag *dg = getDiag();
+		if (dg) dg->muted = gMuted;
+		changed[0] = *addr;
 		numChanged = 1u;
-	} else if (oid == kObjStreamOut && addr->mSelector == 'sact') {
-		if (inSz < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-		UInt32 active = (*(const UInt32 *)inData) ? 1u : 0u;
-		pthread_mutex_lock(&gStateLock);
-		gStreamActive = active;
-		host = gHost;
+	} else if ((oid == kObjStreamOut || oid == kObjStreamIn) && (addr->mSelector == 'sfmt' || addr->mSelector == 'pft ')) {
+		if (inSz < sizeof(AudioStreamBasicDescription)) { pthread_mutex_unlock(&gStateLock); return kAudioHardwareBadPropertySizeError; }
+		const AudioStreamBasicDescription *f = (const AudioStreamBasicDescription *)inData;
+		UInt32 wantCh = (oid == kObjStreamOut) ? kOutCh : 1u;
 		pthread_mutex_unlock(&gStateLock);
-
+		return (f->mSampleRate == NUWA_SAMPLE_RATE && f->mChannelsPerFrame == wantCh)
+		           ? kAudioHardwareNoError : kAudioDeviceUnsupportedFormatError;
+	} else if (oid == kObjDevice && addr->mSelector == 'nsrt') {
+		if (inSz < sizeof(Float64)) { pthread_mutex_unlock(&gStateLock); return kAudioHardwareBadPropertySizeError; }
+		Float64 sr = *(const Float64 *)inData;
+		pthread_mutex_unlock(&gStateLock);
+		return (sr == NUWA_SAMPLE_RATE) ? kAudioHardwareNoError : kAudioDeviceUnsupportedFormatError;
+	} else if ((oid == kObjStreamOut || oid == kObjStreamIn) && addr->mSelector == 'sact') {
+		if (inSz < sizeof(UInt32)) { pthread_mutex_unlock(&gStateLock); return kAudioHardwareBadPropertySizeError; }
+		gStreamActive = (*(const UInt32 *)inData) ? 1u : 0u;
 		changed[0] = (AudioObjectPropertyAddress){ 'sact', kScopeGlobal, 0u };
 		numChanged = 1u;
 	} else {
+		pthread_mutex_unlock(&gStateLock);
 		return kAudioHardwareUnsupportedOperationError;
 	}
+	pthread_mutex_unlock(&gStateLock);
 
 	if (host && host->PropertiesChanged && numChanged > 0u) {
-		host->PropertiesChanged(host, oid, numChanged, changed);
+		if (notifyBothVol) {
+			host->PropertiesChanged(host, kObjVolumeOut, numChanged, changed);
+			host->PropertiesChanged(host, kObjVolume4,   numChanged, changed);
+		} else {
+			host->PropertiesChanged(host, oid, numChanged, changed);
+		}
 	}
 	return kAudioHardwareNoError;
 }
@@ -845,24 +919,42 @@ static OSStatus drvStartIO(void *d, AudioObjectID id, UInt32 cid) {
 	(void)d; (void)cid;
 	if (id != kObjDevice) return kAudioHardwareBadObjectError;
 	pthread_mutex_lock(&gStateLock);
+	OSStatus r = kAudioHardwareNoError;
 	if (gIoClients == 0u) {
-		if (gHostTicksPerFrame <= 0.0) {
-			nuwaInitTimebaseLocked();
+		if (gHostTicksPerFrame <= 0.0) nuwaInitTimebaseLocked();
+		if (connectServiceLocked(1) == 0 && gControl) {
+			patchHostClockLocked();
+			if (callServiceLocked(NuwaAudioStartOutput) == KERN_SUCCESS) {
+				const uint64_t host = mach_absolute_time();
+				const uint64_t anchor = gControl->out_anchor_host;
+				gZeroOrigin = (host > anchor) ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0u;
+				gZeroSeed++;
+				NuwaAudioDiag *dg = getDiag();
+				if (dg) dg->start_io_calls += 1u;
+			} else {
+				r = kAudioHardwareNotRunningError;
+			}
+		} else {
+			// Service not published yet (boot settle): keep virtual clock running so HAL stays alive
+			gZeroOrigin = 0u;
+			gZeroSeed++;
 		}
-		gZeroTimeHost = mach_absolute_time();
-		gTimestampSeed++;
 	}
-	gIoClients++;
+	if (r == kAudioHardwareNoError) gIoClients++;
 	pthread_mutex_unlock(&gStateLock);
-	return kAudioHardwareNoError;
+	return r;
 }
 
 static OSStatus drvStopIO(void *d, AudioObjectID id, UInt32 cid) {
 	(void)d; (void)cid;
 	if (id != kObjDevice) return kAudioHardwareBadObjectError;
 	pthread_mutex_lock(&gStateLock);
-	if (gIoClients > 0u) {
-		gIoClients--;
+	if (gIoClients > 0u && --gIoClients == 0u) {
+		if (gControl) {
+			(void)callServiceLocked(NuwaAudioStopOutput);
+			NuwaAudioDiag *dg = getDiag();
+			if (dg) dg->stop_io_calls += 1u;
+		}
 	}
 	pthread_mutex_unlock(&gStateLock);
 	return kAudioHardwareNoError;
@@ -871,39 +963,73 @@ static OSStatus drvStopIO(void *d, AudioObjectID id, UInt32 cid) {
 static OSStatus drvGetZts(void *d, AudioObjectID id, UInt32 cid, Float64 *st, UInt64 *ht, UInt64 *seed) {
 	(void)d; (void)cid;
 	if (id != kObjDevice) return kAudioHardwareBadObjectError;
-	UInt64 now = mach_absolute_time();
+	const uint64_t now = mach_absolute_time();
 	pthread_mutex_lock(&gStateLock);
-	UInt64 anchor = gZeroTimeHost;
-	UInt64 curSeed = gTimestampSeed;
-	Float64 tpf = gHostTicksPerFrame;
+	const Float64 tpf = (gHostTicksPerFrame > 0.0) ? gHostTicksPerFrame : 400.0;
+	const uint64_t anchor = gControl ? gControl->out_anchor_host : 0u;
+	const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * tpf);
+	const Float64 period = tpf * (Float64)NUWA_AUDIO_RING_FRAMES;
+	const uint64_t wraps = (now > origin) ? (uint64_t)((Float64)(now - origin) / period) : 0u;
+	if (st)   *st   = (Float64)(gZeroOrigin + wraps * (uint64_t)NUWA_AUDIO_RING_FRAMES);
+	if (ht)   *ht   = origin + (uint64_t)((Float64)wraps * period);
+	if (seed) *seed = gZeroSeed;
 	pthread_mutex_unlock(&gStateLock);
-
-	if (tpf <= 0.0) {
-		tpf = 400.0; // 19.2 MHz / 48 kHz fallback
-	}
-	Float64 ticksPerCycle = tpf * (Float64)NUWA_RING_FRAMES;
-	UInt64 elapsed = (now >= anchor) ? (now - anchor) : 0ULL;
-	UInt64 cycles = (UInt64)((Float64)elapsed / ticksPerCycle);
-
-	if (st) *st = (Float64)(cycles * (UInt64)NUWA_RING_FRAMES);
-	if (ht) *ht = anchor + (UInt64)((Float64)cycles * ticksPerCycle);
-	if (seed) *seed = curSeed;
 	return kAudioHardwareNoError;
 }
 
 static OSStatus drvWillDo(void *d, AudioObjectID id, UInt32 cid, UInt32 op, Boolean *will, Boolean *inPlace) {
 	(void)d; (void)id; (void)cid;
-	if (will) *will = (op == 'mix ') ? 1 : 0;
+	if (will) *will = (op == 'mix ' || op == 'rdin') ? 1 : 0;
 	if (inPlace) *inPlace = 1;
 	return kAudioHardwareNoError;
 }
 static OSStatus drvBeginIO(void *d, AudioObjectID id, UInt32 cid, UInt32 op, UInt32 nf, const AudioServerPlugInIOCycleInfo *ci) {
 	(void)d; (void)id; (void)cid; (void)op; (void)nf; (void)ci; return kAudioHardwareNoError;
 }
+
+static inline int16_t toS16(Float32 v) {
+	v *= 32767.0f;
+	return (int16_t)(v > 32767.0f ? 32767 : (v < -32768.0f ? -32768 : v));
+}
+
 static OSStatus drvDoIO(void *d, AudioObjectID id, AudioObjectID sid, UInt32 cid, UInt32 op, UInt32 nf,
                         const AudioServerPlugInIOCycleInfo *ci, void *m, void *s) {
-	(void)d; (void)id; (void)sid; (void)cid; (void)op; (void)nf; (void)ci; (void)m; (void)s; return kAudioHardwareNoError;
+	(void)d; (void)id; (void)cid; (void)s;
+	if (!gControl || !gOutRing || !m || !ci) return kAudioHardwareNoError;
+	NuwaAudioDiag *dg = getDiag();
+	if (op == 'mix ' && sid == kObjStreamOut) {
+		const Float32 *src = (const Float32 *)m;
+		uint64_t t = (uint64_t)ci->mOutputTime.mSampleTime;
+		const Float32 g = nuwaGain();
+		Float32 peak = 0.0f;
+		for (UInt32 i = 0; i < nf; ++i, ++t) {
+			const Float32 *f = src + (size_t)kOutCh * i;
+			Float32 l = 0.0f, r = 0.0f;
+			for (UInt32 c = 0; c < kOutCh; c += 2u) {
+				l += f[c];
+				r += f[c + 1u];
+			}
+			Float32 al = fabsf(l), ar = fabsf(r);
+			if (al > peak) peak = al;
+			if (ar > peak) peak = ar;
+			int16_t *dst = gOutRing + 2u * (t & (NUWA_AUDIO_RING_FRAMES - 1u));
+			dst[0] = toS16(dst[0] / 32767.0f + l * g);
+			dst[1] = toS16(dst[1] / 32767.0f + r * g);
+		}
+		if (t > gControl->out_written) gControl->out_written = t;
+		gControl->out_written_host = mach_absolute_time();
+		if (dg) {
+			dg->writes += 1u;
+			dg->frames_total += nf;
+			const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
+			if (p > dg->mix_peak) dg->mix_peak = p;
+		}
+	} else if (op == 'rdin' && sid == kObjStreamIn) {
+		memset(m, 0, nf * sizeof(Float32));
+	}
+	return kAudioHardwareNoError;
 }
+
 static OSStatus drvEndIO(void *d, AudioObjectID id, UInt32 cid, UInt32 op, UInt32 nf, const AudioServerPlugInIOCycleInfo *ci) {
 	(void)d; (void)id; (void)cid; (void)op; (void)nf; (void)ci; return kAudioHardwareNoError;
 }

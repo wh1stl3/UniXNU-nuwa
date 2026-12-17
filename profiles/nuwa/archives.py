@@ -1985,21 +1985,31 @@ def build(headers_archive, xnu_dir, output):
     make_archive("libNuwaBattery.a", [bat_late_o])
 
     # 10b1. NuwaAdsp (SM8550 ADSP PAS + AOP QMP + SMEM + GLINK + qcom_battmgr, gated by nuwa-adsp=0 opt-out)
+    audio_dir = DEVICE / "package/audio"
     adsp_o = replay_xnu_cpp(
         adsp_dir / "NuwaAdsp.cpp",
         work / "obj/NuwaAdsp.o",
-        ["-I", str(adsp_dir)],
+        ["-I", str(adsp_dir), "-I", str(audio_dir)],
     )
     make_archive("libNuwaAdsp.a", [adsp_o])
 
-    # 10b1b. NuwaSpeaker (SM8550 QUPv3_2 SE0 I2C Dual CS35L41 Stage 1 probe/OTP/TDM)
-    audio_dir = DEVICE / "package/audio"
+    # 10b1b. NuwaSpeaker (SM8550 QUPv3_2 SE0 I2C Dual CS35L41 Stage 1/2 + NuwaAudio IOService)
     spk_o = replay_xnu_cpp(
         audio_dir / "NuwaSpeaker.cpp",
         work / "obj/NuwaSpeaker.o",
         ["-I", str(audio_dir)],
     )
-    make_archive("libNuwaSpeaker.a", [spk_o])
+    aud_svc_o = replay_xnu_cpp(
+        audio_dir / "NuwaAudioService.cpp",
+        work / "obj/NuwaAudioService.o",
+        ["-I", str(audio_dir)],
+    )
+    aud_svc_late_o = late_transform(
+        aud_svc_o,
+        work / "obj/NuwaAudioService.late.o",
+        "__GLOBAL__sub_I_NuwaAudioService.cpp",
+    )
+    make_archive("libNuwaSpeaker.a", [spk_o, aud_svc_late_o])
 
     # 10b1c. NuwaWifi (SM8550 PCIe0 + WCN7850 17cb:1107 Stage 1 link-up & ECAM probe)
     wifi_dir = DEVICE / "package/wifi"

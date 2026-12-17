@@ -18,9 +18,9 @@ BOARD_TOML = DEVICE / "board.toml"
 VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
 TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
 GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
-GPU_TRUSTCACHE_SHA256 = "a3a78ae88e94658a9f9c9d56478a496159185b01570067fa85154932d2421cac"
+GPU_TRUSTCACHE_SHA256 = "21a10a011358edf230c0d0b8c73efed246ae4db481096def67daa4515fe7857c"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
-GPU_ADDON_SHA256 = "d415a985500563f94882ba454f133a46ed2a03546569f84b2b83d7690e4195e9"
+GPU_ADDON_SHA256 = "62fc1341ffdd07c078c1f5955de8603518c37809a124be182b69af00037ac702"
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",
@@ -149,9 +149,28 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
         trust_bytes = GPU_TRUSTCACHE.read_bytes()
         if sha256_bytes(trust_bytes) != GPU_TRUSTCACHE_SHA256:
             raise ValueError(f"gpu trustcache sha256 mismatch: {sha256_bytes(trust_bytes)} != {GPU_TRUSTCACHE_SHA256}")
+        # Mirror DarwinBoot.c ValidTrustCaches() so malformed trustcache never reaches flash
+        if len(trust_bytes) < 8:
+            raise ValueError("gpu trustcache too small")
+        tc_count = struct.unpack_from("<I", trust_bytes, 0)[0]
+        if not (1 <= tc_count <= 128) or len(trust_bytes) < 4 + 4 * tc_count:
+            raise ValueError(f"gpu trustcache invalid module count: {tc_count}")
+        tc_offs = list(struct.unpack_from(f"<{tc_count}I", trust_bytes, 4))
+        for idx, off in enumerate(tc_offs):
+            if (off & 3) != 0 or off >= len(trust_bytes):
+                raise ValueError(f"gpu trustcache module {idx} bad offset {off}")
         gpu_addon_bytes = GPU_ADDON.read_bytes()
         if sha256_bytes(gpu_addon_bytes) != GPU_ADDON_SHA256:
             raise ValueError(f"gpu addon sha256 mismatch: {sha256_bytes(gpu_addon_bytes)} != {GPU_ADDON_SHA256}")
+        # Mirror DarwinBoot.c:691-696 NGPUADD2 header check (prevents EFI_COMPROMISED_DATA boot refusal)
+        if len(gpu_addon_bytes) < 24 or gpu_addon_bytes[:8] != b"NGPUADD2":
+            raise ValueError("gpu addon missing NGPUADD2 magic")
+        addon_cnt, addon_rsv, addon_total = struct.unpack_from("<IIQ", gpu_addon_bytes, 8)
+        if addon_rsv != 0 or addon_total != len(gpu_addon_bytes) or addon_cnt == 0:
+            raise ValueError(
+                f"gpu addon NGPUADD2 header mismatch: count={addon_cnt} rsv={addon_rsv} "
+                f"total={addon_total} actual={len(gpu_addon_bytes)}"
+            )
     else:
         trust_bytes = TRUSTCACHE.read_bytes()
     seed_bytes = seed_cfg["path"].read_bytes()
