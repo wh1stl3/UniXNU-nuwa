@@ -788,6 +788,73 @@ bp_drop_user_ls_store(struct proc *p, user_addr_t scratch,
 	}
 }
 
+static void
+bp_disable_keyboard_prediction(proc_t p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	/*
+	 * Disable QuickType prediction/autocorrection/spellcheck once so kbd avoids
+	 * synchronous XPC stalls against disabled Siri/CoreDuet daemons while typing.
+	 */
+	static const char marker[] = "/private/var/mobile/Library/Preferences/.nuwa-kbd-pref-v1";
+	static const char pref_dir[] = "/private/var/mobile/Library/Preferences";
+	static const char plist_path[] = "/private/var/mobile/Library/Preferences/com.apple.Preferences.plist";
+	static const char plist_xml[] =
+		"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+		"<plist version=\"1.0\"><dict>\n"
+		"<key>KeyboardPrediction</key><false/>\n"
+		"<key>KeyboardShowPredictionBar</key><false/>\n"
+		"<key>KeyboardAutocorrection</key><false/>\n"
+		"<key>KeyboardCheckSpelling</key><false/>\n"
+		"<key>KeyboardAutoDotShortcut</key><false/>\n"
+		"</dict></plist>\n";
+
+	if (bp_copy_path(scratch, marker, 0x200) != 0) { (*failed)++; return; }
+	struct open_args check_oa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
+	int32_t fd = -1;
+	if (open(p, &check_oa, &fd) == 0 && fd >= 0) {
+		struct close_args cla = { .fd = fd };
+		int32_t cres = 0;
+		(void)sys_close(p, &cla, &cres);
+		(*skipped)++;
+		return;
+	}
+	(void)bp_mkdir_p(p, scratch, pref_dir, 0755);
+	const size_t body_len = sizeof(plist_xml) - 1;
+	if (bp_copy_path(scratch, plist_path, 0x200) != 0 ||
+	    copyout(plist_xml, scratch + 0x200, body_len) != 0) {
+		(*failed)++;
+		return;
+	}
+	struct open_args woa = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
+	fd = -1;
+	if (open(p, &woa, &fd) == 0 && fd >= 0) {
+		struct write_args wa = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = body_len };
+		user_ssize_t wres = 0;
+		(void)write(p, &wa, &wres);
+		struct fchown_args ca = { .fd = fd, .uid = 501, .gid = 501 };
+		int32_t cres = 0;
+		(void)fchown(p, &ca, &cres);
+		struct close_args cla = { .fd = fd };
+		(void)sys_close(p, &cla, &cres);
+		(*written)++;
+	} else {
+		(*failed)++;
+	}
+	if (bp_copy_path(scratch, marker, 0x200) == 0) {
+		struct open_args moa = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
+		fd = -1;
+		if (open(p, &moa, &fd) == 0 && fd >= 0) {
+			struct fchown_args ca = { .fd = fd, .uid = 501, .gid = 501 };
+			int32_t cres = 0;
+			(void)fchown(p, &ca, &cres);
+			struct close_args cla = { .fd = fd };
+			(void)sys_close(p, &cla, &cres);
+		}
+	}
+}
+
 void
 nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 {
@@ -813,6 +880,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	bp_clear_stale_widgets_and_ls_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_mg_cache(p, scratch, &written, &skipped, &failed);
 	bp_ensure_no_surface_flush(p, scratch, &written, &skipped, &failed);
+	bp_disable_keyboard_prediction(p, scratch, &written, &skipped, &failed);
 
 	nuwa_boot_prefs_diag = (failed << 16) | (skipped << 8) | written;
 }

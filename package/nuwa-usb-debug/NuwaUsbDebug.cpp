@@ -99,6 +99,9 @@ extern struct NativeAdrenoClientText native_adreno_client_text[8] __attribute__(
 extern volatile uint32_t native_adreno_mount_fail[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_client_stats[5][6] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_client_bytes[5][2] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_map_fail[7][2] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_view_diag[6] __attribute__((weak_import));
 extern struct NativeAdrenoAskerRecord native_adreno_metal_askers[12] __attribute__((weak_import));
 extern void nuwa_aes_probe_row(char *buf, size_t cap) __attribute__((weak_import));
 extern void nuwa_iokit_busy_row(char *buf, size_t cap) __attribute__((weak_import));
@@ -1476,6 +1479,30 @@ static void handleBulkCmd(const char *cmd) {
 				         i, live, peak, ref, st, req, va, mb0, mb1);
 				logRingPush(row, strlen(row));
 			}
+		}
+		if (&native_adreno_method_stats != nullptr) {
+			for (unsigned m = 1u; m < 20u; ++m) {
+				const uint32_t calls = native_adreno_method_stats[m][0];
+				const uint32_t fails = native_adreno_method_stats[m][1];
+				if (!fails) continue;
+				snprintf(row, sizeof(row), "METH[%u] c=%u f=%u st=%x\r\n",
+				         m, calls, fails, native_adreno_method_stats[m][2]);
+				logRingPush(row, strlen(row));
+			}
+		}
+		if (&native_adreno_map_fail != nullptr && native_adreno_map_fail[0][1]) {
+			snprintf(row, sizeof(row), "MAPF st=%x(%u) sp=%u/%u pg=%x h=%x\r\n",
+			         native_adreno_map_fail[0][0], native_adreno_map_fail[0][1],
+			         native_adreno_map_fail[5][0], native_adreno_map_fail[5][1],
+			         native_adreno_map_fail[6][0], native_adreno_map_fail[6][1]);
+			logRingPush(row, strlen(row));
+		}
+		if (&native_adreno_view_diag != nullptr) {
+			snprintf(row, sizeof(row), "VIEW c=%u n=%u hit=%u f=%u/%u in=%u\r\n",
+			         native_adreno_view_diag[0], native_adreno_view_diag[1],
+			         native_adreno_view_diag[2], native_adreno_view_diag[3],
+			         native_adreno_view_diag[4], native_adreno_view_diag[5]);
+			logRingPush(row, strlen(row));
 		}
 		logRingPush("=== END GPU CLIENTS ===\r\n", 25);
 	} else if (strcmp(cmd, "aes-probe") == 0) {

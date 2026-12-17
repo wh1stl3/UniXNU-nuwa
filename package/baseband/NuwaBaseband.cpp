@@ -26,6 +26,12 @@ namespace {
 
 constexpr uint64_t kSmemPhys        = 0x81D00000ULL;
 constexpr uint64_t kSmemSize        = 0x00200000ULL;
+constexpr uint64_t kAopQmpPhys      = 0x0C300000ULL;
+constexpr uint64_t kAopQmpSize      = 0x00000400ULL;
+constexpr uint64_t kIpccPhys        = 0x00408000ULL;
+constexpr uint64_t kIpccSize        = 0x00001000ULL;
+constexpr uint32_t kIpccSendDoorbell = 0x0Cu;
+constexpr uint32_t kIpccClientAop   = 0u;
 constexpr uint16_t kSmemHostApps    = 0u;
 constexpr uint16_t kSmemHostMpss    = 1u;
 constexpr uint64_t kMpssDtbPhys        = 0x9B000000ULL; // q6_mpss_dtb_region@9b000000 (nuwa live.dts)
@@ -93,6 +99,7 @@ static volatile int32_t  gBbDtbRc = -1;
 static volatile int32_t  gBbMdmInitRc = -1;
 static volatile uint32_t gBbMdmSpanMb = 0;
 static volatile uint32_t gBbArcOk = 0;
+static volatile int32_t  gBbQmpRc = -1;
 static volatile uint64_t gBbLastPa = 0;
 static bool gBbStarted = false;
 static NuwaModemFat::Fs gBbFs;
@@ -290,6 +297,50 @@ int initMpssImageMetadata(NuwaModemFat::Fs &fs, uint32_t *outSpanMb) {
 	return static_cast<int>(rc);
 }
 
+int sendAopQmpModemOn() {
+	IODeviceMemory *im = IODeviceMemory::withRange(kIpccPhys, kIpccSize);
+	IOMemoryMap *imap = im ? im->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (im) im->release();
+	if (!imap) return -1;
+	IODeviceMemory *qm = IODeviceMemory::withRange(kAopQmpPhys, kAopQmpSize);
+	IOMemoryMap *qmap = qm ? qm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (qm) qm->release();
+	if (!qmap) { imap->release(); return -2; }
+	volatile uint32_t *ipcc = reinterpret_cast<volatile uint32_t *>(imap->getVirtualAddress());
+	volatile uint32_t *qmp  = reinterpret_cast<volatile uint32_t *>(qmap->getVirtualAddress());
+	int rc = -3;
+	if (qmp[0] == 0x4D41494Cu) { // "MAIL"
+		static const char kMsg[] = "{class: image, res: load_state, name: modem, val: on}";
+		const uint32_t len = (static_cast<uint32_t>(sizeof(kMsg)) + 3u) & ~3u;
+		const uint32_t mboxSize = qmp[0x34u / 4u];
+		const uint32_t mboxOff  = qmp[0x38u / 4u];
+		if ((mboxOff & 3u) == 0u && mboxOff >= 0x40u && mboxOff + 4u + len <= kAopQmpSize && len <= mboxSize) {
+			uint8_t padded[96] = {};
+			memcpy(padded, kMsg, sizeof(kMsg));
+			volatile uint32_t *mbox = qmp + (mboxOff / 4u);
+			for (unsigned i = 0; i < 1000u && mbox[0] != 0u; ++i) IODelay(50);
+			for (uint32_t w = 0; w < len / 4u; ++w) {
+				uint32_t v = 0;
+				memcpy(&v, padded + w * 4u, 4u);
+				mbox[1u + w] = v;
+			}
+			__asm__ volatile("dsb sy" ::: "memory");
+			mbox[0] = len;
+			__asm__ volatile("dsb sy" ::: "memory");
+			ipcc[kIpccSendDoorbell / 4u] = (kIpccClientAop << 16) | 0u;
+			__asm__ volatile("dsb sy" ::: "memory");
+			for (unsigned i = 0; i < 2000u && mbox[0] != 0u; ++i) IODelay(100);
+			rc = (mbox[0] == 0u) ? 0 : -4;
+			if (rc != 0) { mbox[0] = 0u; __asm__ volatile("dsb sy" ::: "memory"); }
+		} else {
+			rc = -5;
+		}
+	}
+	qmap->release();
+	imap->release();
+	return rc;
+}
+
 void basebandProbeThread(void *, wait_result_t) {
 	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
 		IOSleep(500);
@@ -350,6 +401,9 @@ void basebandProbeThread(void *, wait_result_t) {
 		if (cmap) cmap->release();
 	}
 
+	// Send AOP QMP load_state=modem ON (matching live.dts:9754 qcom,signal-aop & sm8550_mpss_resource)
+	__atomic_store_n(&gBbQmpRc, sendAopQmpModemOn(), __ATOMIC_RELEASE);
+
 	// Stage 1b: Authenticate & boot modem_dtb (PAS 0x26 -> 0x9B000000) and verify modem.mdt TZ signature (PAS 4)
 	if (gBbDtbSz > 0u) {
 		const int dtbRc = bootMpssDtbPas(gBbFs);
@@ -381,7 +435,7 @@ extern "C" void nuwa_baseband_start(void) {
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
-	snprintf(buf, cap, "BB   st=%u dtb=%u(rc=%d) mdm=%u(rc=%d,span=%uMB) smem01=%u arc=%u pa=%llx",
+	snprintf(buf, cap, "BB   st=%u dtb=%u(rc=%d) mdm=%u(rc=%d,span=%uMB) smem01=%u arc=%u qmp=%d pa=%llx",
 	         static_cast<unsigned>(gBbStage),
 	         static_cast<unsigned>(gBbDtbSz),
 	         static_cast<int>(__atomic_load_n(&gBbDtbRc, __ATOMIC_RELAXED)),
@@ -390,5 +444,6 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(__atomic_load_n(&gBbMdmSpanMb, __ATOMIC_RELAXED)),
 	         static_cast<unsigned>(gBbSmemPartSz),
 	         static_cast<unsigned>(__atomic_load_n(&gBbArcOk, __ATOMIC_RELAXED)),
+	         static_cast<int>(__atomic_load_n(&gBbQmpRc, __ATOMIC_RELAXED)),
 	         static_cast<unsigned long long>(__atomic_load_n(&gBbLastPa, __ATOMIC_RELAXED)));
 }
