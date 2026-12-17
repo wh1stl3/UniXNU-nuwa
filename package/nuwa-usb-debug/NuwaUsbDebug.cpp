@@ -97,6 +97,8 @@ extern volatile uint32_t native_adreno_open_log_count __attribute__((weak_import
 extern struct NativeAdrenoClientRecord native_adreno_client_log[8] __attribute__((weak_import));
 extern struct NativeAdrenoClientText native_adreno_client_text[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_mount_fail[4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_client_stats[5][6] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_client_bytes[5][2] __attribute__((weak_import));
 extern struct NativeAdrenoAskerRecord native_adreno_metal_askers[12] __attribute__((weak_import));
 extern void nuwa_aes_probe_row(char *buf, size_t cap) __attribute__((weak_import));
 extern void nuwa_iokit_busy_row(char *buf, size_t cap) __attribute__((weak_import));
@@ -1456,6 +1458,22 @@ static void handleBulkCmd(const char *cmd) {
 				if (!native_adreno_client_text[i].name[0]) continue;
 				snprintf(row, sizeof(row), "TXT[%u] %.19s: %.63s\r\n",
 				         i, native_adreno_client_text[i].name, native_adreno_client_text[i].text);
+				logRingPush(row, strlen(row));
+			}
+		}
+		if (&native_adreno_client_stats != nullptr) {
+			for (unsigned i = 0; i < 5u; ++i) {
+				const uint32_t live = native_adreno_client_stats[i][0];
+				const uint32_t peak = native_adreno_client_stats[i][1];
+				const uint32_t ref  = native_adreno_client_stats[i][2];
+				const uint32_t st   = native_adreno_client_stats[i][3];
+				const uint32_t req  = native_adreno_client_stats[i][4];
+				const uint32_t va   = native_adreno_client_stats[i][5];
+				const uint32_t mb0  = (&native_adreno_client_bytes != nullptr) ? native_adreno_client_bytes[i][0] : 0u;
+				const uint32_t mb1  = (&native_adreno_client_bytes != nullptr) ? native_adreno_client_bytes[i][1] : 0u;
+				if (!peak && !ref && !va && !mb1) continue;
+				snprintf(row, sizeof(row), "BO[%u] live=%u pk=%u ref=%u st=%x req=%u va=%u mb=%u/%u\r\n",
+				         i, live, peak, ref, st, req, va, mb0, mb1);
 				logRingPush(row, strlen(row));
 			}
 		}
