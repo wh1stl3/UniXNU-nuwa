@@ -2273,6 +2273,7 @@ static void serveAudioInputSession(GlinkRing &glink) {
 				}
 				__asm__ volatile("dsb sy" ::: "memory");
 				capFrame += nSamp;
+				gAudioCtl->in_written = capFrame;
 				gAudioCtl->in_frames += nSamp;
 				__atomic_fetch_add(&gAudioServedInPeriods, 1u, __ATOMIC_RELAXED);
 			}
