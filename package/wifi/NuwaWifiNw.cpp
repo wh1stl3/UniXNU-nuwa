@@ -361,11 +361,12 @@ constexpr uint32_t kAspmL1Bit  = 0x2u;
 volatile uint32_t gAspmSup = 0, gAspmEn = 0, gAspmCtl = 0;
 
 static inline uint32_t aspmL1Word(uint32_t cur, bool enable) {
-	return (cur & ~kAspmMask) | (enable ? kAspmL1Bit : 0u);
+	// Mask upper 16 bits (Link Status RW1C bits 30:31) to 0 so 32-bit RMW never clears status bits.
+	return ((cur & 0xFFFFu) & ~kAspmMask) | (enable ? kAspmL1Bit : 0u);
 }
 
 static int applyWifiAspm(bool enable) {
-	if (!gCfg || !gDbi || !gPcieCap) return -1;
+	if (!gCfg || !gDbi || !gPcieCap || gPcieCap > 0xECu) return -1;
 	const uint32_t rcCap = gDbi[kRcLinkCap / 4];
 	const uint32_t epCap = gCfg[(gPcieCap + 0x0Cu) / 4];
 	const bool sup = ((rcCap & kAspmL1Cap) != 0u) && ((epCap & kAspmL1Cap) != 0u);

@@ -2715,9 +2715,14 @@ static void adspThreadEntry(void *, wait_result_t) {
 					// (ADSP hardware AICL backs off automatically if VBUS sags; never touch APPS SCPQ).
 					wantMa = sdpMa;
 				}
+				static uint32_t iclRetryCnt = 0u;
+				if (wantMa != lastAppliedLimitMa || screenOff != lastScreenOff) {
+					iclRetryCnt = 0u;
+				}
 				const bool iclDropped = (wantMa > 0u && curIclMa > 0u && curIclMa + 100u < wantMa &&
-				                         (gTelem.pollCount % 3u) == 0u);
+				                         iclRetryCnt < 3u && (gTelem.pollCount % 3u) == 0u);
 				if (wantMa > 0u && (wantMa != lastAppliedLimitMa || screenOff != lastScreenOff || iclDropped)) {
+					if (iclDropped) ++iclRetryCnt;
 					const bool ok5 = glink.setBattmgrProp(kOpUsbPropSet, kUsbPropInputCurrLim, wantMa * 1000u);
 					const bool ok4 = glink.setBattmgrProp(kOpUsbPropSet, kUsbPropCurrMax, wantMa * 1000u);
 					__atomic_store_n(&gUsbSetMask, (ok4 ? 1u : 0u) | (ok5 ? 2u : 0u), __ATOMIC_RELEASE);

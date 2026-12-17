@@ -412,7 +412,7 @@ int probeAndConfigAmp(uintptr_t se, AmpState &a) {
 	// Keep boost converter (BST_EN bits [5:4]) OFF while idle; enabled on-demand in StartIO.
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl2,   0x30u,   0u);
 	// Factory OTP calibration readback check (OTPID + TRIM_OSC_TRIM_DONE, ref pdx203/Cs35l41Otp.h)
-	{
+	if (rc == 0) {
 		uint32_t otpId = 0u, trimOsc = 0u;
 		if (csRead32(se, a.addr7, kCsRegOtpId, otpId) == 0) a.otpId = otpId & 0xFFu;
 		if (csRead32(se, a.addr7, kCsRegTrimOsc, trimOsc) == 0) a.otpTrimDone = (trimOsc >> 7) & 1u;
@@ -622,7 +622,7 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 			if (i == 0u) __atomic_store_n(&gSpkActiveIrq[0], st1, __ATOMIC_RELEASE);
 			if (i == 0u) __atomic_store_n(&gSpkActiveIrq[1], (pms << 16) | (st3 & 0xFFFFu), __ATOMIC_RELEASE);
 			int r = csUpdateBits(se, a, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolMuteRaw);
-			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x31u, 0x00u); // AMP_EN = 0, BST_EN = 0 (zero idle boost leak)
+			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl2, 0x01u, 0x00u); // AMP_EN = 0 first (anti-pop)
 			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl1, 0x01u, 0x00u); // GLOBAL_EN = 0
 			if (r != 0 && rc == 0) rc = r;
 		}
@@ -630,6 +630,7 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 		for (unsigned i = 0; i < 2u; ++i) {
 			const uint8_t a = gAmps[i].addr7;
 			(void)csWrite32(se, a, kCsRegIrq1Status1, 0x00800000u); // ack PDN_DONE
+			(void)csUpdateBits(se, a, kCsRegPwrCtrl2, 0x30u, 0x00u); // BST_EN = 0 after PDN_DONE (anti-pop + zero idle leak)
 			(void)csWrite32(se, a, kCsRegTestKey, 0x55u);
 			(void)csWrite32(se, a, kCsRegTestKey, 0xAAu);
 			(void)csWrite32(se, a, kCsRegPupPatch, 0x002F1AA3u);    // cs35l41_pdn_patch

@@ -714,7 +714,7 @@
         },
         {
           "path": "../uefi-nuwa/Build/nuwaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd",
-          "sha256": "05ea0b4606ed33ed56b6bb6e912efbac63a8b3027debc894b503a1875b3fc461",
+          "sha256": "f4c46c49c8c8e0ebbb340bb3eec4998079df06eccfdbd55bcce600d529109ed4",
           "kind": "external"
         },
         {
