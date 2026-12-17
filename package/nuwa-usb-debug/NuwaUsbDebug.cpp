@@ -2324,7 +2324,18 @@ extern "C" void nuwa_usb_debug_install(void) {
 		return;
 	}
 
-	/* 6. Assert Qualcomm QSCRATCH VBUS override (UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL)
+	/* 6. Release D+ pull-up cleanly for ~500 ms (nuwa-usb-cdp-delay-ms, default 500)
+	 * so PM8550B BC 1.2 APSD primary/secondary D+ detection completes and classifies CDP
+	 * (t1,3/b3,0) reliably on every boot before DWC3 pulls D+ up for HS CDC-ACM. */
+	unsigned cdpDelayMs = 500u;
+	(void)PE_parse_boot_argn("nuwa-usb-cdp-delay-ms", &cdpDelayMs, sizeof(cdpDelayMs));
+	if (cdpDelayMs > 2000u) cdpDelayMs = 2000u;
+	if (cdpDelayMs > 0u) {
+		wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) & ~(1u << 31)); /* RunStop = 0 (release D+) */
+		IOSleep(cdpDelayMs);
+	}
+
+	/* Assert Qualcomm QSCRATCH VBUS override (UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL)
 	 * so DWC3 pulls D+ up reliably in peripheral mode without external extcon/PMIC VBUS IRQ. */
 	if (IODeviceMemory *qm = IODeviceMemory::withRange(kQscratchBase, kQscratchSize)) {
 		if (IOMemoryMap *qmp = qm->map(kIOMapAnywhere | kIOMapInhibitCache)) {
