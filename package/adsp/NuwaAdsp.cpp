@@ -90,6 +90,7 @@ constexpr uint32_t kOpBattPropGet        = 0x30u;
 constexpr uint32_t kOpBattPropSet        = 0x31u;
 constexpr uint32_t kOpUsbPropGet         = 0x32u;
 constexpr uint32_t kOpUsbPropSet         = 0x33u;
+constexpr uint32_t kOpBoardPropGet       = 0x50u;
 
 // Battery property IDs
 constexpr uint32_t kBattPropStatus       = 0u;
@@ -103,6 +104,8 @@ constexpr uint32_t kUsbPropOnline        = 0u;
 constexpr uint32_t kUsbPropVoltNow       = 1u;
 constexpr uint32_t kUsbPropCurrNow       = 3u;
 constexpr uint32_t kUsbPropCurrMax       = 4u;
+constexpr uint32_t kUsbPropInputCurrLim  = 5u;
+constexpr uint32_t kUsbPropType          = 6u;
 constexpr uint32_t kUsbPropAdapType      = 7u;
 
 // Global status for COM3 diagnostics
@@ -141,7 +144,12 @@ volatile uint32_t gMicCapBytes = 0;
 volatile uint32_t gMicCapPeak = 0;
 volatile uint32_t gMicCapNz = 0;
 volatile uint32_t gChgBoostApplied = 0;
-volatile uint32_t gUsbSdpLimitMa = 900u;
+volatile uint32_t gUsbIclMa = 0;
+volatile uint32_t gUsbTypeRaw = 0;
+volatile uint32_t gUsbSetMask = 0;
+volatile uint32_t gBoardRealType = 0;
+volatile uint32_t gBoardInSusp = 0;
+volatile uint32_t gUsbSdpLimitMa = 1500u;
 IOMemoryMap *gDspBufMap = nullptr;
 uint8_t *gDspBufVa = nullptr;
 uint32_t gDspMapH = 0;
@@ -931,11 +939,13 @@ struct GlinkRing {
 		uint8_t rxBuf[128];
 		for (unsigned t = 0; t < 150u; ++t) {
 			uint32_t rxLen = 0;
-			if (pollOnce(rxBuf, sizeof(rxBuf), &rxLen) && rxLen >= 16u) {
+			if (pollOnce(rxBuf, sizeof(rxBuf), &rxLen) && rxLen >= 24u) {
 				const uint32_t rOwner = NuwaModemFat::rdLe32(rxBuf + 0);
 				const uint32_t rOp    = NuwaModemFat::rdLe32(rxBuf + 8);
-				if (rOwner == kPmicOwnerBattmgr && rOp == opcode) {
-					return true;
+				const uint32_t rProp  = NuwaModemFat::rdLe32(rxBuf + 12);
+				const uint32_t rRes   = NuwaModemFat::rdLe32(rxBuf + 20);
+				if (rOwner == kPmicOwnerBattmgr && rOp == opcode && rProp == propId) {
+					return (rRes == 0u);
 				}
 			}
 			IODelay(1000);
@@ -2302,12 +2312,12 @@ static void adspThreadEntry(void *, wait_result_t) {
 	struct Lun4DoneGuard {
 		~Lun4DoneGuard() { __atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE); }
 	} lun4DoneGuard;
-	// Wait until lock screen is actually settled (flips >= 15) + 5s so 70.5 MiB UFS LUN 4 read
-	// and TZ PAS_AUTH_AND_RESET never collide with SpringBoard boot UFS storm or peak power.
-	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
-		IOSleep(500);
+	// Wait until first lock-screen frames appear (flips >= 3) + 1s so ADSP never collides
+	// with early kernel/UFS boot storm, while delivering real battery % & audio right at lock screen.
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 3u) {
+		IOSleep(250);
 	}
-	IOSleep(5000);
+	IOSleep(1000);
 
 	// 1. Mount modem_b (active slot b — modem_a OS4.0.2.0 ADSP firmware resets on slot b) with fallback to modem_a
 	NuwaModemFat::Fs fs;
@@ -2634,7 +2644,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 		}
 		glink.saveRingSnap();
 		uint32_t cap = 0, mv = 0, ma = 0, temp = 0, st = 0;
-		uint32_t uOn = 0, uMv = 0, uMa = 0, uMax = 0, uType = 0;
+		uint32_t uOn = 0, uMv = 0, uMa = 0, uMax = 0, uIcl = 0, uUsbType = 0, uType = 0;
 		const bool okCap = glink.queryBattmgrProp(kOpBattPropGet, kBattPropCapacity, &cap);
 		const bool okMv  = glink.queryBattmgrProp(kOpBattPropGet, kBattPropVoltNow, &mv);
 		(void)glink.queryBattmgrProp(kOpBattPropGet, kBattPropCurrNow, &ma);
@@ -2650,7 +2660,16 @@ static void adspThreadEntry(void *, wait_result_t) {
 		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropVoltNow, &uMv);
 		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropCurrNow, &uMa);
 		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropCurrMax, &uMax);
+		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropInputCurrLim, &uIcl);
+		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropType, &uUsbType);
 		(void)glink.queryBattmgrProp(kOpUsbPropGet, kUsbPropAdapType, &uType);
+		uint32_t bReal = 0, bSusp = 0;
+		if (glink.queryBattmgrProp(kOpBoardPropGet, 0x07u, &bReal)) {
+			__atomic_store_n(&gBoardRealType, bReal, __ATOMIC_RELEASE);
+		}
+		if (glink.queryBattmgrProp(kOpBoardPropGet, 0x2Au, &bSusp)) {
+			__atomic_store_n(&gBoardInSusp, bSusp, __ATOMIC_RELEASE);
+		}
 		if (okCap && okMv) {
 			gTelem.capacityPct  = (cap > 100u) ? (cap / 100u) : cap;
 			gTelem.voltageMv    = (mv > 100000u) ? (mv / 1000u) : mv;
@@ -2664,13 +2683,15 @@ static void adspThreadEntry(void *, wait_result_t) {
 			gTelem.usbVoltMv    = (uMv > 100000u) ? (uMv / 1000u) : uMv;
 			gTelem.usbCurrMa    = (uMa > 100000u) ? (uMa / 1000u) : uMa;
 			gTelem.usbCurrMaxMa = (uMax > 100000u) ? (uMax / 1000u) : uMax;
+			__atomic_store_n(&gUsbIclMa, (uIcl >= 10000u) ? (uIcl / 1000u) : uIcl, __ATOMIC_RELEASE);
+			__atomic_store_n(&gUsbTypeRaw, uUsbType, __ATOMIC_RELEASE);
 			gTelem.usbAdapType  = uType;
 			gTelem.pollCount++;
 			__atomic_store_n(&gTelem.valid, 1u, __ATOMIC_RELEASE);
 			__atomic_store_n(&gStage, 5u, __ATOMIC_RELEASE);
 
-			// Apply USB SDP input current limit (default 900 mA, matching sheng-usb-sdp-ma)
-			// and screen-off (blWr == 0) accelerated charging boost via pmic_glink.
+			// Apply USB SDP input current limit (default 1500 mA for powered BC 1.2 Hub;
+			// ADSP hardware AICL backs off automatically if VBUS sags) and screen-off boost.
 			uint32_t blReq = 1u, blWr = 1u;
 			int32_t hzRc = 0;
 			if (&nuwa_backlight_get_stats != nullptr) {
@@ -2688,7 +2709,10 @@ static void adspThreadEntry(void *, wait_result_t) {
 					wantMa = sdpMa;
 				}
 				if (wantMa > 0u && (wantMa != lastAppliedLimitMa || screenOff != lastScreenOff)) {
-					if (glink.setBattmgrProp(kOpUsbPropSet, kUsbPropCurrMax, wantMa * 1000u)) {
+					const bool ok5 = glink.setBattmgrProp(kOpUsbPropSet, kUsbPropInputCurrLim, wantMa * 1000u);
+					const bool ok4 = glink.setBattmgrProp(kOpUsbPropSet, kUsbPropCurrMax, wantMa * 1000u);
+					__atomic_store_n(&gUsbSetMask, (ok4 ? 1u : 0u) | (ok5 ? 2u : 0u), __ATOMIC_RELEASE);
+					if (ok5 || ok4) {
 						lastAppliedLimitMa = wantMa;
 						lastScreenOff = screenOff;
 						__atomic_store_n(&gChgBoostApplied, wantMa, __ATOMIC_RELEASE);
@@ -2722,7 +2746,7 @@ extern "C" void nuwa_adsp_start(void) {
 		return;
 	}
 	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-	unsigned sdpMa = 900u;
+	unsigned sdpMa = 1500u;
 	(void)PE_parse_boot_argn("nuwa-usb-sdp-ma", &sdpMa, sizeof(sdpMa));
 	__atomic_store_n(&gUsbSdpLimitMa, sdpMa, __ATOMIC_RELEASE);
 	__atomic_store_n(&gAdspMode, en, __ATOMIC_RELEASE);
@@ -2757,11 +2781,16 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 	const uint32_t st = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
 	if (__atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE)) {
 		snprintf(buf, cap,
-		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC usb=%u/%umA(max%u/lim%u) spf=%u prm=%x swr=%x/%x wcd=%x/%x/%x tone=%u/%u/%u/%x mic=%u/%u/%u/%u/%u n=%u",
+		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC usb=%u/%umV/%umA(max%u/icl%u/lim%u/m%u/t%u,%u/b%u,%u) spf=%u prm=%x swr=%x/%x wcd=%x/%x/%x tone=%u/%u/%u/%x mic=%u/%u/%u/%u/%u n=%u",
 		         st, gTelem.capacityPct, gTelem.voltageMv, gTelem.currentMa,
 		         gTelem.tempDeciC / 10, (gTelem.tempDeciC >= 0 ? gTelem.tempDeciC : -gTelem.tempDeciC) % 10,
-		         gTelem.usbOnline, gTelem.usbCurrMa,
-		         gTelem.usbCurrMaxMa, __atomic_load_n(&gChgBoostApplied, __ATOMIC_RELAXED),
+		         gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
+		         gTelem.usbCurrMaxMa, __atomic_load_n(&gUsbIclMa, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gChgBoostApplied, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gUsbSetMask, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gUsbTypeRaw, __ATOMIC_RELAXED), gTelem.usbAdapType,
+		         __atomic_load_n(&gBoardRealType, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gBoardInSusp, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gSpfState, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gPrmAckMask, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gSwrHwVer, __ATOMIC_RELAXED),

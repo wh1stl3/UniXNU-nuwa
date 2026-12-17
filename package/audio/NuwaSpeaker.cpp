@@ -439,17 +439,18 @@ int probeAndConfigAmp(uintptr_t se, AmpState &a) {
 }
 
 void speakerBringupThread(void *, wait_result_t) {
-	// Wait until lock screen is settled (dispFlips >= 15) and NuwaAdsp has finished booting
-	// (+ 2s settle) so claiming LPASS EGPIO 182/183 & QUPv3_2 SE0 never interferes with ADSP boot.
-	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 15u) {
-		IOSleep(500);
+	// Wait until early lock-screen frames appear (dispFlips >= 3) and NuwaAdsp has finished booting
+	// (+ 500ms settle) so claiming LPASS EGPIO 182/183 & QUPv3_2 SE0 never interferes with ADSP boot,
+	// while bringing Dual CS35L41 amps online before the first lock-screen charging chime plays.
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 3u) {
+		IOSleep(250);
 	}
 	if (&nuwa_adsp_lun4_done != nullptr) {
 		for (unsigned w = 0; w < 200u && !nuwa_adsp_lun4_done(); ++w) {
 			IOSleep(200);
 		}
 	}
-	IOSleep(2000);
+	IOSleep(500);
 
 	Region gcc, tlmm;
 	if (!mapRegion(kGccBasePhys, kGccSize, gcc) ||
