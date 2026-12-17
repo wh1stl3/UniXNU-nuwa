@@ -544,7 +544,7 @@ bp_clear_stale_mg_cache(struct proc *p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-mg-wifi-cleared-v1";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-mg-wifi-cleared-v2";
 	static const char src[] =
 	    "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 	static const char dst[] =

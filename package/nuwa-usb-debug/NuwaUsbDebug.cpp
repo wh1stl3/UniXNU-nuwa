@@ -89,6 +89,7 @@ extern void native_legacy_direct_snapshot_sync(void) __attribute__((weak_import)
 extern void nuwa_boot_progress_copy_crashes(char *out, size_t cap) __attribute__((weak_import));
 extern void nuwa_aes_install(void) __attribute__((weak_import));
 extern void nuwa_aes_probe_row(char *buf, size_t cap) __attribute__((weak_import));
+extern void nuwa_iokit_busy_row(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile int32_t nuwa_aes_init_rc __attribute__((weak_import));
 extern volatile uint32_t native_aes_kat_status __attribute__((weak_import));
 extern volatile uint32_t native_aes_registered __attribute__((weak_import));
@@ -1160,6 +1161,11 @@ static void dumpStatusToUsb() {
 		         (&native_aes_registered != nullptr ? __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) : 0u),
 		         (&native_aes_completed != nullptr ? __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED) : 0u));
 		logRingPush(arow, strlen(arow));
+		if (nuwa_iokit_busy_row) {
+			char brow[256] = {};
+			nuwa_iokit_busy_row(brow, sizeof(brow));
+			logRingPush(brow, strlen(brow));
+		}
 	}
 	const char *ftr = "=== END STATUS ===\r\n";
 	logRingPush(ftr, strlen(ftr));

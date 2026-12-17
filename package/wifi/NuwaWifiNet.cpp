@@ -353,7 +353,8 @@ int apple80211(bool set, apple80211req &rq) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: gUserJoin = true; log(6, "wifi-net: leave"); nw_wifi_disconnect(); post_link(false); return 0;
-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey:
+    case kSsid: case kBssid: case kChannel: return 0;
     default: return EOPNOTSUPP;
     }
   }
@@ -381,6 +382,8 @@ int apple80211(bool set, apple80211req &rq) {
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? 54 : 0);
   case kTxPower: return answer_value(rq, 15);
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN7850"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
+  case kLocale: return answer_value(rq, 1);   // APPLE80211_LOCALE_FCC
+  case 45: return answer_bytes(rq, "en0", 4); // APPLE80211_IOC_IF_NAME
   case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
   case kSupportedChannels: case kHwSupportedChannels: {
@@ -404,32 +407,55 @@ int apple80211(bool set, apple80211req &rq) {
 }
 
 errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
-  switch (cmd) {
-  case SIOCGA80211: case SIOCSA80211: {
-    apple80211req *rq = static_cast<apple80211req *>(data);
-    const uint32_t len = rq->req_len; const int32_t val = rq->req_val;
+  const uint32_t ioc_num = static_cast<uint32_t>(cmd & 0xFFu);
+  if (IOCGROUP(cmd) == 'i' && (ioc_num == 200u || ioc_num == 201u) && IOCPARM_LEN(cmd) >= 36u) {
+    if (!data) return EINVAL;
+    const uint32_t parm_len = static_cast<uint32_t>(IOCPARM_LEN(cmd));
+    const bool is_set = (ioc_num == 200u);
+    uint8_t *raw = static_cast<uint8_t *>(data);
+    apple80211req rq = {};
+    memcpy(rq.req_if_name, raw, IFNAMSIZ);
+    memcpy(&rq.req_type, raw + 16u, sizeof(rq.req_type));
+    memcpy(&rq.req_val, raw + 20u, sizeof(rq.req_val));
+    memcpy(&rq.req_len, raw + 24u, sizeof(rq.req_len));
+    uint64_t user_ptr = 0u;
+    if (parm_len < 40u) {
+      memcpy(&user_ptr, raw + 28u, sizeof(user_ptr));
+    } else {
+      memcpy(&user_ptr, raw + 32u, sizeof(user_ptr));
+      if (parm_len == 44u && (user_ptr < 0x10000ULL || user_ptr >= 0x0001000000000000ULL)) {
+        uint64_t p28 = 0u;
+        memcpy(&p28, raw + 28u, sizeof(p28));
+        if (p28 >= 0x100000000ULL && p28 < 0x0001000000000000ULL) user_ptr = p28;
+      }
+    }
+    rq.req_data = static_cast<user_addr_t>(user_ptr);
+    const uint32_t len = rq.req_len; const int32_t val = rq.req_val;
     __atomic_fetch_add(&nuwa_wifi_net_stats[1], 1u, __ATOMIC_RELAXED);
-    if (rq->req_type == kScanReq || rq->req_type == kScanReqMultiple || rq->req_type == kScanResult) {
+    if (rq.req_type == kScanReq || rq.req_type == kScanReqMultiple || rq.req_type == kScanResult) {
       __atomic_fetch_add(&nuwa_wifi_net_stats[2], 1u, __ATOMIC_RELAXED);
     }
-    __atomic_store_n(&nuwa_wifi_net_stats[3], static_cast<uint32_t>(rq->req_type), __ATOMIC_RELAXED);
-    int e = apple80211(cmd == SIOCSA80211, *rq);
-    // Record compact ioctl trace (last 8 entries) into nuwa_wifi_net_hist for status row.
+    __atomic_store_n(&nuwa_wifi_net_stats[3], static_cast<uint32_t>(rq.req_type), __ATOMIC_RELAXED);
+    int e = apple80211(is_set, rq);
+    memcpy(raw + 20u, &rq.req_val, sizeof(rq.req_val));
+    memcpy(raw + 24u, &rq.req_len, sizeof(rq.req_len));
     {
       const uint32_t idx = __atomic_fetch_add(&nuwa_wifi_net_hist_pos, 1u, __ATOMIC_RELAXED) & 7u;
-      const uint32_t packed = (static_cast<uint32_t>(rq->req_type & 0xFFFF) << 16) |
-                              ((cmd == SIOCSA80211 ? 1u : 0u) << 15) |
+      const uint32_t packed = (static_cast<uint32_t>(rq.req_type & 0xFFFF) << 16) |
+                              ((is_set ? 1u : 0u) << 15) |
                               (static_cast<uint32_t>(e & 0xFF) << 7) |
                               static_cast<uint32_t>(len > 127u ? 127u : len);
       __atomic_store_n(&nuwa_wifi_net_hist[idx], packed, __ATOMIC_RELAXED);
     }
-    // every request with its answer, for the first few hundred; then a type's first one only
-    static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
+    static unsigned shown; const int type = rq.req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
     if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
-    if (shown < 300 || first) { ++shown; log(6, "wifi-net: request %u: type %d %s len %u val %d -> %d (len %u val %d)", shown, type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
+    if (shown < 300 || first) { ++shown; log(6, "wifi-net: request %u: type %d %s len %u val %d -> %d (len %u val %d)", shown, type, is_set ? "set" : "get", len, val, e, rq.req_len, rq.req_val); }
     return e;
   }
-  case SIOCGIFMEDIA: {
+  switch (cmd) {
+  case SIOCGIFMEDIA:
+  case SIOCGIFXMEDIA: {
+    if (!data) return EINVAL;
     struct ifmediareq *m = static_cast<struct ifmediareq *>(data);
     nw_wifi_status st; nw_wifi_status_get(&st);
     // the framework lists wireless interfaces by this media type
@@ -445,8 +471,12 @@ errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
 // ---- registry entries (see the top of the file in the build: the classes are registered late) ----
 }  // namespace
 
-class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Controller); };
-OSDefineMetaClassAndStructors(IO80211Controller, IOService);
+class IONetworkController : public IOService { OSDeclareDefaultStructors(IONetworkController); };
+OSDefineMetaClassAndStructors(IONetworkController, IOService);
+class IOEthernetController : public IONetworkController { OSDeclareDefaultStructors(IOEthernetController); };
+OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
+class IO80211Controller : public IOEthernetController { OSDeclareDefaultStructors(IO80211Controller); };
+OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
 class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
 OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
 class IOEthernetInterface : public IONetworkInterface { OSDeclareDefaultStructors(IOEthernetInterface); };
@@ -663,6 +693,40 @@ void autoJoin(void *, wait_result_t) {
 }
 
 }  // namespace
+
+extern "C" void nuwa_iokit_busy_row(char *buf, size_t cap) {
+  if (!buf || cap == 0) return;
+  IOService *root = IOService::getServiceRoot();
+  if (!root) { snprintf(buf, cap, "IOKIT busy=?\r\n"); return; }
+  const UInt32 busy = root->getBusyState();
+  if (!busy) { snprintf(buf, cap, "IOKIT busy=0 (quiet)\r\n"); return; }
+  int at = snprintf(buf, cap, "IOKIT busy=%u:", static_cast<unsigned>(busy));
+  unsigned shown = 0;
+  if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
+    while (OSObject *o = it->getNextObject()) {
+      IOService *svc = OSDynamicCast(IOService, o);
+      if (!svc || !svc->getBusyState()) continue;
+      bool busyChild = false;
+      if (OSIterator *ch = svc->getChildIterator(gIOServicePlane)) {
+        while (OSObject *c = ch->getNextObject()) {
+          IOService *cs = OSDynamicCast(IOService, c);
+          if (cs && cs->getBusyState()) { busyChild = true; break; }
+        }
+        ch->release();
+      }
+      if (busyChild) continue;
+      if (at > 0 && static_cast<size_t>(at) < cap - 4) {
+        at += snprintf(buf + at, cap - static_cast<size_t>(at), " %s(%s)",
+                       svc->getName(), svc->getMetaClass()->getClassName());
+      }
+      if (++shown >= 6) break;
+    }
+    it->release();
+  }
+  if (at > 0 && static_cast<size_t>(at) < cap - 2) {
+    snprintf(buf + at, cap - static_cast<size_t>(at), "\r\n");
+  }
+}
 
 extern "C" volatile uint32_t nuwa_wifi_net_stats[4] = { 0, 0, 0, 0 };
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8] = { 0 };
