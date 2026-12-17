@@ -242,7 +242,7 @@ static inline int decodeObj(AudioObjectID oid, UInt32 *outIdx, UInt32 *outSub) {
 
 #define kOutCh              2u
 #define NUWA_SAMPLE_RATE    ((Float64)NUWA_AUDIO_RATE)
-#define NUWA_VOL_MIN_DB     (-36.0f)
+#define NUWA_VOL_MIN_DB     (-58.0f)
 
 // Dynamic IOKit bindings (no compile-time IOKit SDK tbd required)
 typedef mach_port_t io_service_t;
@@ -267,7 +267,7 @@ static fn_IOConnectMapMemory64        pIOConnectMapMemory64;
 static fn_IOConnectCallScalarMethod   pIOConnectCallScalarMethod;
 
 static pthread_mutex_t gStateLock = PTHREAD_MUTEX_INITIALIZER;
-static Float32  gVolumeScalar = 0.75f;
+static Float32  gVolumeScalar = 0.50f;
 static UInt32   gMuted = 0u;
 static UInt32   gStreamActive[kNumDevices][2] = { { 1u, 1u }, { 1u, 1u }, { 1u, 1u }, { 1u, 1u } };
 static UInt32   gDevIoClients[kNumDevices] = { 0u, 0u, 0u, 0u };

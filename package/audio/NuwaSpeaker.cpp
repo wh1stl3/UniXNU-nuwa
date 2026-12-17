@@ -424,7 +424,10 @@ int probeAndConfigAmp(uintptr_t se, AmpState &a) {
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspDataCtrl5, 0x3Fu, 16u);    // SP_RX_WL = 16
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAspFrameCtrl5, 0x3Fu, a.rxSlot);
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegDacPcm1Src, 0x7Fu, 0x08u);    // ASPRX1
-	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAmpGainCtrl, 0x3E0u, 17u << 5); // 17.5 dB
+	// Safe headroom without Halo DSP excursion/thermal limiter:
+	// Bottom B@0x40 = 11.5 dB (11u), Top earpiece T@0x42 = 9.5 dB (9u), + AMP_GAIN_ZC (bit 10).
+	const uint32_t gainCode = (a.addr7 == 0x42u) ? 9u : 11u;
+	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAmpGainCtrl, 0x7E0u, (1u << 10) | (gainCode << 5));
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolMuteRaw);
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl1, 1u, 0u);
 	if (rc == 0) rc = csUpdateBits(se, a.addr7, kCsRegPwrCtrl2, 1u, 0u);
@@ -576,7 +579,9 @@ extern "C" int nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t 
 			if (r == 0) r = csWrite32(se, a, kCsRegPupPatch, 0x002F1AA0u);      // cs35l41_pup_patch
 			if (r == 0) r = csWrite32(se, a, kCsRegTestKey, 0xCCu);
 			if (r == 0) r = csWrite32(se, a, kCsRegTestKey, 0x33u);
-			if (r == 0) r = csUpdateBits(se, a, kCsRegAmpDigVolCtrl, (0x7FFu << 3), 0u); // 0 dB (matching FuxiCs35l41.c:67)
+			// -6.0 dB digital headroom (-48 * 0.125 dB, 11-bit two's complement << 3)
+			constexpr uint32_t kCsVolNeg6DbRaw = (static_cast<uint32_t>(-48) & 0x7FFu) << 3;
+			if (r == 0) r = csUpdateBits(se, a, kCsRegAmpDigVolCtrl, (0x7FFu << 3), kCsVolNeg6DbRaw);
 			if (r == 0) r = csUpdateBits(se, a, kCsRegPwrCtrl1, 0x01u, 0x01u);  // GLOBAL_EN = 1
 			if (r != 0 && rc == 0) rc = r;
 		}
