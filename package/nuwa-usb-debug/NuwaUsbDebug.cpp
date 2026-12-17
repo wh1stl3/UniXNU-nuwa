@@ -53,6 +53,7 @@ extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import))
 extern volatile uint32_t nuwa_adsp_ipcc_id __attribute__((weak_import));
 extern volatile uint32_t nuwa_adsp_qmp_st __attribute__((weak_import));
 extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import));
+extern char native_gpu_coherence_row[120] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
 extern volatile uint32_t nuwa_rtc_raw __attribute__((weak_import));
 extern volatile int32_t nuwa_rtc_status __attribute__((weak_import));
@@ -1019,6 +1020,11 @@ static void dumpStatusToUsb() {
 			         (&nuwa_rtc_raw != nullptr ? __atomic_load_n(&nuwa_rtc_raw, __ATOMIC_RELAXED) : 0u),
 			         (&nuwa_rtc_status != nullptr ? __atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) : -9));
 			logRingPush(frow, strlen(frow));
+		}
+		if (&native_gpu_coherence_row[0] != nullptr) {
+			char crow[144];
+			snprintf(crow, sizeof(crow), "COH  %s\r\n", native_gpu_coherence_row);
+			logRingPush(crow, strlen(crow));
 		}
 		if (&nuwa_adsp_status_row != nullptr) {
 			char arow[200];

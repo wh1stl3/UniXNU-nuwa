@@ -40,6 +40,8 @@
 
 extern "C" {
 extern int get_preemption_level(void);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 extern char boot_progress_ext[8][48];
 extern char boot_progress_ext_wide[2][112];
 extern kmod_info_t g_kernel_kmod_info;
@@ -63,6 +65,9 @@ extern uint32_t nuwa_sc_calls;
 extern volatile uint32_t native_adreno_table_switches[8];
 extern volatile uint32_t native_adreno_cp_aperture[4];
 extern volatile uint32_t native_adreno_wc_enabled;
+extern volatile uint32_t native_adreno_io_coherent __attribute__((weak_import));
+extern volatile uint32_t native_adreno_owned_coherent __attribute__((weak_import));
+char native_gpu_coherence_row[120] = "H unrun";
 extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_mem[59];
 extern volatile uint32_t native_touch_hid_reports;
@@ -524,6 +529,129 @@ static bool loadZapShaderAndUnsecure() {
 	gZapStage = 0;
 	gZapSmcRes = 0;
 	return true;
+}
+
+static bool nuwaDramReadPage(uint64_t pa, uint32_t *out) {
+	const vm_offset_t page = ml_io_map_unmappable(static_cast<vm_offset_t>(pa), 0x1000u, 0x7u /* VM_WIMG_IO */);
+	if (!page) return false;
+	for (unsigned i = 0; i < 1024u; ++i) {
+		out[i] = reinterpret_cast<const volatile uint32_t *>(page)[i];
+	}
+	ml_io_unmap(page, 0x1000u);
+	return true;
+}
+
+static bool nuwaGpuCopyPage(uint64_t src, uint64_t dst) {
+	uint32_t words[8] = {};
+	if (AdrenoPM4Type7(0x75u, 5u, &words[0]) != AdrenoPM4Success ||
+	    AdrenoPM4Type7(0x12u, 0u, &words[6]) != AdrenoPM4Success) {
+		return false;
+	}
+	words[1] = 1024u;
+	words[2] = static_cast<uint32_t>(src);
+	words[3] = static_cast<uint32_t>(src >> 32);
+	words[4] = static_cast<uint32_t>(dst);
+	words[5] = static_cast<uint32_t>(dst >> 32);
+	uint32_t fence = 0u;
+	if (gRing.submit(words, 7u, &fence) != kIOReturnSuccess) return false;
+	return gRing.wait(fence, &gRingClock, 500000u, nullptr) == NativeAdrenoRingFenceComplete;
+}
+
+// Port of arm64e-fuxi GpuPowerProbe.cpp:1142-1211: prove SM8550 GPU hardware IO-coherence
+// in both CPU->GPU and GPU->CPU directions before enabling native_adreno_io_coherent / owned_coherent.
+static void runGpuCoherenceProbe(NativeAdrenoVm *vm) {
+	unsigned wanted = 1u;
+	PE_parse_boot_argn("sheng-gpu-coherent", &wanted, sizeof(wanted));
+	if (!wanted || !vm || !&native_adreno_io_coherent) {
+		snprintf(native_gpu_coherence_row, sizeof(native_gpu_coherence_row),
+		         "H skip (arg %u vm %d)", wanted, vm != nullptr ? 1 : 0);
+		return;
+	}
+	constexpr uint64_t kIova = 0x18000000ULL;
+	constexpr size_t kBytes = 4u * 4096u;
+	uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096u));
+	NativeAdrenoMemory mem;
+	uint64_t handle = 0u;
+	uint32_t k[8] = {};
+	unsigned attempts = 0u;
+	IOReturn st = buf ? mem.importTask(kernel_task, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf)),
+	                                   kBytes, 40u, kBytes)
+	                  : kIOReturnNoMemory;
+	k[0] = 1u;
+	if (!st) { k[0] = 2u; st = vm->map(&mem, 0u, kIova, 3u, 1u, 3u, &handle); }
+	uint64_t phys[4] = {};
+	for (size_t j = 0; !st && j < mem.spanCount(); ++j) {
+		for (size_t at = 0; at < mem.spans()[j].bytes; at += 4096u) {
+			const size_t pg = (mem.spans()[j].offset + at) / 4096u;
+			if (pg < 4u) phys[pg] = mem.spans()[j].physical + at;
+		}
+	}
+	static uint32_t words[1024];
+	bool pass = false;
+	if (!st && phys[0] && phys[1] && phys[2] && phys[3]) {
+		k[0] = 3u;
+		volatile uint32_t *S = reinterpret_cast<volatile uint32_t *>(buf);
+		volatile uint32_t *D = S + 1024u;
+		volatile uint32_t *R = S + 2048u;
+		volatile uint32_t *T = S + 3072u;
+		bool dirty = false;
+		for (unsigned attempt = 0; attempt < 8u && !st && !dirty; ++attempt) {
+			attempts = attempt + 1u;
+			for (unsigned i = 0; i < 1024u; ++i) {
+				S[i] = 0x11110000u | i;
+				D[i] = 0u;
+				R[i] = 0x33330000u | i;
+				T[i] = 0x44440000u | i;
+			}
+			st = NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
+			for (unsigned i = 0; i < 1024u; ++i) S[i] = 0x22220000u | i;
+			__asm__ volatile("dsb sy" ::: "memory");
+			k[1] = 0u;
+			if (!st && nuwaDramReadPage(phys[0], words)) {
+				for (unsigned i = 0; i < 1024u; i += 16u) k[1] += (words[i] == (0x11110000u | i)) ? 1u : 0u;
+			}
+			dirty = (k[1] >= 48u);
+		}
+		if (!st && dirty) {
+			k[0] = 4u;
+			if (nuwaGpuCopyPage(kIova, kIova + 4096u) && nuwaDramReadPage(phys[1], words)) {
+				k[0] = 5u;
+				for (unsigned i = 0; i < 1024u; ++i) {
+					k[2] += (words[i] == (0x22220000u | i)) ? 1u : 0u;
+					k[3] += (words[i] == (0x11110000u | i)) ? 1u : 0u;
+				}
+			}
+		}
+		if (!st && k[0] == 5u) st = NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(T), 4096u, NativeAdrenoClean);
+		uint32_t touch = 0u;
+		for (unsigned i = 0; i < 1024u; ++i) touch += T[i];
+		__asm__ volatile("dsb sy" ::: "memory");
+		if (!st && k[0] == 5u && nuwaGpuCopyPage(kIova + 8192u, kIova + 12288u)) {
+			k[0] = 6u;
+			for (unsigned i = 0; i < 1024u; ++i) k[4] += (T[i] == (0x33330000u | i)) ? 1u : 0u;
+			if (nuwaDramReadPage(phys[3], words)) {
+				for (unsigned i = 0; i < 1024u; ++i) k[5] += (words[i] == (0x33330000u | i)) ? 1u : 0u;
+			}
+		}
+		(void)touch;
+		pass = (k[0] == 6u && k[1] >= 48u && k[2] == 1024u && k[4] == 1024u && k[5] == 1024u);
+	}
+	k[6] = static_cast<uint32_t>(st);
+	if (handle) (void)vm->unmap(handle);
+	if (buf) (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
+	(void)mem.release();
+	if (buf) IOFreeAligned(buf, kBytes);
+	native_adreno_io_coherent = pass ? 1u : 0u;
+	if (&native_adreno_owned_coherent) {
+		unsigned ownedCoh = 1u;
+		PE_parse_boot_argn("sheng-gpu-owned-coherent", &ownedCoh, sizeof(ownedCoh));
+		native_adreno_owned_coherent = (pass && ownedCoh) ? 1u : 0u;
+	}
+	snprintf(native_gpu_coherence_row, sizeof(native_gpu_coherence_row),
+	         "H d%u/64 a%u r%u/%u w%u/%u s%x k%u -> %s(oc=%u)",
+	         k[1], attempts, k[2], k[3], k[4], k[5], k[6], k[0],
+	         pass ? "on" : "off",
+	         (&native_adreno_owned_coherent && native_adreno_owned_coherent) ? 1u : 0u);
 }
 
 static inline uint32_t mmioRead32(volatile uint8_t *base, uint32_t off) {
@@ -1172,7 +1300,8 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 			gAbiInfo.macrotile_mode = 1u;
 			gAbiInfo.ubwc_version = 4u;
 			gAbiInfo.flags = NativeAdrenoDeviceClientIova;
-			/* Keep user BOs cacheable and cleaned before every submit (avoids stale WC zero-fill / missing line_audit). */
+			/* Probe SM8550 hardware GPU IO-coherence (eliminates ~60 ms/frame CPU cache flushes). */
+			runGpuCoherenceProbe(NativeAdrenoGpuContextVm());
 			native_adreno_wc_enabled = 0u;
 			gTimerIo = {&gGpuWin, ringRead32};
 			const IOReturn timerSt = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
@@ -1220,7 +1349,9 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 					                 "backboardd,SpringBoard,iconservicesagent,chronod,"
 					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,PhotosPosterProvider,"
 					                 "GradientPosterExtension,EmojiPosterExtension,PridePosterExtension,"
-					                 "UnityPosterExtension,ExtragalacticPoster,WidgetRenderer_Default");
+					                 "UnityPosterExtension,ExtragalacticPoster,WallpaperPosterExtension,"
+					                 "WidgetRenderer_Default,WeatherWidget,CalendarWidgetExtension,"
+					                 "ClockWidgetExtension,StocksWidget,BatteriesWidget,PhotosWidget");
 					if (!acc->attach(plat)) {
 						acc->release();
 						accSt = 6;
