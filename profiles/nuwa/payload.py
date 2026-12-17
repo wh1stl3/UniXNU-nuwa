@@ -96,6 +96,8 @@ def build_boot_args(variant):
         tokens.extend(["nuwa-gpu-probe=5", "nuwa-gpu-addon=1", "nuwa-no-lc=1", "fb-gpu=1", "vsync=120"])
         if not variant.get("diag_banner", True):
             tokens.append("dpu-scanout=2")
+    if not variant.get("diag_sb") and not variant.get("data_reset"):
+        tokens.append("payload-disk-outside=0")
     if variant["data_reset"]:
         tokens.append("sheng-data-reset=1")
     args = " ".join(tokens)

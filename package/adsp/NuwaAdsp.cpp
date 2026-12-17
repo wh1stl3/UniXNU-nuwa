@@ -2470,7 +2470,6 @@ static void adspThreadEntry(void *, wait_result_t) {
 	}
 
 	// 7. Continuous qcom_battmgr polling loop (every 2s) + USB SDP limit & screen-off fast charging
-	bool lastScreenOff = false;
 	uint32_t spfAttempts = 0u;
 	bool prmVoted = false;
 	bool toneDone = false;
