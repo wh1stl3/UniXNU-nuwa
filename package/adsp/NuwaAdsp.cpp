@@ -95,6 +95,8 @@ constexpr uint32_t kOpBattPropSet        = 0x31u;
 constexpr uint32_t kOpUsbPropGet         = 0x32u;
 constexpr uint32_t kOpUsbPropSet         = 0x33u;
 constexpr uint32_t kOpBoardPropGet       = 0x50u;
+constexpr uint32_t kOpBoardPropSet       = 0x51u;
+constexpr uint32_t kXmPropMtbfCurrent    = 0x55u; /* 85: XM_PROP_MTBF_CURRENT (mA) */
 
 // Battery property IDs
 constexpr uint32_t kBattPropStatus       = 0u;
@@ -153,7 +155,10 @@ volatile uint32_t gUsbTypeRaw = 0;
 volatile uint32_t gUsbSetMask = 0;
 volatile uint32_t gBoardRealType = 0;
 volatile uint32_t gBoardInSusp = 0;
-volatile uint32_t gUsbSdpLimitMa = 1500u;
+volatile uint32_t gUsbSdpLimitMa = 900u;
+volatile uint32_t gXmMtbfTargetMa = 1500u;
+volatile uint32_t gXmMtbfVal = 0;
+volatile uint32_t gXmMtbfSetOk = 0;
 IOMemoryMap *gDspBufMap = nullptr;
 uint8_t *gDspBufVa = nullptr;
 uint32_t gDspMapH = 0;
@@ -2697,43 +2702,50 @@ static void adspThreadEntry(void *, wait_result_t) {
 			__atomic_store_n(&gTelem.valid, 1u, __ATOMIC_RELEASE);
 			__atomic_store_n(&gStage, 5u, __ATOMIC_RELEASE);
 
-			// Apply USB SDP input current limit (default 1500 mA for powered BC 1.2 Hub;
-			// ADSP hardware AICL backs off automatically if VBUS sags) and screen-off boost.
-			uint32_t blReq = 1u, blWr = 1u;
-			int32_t hzRc = 0;
-			if (&nuwa_backlight_get_stats != nullptr) {
-				nuwa_backlight_get_stats(&blReq, &blWr, &hzRc);
-			}
-			const bool screenOff = (blReq == 0u);
+			// Apply USB input current limit strictly per ShengBattmgr.c:122-145:
+			// write ONLY prop 5 (kUsbPropInputCurrLim), never read-only prop 4 (kUsbPropCurrMax).
+			// SDP (port==1) requests 900 mA (within SDP voter cap); CDP (port==3) requests 1500 mA.
+			// For SDP, also apply Xiaomi XM_PROP_MTBF_CURRENT (Owner=32778, op=0x51, prop=0x55, mA)
+			// with periodic keep-alive while VBUS >= 4600 mV (ADSP hardware AICL remains active).
+			const uint32_t port = (uType != 0u) ? uType : uUsbType;
 			const uint32_t sdpMa = __atomic_load_n(&gUsbSdpLimitMa, __ATOMIC_RELAXED);
-			if (uOn != 0u && sdpMa > 0u) {
-				const uint32_t curMaxMa = gTelem.usbCurrMaxMa;
+			if (uOn != 0u) {
 				const uint32_t curIclMa = __atomic_load_n(&gUsbIclMa, __ATOMIC_RELAXED);
 				uint32_t wantMa = 0u;
-				if (screenOff) {
-					// Screen off: boost SDP to 1500mA or non-SDP/CDP to 3000mA if currently lower
-					wantMa = (curMaxMa <= 1000u) ? 1500u : 3000u;
-				} else if ((curMaxMa > 0u && curMaxMa < sdpMa) ||
-				           (curIclMa > 0u && curIclMa < sdpMa)) {
-					// Bright screen: request up to sdpMa (default 1500 mA) via ADSP pmic_glink
-					// (ADSP hardware AICL backs off automatically if VBUS sags; never touch APPS SCPQ).
-					wantMa = sdpMa;
+				if (port == 1u && sdpMa > 0u) {
+					wantMa = (sdpMa > 900u) ? 900u : sdpMa;
+				} else if (port == 3u) {
+					wantMa = 1500u;
 				}
 				static uint32_t iclRetryCnt = 0u;
-				if (wantMa != lastAppliedLimitMa || screenOff != lastScreenOff) {
+				static uint32_t lastPort = 0u;
+				if (port != lastPort || wantMa != lastAppliedLimitMa) {
+					lastPort = port;
 					iclRetryCnt = 0u;
 				}
-				const bool iclDropped = (wantMa > 0u && curIclMa > 0u && curIclMa + 100u < wantMa &&
-				                         iclRetryCnt < 3u && (gTelem.pollCount % 3u) == 0u);
-				if (wantMa > 0u && (wantMa != lastAppliedLimitMa || screenOff != lastScreenOff || iclDropped)) {
-					if (iclDropped) ++iclRetryCnt;
+				const bool iclNeeded = (wantMa > 0u && curIclMa + 100u < wantMa && iclRetryCnt < 3u);
+				if (wantMa > 0u && (wantMa != lastAppliedLimitMa || (iclNeeded && (gTelem.pollCount % 3u) == 0u))) {
+					if (wantMa == lastAppliedLimitMa) ++iclRetryCnt;
 					const bool ok5 = glink.setBattmgrProp(kOpUsbPropSet, kUsbPropInputCurrLim, wantMa * 1000u);
-					const bool ok4 = glink.setBattmgrProp(kOpUsbPropSet, kUsbPropCurrMax, wantMa * 1000u);
-					__atomic_store_n(&gUsbSetMask, (ok4 ? 1u : 0u) | (ok5 ? 2u : 0u), __ATOMIC_RELEASE);
-					if (ok5 || ok4) {
+					__atomic_store_n(&gUsbSetMask, ok5 ? 2u : 0u, __ATOMIC_RELEASE);
+					if (ok5) {
 						lastAppliedLimitMa = wantMa;
-						lastScreenOff = screenOff;
 						__atomic_store_n(&gChgBoostApplied, wantMa, __ATOMIC_RELEASE);
+					}
+				}
+				// Xiaomi XM_PROP_MTBF_CURRENT (0x55): readback via op=0x50; on SDP write 1500 mA via op=0x51
+				// with ~15s periodic keep-alive while VBUS >= 4600 mV.
+				uint32_t mtbfRb = 0u;
+				if (glink.queryBattmgrProp(kOpBoardPropGet, kXmPropMtbfCurrent, &mtbfRb)) {
+					__atomic_store_n(&gXmMtbfVal, mtbfRb, __ATOMIC_RELEASE);
+				}
+				const uint32_t mtbfTarget = __atomic_load_n(&gXmMtbfTargetMa, __ATOMIC_RELAXED);
+				if (port == 1u && mtbfTarget > 0u && gTelem.usbVoltMv >= 4600u &&
+				    (mtbfRb != mtbfTarget || (gTelem.pollCount % 5u) == 1u)) {
+					const bool okMtbf = glink.setBattmgrProp(kOpBoardPropSet, kXmPropMtbfCurrent, mtbfTarget);
+					__atomic_store_n(&gXmMtbfSetOk, okMtbf ? 1u : 0u, __ATOMIC_RELEASE);
+					if (okMtbf && glink.queryBattmgrProp(kOpBoardPropGet, kXmPropMtbfCurrent, &mtbfRb)) {
+						__atomic_store_n(&gXmMtbfVal, mtbfRb, __ATOMIC_RELEASE);
 					}
 				}
 			}
@@ -2778,9 +2790,12 @@ extern "C" void nuwa_adsp_start(void) {
 		return;
 	}
 	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-	unsigned sdpMa = 1500u;
+	unsigned sdpMa = 900u;
 	(void)PE_parse_boot_argn("nuwa-usb-sdp-ma", &sdpMa, sizeof(sdpMa));
 	__atomic_store_n(&gUsbSdpLimitMa, sdpMa, __ATOMIC_RELEASE);
+	unsigned mtbfMa = 1500u;
+	(void)PE_parse_boot_argn("nuwa-xm-mtbf", &mtbfMa, sizeof(mtbfMa));
+	__atomic_store_n(&gXmMtbfTargetMa, mtbfMa, __ATOMIC_RELEASE);
 	__atomic_store_n(&gAdspMode, en, __ATOMIC_RELEASE);
 	thread_t th = THREAD_NULL;
 	if (kernel_thread_start(adspThreadEntry, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
@@ -2813,7 +2828,7 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 	const uint32_t st = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
 	if (__atomic_load_n(&gTelem.valid, __ATOMIC_ACQUIRE)) {
 		snprintf(buf, cap,
-		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC usb=%u/%umV/%umA(max%u/icl%u/lim%u/m%u/t%u,%u/b%u,%u) spf=%u prm=%x swr=%x/%x wcd=%x/%x/%x tone=%u/%u/%u/%x mic=%u/%u/%u/%u/%u n=%u",
+		         "ADSP st=%u bat=%u%% %umV %dmA %d.%dC usb=%u/%umV/%umA(max%u/icl%u/lim%u/m%u/t%u,%u/b%u,%u/mtbf%u,%u) spf=%u prm=%x swr=%x/%x wcd=%x/%x/%x tone=%u/%u/%u/%x mic=%u/%u/%u/%u/%u n=%u",
 		         st, gTelem.capacityPct, gTelem.voltageMv, gTelem.currentMa,
 		         gTelem.tempDeciC / 10, (gTelem.tempDeciC >= 0 ? gTelem.tempDeciC : -gTelem.tempDeciC) % 10,
 		         gTelem.usbOnline, gTelem.usbVoltMv, gTelem.usbCurrMa,
@@ -2823,6 +2838,8 @@ extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
 		         __atomic_load_n(&gUsbTypeRaw, __ATOMIC_RELAXED), gTelem.usbAdapType,
 		         __atomic_load_n(&gBoardRealType, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gBoardInSusp, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gXmMtbfVal, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gXmMtbfSetOk, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gSpfState, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gPrmAckMask, __ATOMIC_RELAXED),
 		         __atomic_load_n(&gSwrHwVer, __ATOMIC_RELAXED),

@@ -80,6 +80,13 @@ int main(void) {
     // 12. Null pointer safety
     assert(nuwa_usb_hp_step(nullptr, 0x02, 0x01, 0x04, 3600000000ULL) == kNuwaHpActNone);
 
+    // 13. nuwa-usb-force=1 overrides pure DCP suppression and pulls D+ up
+    NuwaUsbHpMachine mf = {};
+    mf.forcePullup = 1u;
+    assert(nuwa_usb_hp_step(&mf, 0x02, 0x01, 0x08, 3700000000ULL) == kNuwaHpActConnect);
+    assert(mf.state == kNuwaHpHostData);
+    assert(mf.dcpCnt == 0u);
+
     printf("ALL_USB_HOTPLUG_TESTS_OK\n");
     return 0;
 }
@@ -103,7 +110,17 @@ class TestNuwaUsbHotplug(unittest.TestCase):
         txt = (DEVICE / "package/nuwa-usb-debug/NuwaUsbDebug.cpp").read_text(encoding="utf-8")
         self.assertIn("NuwaUsbHotplugCore.h", txt)
         self.assertIn("nuwa-usb-hotplug", txt)
+        self.assertIn("nuwa-usb-force", txt)
         self.assertNotIn("0x2945", txt)
+
+    def test_adsp_usb_set_prop5_only_and_xm_mtbf(self):
+        txt = (DEVICE / "package/adsp/NuwaAdsp.cpp").read_text(encoding="utf-8")
+        self.assertIn("kOpBoardPropSet       = 0x51u", txt)
+        self.assertIn("kXmPropMtbfCurrent    = 0x55u", txt)
+        self.assertIn("setBattmgrProp(kOpUsbPropSet, kUsbPropInputCurrLim", txt)
+        self.assertNotIn("setBattmgrProp(kOpUsbPropSet, kUsbPropCurrMax", txt)
+        self.assertIn("wantMa = (sdpMa > 900u) ? 900u : sdpMa;", txt)
+        self.assertIn("setBattmgrProp(kOpBoardPropSet, kXmPropMtbfCurrent", txt)
 
 
 if __name__ == "__main__":

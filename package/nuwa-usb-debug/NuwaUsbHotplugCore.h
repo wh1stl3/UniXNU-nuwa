@@ -33,6 +33,7 @@ struct NuwaUsbHpMachine {
 	uint8_t  lastVbus = 0;
 	uint8_t  lastApsdSts = 0;
 	uint8_t  lastApsdRes = 0;
+	uint8_t  forcePullup = 0;
 	uint32_t attachCnt = 0;
 	uint32_t unplugCnt = 0;
 	uint32_t dcpCnt = 0;
@@ -78,7 +79,7 @@ static inline NuwaUsbHpAction nuwa_usb_hp_step(NuwaUsbHpMachine *m,
 		if (!apsdDone && !timedOut) {
 			return kNuwaHpActNone;
 		}
-		if (apsdDone && nuwa_usb_hp_is_pure_dcp(reg290B)) {
+		if (apsdDone && !m->forcePullup && nuwa_usb_hp_is_pure_dcp(reg290B)) {
 			m->state = kNuwaHpWallDcp;
 			m->dcpCnt++;
 			return kNuwaHpActNone;
