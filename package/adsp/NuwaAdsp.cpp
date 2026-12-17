@@ -2089,6 +2089,9 @@ static void serveAudioOutputSession(GlinkRing &glink) {
 }
 
 static void adspThreadEntry(void *, wait_result_t) {
+	// Publish IOService "NuwaAudio" immediately at boot BEFORE launchd spawns mediaserverd,
+	// so NuwaAudio.driver maps shared memory on first drvInitialize() before VirtualAudio.plugin runs.
+	(void)initAudioServiceShared();
 	struct Lun4DoneGuard {
 		~Lun4DoneGuard() { __atomic_store_n(&gAdspLun4Done, 1u, __ATOMIC_RELEASE); }
 	} lun4DoneGuard;

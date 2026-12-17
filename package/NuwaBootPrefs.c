@@ -12,6 +12,10 @@
 #include <sys/sysproto.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/vnode.h>
+#include <sys/vnode_internal.h>
+#include <sys/dirent.h>
+#include <sys/uio.h>
 #include <libkern/libkern.h>
 
 volatile uint32_t nuwa_boot_prefs_diag = 0;
@@ -322,6 +326,115 @@ bp_clear_stale_posterboard_cache(proc_t p, user_addr_t scratch,
 }
 
 static void
+bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v2";
+	static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
+
+	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
+	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };
+	int32_t dfd = -1;
+	if (open(p, &dir_oa, &dfd) != 0 || dfd < 0) { (*skipped)++; return; }
+	struct close_args dcl = { .fd = dfd };
+	int32_t dres = 0;
+	(void)sys_close(p, &dcl, &dres);
+
+	if (bp_copy_path(scratch, marker, 0x200) != 0) { (*failed)++; return; }
+	struct open_args check_oa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
+	int32_t fd = -1;
+	if (open(p, &check_oa, &fd) == 0 && fd >= 0) {
+		struct close_args cla = { .fd = fd };
+		int32_t cres = 0;
+		(void)sys_close(p, &cla, &cres);
+		(*skipped)++;
+		return;
+	}
+
+	/* Iterate /private/var/mobile/Containers/Data/Application/<UUID> and rename
+	 * Library/Application Support/PRBPosterExtensionDataStore -> .stale (ENOENT ignored). */
+	vfs_context_t ctx = vfs_context_current();
+	vnode_t dvp = NULLVP;
+	if (vnode_lookup(apps_dir, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx) == 0 && dvp != NULLVP) {
+		if (VNOP_OPEN(dvp, FREAD, ctx) == 0) {
+			static uint8_t entries[4096];
+			off_t offset = 0;
+			for (int eof = 0; !eof;) {
+				uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
+				if (!uio) break;
+				uio_addiov(uio, CAST_USER_ADDR_T(entries), sizeof(entries));
+				int count = 0;
+				int err = vnode_readdir64(dvp, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx);
+				uint32_t filled = (uint32_t)sizeof(entries) - (uint32_t)uio_resid(uio);
+				offset = uio_offset(uio);
+				uio_free(uio);
+				if (err || !filled) break;
+				for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
+					struct direntry *ent = (struct direntry *)(entries + at);
+					if (!ent->d_reclen || at + ent->d_reclen > filled) break;
+					at += ent->d_reclen;
+					const char *name = ent->d_name;
+					if (!ent->d_ino || name[0] == '.') continue;
+					char src[256], dst[256];
+					snprintf(src, sizeof(src), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore", apps_dir, name);
+					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale", apps_dir, name);
+					if (bp_copy_path(scratch, src, 0x200) == 0 &&
+					    bp_copy_path(scratch + 0x200, dst, 0x200) == 0) {
+						struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
+						int32_t rres = 0;
+						(void)rename(p, &ra, &rres);
+					}
+				}
+			}
+			VNOP_CLOSE(dvp, FREAD, ctx);
+		}
+		vnode_put(dvp);
+	}
+	/* Also unlink stale SpringBoard cpbitmaps so SpringBoard re-renders wallpaper from PosterBoard. */
+	static const char *const cps[] = {
+		"/private/var/mobile/Library/SpringBoard/LockBackground.cpbitmap",
+		"/private/var/mobile/Library/SpringBoard/HomeBackground.cpbitmap",
+		"/private/var/mobile/Library/SpringBoard/OriginalLockBackground.cpbitmap",
+	};
+	for (size_t i = 0; i < sizeof(cps) / sizeof(cps[0]); ++i) {
+		if (bp_copy_path(scratch, cps[i], 0x200) == 0) {
+			struct unlink_args ua = { .path = scratch };
+			int32_t ures = 0;
+			(void)unlink(p, &ua, &ures);
+		}
+	}
+	/* Also rename MobileInstallation LastBuildInfo/SystemAppInstallState once so installd re-scans apps. */
+	static const struct { const char *src; const char *dst; } mi_moves[] = {
+		{ "/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist",
+		  "/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist.stale" },
+		{ "/private/var/installd/Library/MobileInstallation/SystemAppInstallState.plist",
+		  "/private/var/installd/Library/MobileInstallation/SystemAppInstallState.plist.stale" },
+	};
+	for (size_t i = 0; i < sizeof(mi_moves) / sizeof(mi_moves[0]); ++i) {
+		if (bp_copy_path(scratch, mi_moves[i].src, 0x200) == 0 &&
+		    bp_copy_path(scratch + 0x200, mi_moves[i].dst, 0x200) == 0) {
+			struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
+			int32_t rres = 0;
+			(void)rename(p, &ra, &rres);
+		}
+	}
+
+	if (bp_copy_path(scratch, marker, 0x200) == 0) {
+		struct open_args moa = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
+		fd = -1;
+		if (open(p, &moa, &fd) == 0 && fd >= 0) {
+			struct fchown_args ca = { .fd = fd, .uid = 501, .gid = 501 };
+			int32_t cres = 0;
+			(void)fchown(p, &ca, &cres);
+			struct close_args cla = { .fd = fd };
+			(void)sys_close(p, &cla, &cres);
+			(*written)++;
+		} else { (*failed)++; }
+	} else { (*failed)++; }
+}
+
+static void
 bp_ensure_no_surface_flush(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
@@ -382,6 +495,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	bp_clear_stale_wallpaper_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_icons_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_posterboard_cache(p, scratch, &written, &skipped, &failed);
+	bp_clear_posterboard_container_store(p, scratch, &written, &skipped, &failed);
 	bp_ensure_no_surface_flush(p, scratch, &written, &skipped, &failed);
 
 	nuwa_boot_prefs_diag = (failed << 16) | (skipped << 8) | written;
