@@ -374,8 +374,8 @@ void cameraProbeThread(void *, wait_result_t) {
 		return false;
 	};
 
-	// Enable shared cam_vio (L5M 1.8V) + BOB2 (3.104V)
-	(void)railOn("ldom5", 1800u, 4u);
+	// Enable shared cam_vio (L5M 1.8V, no qcom,supported-modes -> mode=0) + BOB2 (3.104V)
+	(void)railOn("ldom5", 1800u, 0u);
 	if (!railOn("bobb2", 3104u, 0u)) (void)railOn("bob2", 3104u, 0u);
 	IOSleep(5);
 
@@ -385,7 +385,7 @@ void cameraProbeThread(void *, wait_result_t) {
 	tlmmConfigPin(tlmm.va, 120u, 0u, 0u, 0u, true, false, true);
 	railOn("ldom1", 1104u, 4u);
 	railOn("ldom3", 2800u, 0u);
-	tlmmConfigPin(tlmm.va, 104u, 1u, 0u, 1u, false, false, false);
+	tlmmConfigPin(tlmm.va, 104u, 2u, 0u, 1u, false, false, false); // func=2: cam_aon_mclk4 (pinctrl-sm8550.c)
 	setRcgXo(camcc.va, kCamMclk4Rcg);
 	(void)enableCbcr(camcc.va, kCamMclk4Cbcr, true);
 	IOSleep(5);
