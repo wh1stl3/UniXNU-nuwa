@@ -17,9 +17,40 @@ WORKSPACE = DEVICE.parent
 BUILDKIT = WORKSPACE.parent / "buildkit"
 PROFILE = DEVICE / "profiles/nuwa/profile.json"
 ENVIRONMENT = DEVICE / "profiles/nuwa/environment.json"
-DEFAULT_CACHE_ROOT = WORKSPACE / ".bk-cache"
-DEFAULT_WORK_ROOT = WORKSPACE / ".bk-work"
+DEFAULT_CACHE_ROOT = DEVICE / ".bk-cache"
+DEFAULT_WORK_ROOT = DEVICE / ".bk-work"
 DEFAULT_OUTPUT = DEVICE / "out/latest"
+SLOW_FS_TYPES = frozenset({"9p", "v9fs", "drvfs"})
+
+
+def fstype_for_path(path, mounts_path="/proc/mounts"):
+    mounts = Path(mounts_path)
+    if not mounts.is_file():
+        return None
+    target = str(Path(path).resolve())
+    best_len = -1
+    best_fs = None
+    for line in mounts.read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mnt = parts[1].replace("\\040", " ")
+        fs = parts[2]
+        if target == mnt or (mnt == "/" and target.startswith("/")) or target.startswith(mnt.rstrip("/") + "/"):
+            if len(mnt) > best_len:
+                best_len = len(mnt)
+                best_fs = fs
+    return best_fs
+
+
+def check_fast_fs(label, path):
+    fs = fstype_for_path(path)
+    if fs in SLOW_FS_TYPES:
+        raise SystemExit(
+            f"ERROR: {label} ({path}) is on slow filesystem '{fs}' (NTFS/9P), not ext4.\n"
+            f"Use the WSL ext4 bind-mount: --cache-root {DEFAULT_CACHE_ROOT} --work-root {DEFAULT_WORK_ROOT}\n"
+            f"(or pass --allow-9p to override)."
+        )
 
 
 def list_build_dirs(work_root):
@@ -62,6 +93,7 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--why-rebuild", action="store_true")
+    parser.add_argument("--allow-9p", action="store_true")
     args = parser.parse_args()
 
     out_dir = args.output.resolve()
@@ -70,6 +102,9 @@ def main():
     work_root.mkdir(parents=True, exist_ok=True)
     cache_root = args.cache_root.resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
+    if not args.allow_9p:
+        check_fast_fs("--cache-root", cache_root)
+        check_fast_fs("--work-root", work_root)
 
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
