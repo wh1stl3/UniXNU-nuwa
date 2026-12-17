@@ -25,6 +25,7 @@ int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void 
 void nuwa_backlight_get_stats(uint32_t *outReq, uint32_t *outWr, int32_t *outHzRc) __attribute__((weak_import));
 bool nuwa_speaker_ready(void) __attribute__((weak_import));
 int  nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t *outIrq1) __attribute__((weak_import));
+void nuwa_speaker_poll_diag(void) __attribute__((weak_import));
 void nuwa_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_NuwaAudioService.cpp") __attribute__((weak_import));
 void nuwa_audio_service_start(void) __attribute__((weak_import));
 extern volatile int32_t nuwa_audio_service_stats[8] __attribute__((weak_import));
@@ -1195,7 +1196,9 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 		}
 	}
 
-	// 1. Mux APSS TLMM gpio121..124 (Secondary MI2S: sck, din, ws, dout/I2S_SD1) to func=1, 8mA
+	// 1. Mux TLMM gpio121..124 (Secondary MI2S: sck, din, ws, dout/I2S_SD1) to func=1, 8mA.
+	// CRITICAL: Do NOT set EGPIO_ENABLE (bit 12) — LPASS must retain ownership of I2S pins
+	// (exact match to AudioProbe.cpp:382). Setting bit 12 disconnects LPASS BCLK/WS/SD1!
 	{
 		IODeviceMemory *tm = IODeviceMemory::withRange(0x0F100000ULL, 0x00080000ULL);
 		IOMemoryMap *tmap = tm ? tm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
@@ -1204,9 +1207,7 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 			const uintptr_t tva = static_cast<uintptr_t>(tmap->getVirtualAddress());
 			for (uint32_t g = 121u; g <= 124u; ++g) {
 				const uint32_t off = g * 0x1000u;
-				const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(tva + off);
-				const uint32_t eg = (cur & (1u << 11)) ? (1u << 12) : 0u;
-				*reinterpret_cast<volatile uint32_t *>(tva + off) = (1u << 2) | (3u << 6) | eg;
+				*reinterpret_cast<volatile uint32_t *>(tva + off) = (1u << 2) | (3u << 6);
 			}
 			__asm__ volatile("dsb sy" ::: "memory");
 			tmap->release();
@@ -1435,14 +1436,27 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 		w.cmdEnd(cmd);
 		return !w.bad && sendAndWait(1u, tok, op, w.n, errCode);
 	};
+	// Power up Dual CS35L41 BEFORE GRAPH_PREPARE/START (exact AudioProbe.cpp:668-669 order)
+	uint32_t irq0 = 0u, irq1 = 0u;
+	if (&nuwa_speaker_set_active != nullptr) {
+		(void)nuwa_speaker_set_active(true, &irq0, &irq1);
+	}
 	__atomic_store_n(&gToneStage, 7u, __ATOMIC_RELEASE);
 	if (!graphCmd(0x01001001u, kSgSpk,  0x107u, 0xE009u) ||
-	    !graphCmd(0x01001001u, kSgPlay, 0x108u, 0xE019u)) { bmap->release(); return; }
+	    !graphCmd(0x01001001u, kSgPlay, 0x108u, 0xE019u)) {
+		if (&nuwa_speaker_set_active != nullptr) (void)nuwa_speaker_set_active(false, &irq0, &irq1);
+		bmap->release();
+		return;
+	}
 	__atomic_store_n(&gToneStage, 8u, __ATOMIC_RELEASE);
 	if (!graphCmd(0x01001002u, kSgSpk,  0x109u, 0xE00Au) ||
-	    !graphCmd(0x01001002u, kSgPlay, 0x10Au, 0xE01Au)) { bmap->release(); return; }
+	    !graphCmd(0x01001002u, kSgPlay, 0x10Au, 0xE01Au)) {
+		if (&nuwa_speaker_set_active != nullptr) (void)nuwa_speaker_set_active(false, &irq0, &irq1);
+		bmap->release();
+		return;
+	}
 
-	// 9. Queue 4 initial periods, unmute Dual CS35L41 amps, and feed 150 periods (~1.5 s)
+	// 9. Queue 4 initial periods and feed 150 periods (~1.5 s)
 	__atomic_store_n(&gToneStage, 9u, __ATOMIC_RELEASE);
 	glink.dataDoneCnt = 0u;
 	uint32_t sent = 0u;
@@ -1458,14 +1472,16 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 	for (uint32_t i = 0; i < 4u; ++i) {
 		if (queuePeriod(sent)) sent++;
 	}
-	IOSleep(20);
-	uint32_t irq0 = 0u, irq1 = 0u;
-	if (&nuwa_speaker_set_active != nullptr) {
-		(void)nuwa_speaker_set_active(true, &irq0, &irq1);
-	}
+	bool midPolled = false;
 	for (unsigned ms = 0; ms < 2200u && glink.dataDoneCnt < kTotalPeriods; ++ms) {
 		for (unsigned d = 0; d < 16u && glink.rxAvail() >= 8u; ++d) {
 			(void)glink.pollOnce(nullptr, 0, nullptr);
+		}
+		if (!midPolled && glink.dataDoneCnt >= 10u) {
+			midPolled = true;
+			if (&nuwa_speaker_poll_diag != nullptr) {
+				nuwa_speaker_poll_diag();
+			}
 		}
 		while (sent < kTotalPeriods && (sent - glink.dataDoneCnt) < 4u) {
 			if (!queuePeriod(sent)) break;
@@ -1988,6 +2004,10 @@ static void serveAudioOutputSession(GlinkRing &glink) {
 		w.cmdEnd(cmd);
 		ok = !w.bad && sendAndWait(kIidShmem, 0x505u, 0x01001006u, w.n);
 	}
+	uint32_t irq0 = 0u, irq1 = 0u;
+	if (ok && &nuwa_speaker_set_active != nullptr) {
+		(void)nuwa_speaker_set_active(true, &irq0, &irq1);
+	}
 	if (ok) {
 		ok = graphCmd(0x01001001u, kSgSpk,  0x506u) &&
 		     graphCmd(0x01001001u, kSgPlay, 0x507u) &&
@@ -1995,6 +2015,9 @@ static void serveAudioOutputSession(GlinkRing &glink) {
 		     graphCmd(0x01001002u, kSgPlay, 0x509u);
 	}
 	if (!ok) {
+		if (&nuwa_speaker_set_active != nullptr) {
+			(void)nuwa_speaker_set_active(false, &irq0, &irq1);
+		}
 		(void)graphCmd(0x01001004u, kSgPlay, 0x50Eu);
 		(void)graphCmd(0x01001004u, kSgSpk,  0x50Fu);
 		return;
@@ -2032,11 +2055,6 @@ static void serveAudioOutputSession(GlinkRing &glink) {
 
 	for (uint32_t i = 0; i < 4u; ++i) {
 		if (queueFromRing(sent)) sent++;
-	}
-	IOSleep(20);
-	uint32_t irq0 = 0u, irq1 = 0u;
-	if (&nuwa_speaker_set_active != nullptr) {
-		(void)nuwa_speaker_set_active(true, &irq0, &irq1);
 	}
 	uint32_t idleMs = 0u;
 	while (idleMs < 500u) {
