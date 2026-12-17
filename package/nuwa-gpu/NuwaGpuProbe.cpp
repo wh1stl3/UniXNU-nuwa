@@ -1350,8 +1350,10 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,PhotosPosterProvider,"
 					                 "GradientPosterExtension,EmojiPosterExtension,PridePosterExtension,"
 					                 "UnityPosterExtension,ExtragalacticPoster,WallpaperPosterExtension,"
-					                 "WidgetRenderer_Default,WeatherWidget,CalendarWidgetExtension,"
-					                 "ClockWidgetExtension,StocksWidget,BatteriesWidget,PhotosWidget");
+					                 "WidgetRenderer_Default,WidgetRenderer_System,WeatherWidget,CalendarWidgetExtension,"
+					                 "ClockWidget,ClockWidgetExtension,NotesWidget,PhotosWidget,FilesWidget,"
+					                 "BatteriesWidget,TipsWidget,StocksWidget,SiriSuggestionsWidget,"
+					                 "NewsToday2,RemindersWidgetExtension,ShortcutsWidgetExtension,ContactsWidget");
 					if (!acc->attach(plat)) {
 						acc->release();
 						accSt = 6;
