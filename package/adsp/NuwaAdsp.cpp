@@ -1896,7 +1896,7 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 							totBytes += rbytes;
 							if (glink.lastRdAddrLsw >= kBufPhys + kCapOff &&
 							    glink.lastRdAddrLsw + rbytes <= kBufPhys + kBufSize) {
-								const uint32_t rel = (glink.lastRdAddrLsw - kBufPhys) + glink.lastRdOffset;
+								const uint32_t rel = glink.lastRdAddrLsw - kBufPhys;
 								const uint32_t nSamp = (rel + rbytes <= kBufSize) ? (rbytes / 2u) : 0u;
 								const int16_t *pcm = reinterpret_cast<const int16_t *>(bva + rel);
 								for (uint32_t s = 0; s < nSamp && s < 480u; ++s) {
@@ -2396,10 +2396,10 @@ static void serveAudioInputSession(GlinkRing &glink) {
 		if (glink.readDoneCnt > lastSeen) {
 			lastSeen = glink.readDoneCnt;
 			const uint32_t rbytes = glink.lastRdBytes;
-			if (rbytes <= kCapBytes && glink.lastRdOffset <= kBufSize &&
+			if (rbytes <= kCapBytes &&
 			    glink.lastRdAddrLsw >= kBufPhys + kCapOff &&
 			    glink.lastRdAddrLsw <= kBufPhys + kBufSize - rbytes) {
-				const uint32_t rel = (glink.lastRdAddrLsw - kBufPhys) + glink.lastRdOffset;
+				const uint32_t rel = glink.lastRdAddrLsw - kBufPhys;
 				uint32_t nSamp = (rel <= kBufSize - rbytes) ? (rbytes / 2u) : 0u;
 				if (nSamp > NUWA_AUDIO_PERIOD_FRAMES) nSamp = NUWA_AUDIO_PERIOD_FRAMES;
 				const int16_t *pcm = reinterpret_cast<const int16_t *>(gDspBufVa + rel);

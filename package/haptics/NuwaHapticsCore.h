@@ -101,13 +101,13 @@ enum {
     NUWA_HAP_TAP_PERIOD_US = 7692u,      /* resonant 130 Hz PATTERN1 period (8 samples = 61.5 ms) */
     NUWA_HAP_NOMINAL_VMAX_MV = 1650u,    /* nuwa DTS qcom,vmax-mv = 1650 RMS baseline */
     NUWA_HAP_MAX_DIRECT_VMAX_MV = 2200u, /* continuous direct-play HV peak cap (44 * 50 mV, 1.33x DTS RMS, well below 5 V clamp) */
-    NUWA_HAP_MAX_STREAM_VMAX_MV = 2200u, /* real-time CoreHaptics/Actuator stream HV peak cap (matches pubglite55-nuwa) */
+    NUWA_HAP_MAX_STREAM_VMAX_MV = 2200u, /* real-time CoreHaptics/Actuator stream HV peak cap (crisp balanced level on 1010 LRA) */
     NUWA_HAP_MAX_TAP_VMAX_MV = 3600u,    /* short 61 ms PATTERN1 transient tap ceiling (matches factory 0xe10 peak) */
     NUWA_HAP_MAX_SINE_AMP = 0x7Fu,       /* 2's complement signed 8-bit positive max for WF_SINE */
     NUWA_HAP_MIN_DURATION_MS = 10u,
     NUWA_HAP_MAX_DURATION_MS = 2000u,
     NUWA_HAP_HPWR_SETTLE_POLLS = 10u,
-    NUWA_HAP_BRAKE_WAIT_POLLS = 24u,
+    NUWA_HAP_BRAKE_WAIT_POLLS = 12u,
 };
 
 typedef enum {
@@ -301,13 +301,13 @@ static inline int nuwa_hap_probe_and_init(nuwa_hap_dev_t *d) {
     if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_TLRA_OL_LOW, (uint8_t)(tlra & 0xFFu));
     if (rc) return -116;
 
-    /* Preload resonant 130 Hz PATTERN1 1-cycle (2 half-cycle = 7.69 ms) linear click waveform. */
+    /* Preload resonant 130 Hz PATTERN1 symmetric 8-sample tap waveform. */
     const uint16_t tap_tlra = nuwa_hap_encode_tlra(NUWA_HAP_TAP_PERIOD_US);
     rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, NUWA_HAP_PTN_PTRN1_TLRA_MSB, (uint8_t)((tap_tlra >> 8) & 0x0Fu));
     if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, NUWA_HAP_PTN_PTRN1_TLRA_LSB, (uint8_t)(tap_tlra & 0xFFu));
     if (rc) return -117;
 
-    static const uint16_t kTapAmp[8] = {0x07Fu, 0x17Fu, 0u, 0u, 0u, 0u, 0u, 0u};
+    static const uint16_t kTapAmp[8] = {0x01Fu, 0x03Fu, 0x05Fu, 0x07Fu, 0x17Fu, 0x15Fu, 0x13Fu, 0x11Fu};
     for (uint8_t i = 0; i < 8u; ++i) {
         const uint8_t base = (uint8_t)(NUWA_HAP_PTN_PTRN1_CFG + i * 3u);
         rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, base, 0u);
@@ -328,7 +328,7 @@ static inline int nuwa_hap_stop(nuwa_hap_dev_t *d) {
     return rc ? rc : rc2;
 }
 
-/* Crisp ~8 ms 1-cycle resonant linear click using PATTERN1 + closed-loop brake (strength_milli: 1..1000). */
+/* Crisp ~62 ms resonant tactile tap using PATTERN1 symmetric waveform (strength_milli: 1..1000). */
 static inline int nuwa_hap_play_tap(nuwa_hap_dev_t *d, uint32_t strength_milli) {
     if (!d || !d->initialized) return -19;
     if (strength_milli == 0u) return 0;
@@ -342,18 +342,17 @@ static inline int nuwa_hap_play_tap(nuwa_hap_dev_t *d, uint32_t strength_milli) 
     if (!rc) rc = nuwa_hap_masked_write(d, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_AUTORES_CFG, NUWA_HAP_AUTORES_EN_BIT, 0u);
     if (!rc) rc = nuwa_hap_module_enable(d, 1u);
     if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY,
-                                (uint8_t)(NUWA_HAP_PLAY_EN_BIT | NUWA_HAP_BRAKE_EN_BIT | NUWA_HAP_PAT_SRC_PATTERN1));
+                                (uint8_t)(NUWA_HAP_PLAY_EN_BIT | NUWA_HAP_PAT_SRC_PATTERN1));
     if (rc) {
         d->errors += 1u;
         (void)nuwa_hap_stop(d);
         return rc;
     }
 
-    /* 1 full 130 Hz cycle (7.69 ms) + 300 us margin before closed-loop active braking. */
-    d->bus.sleep_us(d->bus.ctx, 8000u);
+    /* 8 samples x 7692 us = 61.5 ms + 5 ms margin. */
+    d->bus.sleep_us(d->bus.ctx, 66500u);
 
-    rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY,
-                       (uint8_t)(NUWA_HAP_BRAKE_EN_BIT | NUWA_HAP_PAT_SRC_PATTERN1));
+    rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY, NUWA_HAP_PAT_SRC_PATTERN1);
     if (!rc) rc = nuwa_hap_wait_brake_done(d);
     (void)d->bus.read8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_FAULT_STATUS, &d->last_fault);
     int rc2 = nuwa_hap_module_enable(d, 0u);
@@ -363,17 +362,6 @@ static inline int nuwa_hap_play_tap(nuwa_hap_dev_t *d, uint32_t strength_milli) 
     }
     d->taps_ok += 1u;
     return 0;
-}
-
-/* Map CoreHaptics/Actuator amplitude (1..0x7F) to a crisp 1-cycle PATTERN1 linear click. */
-static inline int nuwa_hap_play_click(nuwa_hap_dev_t *d, uint8_t amp) {
-    if (!d || !d->initialized) return -19;
-    if (amp == 0u) return 0;
-    if (amp > NUWA_HAP_MAX_SINE_AMP) amp = NUWA_HAP_MAX_SINE_AMP;
-    uint32_t strength_milli = 620u + (((uint32_t)amp * 380u + 63u) / 127u);
-    if (strength_milli < 620u) strength_milli = 620u;
-    if (strength_milli > 1000u) strength_milli = 1000u;
-    return nuwa_hap_play_tap(d, strength_milli);
 }
 
 typedef struct {
