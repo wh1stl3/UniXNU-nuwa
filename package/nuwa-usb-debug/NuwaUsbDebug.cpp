@@ -39,6 +39,11 @@ extern uint32_t ml_outside_memory_pages __attribute__((weak_import));
 extern uint32_t ml_outside_memory_refused __attribute__((weak_import));
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted) __attribute__((weak_import));
+void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
+                          uint32_t *teBeforeUs, uint32_t *teAfterUs,
+                          uint32_t *vsyncBase, uint32_t *vsyncCur,
+                          uint32_t *lastDbv, int32_t *lastRc) __attribute__((weak_import));
+uint32_t nuwa_panel_measure_te_us(void) __attribute__((weak_import));
 void nuwa_wifi_scan_now(char *buf, size_t cap) __attribute__((weak_import));
 }
 
@@ -1165,6 +1170,16 @@ static void dumpStatusToUsb() {
 			         vbEn, vbArm, static_cast<unsigned long long>(vbIrq), vbSp, vbFlt);
 			logRingPush(vrow, strlen(vrow));
 		}
+		if (&nuwa_panel_get_stats != nullptr) {
+			uint32_t pMode = 0, pPeak = 0, pSw = 0, teB = 0, teA = 0, vBase = 0, vCur = 0, pDbv = 0;
+			int32_t pRc = 0;
+			nuwa_panel_get_stats(&pMode, &pPeak, &pSw, &teB, &teA, &vBase, &vCur, &pDbv, &pRc);
+			char prow[160];
+			snprintf(prow, sizeof(prow),
+			         "PANEL mode=%u peak=%uHz sw=%u te=%u->%uus vsync=%08x->%08x dbv=%u/328 rc=%d\r\n",
+			         pMode, pPeak, pSw, teB, teA, vBase, vCur, pDbv, pRc);
+			logRingPush(prow, strlen(prow));
+		}
 		if (&nuwa_adsp_status_row != nullptr) {
 			char arow[200];
 			arow[0] = '\0';
@@ -1383,10 +1398,25 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "pong nuwa-usb-debug\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "help") == 0) {
-		const char *r = "cmds: ping|status|dpu|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|snap|ls|cat|klog|crash|last-hang|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
+		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|snap|ls|cat|klog|crash|last-hang|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
+	} else if (strcmp(cmd, "panel") == 0) {
+		if (&nuwa_panel_get_stats != nullptr) {
+			const uint32_t teLive = (&nuwa_panel_measure_te_us != nullptr) ? nuwa_panel_measure_te_us() : 0u;
+			uint32_t pMode = 0, pPeak = 0, pSw = 0, teB = 0, teA = 0, vBase = 0, vCur = 0, pDbv = 0;
+			int32_t pRc = 0;
+			nuwa_panel_get_stats(&pMode, &pPeak, &pSw, &teB, &teA, &vBase, &vCur, &pDbv, &pRc);
+			char prow[192];
+			snprintf(prow, sizeof(prow),
+			         "PANEL mode=%u peak=%uHz sw=%u te_live=%uus te_init=%u->%uus vsync=%08x->%08x dbv=%u/328 rc=%d\r\n",
+			         pMode, pPeak, pSw, teLive, teB, teA, vBase, vCur, pDbv, pRc);
+			logRingPush(prow, strlen(prow));
+		} else {
+			const char *r = "PANEL unavailable\r\n";
+			logRingPush(r, strlen(r));
+		}
 	} else if (strcmp(cmd, "dpu") == 0) {
 		char row[256];
 		snprintf(row, sizeof(row),
