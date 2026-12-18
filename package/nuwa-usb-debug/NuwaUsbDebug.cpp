@@ -68,7 +68,7 @@ extern volatile unsigned boot_progress_banner_rows __attribute__((weak_import));
 extern char boot_process_rows[10][120] __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16];
-extern volatile uint32_t native_legacy_direct[14];
+extern volatile uint32_t native_legacy_direct[32];
 extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import));
 extern volatile uint32_t nuwa_adsp_ipcc_id __attribute__((weak_import));
 extern volatile uint32_t nuwa_adsp_qmp_st __attribute__((weak_import));
@@ -1420,7 +1420,7 @@ static void handleBulkCmd(const char *cmd) {
 	} else if (strcmp(cmd, "dpu") == 0) {
 		char row[256];
 		snprintf(row, sizeof(row),
-		         "DPU  off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u str=%x slen=%u sfmt=%08x/%u\r\n",
+		         "DPU  off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u str=%x slen=%u sfmt=%08x/%u sc=%x/%u/%u/%u\r\n",
 		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[0], __ATOMIC_RELAXED) : 0u),
 		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[1], __ATOMIC_RELAXED) : 0u),
 		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[2], __ATOMIC_RELAXED) : 0u),
@@ -1434,7 +1434,11 @@ static void handleBulkCmd(const char *cmd) {
 		         (gMdpVa ? gMdpVa[0x4024 / 4] : 0u),
 		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[2]) : 0u),
 		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[0]) : 0u),
-		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[1]) : 0u));
+		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[1]) : 0u),
+		         static_cast<unsigned>(native_legacy_direct[24]),
+		         static_cast<unsigned>(native_legacy_direct[25]),
+		         static_cast<unsigned>(native_legacy_direct[26]),
+		         static_cast<unsigned>(native_legacy_direct[27]));
 		logRingPush(row, strlen(row));
 	} else if (strcmp(cmd, "fps") == 0) {
 		const uint32_t f10 = __atomic_load_n(&gDispFpsX10, __ATOMIC_RELAXED);

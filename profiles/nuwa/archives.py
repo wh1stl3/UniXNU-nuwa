@@ -1803,6 +1803,8 @@ def build(headers_archive, xnu_dir, output):
                     1,
                 )
             )
+        dpu_scaler_mod = load_mod("apply_nuwa_dpu_scaler", DEVICE / "scripts/apply_nuwa_dpu_scaler.py")
+        gfb_src_text = dpu_scaler_mod.apply_dpu_scaler(gfb_src_text)
     gfb_staged = work / "src/NativeLegacyDisplay.cpp"
     gfb_staged.parent.mkdir(parents=True, exist_ok=True)
     gfb_staged.write_text(gfb_src_text)

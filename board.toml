@@ -92,6 +92,8 @@ mix-n-match-prevention-status = 0
 # (u32). They are device-class (d22ap) identities, so they belong to the OS profile, but the base
 # profile is read-only here; these os_overrides carry them. See packaging findings for offsets.
 [os_overrides."ios-16.7.16-20H392".adt.product.u32]
+# Keep donor iPhone10,3 (d22ap) subtype 2436 so iOS 16.7.16 stays in Home-Indicator
+# (swipe-up unlock + notch status bar + default wallpaper) mode while DPU scales 1284x2778 -> 1440x3200.
 artwork-device-subtype = 2436
 # UDID v2 (ChipID-ECID from /chosen): prevents MobileGestalt UniqueDeviceIDData from falling back
 # to legacy v1 WifiAddress -> IONetworkController 5s hard timeout per built-in app during lsd seeding
