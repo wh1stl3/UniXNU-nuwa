@@ -104,6 +104,26 @@ def build(output):
             fixup_entries.append(
                 b"dyld_shared_cache_arm64.09,6a0dc44,e923b96d,c0035fd6",
             )
+            # UIKitCore (20H392 dyld_shared_cache_arm64.03):
+            # 1) UIKBScreenTraits idiom lookup (VA 0x18911e448, foff 0x2392448):
+            #    lsl x8, x8, #1 -> mov x8, #0 so nuwa (480x1066 pt) skips the iPhone
+            #    scaled-compatibility idiom downgrade loop (21/22) and stays on native
+            #    UIUserInterfaceIdiomPhone (0), fixing initial keyboard right-shift and .?123.
+            # 2) UIDictationController storm fixes (CommCenter disabled; ported from pubglite55@95e9c9d):
+            #    - -[UIKeyboardInputModeController isDictationLanguageEnabled:] (VA 0x1890eb630): tbnz w23,#0,+0x20 -> b +0x20
+            #    - -[UIDictationController init] (VA 0x1890ec1ec): cbz w0,+0x374 -> b +0x374 (return nil)
+            #    - -[UIDictationController postUIKeyboardDictationAvailabilityDidChangeNotification] (VA 0x189809028): ret
+            # 3) SafariShared (20H392 dyld_shared_cache_arm64.11):
+            #    - ___52-[WBSHistoryServiceStore loadWithCompletionHandler:]_block_invoke (VA 0x1a2c1d6b8):
+            #      bl waitForGroupOrStopCondition -> mov w0, #0 so MobileSafari main thread
+            #      does not deadlock on didNavigateWithNavigationData: when Safari.History XPC is absent.
+            fixup_entries.extend([
+                b"dyld_shared_cache_arm64.03,2392448,08f97fd3,080080d2",
+                b"dyld_shared_cache_arm64.03,235f630,17010037,08000014",
+                b"dyld_shared_cache_arm64.03,23601ec,a01b0034,dd000014",
+                b"dyld_shared_cache_arm64.03,2a7d028,ff0301d1,c0035fd6",
+                b"dyld_shared_cache_arm64.11,6396b8,de000094,00008052",
+            ])
         if fixup_entries:
             chosen = launch_ctx.find(tree, "/chosen")
             fixups = b"\0".join(fixup_entries) + b"\0"
