@@ -9,6 +9,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <kern/clock.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -24,6 +25,7 @@ void nuwa_backlight_static_init(void) __asm__("__GLOBAL__sub_I_NuwaBacklight.cpp
 void nuwa_backlight_install(void);
 void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 void nuwa_backlight_force(uint32_t level);
+bool nuwa_backlight_in_sleep_guard(void);
 void sheng_display_standby_notify(bool off);
 void sheng_display_standby_wait_awake(void);
 }
@@ -80,6 +82,7 @@ bool gMetaRegistered = false;
 bool gDsiSleepEnabled = true;
 IOLock *gDsiLock = nullptr;
 volatile uint32_t gPanelSleeping = 0;
+volatile uint64_t gSleepEnterNs = 0ULL;
 volatile int32_t gLastWrittenDbv = -1;
 
 static inline uint32_t rd(uint32_t reg) {
@@ -200,6 +203,9 @@ static int dsiEnterSleepLocked() {
 		return rc;
 	}
 	IOSleep(120);
+	uint64_t sleepNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &sleepNs);
+	__atomic_store_n(&gSleepEnterNs, sleepNs, __ATOMIC_RELEASE);
 	__atomic_store_n(&gPanelSleeping, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gLastWrittenDbv, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&gLastWr, 0u, __ATOMIC_RELEASE);
@@ -225,6 +231,7 @@ static int dsiExitSleepLocked() {
 	}
 	IOSleep(20);
 	__atomic_store_n(&gPanelSleeping, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gSleepEnterNs, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&gLastWrittenDbv, -1, __ATOMIC_RELEASE);
 	IOLog("nuwa-backlight: DSI 0x11+0x29 standby exit rc=0\n");
 	return 0;
@@ -522,6 +529,15 @@ extern "C" void nuwa_backlight_force(uint32_t level) {
 	if (NuwaBacklight *inst = __atomic_load_n(&NuwaBacklight::gInstance, __ATOMIC_ACQUIRE)) {
 		inst->postForce(level);
 	}
+}
+
+extern "C" bool nuwa_backlight_in_sleep_guard(void) {
+	if (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) == 0u) return false;
+	const uint64_t enterNs = __atomic_load_n(&gSleepEnterNs, __ATOMIC_ACQUIRE);
+	if (enterNs == 0ULL) return false;
+	uint64_t nowNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+	return (nowNs >= enterNs) && ((nowNs - enterNs) < 500000000ULL);
 }
 
 extern "C" void sheng_display_standby_notify(bool off) {

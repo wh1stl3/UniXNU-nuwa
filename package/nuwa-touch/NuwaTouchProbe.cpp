@@ -24,6 +24,7 @@ extern "C" {
 IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y,
                                uint8_t contact_id, uint8_t count) __attribute__((weak_import));
 void nuwa_buttons_install(void);
+bool nuwa_backlight_in_sleep_guard(void) __attribute__((weak_import));
 extern volatile uint32_t nuwa_btn_mask, nuwa_btn_events;
 extern volatile int32_t nuwa_btn_state;
 extern uint32_t nuwa_hid_stage __attribute__((weak_import));
@@ -497,6 +498,11 @@ void stage4PollLoop(Session &s) {
         }
         if (changed) {
             unsigned n = fts_touch_contacts(&s.core, pts, FTS_SLOTS);
+            /* Brief 500 ms post-sleep guard: ignore accidental curved-edge grip touches right
+             * as the user presses Power to lock, while keeping Tap-to-Wake 100% active after 0.5 s. */
+            if (&nuwa_backlight_in_sleep_guard && nuwa_backlight_in_sleep_guard()) {
+                n = 0;
+            }
             static bool palmSuppressed = false;
             static int palmStartX = 0;
             if (n > 0) {

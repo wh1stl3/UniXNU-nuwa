@@ -75,6 +75,10 @@ bool NuwaBattery::init(void) {
   designCapacityKey_ = nullptr;
   appleRawMaxCapacityKey_ = nullptr;
   appleRawCurrentCapacityKey_ = nullptr;
+  nominalChargeCapacityKey_ = nullptr;
+  appleRawExternalConnectedKey_ = nullptr;
+  instantAmperageKey_ = nullptr;
+  fullyChargedKey_ = nullptr;
   temperatureKey_ = nullptr;
   modelSym_ = nullptr;
 
@@ -358,16 +362,26 @@ bool NuwaBattery::initSymbols(void) {
   designCapacityKey_ = OSSymbol::withCString(kIOPMPSDesignCapacityKey);
   appleRawMaxCapacityKey_ = OSSymbol::withCString("AppleRawMaxCapacity");
   appleRawCurrentCapacityKey_ = OSSymbol::withCString("AppleRawCurrentCapacity");
+  nominalChargeCapacityKey_ = OSSymbol::withCString("NominalChargeCapacity");
+  appleRawExternalConnectedKey_ = OSSymbol::withCString("AppleRawExternalConnected");
+  instantAmperageKey_ = OSSymbol::withCString("InstantAmperage");
+  fullyChargedKey_ = OSSymbol::withCString("FullyCharged");
   temperatureKey_ = OSSymbol::withCString(kIOPMPSBatteryTemperatureKey);
   modelSym_ = OSSymbol::withCString(NuwaPower::kModelName);
   return designCapacityKey_ && appleRawMaxCapacityKey_ &&
-         appleRawCurrentCapacityKey_ && temperatureKey_ && modelSym_;
+         appleRawCurrentCapacityKey_ && nominalChargeCapacityKey_ &&
+         appleRawExternalConnectedKey_ && instantAmperageKey_ &&
+         fullyChargedKey_ && temperatureKey_ && modelSym_;
 }
 
 void NuwaBattery::releaseSymbols(void) {
   OSSafeReleaseNULL(designCapacityKey_);
   OSSafeReleaseNULL(appleRawMaxCapacityKey_);
   OSSafeReleaseNULL(appleRawCurrentCapacityKey_);
+  OSSafeReleaseNULL(nominalChargeCapacityKey_);
+  OSSafeReleaseNULL(appleRawExternalConnectedKey_);
+  OSSafeReleaseNULL(instantAmperageKey_);
+  OSSafeReleaseNULL(fullyChargedKey_);
   OSSafeReleaseNULL(temperatureKey_);
   OSSafeReleaseNULL(modelSym_);
 }
@@ -431,6 +445,26 @@ bool NuwaBattery::setNumberProperty(const OSSymbol *key, uint32_t value) {
   return true;
 }
 
+bool NuwaBattery::setSignedProperty(const OSSymbol *key, int32_t value) {
+  if (!key) {
+    return false;
+  }
+  OSNumber *num = OSNumber::withNumber(static_cast<uint64_t>(static_cast<int64_t>(value)), 64);
+  if (!num) {
+    return false;
+  }
+  setPSProperty(key, num);
+  num->release();
+  return true;
+}
+
+void NuwaBattery::setBoolProperty(const OSSymbol *key, bool value) {
+  if (!key) {
+    return;
+  }
+  setPSProperty(key, value ? kOSBooleanTrue : kOSBooleanFalse);
+}
+
 void NuwaBattery::applyStaticParameters(void) {
   const uint32_t voltageMv =
       NuwaPower::clampVoltageMv(NuwaPower::kNominalVoltageMv);
@@ -453,7 +487,11 @@ void NuwaBattery::applyStaticParameters(void) {
   (void)setNumberProperty(designCapacityKey_, NuwaPower::kDesignCapacityMah);
   (void)setNumberProperty(appleRawMaxCapacityKey_,
                           NuwaPower::kRawMaxCapacityMah);
+  (void)setNumberProperty(nominalChargeCapacityKey_,
+                          NuwaPower::kRawMaxCapacityMah);
   (void)setNumberProperty(appleRawCurrentCapacityKey_, rawCurrentMah);
+  (void)setSignedProperty(instantAmperageKey_, 0);
+  setBoolProperty(fullyChargedKey_, false);
   (void)setNumberProperty(temperatureKey_, NuwaPower::kNominalTemperatureDk);
   applyExternalPowerState(false);
 }
@@ -462,6 +500,7 @@ void NuwaBattery::applyExternalPowerState(bool externalConnected) {
   lastExternalConnected_ = externalConnected;
   setExternalConnected(externalConnected);
   setExternalChargeCapable(externalConnected);
+  setBoolProperty(appleRawExternalConnectedKey_, externalConnected);
   setIsCharging(externalConnected);
 }
 
@@ -593,9 +632,13 @@ void NuwaBattery::pollOnce(void) {
   NuwaBattmgrTelemetry t = {};
   if (nuwa_adsp_get_telemetry(&t)) {
     const uint32_t pct = t.capacityPct > 100U ? 100U : t.capacityPct;
+    const int32_t appleMa = -t.currentMa;
     setCurrentCapacity(pct);
     setVoltage(NuwaPower::clampVoltageMv(t.voltageMv));
-    setAmperage(t.currentMa);
+    // qcom_battmgr reports charging as negative mA and discharging as positive mA;
+    // Apple IOPMPowerSource expects positive mA while charging and negative while discharging.
+    setAmperage(appleMa);
+    (void)setSignedProperty(instantAmperageKey_, appleMa);
     setAtWarnLevel(pct <= 20U);
     setAtCriticalLevel(pct <= 5U);
     (void)setNumberProperty(appleRawCurrentCapacityKey_,
@@ -603,16 +646,18 @@ void NuwaBattery::pollOnce(void) {
     const int32_t dk = t.tempDeciC + 2732;
     (void)setNumberProperty(temperatureKey_, dk > 0 ? static_cast<uint32_t>(dk) : NuwaPower::kNominalTemperatureDk);
     const bool ext = (t.usbOnline != 0U);
-    const bool chg = (t.battStatus == 1U) || (ext && pct < 100U);
+    const bool full = (t.battStatus == 4U) || (pct >= 100U);
+    const bool chg = (t.battStatus == 1U) || (ext && !full);
     lastExternalConnected_ = ext;
     setExternalConnected(ext);
     setExternalChargeCapable(ext);
+    // powerd reads AppleRawExternalConnected to decide whether displayed capacity may rise while charging.
+    setBoolProperty(appleRawExternalConnectedKey_, ext);
+    setBoolProperty(fullyChargedKey_, full);
     setIsCharging(chg);
     lastReadValid_ = true;
     ++usbinReadSuccessCount_;
-    if (settingsChangedSinceUpdate) {
-      updateStatus();
-    }
+    updateStatus();
     return;
   }
 #endif

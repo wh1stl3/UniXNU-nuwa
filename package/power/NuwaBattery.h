@@ -173,6 +173,8 @@ private:
   void applyStaticParameters(void);
   void applyExternalPowerState(bool externalConnected);
   bool setNumberProperty(const OSSymbol *key, uint32_t value);
+  bool setSignedProperty(const OSSymbol *key, int32_t value);
+  void setBoolProperty(const OSSymbol *key, bool value);
 
   bool mmioRead32Safe(uint64_t physBase, uint32_t offset, uint32_t *outVal);
   bool mmioWrite32Safe(uint64_t physBase, uint32_t offset, uint32_t val);
@@ -193,6 +195,10 @@ private:
   const OSSymbol *designCapacityKey_;
   const OSSymbol *appleRawMaxCapacityKey_;
   const OSSymbol *appleRawCurrentCapacityKey_;
+  const OSSymbol *nominalChargeCapacityKey_;
+  const OSSymbol *appleRawExternalConnectedKey_;
+  const OSSymbol *instantAmperageKey_;
+  const OSSymbol *fullyChargedKey_;
   const OSSymbol *temperatureKey_;
   const OSSymbol *modelSym_;
 

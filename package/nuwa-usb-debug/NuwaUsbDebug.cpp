@@ -2218,6 +2218,8 @@ static void usbDebugThread(void *, wait_result_t) {
 	uint32_t fpsHistCnt = 0;
 	uint32_t uncfgTicks = 0;
 	uint32_t reenumCount = 0;
+	uint64_t lastReenumNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &lastReenumNs);
 	uint64_t lastHpNs = 0;
 	for (;;) {
 		const uint32_t act = __atomic_load_n(&gRebootAction, __ATOMIC_ACQUIRE);
@@ -2250,16 +2252,23 @@ static void usbDebugThread(void *, wait_result_t) {
 		if (gConfigVal) {
 			runPendingOp();
 			uncfgTicks = 0;
+			reenumCount = 0;
 			armBulkOut();
 			kickBulkIn();
 		} else if (gDwc3 && (!gHpEnabled || gHp.state == kNuwaHpHostData) &&
-		           reenumCount < 3u && ++uncfgTicks >= 500u) {
-			/* Soft-reconnect once every ~10s (up to 3x) if host missed initial RunStop. */
-			uncfgTicks = 0;
-			++reenumCount;
-			setDwc3Pullup(false);
-			IOSleep(150);
-			setDwc3Pullup(true);
+		           reenumCount < 6u) {
+			/* Wall-clock soft-reconnect every 4 s (up to 6x, 450 ms clean SE0) so BC 1.2 hub
+			 * + Windows xHCI always re-enumerate COM3 cleanly after fastboot reboot. */
+			uint64_t nowReNs = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowReNs);
+			if (nowReNs >= lastReenumNs + 4000000000ULL) {
+				lastReenumNs = nowReNs;
+				uncfgTicks = 0;
+				++reenumCount;
+				setDwc3Pullup(false);
+				IOSleep(450);
+				setDwc3Pullup(true);
+			}
 		}
 		if ((++tick & 0x3fu) == 0u) {
 			uint64_t nowNs = 0;
@@ -2527,8 +2536,9 @@ extern "C" void nuwa_usb_debug_install(void) {
 		hpc = (hpc & ~(1u << 20)) | (1u << 28);
 		wr32(gQscratchVa, kQscratchHsPhyCtrl, hpc);
 	}
-	/* Minimum clean SE0 disconnect window (150 ms) so host xHCI detaches cleanly even if APSD_DONE is already 1. */
-	IOSleep(150);
+	/* Minimum clean SE0 disconnect window (450 ms) so BC 1.2 hub + host xHCI fully detach
+	 * previous UEFI fastboot device even if APSD_DONE is already 1 on warm reboot. */
+	IOSleep(450);
 
 	/* 7. Initialize DWC3 High-Speed Device Mode (preserving UEFI eUSB2 PHY & PM8550B repeater). */
 	uint32_t gctl = rd32(gDwc3, kGctl);
