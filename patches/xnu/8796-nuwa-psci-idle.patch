@@ -12,7 +12,7 @@ enters real PSCI CPU_SUSPEND power-down when armcpu-psci-idle=1 (fallback: armcp
  #include <arm/cpu_data.h>
  #include <arm/cpuid.h>
  #include <arm/caches_internal.h>
-@@ -100,6 +101,52 @@
+@@ -100,6 +101,53 @@
  #else
  extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
  #endif
@@ -25,6 +25,7 @@ enters real PSCI CPU_SUSPEND power-down when armcpu-psci-idle=1 (fallback: armcp
 +boolean_t (*arm64_platform_idle_enter_hook)(cpu_id_t cpu_id, boolean_t no_local_timer,
 +    boolean_t (*migrate_local_timers)(void)) = NULL;
 +void (*arm64_platform_idle_resume_hook)(cpu_id_t cpu_id) = NULL;
++volatile uint32_t nuwa_psci_early_gate = 0;
 +
 +static void
 +nuwa_clean_poc(const void *start, size_t length)
@@ -65,12 +66,13 @@ enters real PSCI CPU_SUSPEND power-down when armcpu-psci-idle=1 (fallback: armcp
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
-@@ -585,11 +632,23 @@
+@@ -585,11 +633,24 @@
  		typhoon_prepare_for_wfi();
  #endif
  		__builtin_arm_dsb(DSB_SY);
 +		boolean_t idle_handled = FALSE;
-+		if (arm64_platform_idle_enter_hook != NULL) {
++		if (arm64_platform_idle_enter_hook != NULL &&
++		    __atomic_load_n(&nuwa_psci_early_gate, __ATOMIC_ACQUIRE) != 0) {
 +			processor_t processor = current_processor();
 +			boolean_t no_local_timer = (cpu_data_ptr != &BootCpuData &&
 +			    cpu_data_ptr->idle_timer_deadline == 0ULL &&

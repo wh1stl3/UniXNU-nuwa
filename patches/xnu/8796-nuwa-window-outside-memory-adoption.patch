@@ -84,7 +84,7 @@ diff -ruN a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  		return FALSE;
  	}
  
-@@ -7459,6 +7480,55 @@
+@@ -7459,6 +7480,119 @@
  }
  
  /*
@@ -133,6 +133,70 @@ diff -ruN a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +		return KERN_PROTECTION_FAILURE;
 +	}
 +	os_atomic_or(&vm_outside_valid[page / 64], bit, release);
++	return KERN_SUCCESS;
++}
++
++/*
++ * Stage 3: Batch-adopt up to 16 contiguous pages (64 KiB) with a single
++ * dsb ishst + 2-point probe (first and last page of the chunk). Falls back
++ * cleanly to per-page pmap_adopt_outside_page() on any boundary or fault.
++ */
++kern_return_t
++pmap_adopt_outside_chunk(ppnum_t first_pn, unsigned int count)
++{
++	if (count == 0 || count > 16) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	const pmap_paddr_t pa0 = ptoa(first_pn);
++	const pmap_paddr_t pa_end = pa0 + ((pmap_paddr_t)count << PAGE_SHIFT);
++	if (pa0 < vm_outside_first_phys || pa_end > vm_outside_last_phys) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	const unsigned int p0 = (unsigned int)atop(pa0 - vm_outside_first_phys);
++	if ((p0 & 15U) != 0 || count != 16) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	const uint64_t mask = 0xFFFFULL << (p0 % 64);
++	if (os_atomic_load(&vm_outside_valid[p0 / 64], relaxed) & mask) {
++		return KERN_ALREADY_IN_SET;
++	}
++	const vm_map_address_t va0 = phystokv(pa0);
++	const pt_attr_t * const pt_attr = pmap_get_pt_attr(kernel_pmap);
++	pt_entry_t *ptep0 = NULL;
++	while ((ptep0 = pmap_pte(kernel_pmap, va0)) == PT_ENTRY_NULL) {
++		const kern_return_t kr = pmap_expand(kernel_pmap, va0, 0, pt_attr_leaf_level(pt_attr));
++		if (kr != KERN_SUCCESS) {
++			return kr;
++		}
++	}
++	/* Ensure all 16 PTEs lie within the same L3 table page. */
++	if ((((uintptr_t)ptep0) & (PAGE_SIZE - 1)) > PAGE_SIZE - 16 * sizeof(pt_entry_t)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	for (unsigned int i = 0; i < 16; i++) {
++		if (__improbable(ptep0[i] != ARM_PTE_EMPTY)) {
++			return KERN_FAILURE;
++		}
++	}
++	pt_entry_t base_attr = ARM_PTE_TYPE | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) |
++	    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | ARM_PTE_AP(AP_RWNA) | ARM_PTE_NX | ARM_PTE_PNX;
++#if __ARM_KERNEL_PROTECT__
++	base_attr |= ARM_PTE_NG;
++#endif
++	for (unsigned int i = 0; i < 16; i++) {
++		ptep0[i] = pa_to_pte(pa0 + ((pmap_paddr_t)i << PAGE_SHIFT)) | base_attr;
++	}
++	__builtin_arm_dsb(DSB_ISHST);
++	extern bool ml_memory_probe(vm_offset_t va);
++	if (!ml_memory_probe(va0) || !ml_memory_probe(va0 + (15ULL << PAGE_SHIFT))) {
++		for (unsigned int i = 0; i < 16; i++) {
++			ptep0[i] = ARM_PTE_EMPTY;
++		}
++		__builtin_arm_dsb(DSB_ISHST);
++		flush_mmu_tlb_region(va0, 16ULL << PAGE_SHIFT);
++		return KERN_PROTECTION_FAILURE;
++	}
++	os_atomic_or(&vm_outside_valid[p0 / 64], mask, release);
 +	return KERN_SUCCESS;
 +}
 +
@@ -510,7 +574,7 @@ diff -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 diff -ruN a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c	2023-08-14 13:06:07.000000000 +0800
 +++ b/osfmk/arm64/machine_routines.c	2026-12-18 03:51:19.056677420 +0800
-@@ -1753,6 +1753,98 @@
+@@ -1753,6 +1753,141 @@
  
  
  /*
@@ -573,8 +637,30 @@ diff -ruN a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	uint32_t adopted = 0, refused = 0;
 +
 +	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
-+		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
++		ppnum_t run_start = 0, run_end = 0;
++		pmap_paddr_t pa = base;
++		while (pa < end) {
 +			const ppnum_t pn = (ppnum_t)atop(pa);
++			const bool can_chunk = ((pa & ((16ULL << PAGE_SHIFT) - 1)) == 0) &&
++			    (end - pa >= (16ULL << PAGE_SHIFT));
++			if (can_chunk && pmap_adopt_outside_chunk(pn, 16) == KERN_SUCCESS) {
++				if (run_end == pn) {
++					run_end += 16;
++				} else {
++					if (run_end > run_start) {
++						vm_page_create(run_start, run_end);
++					}
++					run_start = pn;
++					run_end = pn + 16;
++				}
++				adopted += 16;
++				pa += (16ULL << PAGE_SHIFT);
++				if (run_end - run_start >= 512) {
++					vm_page_create(run_start, run_end);
++					run_start = run_end = 0;
++				}
++				continue;
++			}
 +			const kern_return_t kr = pmap_adopt_outside_page(pn);
 +
 +			if (kr == KERN_PROTECTION_FAILURE) {
@@ -582,11 +668,32 @@ diff -ruN a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +				break;
 +			}
 +			if (kr != KERN_SUCCESS) {
++				if (run_end > run_start) {
++					vm_page_create(run_start, run_end);
++					run_start = run_end = 0;
++				}
 +				refused++;
++				pa += PAGE_SIZE;
 +				continue;
 +			}
-+			vm_page_create(pn, pn + 1);
++			if (run_end == pn) {
++				run_end++;
++			} else {
++				if (run_end > run_start) {
++					vm_page_create(run_start, run_end);
++				}
++				run_start = pn;
++				run_end = pn + 1;
++			}
 +			adopted++;
++			pa += PAGE_SIZE;
++			if (run_end - run_start >= 512) {
++				vm_page_create(run_start, run_end);
++				run_start = run_end = 0;
++			}
++		}
++		if (run_end > run_start) {
++			vm_page_create(run_start, run_end);
 +		}
 +	}
 +	if (adopted != 0) {
@@ -646,12 +753,13 @@ diff -ruN a/osfmk/mach/arm/thread_status.h b/osfmk/mach/arm/thread_status.h
 diff -ruN a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
 --- a/osfmk/vm/pmap.h	2023-08-14 13:06:07.000000000 +0800
 +++ b/osfmk/vm/pmap.h	2026-12-18 03:51:19.052317631 +0800
-@@ -116,6 +116,9 @@
+@@ -116,6 +116,10 @@
  #define cppvKmapb      25
  
  extern boolean_t pmap_has_managed_page(ppnum_t first, ppnum_t last);
 +#if defined(__arm64__)
 +extern kern_return_t pmap_adopt_outside_page(ppnum_t pn);
++extern kern_return_t pmap_adopt_outside_chunk(ppnum_t first_pn, unsigned int count);
 +#endif /* defined(__arm64__) */
  
  #if MACH_KERNEL_PRIVATE || BSD_KERNEL_PRIVATE

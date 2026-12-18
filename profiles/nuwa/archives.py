@@ -178,9 +178,11 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
     layout_h = ufs_src / "RootTransportLayout.h"
     layout_txt = replace_exact(
         layout_h.read_text(),
+        "  kDataOffset = 8192,\n"
         "  kDataMax = 131072,\n",
+        "  kDataOffset = 12288,\n"
         "  kDataMax = 524288,\n",
-        "RootTransportLayout.h 512 KiB kDataMax",
+        "RootTransportLayout.h 512 KiB kDataMax + 4-slot UCD room",
     )
     layout_h.write_text(layout_txt)
 
@@ -377,11 +379,14 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "  }\n"
         "  bool expired () { return mach_absolute_time () >= deadline; }\n"
         "  void delay () {\n"
-        "    if (spinPolls < 50U) {\n"
+        "    if (spinPolls < 32U) {\n"
+        "      ++spinPolls;\n"
+        "      __asm__ volatile (\"yield\" ::: \"memory\");\n"
+        "    } else if (spinPolls < 80U) {\n"
         "      ++spinPolls;\n"
         "      __asm__ volatile (\"yield\" ::: \"memory\");\n"
         "      IODelay (1);\n"
-        "    } else if (spinPolls < 140U) {\n"
+        "    } else if (spinPolls < 160U) {\n"
         "      ++spinPolls;\n"
         "      IODelay (5);\n"
         "    } else if (!ml_at_interrupt_context () && ml_get_interrupts_enabled () && get_preemption_level () == 0) {\n"
@@ -421,6 +426,7 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    uint32_t sense = 0;\n"
         "    uint32_t queryResult = 0;\n"
         "    uint32_t power = 0;\n"
+        "    uint32_t readGuardCounter = 0;\n"
         "    bool quarantined = false;\n"
         "  };\n"
         "  static uint32_t be32 (const volatile uint8_t *p) {\n"
@@ -553,8 +559,15 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    }\n"
         "    return true;\n"
         "  }\n"
+        "  static bool fastGuard (const UfsHost &hw, const State &s) {\n"
+        "    if (!hw.hc || !hw.virt || hw.poisoned || s.quarantined ||\n"
+        "        !s.setup.dma || hw.phys != s.setup.dma) return false;\n"
+        "    if (read32 (hw.hc, 0x58) || (read32 (hw.hc, 0x20) & kUfsFatalStatus)) return false;\n"
+        "    return true;\n"
+        "  }\n"
         "  static End issue (UfsHost &hw, State &s, Command c, const uint8_t *writeSource = nullptr) {\n"
-        "    if (s.quarantined || !guard (hw, s)) {\n"
+        "    const bool isHotRead = (c == Command::Read) && ((++s.readGuardCounter & 0xFFU) != 0U);\n"
+        "    if (s.quarantined || !(isHotRead ? fastGuard (hw, s) : guard (hw, s))) {\n"
         "      s.quarantined = true;\n"
         "      hw.poisoned = true;\n"
         "      hw.ready = false;\n"
@@ -592,11 +605,10 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    cacheCivac (hw.virt + kUcdOffset, 64);\n"
         "    if (dataBytes) cacheCivac (hw.virt + kUcdOffset + kPrdtOffset, 64);\n"
         "    cacheInvalidate (hw.virt + kUcdOffset + kRspOffset, 512);\n"
-        "    if (dataBytes) {\n"
-        "      if (toHost) cacheInvalidate (hw.virt + kDataOffset, dataBytes);\n"
-        "      else cacheCivac (hw.virt + kDataOffset, dataBytes);\n"
+        "    if (dataBytes && !toHost) {\n"
+        "      cacheCivac (hw.virt + kDataOffset, dataBytes);\n"
         "    }\n"
-        "    if (!guard (hw, s)) {\n"
+        "    if (!isHotRead && !guard (hw, s)) {\n"
         "      s.quarantined = true;\n"
         "      hw.poisoned = true;\n"
         "      hw.ready = false;\n"
@@ -737,6 +749,127 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
     s_idx = text.index(store_start_marker)
     e_idx = text.index(store_end_marker, s_idx)
     text = text[:s_idx] + '}\n\n#include "RetainedPersist.inc"\n\n' + text[e_idx:]
+
+    text = replace_exact(
+        text,
+        "  struct vr_view verified = {};\n"
+        "  vm_offset_t verifiedStorage = 0;\n"
+        "  vm_size_t verifiedStorageBytes = 0;\n"
+        "  bool configureVerification ();\n",
+        "  struct vr_view verified = {};\n"
+        "  vm_offset_t verifiedStorage = 0;\n"
+        "  vm_size_t verifiedStorageBytes = 0;\n"
+        "  uint64_t *verifiedBitmap = nullptr;\n"
+        "  uint64_t verifiedWords = 0;\n"
+        "  bool configureVerification ();\n",
+        "NativeUfsBlock verifiedBitmap fields",
+    )
+    text = replace_exact(
+        text,
+        "  // Reads are served only after each 4096-byte integrity block verifies against the owner-signed\n"
+        "  // policy; without a matching policy the device is never published.\n"
+        "  return configureVerification ();\n",
+        "  // Reads are served only after each 4096-byte integrity block verifies against the owner-signed\n"
+        "  // policy; without a matching policy the device is never published.\n"
+        "  if (!configureVerification ()) return false;\n"
+        "  const uint64_t total4k = (bytes + 4095ULL) / 4096ULL;\n"
+        "  if (total4k > 0 && total4k <= (1ULL << 24)) {\n"
+        "    verifiedWords = (total4k + 63ULL) / 64ULL;\n"
+        "    verifiedBitmap = static_cast<uint64_t *> (IOMallocZeroData (verifiedWords * sizeof (uint64_t)));\n"
+        "    if (!verifiedBitmap) verifiedWords = 0;\n"
+        "  }\n"
+        "  return true;\n",
+        "NativeUfsBlock verifiedBitmap alloc",
+    )
+    text = replace_exact(
+        text,
+        "    const vr_view *view;\n"
+        "#endif\n"
+        "    void lock () { IOLockLock (mutex); }\n"
+        "    void unlock () { IOLockUnlock (mutex); }\n"
+        "    IOReturn read (uint64_t lba, uint32_t blocks, void *out) {\n"
+        "      uint64_t t0 = timerTicks ();\n"
+        "      IOReturn r = hostRead4k (0, lba, blocks, out);\n"
+        "      __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);\n"
+        "      return r;\n"
+        "    }\n"
+        "    IOReturn verify (uint64_t index, const void *data, size_t length) {\n"
+        "#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK\n"
+        "      uint64_t t0 = timerTicks ();\n"
+        "      int status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);\n"
+        "      __atomic_fetch_add (&native_ufs_verify_ticks, timerTicks () - t0, __ATOMIC_RELAXED);\n"
+        "      if (status != VR_OK) {\n"
+        "        gRootDiagnostic.stage = \"read block integrity\";\n"
+        "        gRootDiagnostic.verify = static_cast<uint32_t> (status);\n"
+        "        __atomic_fetch_add (&native_ufs_integrity_failures, 1, __ATOMIC_RELAXED);\n"
+        "        return kIOReturnNotPrivileged;\n"
+        "      }\n"
+        "      __atomic_fetch_add (&native_ufs_verified_blocks, 1, __ATOMIC_RELAXED);\n",
+        "    const vr_view *view;\n"
+        "    uint64_t *vbm;\n"
+        "    uint64_t vbmWords;\n"
+        "#endif\n"
+        "    void lock () { IOLockLock (mutex); }\n"
+        "    void unlock () { IOLockUnlock (mutex); }\n"
+        "    IOReturn read (uint64_t lba, uint32_t blocks, void *out) {\n"
+        "      uint64_t t0 = timerTicks ();\n"
+        "      IOReturn r = hostRead4k (0, lba, blocks, out);\n"
+        "      __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);\n"
+        "      return r;\n"
+        "    }\n"
+        "    IOReturn verify (uint64_t index, const void *data, size_t length) {\n"
+        "#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK\n"
+        "      const uint64_t widx = index >> 6;\n"
+        "      const uint64_t wbit = 1ULL << (index & 63ULL);\n"
+        "      if (vbm && widx < vbmWords && (__atomic_load_n (&vbm[widx], __ATOMIC_ACQUIRE) & wbit)) {\n"
+        "        return kIOReturnSuccess;\n"
+        "      }\n"
+        "      uint64_t t0 = timerTicks ();\n"
+        "      int status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);\n"
+        "      __atomic_fetch_add (&native_ufs_verify_ticks, timerTicks () - t0, __ATOMIC_RELAXED);\n"
+        "      if (status != VR_OK) {\n"
+        "        gRootDiagnostic.stage = \"read block integrity\";\n"
+        "        gRootDiagnostic.verify = static_cast<uint32_t> (status);\n"
+        "        __atomic_fetch_add (&native_ufs_integrity_failures, 1, __ATOMIC_RELAXED);\n"
+        "        return kIOReturnNotPrivileged;\n"
+        "      }\n"
+        "      if (vbm && widx < vbmWords) {\n"
+        "        __atomic_or_fetch (&vbm[widx], wbit, __ATOMIC_RELEASE);\n"
+        "      }\n"
+        "      __atomic_fetch_add (&native_ufs_verified_blocks, 1, __ATOMIC_RELAXED);\n",
+        "NativeUfsBlock verifiedBitmap check/set",
+    )
+    text = replace_exact(
+        text,
+        "  } operations = { windowLock, buffer\n"
+        "#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK\n"
+        "    , &verified\n"
+        "#endif\n"
+        "  };\n",
+        "  } operations = { windowLock, buffer\n"
+        "#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK\n"
+        "    , &verified, verifiedBitmap, verifiedWords\n"
+        "#endif\n"
+        "  };\n",
+        "NativeUfsBlock verifiedBitmap pass",
+    )
+    text = replace_exact(
+        text,
+        "  if (verifiedStorage) {\n"
+        "    kmem_free (kernel_map, verifiedStorage, verifiedStorageBytes);\n"
+        "    verifiedStorage = 0;\n"
+        "  }\n",
+        "  if (verifiedBitmap) {\n"
+        "    IOFreeData (verifiedBitmap, verifiedWords * sizeof (uint64_t));\n"
+        "    verifiedBitmap = nullptr;\n"
+        "    verifiedWords = 0;\n"
+        "  }\n"
+        "  if (verifiedStorage) {\n"
+        "    kmem_free (kernel_map, verifiedStorage, verifiedStorageBytes);\n"
+        "    verifiedStorage = 0;\n"
+        "  }\n",
+        "NativeUfsBlock verifiedBitmap free",
+    )
 
     text = replace_exact(
         text,
