@@ -21,6 +21,8 @@ void nuwa_haptics_probe(void) __attribute__((weak_import));
 void nuwa_bluetooth_start(void) __attribute__((weak_import));
 void nuwa_flash_probe(void) __attribute__((weak_import));
 void nuwa_rtc_persist_start(void) __attribute__((weak_import));
+void nuwa_sleep_probe(void) __attribute__((weak_import));
+void nuwa_video_probe(void) __attribute__((weak_import));
 volatile uint32_t nuwa_rtc_raw = 0;
 volatile int32_t nuwa_rtc_status = -1;
 }
@@ -742,6 +744,8 @@ bool nuwa_battery_install_with_transport(const NuwaSpmiTransport *transport) {
   if (&nuwa_bluetooth_start != nullptr) nuwa_bluetooth_start();
   if (&nuwa_flash_probe != nullptr) nuwa_flash_probe();
   if (&nuwa_rtc_persist_start != nullptr) nuwa_rtc_persist_start();
+  if (&nuwa_sleep_probe != nullptr) nuwa_sleep_probe();
+  if (&nuwa_video_probe != nullptr) nuwa_video_probe();
   nuwa_camera_start();
   nuwa_baseband_start();
 #endif

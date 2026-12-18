@@ -2238,7 +2238,12 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/NuwaRtcPersist.o",
         ["-I", str(bat_dir)],
     )
-    make_archive("libNuwaBattery.a", [bat_late_o, rtc_persist_o])
+    sleep_o = replay_xnu_cpp(
+        bat_dir / "NuwaSleep.cpp",
+        work / "obj/NuwaSleep.o",
+        ["-I", str(bat_dir)],
+    )
+    make_archive("libNuwaBattery.a", [bat_late_o, rtc_persist_o, sleep_o])
 
     # 10b1. NuwaAdsp (SM8550 ADSP PAS + AOP QMP + SMEM + GLINK + qcom_battmgr + ShengChargeAuth)
     audio_dir = DEVICE / "package/audio"
@@ -2371,6 +2376,16 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libNuwaFlash.a", [flash_o])
 
+    # 10b1f3. NuwaVideo (SM8550 Iris 3.0 VPU hardware power-on & silicon probe, opt-in nuwa-vpu=1)
+    vid_dir = DEVICE / "package/video"
+    sm8550_plat_vid = WORKSPACE / "UniXNU-sm8550-common/kits/Sm8550Platform"
+    vid_o = replay_xnu_cpp(
+        vid_dir / "NuwaVideoProbe.cpp",
+        work / "obj/NuwaVideoProbe.o",
+        ["-I", str(vid_dir), "-I", str(sm8550_plat_vid), "-I", str(adsp_dir)],
+    )
+    make_archive("libNuwaVideo.a", [vid_o])
+
     # 10b1g. NuwaBluetooth (SM8550 QUP2 UART14 + WCN7850 QCA HCI bring-up)
     bt_dir = DEVICE / "package/bluetooth"
     sm8550_plat_bt = WORKSPACE / "UniXNU-sm8550-common/kits/Sm8550Platform"
@@ -2484,7 +2499,7 @@ def build(headers_archive, xnu_dir, output):
         ]
         plat_objs = [
             compile_obj(CLANG, sm8550_plat / name, work / f"obj/gpu-plat/{Path(name).stem}.o", plat_flags)
-            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c", "Sm8550Gcc.c", "Sm8550GeniUart.c")
+            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c", "Sm8550Gcc.c", "Sm8550GeniUart.c", "Sm8550VideoCc.c")
         ]
         plat_objs.append(
             compile_obj(CLANG, gpu_dir / "NuwaGmuVotes.c", work / "obj/gpu-plat/NuwaGmuVotes.o", plat_flags)

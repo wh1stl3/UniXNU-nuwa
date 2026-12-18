@@ -91,6 +91,8 @@ void nuwa_audio_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_bt_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_charge_auth_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_sleep_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_video_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_rtc_persist_stats(int64_t *outOff, uint32_t *outRestored, uint32_t *outSaves, uint32_t *outErrs) __attribute__((weak_import));
 extern volatile int32_t native_flash_stats[16] __attribute__((weak_import));
 int nuwa_flash_pulse_safe(uint32_t ma, uint32_t ms) __attribute__((weak_import));
@@ -1207,6 +1209,24 @@ static void dumpStatusToUsb() {
 				logRingPush("\r\n", 2);
 			}
 		}
+		if (&nuwa_sleep_status_row != nullptr) {
+			char srow[160];
+			srow[0] = '\0';
+			nuwa_sleep_status_row(srow, sizeof(srow));
+			if (srow[0]) {
+				logRingPush(srow, strlen(srow));
+				logRingPush("\r\n", 2);
+			}
+		}
+		if (&nuwa_video_status_row != nullptr) {
+			char vrow[160];
+			vrow[0] = '\0';
+			nuwa_video_status_row(vrow, sizeof(vrow));
+			if (vrow[0]) {
+				logRingPush(vrow, strlen(vrow));
+				logRingPush("\r\n", 2);
+			}
+		}
 		if (&nuwa_camera_status_row != nullptr) {
 			char crow[160];
 			crow[0] = '\0';
@@ -1426,6 +1446,16 @@ static void handleBulkCmd(const char *cmd) {
 		char arow[180] = {};
 		if (&nuwa_charge_auth_status_row != nullptr) nuwa_charge_auth_status_row(arow, sizeof(arow));
 		logRingPush(arow[0] ? arow : "AUTH unavailable", arow[0] ? strlen(arow) : 16u);
+		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "sleep") == 0) {
+		char srow[180] = {};
+		if (&nuwa_sleep_status_row != nullptr) nuwa_sleep_status_row(srow, sizeof(srow));
+		logRingPush(srow[0] ? srow : "SLEEP unavailable", srow[0] ? strlen(srow) : 17u);
+		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "vpu") == 0) {
+		char vrow[180] = {};
+		if (&nuwa_video_status_row != nullptr) nuwa_video_status_row(vrow, sizeof(vrow));
+		logRingPush(vrow[0] ? vrow : "VPU unavailable", vrow[0] ? strlen(vrow) : 15u);
 		logRingPush("\r\n", 2);
 	} else if (strcmp(cmd, "mic-test") == 0) {
 		uint32_t frames = 0, periods = 0, nz = 0;
