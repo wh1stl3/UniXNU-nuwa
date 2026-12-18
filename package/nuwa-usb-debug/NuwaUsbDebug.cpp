@@ -100,6 +100,7 @@ void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import))
 void nuwa_audio_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_bt_status_row(char *buf, size_t cap) __attribute__((weak_import));
+extern char nuwa_fts_row[120] __attribute__((weak_import));
 void nuwa_charge_auth_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_sleep_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_video_status_row(char *buf, size_t cap) __attribute__((weak_import));
@@ -1263,6 +1264,10 @@ static void dumpStatusToUsb() {
 			         static_cast<unsigned>(native_buttons_stats[3]),
 			         static_cast<int>(native_buttons_stats[8]));
 			logRingPush(brow, strlen(brow));
+			logRingPush("\r\n", 2);
+		}
+		if (&nuwa_fts_row[0] != nullptr && nuwa_fts_row[0] != '\0') {
+			logRingPush(nuwa_fts_row, strnlen(nuwa_fts_row, sizeof(nuwa_fts_row)));
 			logRingPush("\r\n", 2);
 		}
 		if (&native_flash_stats[0] != nullptr) {

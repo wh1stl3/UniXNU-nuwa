@@ -376,7 +376,7 @@ static void cpuFreqThread(void *, wait_result_t) {
 			if (cpuUtilPm[c] > maxBigUtil) maxBigUtil = cpuUtilPm[c];
 		}
 		const bool frameIdle250ms = (nowNs >= lastFlipNs) &&
-		                            ((nowNs - lastFlipNs) >= 1500ULL * 1000000ULL);
+		                            ((nowNs - lastFlipNs) >= 250ULL * 1000000ULL);
 		bool fastDropIdle = false;
 		if (idleSave && uiReady && !bootBoost && !touchBoost && !gpuFloor &&
 		    (frameIdle250ms || maxBigUtil < 120u)) {
@@ -417,9 +417,7 @@ static void cpuFreqThread(void *, wait_result_t) {
 					if (d == 2u && needKhz > 595200u) needKhz = 595200u;
 				}
 				if (touchBoost) {
-					if (d == 0u) {
-						needKhz = (maxKhz * 75u) / 100u;
-					} else if (d == 1u) {
+					if (d == 1u) {
 						needKhz = (maxKhz * 90u) / 100u;
 					} else if (d == 2u) {
 						needKhz = (maxKhz * 85u) / 100u;
