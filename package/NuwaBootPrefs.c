@@ -947,19 +947,22 @@ bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	/*
-	 * Every-boot LaunchServices csstore drop (matching upstream
-	 * j716f-staged-apps-union.patch): bindfs_mount() assigns a fresh fsid
-	 * via vfs_getnewfsid() each boot, so persisted csstore file-ID entries
-	 * for union-mounted /Applications/*.app fail validation on reboot and
-	 * lsd prunes all 32 staged apps unless both SystemDataOnly-* and
-	 * com.apple.LaunchServices-* are rebuilt on boot. Opt-out: ls-store=0.
+	 * One-shot LaunchServices csstore migration after switching /Applications
+	 * bindfs_mount() to fixed fsid_t (0x6E774170, vfs_typenum(mp)):
+	 * - Boot #1 (no marker): drop old .csstore so lsd rebuilds with fixed fsid,
+	 *   then write .nuwa-ls-fsid-v1.
+	 * - Boot #2+: marker present -> skip drop and reuse persisted .csstore.
+	 * - Emergency overrides: ls-store=0 (skip), ls-store=1 (force drop).
 	 */
-	uint32_t ls_opt = 1;
-	if (PE_parse_boot_argn("ls-store", &ls_opt, sizeof(ls_opt)) && ls_opt == 0) {
+	uint32_t ls_opt = 0;
+	int has_ls_opt = PE_parse_boot_argn("ls-store", &ls_opt, sizeof(ls_opt));
+	if (has_ls_opt && ls_opt == 0) {
 		(*skipped)++;
 		return;
 	}
+	int force_rescan = (has_ls_opt && ls_opt == 1);
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-ls-fsid-v1";
 	static const char *const parents[] = {
 		"/private/var/mobile/Containers/Data/InternalDaemon",
 		"/private/var/containers/Data/InternalDaemon",
@@ -973,6 +976,19 @@ bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
 	struct close_args dcl = { .fd = dfd };
 	int32_t dres = 0;
 	(void)sys_close(p, &dcl, &dres);
+
+	if (!force_rescan && bp_copy_path(scratch, marker, 0x200) == 0) {
+		struct open_args check_oa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
+		int32_t mfd = -1;
+		if (open(p, &check_oa, &mfd) == 0 && mfd >= 0) {
+			struct close_args mcl = { .fd = mfd };
+			int32_t mres = 0;
+			(void)sys_close(p, &mcl, &mres);
+			printf("nuwa: ls-store-drop skipped (marker .nuwa-ls-fsid-v1 present)\n");
+			(*skipped)++;
+			return;
+		}
+	}
 
 	vfs_context_t ctx = vfs_context_current();
 	uint32_t cs_unlinked = 0;
@@ -1009,7 +1025,26 @@ bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
 		}
 		vnode_put(dvp);
 	}
-	printf("nuwa: ls-store-drop csstore=%u\n", cs_unlinked);
+	int marker_ok = 0;
+	if (bp_copy_path(scratch, marker, 0x200) == 0) {
+		struct open_args moa = {
+			.path = scratch,
+			.flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+			.mode = 0644,
+		};
+		int32_t mfd = -1;
+		if (open(p, &moa, &mfd) == 0 && mfd >= 0) {
+			struct fchown_args ca = { .fd = mfd, .uid = 501, .gid = 501 };
+			int32_t mres = 0;
+			(void)fchown(p, &ca, &mres);
+			struct fsync_args fa = { .fd = mfd };
+			(void)fsync(p, &fa, &mres);
+			struct close_args mcl = { .fd = mfd };
+			(void)sys_close(p, &mcl, &mres);
+			marker_ok = 1;
+		}
+	}
+	printf("nuwa: ls-store-drop csstore=%u marker=%d\n", cs_unlinked, marker_ok);
 	(*written)++;
 }
 

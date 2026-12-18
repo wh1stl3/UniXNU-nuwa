@@ -1976,7 +1976,7 @@ static bool initAudioServiceShared(void) {
 	gAudioCtl->in_channels         = NUWA_AUDIO_IN_CHANNELS;
 	gAudioCtl->period_frames       = NUWA_AUDIO_PERIOD_FRAMES;
 	gAudioCtl->ring_frames         = NUWA_AUDIO_RING_FRAMES;
-	gAudioCtl->lead_frames         = 30u * NUWA_AUDIO_PERIOD_FRAMES; // 300 ms lead
+	gAudioCtl->lead_frames         = 6u * NUWA_AUDIO_PERIOD_FRAMES;  // 60 ms lead (matches pubglite55-nuwa CS35L41)
 	gAudioCtl->ticks_per_frame_q32 = tpfQ32;
 	gAudioCtl->out_anchor_host     = nowHost;
 	gAudioCtl->in_anchor_host      = nowHost;

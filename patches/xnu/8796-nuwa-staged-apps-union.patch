@@ -1,10 +1,11 @@
-nuwa: enable bindfs_vget and MNTK_PATH_FROM_ID so LaunchServices resolves
-file IDs inside /private/var/staged_system_apps union-mounted over /Applications.
+nuwa: enable bindfs_vget, MNTK_PATH_FROM_ID, and fixed /Applications fsid_t so
+LaunchServices resolves file IDs inside /private/var/staged_system_apps
+union-mounted over /Applications across reboots.
 Ported from Denis0x00-UniXNU-j716f/patches/xnu/j716f-staged-apps-union.patch.
 
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
-@@ -222,6 +222,8 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+@@ -222,9 +222,19 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
  	vfs_setfsprivate(mp, xmp);
  	vfs_getnewfsid(mp);
  	vfs_setlocklocal(mp);
@@ -13,7 +14,18 @@ Ported from Denis0x00-UniXNU-j716f/patches/xnu/j716f-staged-apps-union.patch.
  
  	/* fill in the stat block */
  	sp = vfs_statfs(mp);
-@@ -410,13 +412,10 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
++	if (strcmp(sp->f_mntonname, "/Applications") == 0) {
++		fsid_t fixed_fsid;
++		fixed_fsid.val[0] = (int32_t)0x6E774170; /* "nwAp" */
++		fixed_fsid.val[1] = vfs_typenum(mp);
++		if (vfs_getvfs(&fixed_fsid) == NULL) {
++			mp->mnt_vfsstat.f_fsid = fixed_fsid;
++		}
++	}
+ 	strlcpy(sp->f_mntfromname, data, MAX_MNT_FROM_LENGTH);
+ 
+ 	sp->f_flags = flags;
+@@ -410,13 +420,10 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
  	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
  		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
  			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
@@ -29,7 +41,18 @@ Ported from Denis0x00-UniXNU-j716f/patches/xnu/j716f-staged-apps-union.patch.
  			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
  
  			/* dont' support interfaces that only make sense on a writable file system
-@@ -536,6 +535,66 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+@@ -484,6 +491,10 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_ffree)) {
+ 		VFSATTR_RETURN(vfap, f_ffree, sp->f_ffree);
+ 	}
++
++	if (VFSATTR_IS_ACTIVE(vfap, f_fsid)) {
++		VFSATTR_RETURN(vfap, f_fsid, sp->f_fsid);
++	}
+ 
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_fssubtype)) {
+ 		VFSATTR_RETURN(vfap, f_fssubtype, 0);
+@@ -536,6 +547,66 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
  	return 0;
  }
  
@@ -96,7 +119,7 @@ Ported from Denis0x00-UniXNU-j716f/patches/xnu/j716f-staged-apps-union.patch.
  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
  
  const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
-@@ -549,6 +608,7 @@ struct vfsops bindfs_vfsops = {
+@@ -549,6 +620,7 @@ struct vfsops bindfs_vfsops = {
  	.vfs_root               = bindfs_root,
  	.vfs_getattr            = bindfs_vfs_getattr,
  	.vfs_sync               = bindfs_sync,
