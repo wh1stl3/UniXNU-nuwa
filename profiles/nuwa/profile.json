@@ -314,6 +314,10 @@
           "kind": "source"
         },
         {
+          "path": "package/haptics",
+          "kind": "source"
+        },
+        {
           "path": "../../UniXNU/drivers/Adreno740",
           "kind": "source"
         },

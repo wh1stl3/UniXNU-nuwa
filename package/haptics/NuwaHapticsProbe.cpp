@@ -170,9 +170,15 @@ void workerThread(void *, wait_result_t) {
             const uint32_t dur_ms = gReq.stream_dur_ms;
             gReq.stream_pending = 0;
             gReq.stop_req = 0;
-            clock_interval_to_deadline(dur_ms, kMillisecondScale, &gStopDeadline);
-            IOLockUnlock(gLock);
-            rc = nuwa_hap_stream_start_or_update(&gDev, amp);
+            if (!gDev.streaming && dur_ms <= 16u) {
+                gStopDeadline = 0;
+                IOLockUnlock(gLock);
+                rc = nuwa_hap_play_click(&gDev, amp);
+            } else {
+                clock_interval_to_deadline(dur_ms, kMillisecondScale, &gStopDeadline);
+                IOLockUnlock(gLock);
+                rc = nuwa_hap_stream_start_or_update(&gDev, amp);
+            }
             syncStats(rc);
             IOLockLock(gLock);
             continue;

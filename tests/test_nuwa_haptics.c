@@ -56,9 +56,18 @@ int main(void) {
     assert(dev.is_hv == 1u);
     assert(dev.cfg_rev2 == NUWA_HAP_CFG_V4);
     assert(dev.ptn_rev2 == NUWA_HAP_PTN_V4);
+    assert(f.regs[NUWA_HAP_BLK_PTN][NUWA_HAP_PTN_PTRN1_CFG + 2u] == 0x7Fu);
+    assert(f.regs[NUWA_HAP_BLK_PTN][NUWA_HAP_PTN_PTRN1_CFG + 4u] == 0x01u);
+    assert(f.regs[NUWA_HAP_BLK_PTN][NUWA_HAP_PTN_PTRN1_CFG + 5u] == 0x7Fu);
+    assert(f.regs[NUWA_HAP_BLK_PTN][NUWA_HAP_PTN_PTRN1_CFG + 8u] == 0x00u);
 
     assert(nuwa_hap_play_tap(&dev, 500u) == 0);
     assert(dev.taps_ok == 1u);
+    assert(dev.errors == 0u);
+    assert(f.regs[NUWA_HAP_BLK_CFG][NUWA_HAP_CFG_SPMI_PLAY] == (NUWA_HAP_BRAKE_EN_BIT | NUWA_HAP_PAT_SRC_PATTERN1));
+
+    assert(nuwa_hap_play_click(&dev, 0x40u) == 0);
+    assert(dev.taps_ok == 2u);
     assert(dev.errors == 0u);
 
     assert(nuwa_hap_play_direct(&dev, 750u, 25u) == 0);
