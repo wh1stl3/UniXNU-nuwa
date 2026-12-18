@@ -49,8 +49,8 @@ static const char nuwa_lite_jobs[] =
     "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
     "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
-    "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.modelcatalogd,"
-    "com.apple.WatchFacesWallpaperSupport.KaleidoscopePoster,com.apple.NanoUniverse.AegirProxyApp.AegirPoster,"
+    "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
+    "com.apple.NanoUniverse.AegirProxyApp.AegirPoster,"
     "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.mobileassetd,com.apple.lskdd,com.apple.airplayd,"
     "com.apple.mobileactivationd";
 
