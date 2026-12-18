@@ -424,7 +424,7 @@ void basebandProbeThread(void *, wait_result_t) {
 extern "C" void nuwa_baseband_start(void) {
 	if (gBbStarted) return;
 	gBbStarted = true;
-	uint32_t en = 1u;
+	uint32_t en = 0u; /* Stage 2: default OFF (no cellular); explicit nuwa-bb=1 opts in */
 	(void)PE_parse_boot_argn("nuwa-bb", &en, sizeof(en));
 	if (en == 0u) return;
 	thread_t th = nullptr;

@@ -77,7 +77,7 @@ static EpssDom gDom[3];
 static EpssDom gL3;
 static uint32_t gCpuMode = 4u;
 static uint32_t gCapKhz = 0u;
-static uint32_t gBoostMs = 1000u;
+static uint32_t gBoostMs = 600u;
 static uint32_t gBootBoostMs = 70000u;
 static bool gTurbo = false;
 static bool gStarted = false;
@@ -213,6 +213,8 @@ static void cpuFreqThread(void *, wait_result_t) {
 	uint64_t bootStartNs = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &bootStartNs);
 	uint64_t touchEndNs = 0;
+	uint64_t lastFlipNs = bootStartNs;
+	uint32_t prevDispFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
 	uint32_t prevTouchRep = (&native_touch_hid_reports != nullptr)
 	                            ? __atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED)
 	                            : 0u;
@@ -308,6 +310,10 @@ static void cpuFreqThread(void *, wait_result_t) {
 		 * works identically for CPU, GOP, and DPU direct scanout). Cap pre-UI CPU to 78% so peak
 		 * boot + UFS + ADSP current never triggers low-battery PM8550B UVLO (t=13s reset). */
 		const uint32_t dispFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
+		if (dispFlips != prevDispFlips) {
+			prevDispFlips = dispFlips;
+			lastFlipNs = nowNs;
+		}
 		nuwa_trace_event(NUWA_TR_CPU, 1u, rawThermCapPct, dispFlips);
 		const bool uiReady = (dispFlips > 3u);
 		const uint32_t thermCapPct = (!uiReady && rawThermCapPct > 78u) ? 78u : rawThermCapPct;
@@ -369,9 +375,19 @@ static void cpuFreqThread(void *, wait_result_t) {
 		for (unsigned int c = 3u; c < ncpu; ++c) {
 			if (cpuUtilPm[c] > maxBigUtil) maxBigUtil = cpuUtilPm[c];
 		}
-		if (idleSave && uiReady && !bootBoost && !touchBoost && !gpuFloor && maxBigUtil < 120u) {
-			if (quietTicks < 16u) ++quietTicks;
-			quietIdle = (quietTicks >= 16u);
+		const bool frameIdle250ms = (nowNs >= lastFlipNs) &&
+		                            ((nowNs - lastFlipNs) >= 250ULL * 1000000ULL);
+		bool fastDropIdle = false;
+		if (idleSave && uiReady && !bootBoost && !touchBoost && !gpuFloor &&
+		    (frameIdle250ms || maxBigUtil < 120u)) {
+			if (frameIdle250ms) {
+				quietTicks = 16u;
+				quietIdle = true;
+				fastDropIdle = true;
+			} else {
+				if (quietTicks < 16u) ++quietTicks;
+				quietIdle = (quietTicks >= 16u);
+			}
 		} else {
 			quietTicks = 0u;
 			quietIdle = false;
@@ -392,7 +408,10 @@ static void cpuFreqThread(void *, wait_result_t) {
 					if (c < 8u && cpuUtilPm[c] > domUtilPm) domUtilPm = cpuUtilPm[c];
 				}
 				needKhz = (maxKhz * domUtilPm * 5u) / 4000u; /* 1.25x headroom on busiest CPU */
-				if (quietIdle) {
+				if (fastDropIdle) {
+					/* Stage 2: >250ms no-touch & no-frame bright-screen idle -> immediate lowest OPP */
+					needKhz = 0u;
+				} else if (quietIdle) {
 					/* Wave B1 bright-screen idle floor: Gold (d1) -> 499 MHz, Prime (d2) -> 595 MHz */
 					if (d == 1u && needKhz > 499200u) needKhz = 499200u;
 					if (d == 2u && needKhz > 595200u) needKhz = 595200u;
@@ -414,6 +433,9 @@ static void cpuFreqThread(void *, wait_result_t) {
 			if (needKhz > thermMaxKhz) needKhz = thermMaxKhz;
 			const uint32_t want = pickLevelAtOrAbove(gDom[d], needKhz);
 			if (want > gDom[d].cur) {
+				writeLevel(gDom[d], want, false);
+				gDom[d].lowStreak = 0u;
+			} else if (fastDropIdle && want < gDom[d].cur) {
 				writeLevel(gDom[d], want, false);
 				gDom[d].lowStreak = 0u;
 			} else if (thermCapPct < 100u && want < gDom[d].cur) {
@@ -445,6 +467,9 @@ static void cpuFreqThread(void *, wait_result_t) {
 			const uint32_t l3Need = (gL3.khz[gL3.rows - 1u] * l3RatioPm) / 1000u;
 			const uint32_t l3Want = pickLevelAtOrAbove(gL3, l3Need);
 			if (l3Want > gL3.cur) {
+				writeLevel(gL3, l3Want, true);
+				gL3.lowStreak = 0u;
+			} else if (fastDropIdle && l3Want < gL3.cur) {
 				writeLevel(gL3, l3Want, true);
 				gL3.lowStreak = 0u;
 			} else if (thermCapPct < 100u && l3Want < gL3.cur) {
