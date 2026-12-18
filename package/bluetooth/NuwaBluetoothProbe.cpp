@@ -18,6 +18,7 @@
 #include <sys/errno.h>
 
 #include "qbt_geni.h"
+#include "qbt_transport.h"
 #include "Sm8550GeniUart.h"
 #include "../nuwa-touch/SmmuBypass.h"
 #include "../adsp/NuwaModemFat.h"
@@ -79,6 +80,7 @@ struct NuwaBtState {
 	bool serialIrq = false;
 	bool dmaAttached = false;
 	bool ready = false;
+	volatile uint32_t powerReq = 0; // 0=none, 1=on, 2=off
 
 	// Ring buffer for incoming H4 bytes
 	uint8_t rxRing[kRxRingCap] = {};
@@ -101,6 +103,7 @@ struct NuwaBtState {
 	uint8_t bdAddr[6] = {};
 	char fwPart[16] = {};
 	char nvmName[24] = {};
+	uint32_t fatDiag = 0;
 };
 
 static NuwaBtState gBt;
@@ -161,6 +164,9 @@ static void configPin(unsigned gpio, uint32_t cfg, int out = -1) {
 }
 
 static size_t rxPush(void *, const uint8_t *bytes, size_t n) {
+	if (__atomic_load_n(&gBt.ready, __ATOMIC_ACQUIRE)) {
+		return qbt_transport_receive(bytes, static_cast<uint32_t>(n));
+	}
 	size_t pushed = 0;
 	while (pushed < n) {
 		uint32_t next = (gBt.rxHead + 1u) % kRxRingCap;
@@ -169,6 +175,12 @@ static size_t rxPush(void *, const uint8_t *bytes, size_t n) {
 		gBt.rxHead = next;
 	}
 	return pushed;
+}
+
+static int transportPower(void *, bool on) {
+	__atomic_store_n(&gBt.powerReq, on ? 1u : 2u, __ATOMIC_RELEASE);
+	wakeWorker(nullptr);
+	return 0;
 }
 
 static uint32_t rxAvail() {
@@ -443,8 +455,32 @@ static int runHciResetAndBdAddr() {
 	return 0;
 }
 
+static void btTransportLoop() {
+	uint8_t txBuf[2048];
+	for (;;) {
+		const uint32_t pReq = __atomic_exchange_n(&gBt.powerReq, 0u, __ATOMIC_ACQ_REL);
+		if (pReq != 0u) {
+			const bool en = (pReq == 1u);
+			qbt_transport_power_result(en, en ? (gBt.ready ? 0 : ENETDOWN) : 0, "WCN7850", gBt.baud);
+		}
+		pumpOnce();
+		while (qbt_transport_tx_pending() > 0u) {
+			uint32_t n = qbt_transport_tx_take(txBuf, static_cast<uint32_t>(sizeof(txBuf)));
+			if (n == 0u) break;
+			if (!writeAll(txBuf, n, 1000u)) {
+				gBt.err = -EIO;
+				break;
+			}
+			pumpOnce();
+		}
+		waitUntil(nowNs(nullptr) + 50000000ULL);
+	}
+}
+
 static void btBringupThread(void *, wait_result_t) {
 	thread_set_thread_name(current_thread(), "nuwa-bt");
+	const struct qbt_transport_ops tops = { nullptr, wakeWorker, transportPower };
+	(void)qbt_transport_init(&tops);
 	gBt.stage = 1u;
 
 	// 1. Wait for NuwaWifi to power on shared WCN7850 rails + WLAN_EN (up to 15s)
@@ -586,12 +622,15 @@ static void btBringupThread(void *, wait_result_t) {
 		// Fallback: try direct HCI_Reset at 115200 to confirm UART14 + WCN7850 controller is alive
 		e = runHciResetAndBdAddr();
 		if (e == 0) {
-			gBt.ready = true;
+			__atomic_store_n(&gBt.ready, true, __ATOMIC_RELEASE);
 			gBt.stage = 7u;
+			qbt_transport_boot_result(0, "WCN7850", gBt.baud);
+			btTransportLoop();
 			return;
 		}
 		gBt.err = e;
 		gBt.stage = 99u;
+		qbt_transport_boot_result(e < 0 ? -e : EIO, nullptr, 0);
 		return;
 	}
 
@@ -629,6 +668,16 @@ static void btBringupThread(void *, wait_result_t) {
 		} else {
 			mounted = btFs->mountFromGpt(btUfsLun4Read, nullptr, "bluetooth_a");
 			if (mounted) strlcpy(gBt.fwPart, "bluetooth_a", sizeof(gBt.fwPart));
+		}
+		if (!mounted) {
+			mounted = btFs->mountFromGpt(btUfsLun4Read, nullptr, "modem_a");
+			if (mounted) strlcpy(gBt.fwPart, "modem_a", sizeof(gBt.fwPart));
+		}
+		if (!mounted) {
+			gBt.fatDiag = (static_cast<uint32_t>(btFs->secBuf[0]) << 24) |
+			              (static_cast<uint32_t>(btFs->secBuf[1]) << 16) |
+			              (static_cast<uint32_t>(btFs->secBuf[2]) << 8) |
+			              static_cast<uint32_t>(btFs->secBuf[3]);
 		}
 		if (mounted) {
 			constexpr uint32_t kMaxFw = 512u * 1024u;
@@ -676,10 +725,13 @@ static void btBringupThread(void *, wait_result_t) {
 	if (e != 0) {
 		gBt.err = e;
 		gBt.stage = 99u;
+		qbt_transport_boot_result(e < 0 ? -e : EIO, nullptr, 0);
 		return;
 	}
-	gBt.ready = true;
+	__atomic_store_n(&gBt.ready, true, __ATOMIC_RELEASE);
 	gBt.stage = 7u;
+	qbt_transport_boot_result(0, "WCN7850", gBt.baud);
+	btTransportLoop();
 }
 
 } // namespace
@@ -701,7 +753,7 @@ extern "C" void nuwa_bluetooth_start(void) {
 extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
 	snprintf(buf, cap,
-	         "BT st=%u err=%d baud=%u soc=%x rom=%x/%x bid=%x fw=%u(%s/%s) tlv=%u rst=%u mac=%02x:%02x:%02x:%02x:%02x:%02x irq=%llu",
+	         "BT st=%u err=%d baud=%u soc=%x rom=%x/%x bid=%x fw=%u(%s/%s) tlv=%u rst=%u mac=%02x:%02x:%02x:%02x:%02x:%02x irq=%llu qbt=%u/%u/%u/%u diag=%x",
 	         static_cast<unsigned>(gBt.stage),
 	         static_cast<int>(gBt.err),
 	         static_cast<unsigned>(gBt.baud),
@@ -720,5 +772,10 @@ extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(gBt.bdAddr[3]),
 	         static_cast<unsigned>(gBt.bdAddr[4]),
 	         static_cast<unsigned>(gBt.bdAddr[5]),
-	         static_cast<unsigned long long>(gBt.geni.stats.interrupts));
+	         static_cast<unsigned long long>(gBt.geni.stats.interrupts),
+	         static_cast<unsigned>(qbt_transport_activity[0]),
+	         static_cast<unsigned>(qbt_transport_activity[1]),
+	         static_cast<unsigned>(qbt_transport_activity[2]),
+	         static_cast<unsigned>(qbt_transport_activity[3]),
+	         static_cast<unsigned>(gBt.fatDiag));
 }

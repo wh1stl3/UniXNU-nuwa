@@ -37,6 +37,7 @@
 extern "C" {
 extern uint32_t ml_outside_memory_pages __attribute__((weak_import));
 extern uint32_t ml_outside_memory_refused __attribute__((weak_import));
+extern volatile uint32_t nuwa_aks_identity_bytes __attribute__((weak_import));
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted) __attribute__((weak_import));
 void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
@@ -1366,14 +1367,15 @@ static void dumpStatusToUsb() {
 		}
 	}
 	{
-		char arow[96];
-		snprintf(arow, sizeof(arow), "AES  rc=%d kat=%u reg=%u done=%u cx=%d/%d\r\n",
+		char arow[112];
+		snprintf(arow, sizeof(arow), "AES  rc=%d kat=%u reg=%u done=%u cx=%d/%d aks=%u\r\n",
 		         (&nuwa_aes_init_rc != nullptr ? __atomic_load_n(&nuwa_aes_init_rc, __ATOMIC_RELAXED) : -99),
 		         (&native_aes_kat_status != nullptr ? __atomic_load_n(&native_aes_kat_status, __ATOMIC_RELAXED) : 0u),
 		         (&native_aes_registered != nullptr ? __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) : 0u),
 		         (&native_aes_completed != nullptr ? __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED) : 0u),
 		         (&nuwa_cryptex_os_stage != nullptr ? __atomic_load_n(&nuwa_cryptex_os_stage, __ATOMIC_RELAXED) : -1),
-		         (&nuwa_cryptex_os_status != nullptr ? __atomic_load_n(&nuwa_cryptex_os_status, __ATOMIC_RELAXED) : -1));
+		         (&nuwa_cryptex_os_status != nullptr ? __atomic_load_n(&nuwa_cryptex_os_status, __ATOMIC_RELAXED) : -1),
+		         (&nuwa_aks_identity_bytes != nullptr ? __atomic_load_n(&nuwa_aks_identity_bytes, __ATOMIC_RELAXED) : 0u));
 		logRingPush(arow, strlen(arow));
 		if (nuwa_iokit_busy_row) {
 			char brow[256] = {};

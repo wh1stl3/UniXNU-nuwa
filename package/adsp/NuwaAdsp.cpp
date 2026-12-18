@@ -2186,6 +2186,7 @@ static void serveAudioOutputSession(GlinkRing &glink) {
 		if (queueFromRing(sent)) sent++;
 	}
 	uint32_t idleMs = 0u;
+	uint32_t inWaitMs = 0u;
 	while (idleMs < 500u) {
 		for (unsigned d = 0; d < 16u && glink.rxAvail() >= 8u; ++d) {
 			(void)glink.pollOnce(nullptr, 0, nullptr);
@@ -2195,7 +2196,13 @@ static void serveAudioOutputSession(GlinkRing &glink) {
 			sent++;
 			__atomic_fetch_add(&gAudioServedPeriods, 1u, __ATOMIC_RELAXED);
 		}
-		if (__atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE) & NuwaAudioOutputRunning) {
+		const uint32_t wantNow = __atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE);
+		if (wantNow & NuwaAudioInputRunning) {
+			/* Full-duplex client (e.g. VoiceMemos) opens Speaker + Mic simultaneously; yield
+			 * playback after 150 ms (enough for the record-start chime) so capture isn't starved. */
+			if (++inWaitMs >= 150u) break;
+		}
+		if (wantNow & NuwaAudioOutputRunning) {
 			idleMs = 0u;
 		} else {
 			idleMs++;
@@ -2893,14 +2900,14 @@ static void adspThreadEntry(void *, wait_result_t) {
 		glink.saveRingSnap();
 		for (unsigned slice = 0; slice < 600u; ++slice) {
 			const uint32_t want = __atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE);
+			if (want & NuwaAudioInputRunning) {
+				serveAudioInputSession(glink);
+				break;
+			}
 			if (want & NuwaAudioOutputRunning) {
 				serveAudioOutputSession(glink);
 				/* Stay responsive for rapid follow-up UI key-clicks before blocking on battmgr RPCs. */
 				if (slice < 560u) { slice = 560u; continue; }
-				break;
-			}
-			if (want & NuwaAudioInputRunning) {
-				serveAudioInputSession(glink);
 				break;
 			}
 			IOSleep(5);

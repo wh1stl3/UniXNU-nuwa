@@ -101,13 +101,13 @@ enum {
     NUWA_HAP_TAP_PERIOD_US = 7692u,      /* resonant 130 Hz PATTERN1 period (8 samples = 61.5 ms) */
     NUWA_HAP_NOMINAL_VMAX_MV = 1650u,    /* nuwa DTS qcom,vmax-mv = 1650 RMS baseline */
     NUWA_HAP_MAX_DIRECT_VMAX_MV = 2200u, /* continuous direct-play HV peak cap (44 * 50 mV, 1.33x DTS RMS, well below 5 V clamp) */
-    NUWA_HAP_MAX_STREAM_VMAX_MV = 2200u, /* real-time CoreHaptics/Actuator stream HV peak cap (crisp balanced level on 1010 LRA) */
+    NUWA_HAP_MAX_STREAM_VMAX_MV = 1650u, /* real-time CoreHaptics/Actuator stream HV cap (factory 1650 mV crisp linear LRA) */
     NUWA_HAP_MAX_TAP_VMAX_MV = 3600u,    /* short 61 ms PATTERN1 transient tap ceiling (matches factory 0xe10 peak) */
     NUWA_HAP_MAX_SINE_AMP = 0x7Fu,       /* 2's complement signed 8-bit positive max for WF_SINE */
     NUWA_HAP_MIN_DURATION_MS = 10u,
     NUWA_HAP_MAX_DURATION_MS = 2000u,
     NUWA_HAP_HPWR_SETTLE_POLLS = 10u,
-    NUWA_HAP_BRAKE_WAIT_POLLS = 12u,
+    NUWA_HAP_BRAKE_WAIT_POLLS = 24u,
 };
 
 typedef enum {

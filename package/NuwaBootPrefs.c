@@ -694,6 +694,9 @@ bp_mount_cryptex_os_view(struct proc *p, user_addr_t scratch)
 	if (bp_mkdir_p(p, scratch, "/private/var/ngpu/wifi-bin", 0755) == 0) {
 		(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/wifi-bin", "/usr/libexec", MNT_UNION);
 	}
+	if (bp_mkdir_p(p, scratch, "/private/var/ngpu/sbin", 0755) == 0) {
+		(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/sbin", "/usr/sbin", MNT_UNION);
+	}
 }
 
 /*

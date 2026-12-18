@@ -91,3 +91,4 @@ arch:../../../patches/xnu/source-pthread-bootstrap.patch
 8796-nuwa-staged-apps-union.patch
 8796-nuwa-appsync-runtime.patch
 8796-nuwa-cprotect-compat.patch
+8796-nuwa-springboard-compat.patch

@@ -110,7 +110,7 @@ int setTorch(uint32_t ma) {
 
 void flashThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "nuwa-flash");
-    IOSleep(8000);
+    IOSleep(18000);
     gArb.ee = 0;
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000)) { fail(1, -12); return; }
     gArb.core = gCore.va; gArb.cnfg = gCnfg.va;

@@ -36,9 +36,13 @@ extern "C" {
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <sys/systm.h>
 #include <stdarg.h>
 #include "nw_abi.h"
+// Ported from UniXNU-sheng/package/{WifiScan.h, WifiScanPolicy.h, WifiNet.cpp} (BSD-2-Clause-Patent).
+#include "WifiScan.h"
+#include "WifiScanPolicy.h"
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int nuwa_wifi_file(const char *name, const uint8_t **data, size_t *size);    // FuxiWifiNw21.cpp
@@ -79,6 +83,7 @@ enum {
   kAbortScan = 382, kVirtualIfState = 503, kProtocolCleanupComplete = 560,
 };
 // events
+enum { kScanTypeCached = 3 };
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
 // results of an association, as the framework numbers them
 enum { kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
@@ -115,8 +120,16 @@ uint32_t gRxNoBuffer, gRxChains, gRxLongest;   // frames dropped for want of a b
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
 int gAssocResult = kAssocOk;
 unsigned gScanCursor, gScanning;
+struct sheng_wifi_air gAir;
+uint64_t gLinkUpMs;
 bool gUserJoin;   // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
 uint32_t gLogged[256 / 32];
+
+uint64_t continuous_ms() {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+  return ns / 1000000ULL + 1ULL;
+}
 
 void log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void log(int level, const char *fmt, ...) {
@@ -411,15 +424,48 @@ int apple80211(bool set, apple80211req &rq) {
       post_event(kEvPowerChanged, nullptr, 0);
       return 0; }
     case kScanReq: case kScanReqMultiple: {
-      uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;
-      uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;
-      // joining or joined: a scan takes the radio off channel for seconds and the access point's beacons and handshake frames are missed, so
-      // the daemon gets the last results instead
-      if (st.state >= NW_STA_AUTH && nw_wifi_bss_count() > 0) {
+      if (!gPower) return ENETDOWN;
+      // Ported from UniXNU-sheng/package/WifiNet.cpp:696-750 (BSD-2-Clause-Patent):
+      // Parse requested SSIDs, scan_type, and target 2.4/5 GHz channel list so wifid's
+      // auto-join scan finishes well under its 12 s timeout instead of full-band ~15.7 s.
+      uint32_t ssidLength = 0, scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES];
+      const uint8_t *ssid = nullptr;
+      if (type == kScanReq) {
+        const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
+        if (copy_in(rq, out.raw, copied)) return EFAULT;
+        memcpy(&ssidLength, out.raw + 16, 4); ssid = out.raw + 20; memcpy(&scanType, out.raw + 0x34, 4);
+        frequencies = sheng_wifi_scan_frequencies(out.raw, rq.req_len < copied ? rq.req_len : copied,
+                                                  SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz);
+      } else {
+        const uint32_t copied = SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
+        static_assert(0x900 >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&
+                      0x900 + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out), "parsed names fit behind request");
+        if (copy_in(rq, out.raw, copied)) return EFAULT;
+        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x900);
+        const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
+        if (sheng_wifi_scan_multiple_parse(out.raw, held, names)) return EINVAL;
+        frequencies = sheng_wifi_scan_frequencies(out.raw, held,
+                                                  SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
+        scanType = names->scan_type;
+        sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
+      }
+      { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan req type=%d st=%u ssid=%u ch=%u held=%d", type, scanType, ssidLength, frequencies, nw_wifi_bss_count()); }
+      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      const uint64_t now = continuous_ms();
+      if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
+      const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
+      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
-      gScanning = 1; gScanCursor = 0; gResultsShown = 0; nw_wifi_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0); return 0; }
+      const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
+      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      const int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr,
+                                                  ssid && ssidLength <= 32 ? ssidLength : 0,
+                                                  frequencies ? mhz : nullptr, frequencies);
+      if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
+      if (!merged) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+      nuwa_wifi_wake(); return 0; }
     case kAssociate: {
       assoc_request a; if (copy_in(rq, &a, sizeof a)) return EFAULT;
       if (a.ssid_length > 32) return EINVAL;
@@ -450,10 +496,9 @@ int apple80211(bool set, apple80211req &rq) {
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);   // {version, lower: open system, upper: WPA2 personal or none}
   case kCipherKey: w[0] = 1; w[1] = 0; w[2] = gKeyed ? 4u : 0u; return copy_out(rq, out.raw, 92);   // struct apple80211_key: {version, key_len=0, key_cipher_type(0=NONE,4=CCMP)}
   case kPowerSave: return answer_value(rq, 1);
-  case kCardCaps: {   // AES, AES-CCM, PM, short slot/preamble, WPA2, WME, SGI-20, named-scan(22), scan-done(46), WPA3-SAE(75)
-    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 22, 46, 75 };
-    for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
-    return answer_bytes(rq, out.raw, 12); }
+  case kCardCaps: {   // TKIP, AES, AES-CCM, PM, short slot/preamble, WPA1, WPA2, WME, SGI-20, named-scan(22), scan-done(46), MFP(48,49), SAE(75,76)
+    sheng_wifi_caps_fill(out.raw);
+    return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
@@ -840,6 +885,15 @@ extern "C" volatile uint32_t nuwa_wifi_net_hist[8] = { 0 };
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos = 0;
 
 extern "C" void nuwa_wifi_net_flush_rx(void) { flush_rx(); }
+
+// Called from NuwaWifiNw::controlConnect() when unixnu-wpa_supplicant attaches to org.unixnu.wifi.control:
+// if en0 is already up, re-emit kEvPowerChanged so wifid retries auto-join after boot race.
+extern "C" void nuwa_wifi_net_on_control_attached(void) {
+  if (gIf && gPower) {
+    log(6, "wifi-net: supplicant attached, posting power event for auto-join");
+    post_event(kEvPowerChanged, nullptr, 0);
+  }
+}
 
 // Called once the module has a station interface and a hardware address.
 extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]) {
