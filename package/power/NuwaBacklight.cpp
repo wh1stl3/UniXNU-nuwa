@@ -276,6 +276,9 @@ static int dsiSendWords(const uint32_t *words, unsigned count) {
 	for (unsigned i = 0; i < count; ++i) {
 		wr(kDsiTpgFifo, words[i]);
 	}
+	if (count & 1u) {
+		wr(kDsiTpgFifo, 0u);  // SM8550 DSI0 TPG FIFO is 64-bit wide; pad odd 32-bit word count
+	}
 	wr(kDsiDmaCtrl, (dma & 0x2bffffffu) | 0x10000000u);
 	wr(kDsiDmaSchedule, schedule & ~2u);
 	wr(kDsiDmaLen, count * 4u);
@@ -348,7 +351,7 @@ static int dsiSendDcsRetry(uint8_t dt, const uint8_t *bytes, unsigned len) {
 // Samsung E6 LTPO dynamic 120Hz/60Hz refresh engine (ported from pubglite55-UniXNU-nuwa).
 nuwa_panel::PanelRefreshState gPanelState = {};
 bool gTeSyncEnabled = true;
-volatile uint32_t gPanelMode = 122u;
+volatile uint32_t gPanelMode = 121u;
 volatile uint32_t gPanelPeakHz = 60u;
 volatile uint32_t gPanelSwitches = 0u;
 volatile uint32_t gTeBeforeUs = 0u;
@@ -440,8 +443,12 @@ static int applyPanelRefreshLocked(uint32_t dbv, bool forceReapply) {
 
 	int rc = 0;
 	if (d.sendFixTe) {
-		rc = dsiSendSeqLocked(nuwa_panel::kFixTe120,
-		                      sizeof(nuwa_panel::kFixTe120) / sizeof(nuwa_panel::kFixTe120[0]));
+		rc = dsiSendSeqLocked(nuwa_panel::kWindowFull,
+		                      sizeof(nuwa_panel::kWindowFull) / sizeof(nuwa_panel::kWindowFull[0]));
+		if (rc == 0) {
+			rc = dsiSendSeqLocked(nuwa_panel::kFixTe120,
+			                      sizeof(nuwa_panel::kFixTe120) / sizeof(nuwa_panel::kFixTe120[0]));
+		}
 		if (rc != 0) {
 			__atomic_store_n(&gHz120Rc, rc, __ATOMIC_RELAXED);
 			IOLog("nuwa-backlight: FIX TE 120Hz failed rc=%d\n", rc);
@@ -720,7 +727,7 @@ public:
 			setProperty("NativeSandboxGrantProcess", "backboardd");
 			setProperty("backlight-control", true);
 		}
-		unsigned panelHz = 122u; // Default: brightness-gated Auto 120-60Hz (DBV > 328 -> 120Hz, <= 328 -> 60Hz)
+		unsigned panelHz = 121u; // Default: full-brightness-range Auto 120-60Hz (all DBV)
 		(void)PE_parse_boot_argn("nuwa-panel-hz", &panelHz, sizeof(panelHz));
 		const uint32_t sanitizedMode = nuwa_panel::PanelRefreshState::sanitizeMode(panelHz);
 		unsigned teSync = 1u;
@@ -842,7 +849,7 @@ extern "C" uint32_t nuwa_panel_measure_te_us(void) {
 // Strong override of GopFramebuffer's weak native_legacy_refresh_hz():
 // defaults to 120Hz (no new BOOT_ARGS needed), while allowing one-arg rollback via nuwa-panel-hz=60.
 extern "C" unsigned native_legacy_refresh_hz(void) {
-	unsigned panelHz = 122u;
+	unsigned panelHz = 121u;
 	(void)PE_parse_boot_argn("nuwa-panel-hz", &panelHz, sizeof(panelHz));
 	if (panelHz == 60u) return 60u;
 	unsigned vsyncHz = 120u;

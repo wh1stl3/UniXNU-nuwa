@@ -96,6 +96,12 @@ inline uint32_t halveVsyncCount(uint32_t reg) {
 	return (reg & ~kVsyncCountMask) | (halved & kVsyncCountMask);
 }
 
+// Full-panel column/page window (CASET 0..1439, PASET 0..3199) for 1440x3200 Samsung E6.
+inline constexpr DcsCmd kWindowFull[2] = {
+	{0x39u, 5u, {0x2au, 0x00u, 0x00u, 0x05u, 0x9fu}},
+	{0x39u, 5u, {0x2bu, 0x00u, 0x00u, 0x0cu, 0x7fu}},
+};
+
 // LineageOS dsi-panel-m2-38-0c-0a-dsc-cmd.dtsi timing@wqhd_120hz_index_01 FIX TE ON (6 packets).
 inline constexpr DcsCmd kFixTe120[6] = {
 	{0x39u, 3u, {0xf0u, 0x5au, 0x5au}},
@@ -206,7 +212,7 @@ struct RefreshDecision {
 };
 
 struct PanelRefreshState {
-	uint32_t mode = 122u;          // 60, 120 (manual), 121 (all-DBV auto), 122 (DBV>328 auto)
+	uint32_t mode = 121u;          // 60, 120 (manual), 121 (all-DBV auto, default), 122 (DBV>328 auto)
 	uint32_t activePeakHz = 60u;   // 60 or 120
 	bool fixTeApplied = false;     // true when panel FIX TE 120Hz is active
 	bool vsyncHalved = false;      // true when INTF_1_TE VSYNC_COUNT is halved
@@ -214,7 +220,7 @@ struct PanelRefreshState {
 
 	static uint32_t sanitizeMode(uint32_t raw) {
 		if (raw == 60u || raw == 120u || raw == 121u || raw == 122u) return raw;
-		return 122u;
+		return 121u;
 	}
 
 	bool wantsHigh(uint32_t dbv) const {
