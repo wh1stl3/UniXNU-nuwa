@@ -7,7 +7,11 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -88,6 +92,7 @@ struct NuwaBtState {
 	uint8_t bdAddr[6] = { 0x02u, 0x13u, 0x85u, 0x50u, 0x5Au, 0xADu };
 	char fwPart[16] = {};
 	uint32_t fwCount = 0;
+	IOService *radio = nullptr;
 };
 
 static NuwaBtState gBt;
@@ -291,6 +296,46 @@ static void qbtLog(void *, int level, const char *line) {
 	if (level <= 3 && line) printf("[nuwa-bt] %s\n", line);
 }
 
+// Ported from pubglite55-UniXNU-nuwa/package/BluetoothProbe.cpp:250-290 (BSD-2-Clause-Patent).
+static void publishBluetoothService() {
+	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	if (chosen) {
+		(void)chosen->setProperty("mac-address-bluetooth0", gBt.bdAddr, 6u);
+		chosen->release();
+	}
+	IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
+	if (node) {
+		(void)node->setProperty("local-mac-address", gBt.bdAddr, 6u);
+		node->release();
+	}
+	if (!gBt.radio) {
+		IOService *radio = new IOService;
+		if (radio && radio->init()) {
+			radio->setName("bluetooth");
+			const uint32_t enc = 1u;
+			const uint32_t spd = 3200000u;
+			OSData *encData = OSData::withBytes(&enc, sizeof(enc));
+			OSData *spdData = OSData::withBytes(&spd, sizeof(spd));
+			bool ok = encData && spdData &&
+			          radio->setProperty("device_type", "bluetooth") &&
+			          radio->setProperty("transport-encoding", encData) &&
+			          radio->setProperty("transport-speed", spdData) &&
+			          radio->setProperty("local-mac-address", gBt.bdAddr, 6u);
+			if (encData) encData->release();
+			if (spdData) spdData->release();
+			IOService *provider = IOService::getPlatform();
+			if (ok && provider && radio->attach(provider)) {
+				gBt.radio = radio;
+				radio->registerService();
+			} else {
+				radio->release();
+			}
+		} else if (radio) {
+			radio->release();
+		}
+	}
+}
+
 static void btTransportLoop() {
 	uint8_t txBuf[2048];
 	for (;;) {
@@ -463,6 +508,7 @@ static void btBringupThread(void *, wait_result_t) {
 		qbt_transport_boot_result(e < 0 ? -e : EIO, nullptr, 0);
 		return;
 	}
+	publishBluetoothService();
 	qbt_set_service(gBt.core, true);
 	__atomic_store_n(&gBt.ready, true, __ATOMIC_RELEASE);
 	gBt.stage = 7u;
