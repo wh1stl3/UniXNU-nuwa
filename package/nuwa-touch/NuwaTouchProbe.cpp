@@ -526,7 +526,8 @@ void stage4PollLoop(Session &s) {
                 s.lastY = pts[sel].y;
                 s.lastHx = hx;
                 s.lastHy = hy;
-                s.lastId = static_cast<uint8_t>(pts[sel].id);
+                // 1-based HID Contact Identifier (1..10), matching Kerfand/UniXNU-fuxi@fe81ace.
+                s.lastId = static_cast<uint8_t>(pts[sel].id + 1u);
                 s.hidDown = true;
                 if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&
                     __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {

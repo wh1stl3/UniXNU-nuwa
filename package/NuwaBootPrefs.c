@@ -335,7 +335,7 @@ bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v7";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-pb-store-cleared-v9";
 	static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
@@ -383,7 +383,7 @@ bp_clear_posterboard_container_store(proc_t p, user_addr_t scratch,
 					if (!ent->d_ino || name[0] == '.') continue;
 					char src[256], dst[256];
 					snprintf(src, sizeof(src), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore", apps_dir, name);
-					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale-v7", apps_dir, name);
+					snprintf(dst, sizeof(dst), "%s/%s/Library/Application Support/PRBPosterExtensionDataStore.stale-v9", apps_dir, name);
 					if (bp_copy_path(scratch, src, 0x200) == 0 &&
 					    bp_copy_path(scratch + 0x200, dst, 0x200) == 0) {
 						struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
@@ -460,9 +460,9 @@ bp_clear_stale_splashboard_snapshots(proc_t p, user_addr_t scratch,
 	 * cached .ktx images during app launch animations.
 	 */
 	static const char sb_dir[] = "/private/var/mobile/Library/SplashBoard";
-	static const char marker[] = "/private/var/mobile/Library/SplashBoard/.nuwa-sb-cleared-r107";
+	static const char marker[] = "/private/var/mobile/Library/SplashBoard/.nuwa-sb-cleared-r108-1284";
 	static const char src[]    = "/private/var/mobile/Library/SplashBoard/Snapshots";
-	static const char dst[]    = "/private/var/mobile/Library/SplashBoard/Snapshots.stale-r107";
+	static const char dst[]    = "/private/var/mobile/Library/SplashBoard/Snapshots.stale-r108-1284";
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
 	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };
@@ -570,7 +570,7 @@ bp_clear_stale_mg_cache(struct proc *p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-mg-wifi-cleared-v2";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-mg-wifi-cleared-v4";
 	static const char src[] =
 	    "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 	static const char dst[] =
