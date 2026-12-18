@@ -46,4 +46,7 @@
 
 ## 5. 双启门禁实测摘要（`fe5ed56e slot b`）
 - **Boot #1**：`DATA st=2 er=0`、`USB hp=2/1/11/1/1/0/0`、`PSCI mode=2 ready=1 att=7 pd=7 err=0`、`MEM 9214MB`、`WIFI ctl=sess:1/conn:1/disc:0 dma_fail=0`、`APPS staged=5/0`。
-- **Boot #2（`COM3 reboot` 后）**：`DATA st=2 er=0 pres=1163052`、`USB hp=2/1/1/1/1/0/0`、`ADSP st=2`（锁屏首帧）→ 无缝切换 `ADSP st=5 bat=100% 4428mV`、`WIFI_SCAN_NOW bss=17`（双频 `Ciallo` `ie=529/503`）、`PSCI mode=2 ready=1 att=3 pd=3 err=0`、`AegirPoster` 0 崩溃。
+## 6. 升级 `UniXNU/NativeMetal@91d38c1e`（PR #78）+ `Allenwdk/NativeMetal@7f6c5695`
+- 将 `NativeMetal` 升至上游最新 `91d38c1e`（PR #78：`air-to-nir` C ABI v6 / cache v12、`pm4-a740` in-pass SYSMEM barrier、MRT dirty mask），叠加移植 `Allenwdk/NativeMetal@7f6c5695`（disjoint slab 子区间 `resources_alias` 追踪、RO-aware `useResidencySet`、`_curBatchHasGpuBufferWrite` pre-render-pass 封装与 `prune_unwritten_device_buffer_access`），重编纯 v12 `air-cache.nmpack`（6434 着色器、`23.65 MiB`），并升级 `NuwaBootPrefs.c` 一次性 `chronod` 快照缓存轮转（`stale-cp3`）。
+- 独立方案 B 审查（`方案 B 审查，未经 deep_reviewer`）结论 **`PASS`**。
+- 实机 `fe5ed56e slot b` 验真：`GPU8 flt=0`、`AegirPoster` 0 崩溃、**天气 App 实时渲染恢复纯正平滑天空蓝渐变**（`(102, 122, 206) → (127, 149, 213)`）、Calendar/Maps/Battery/Stocks 全部正常；`chronod` 重绘后的 Weather/Tips 占位小组件底色仍为纯绿 `(1, 237, 1)`/`(0, 255, 0)`（属 `WidgetRenderer_Default` 归档 `RBDisplayList` 渐变占位独有路径，已安全停驻 `fastboot`）。
