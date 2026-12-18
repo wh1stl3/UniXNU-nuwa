@@ -17,6 +17,7 @@
 #include <sys/dirent.h>
 #include <sys/uio.h>
 #include <sys/mount.h>
+#include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 
 extern volatile int native_bindfs_boot_mount;
@@ -956,27 +957,23 @@ bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	/*
-	 * One-shot LaunchServices (both com.apple.LaunchServices-* AND
-	 * SystemDataOnly-com.apple.LaunchServices-*) + MobileInstallation +
-	 * SpringBoard IconState rebuild after /private/var/staged_system_apps
-	 * bindfs union-mount over /Applications (now that bindfs_vget +
-	 * MNTK_PATH_FROM_ID are active).
+	 * Every-boot LaunchServices csstore drop (matching upstream
+	 * j716f-staged-apps-union.patch): bindfs_mount() assigns a fresh fsid
+	 * via vfs_getnewfsid() each boot, so persisted csstore file-ID entries
+	 * for union-mounted /Applications/*.app fail validation on reboot and
+	 * lsd prunes all 32 staged apps unless both SystemDataOnly-* and
+	 * com.apple.LaunchServices-* are rebuilt on boot. Opt-out: ls-store=0.
 	 */
+	uint32_t ls_opt = 1;
+	if (PE_parse_boot_argn("ls-store", &ls_opt, sizeof(ls_opt)) && ls_opt == 0) {
+		(*skipped)++;
+		return;
+	}
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-ls-mi-v3";
 	static const char *const parents[] = {
 		"/private/var/mobile/Containers/Data/InternalDaemon",
 		"/private/var/containers/Data/InternalDaemon",
 		"/private/var/containers/Data/System",
-	};
-	static const char *const targets[] = {
-		"/private/var/mobile/Library/MobileInstallation/LastBuildInfo.plist",
-		"/private/var/mobile/Library/MobileInstallation/SystemAppInstallState.plist",
-		"/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist",
-		"/private/var/installd/Library/MobileInstallation/SystemAppInstallState.plist",
-		"/private/var/mobile/Library/Caches/com.apple.mobile.installation.plist",
-		"/private/var/mobile/Library/SpringBoard/IconState.plist",
-		"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
 	};
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
@@ -987,19 +984,8 @@ bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
 	int32_t dres = 0;
 	(void)sys_close(p, &dcl, &dres);
 
-	if (bp_copy_path(scratch, marker, 0x200) != 0) { (*failed)++; return; }
-	struct open_args check_oa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
-	int32_t fd = -1;
-	if (open(p, &check_oa, &fd) == 0 && fd >= 0) {
-		struct close_args cla = { .fd = fd };
-		int32_t cres = 0;
-		(void)sys_close(p, &cla, &cres);
-		(*skipped)++;
-		return;
-	}
-
 	vfs_context_t ctx = vfs_context_current();
-	uint32_t cs_unlinked = 0, mi_unlinked = 0;
+	uint32_t cs_unlinked = 0;
 	bp_unlink_ls_csstores_in_dir(p, scratch, ctx, "/private/var/db/lsd", &cs_unlinked);
 	static uint8_t d_entries[4096];
 	for (size_t pi = 0; pi < sizeof(parents) / sizeof(parents[0]); ++pi) {
@@ -1033,30 +1019,8 @@ bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
 		}
 		vnode_put(dvp);
 	}
-
-	for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
-		if (bp_copy_path(scratch, targets[i], 0x200) == 0) {
-			struct unlink_args ua = { .path = scratch };
-			int32_t ures = 0;
-			if (unlink(p, &ua, &ures) == 0) {
-				mi_unlinked++;
-			}
-		}
-	}
-	printf("nuwa: ls-mi-v3 csstore=%u mi=%u\n", cs_unlinked, mi_unlinked);
-
-	if (bp_copy_path(scratch, marker, 0x200) == 0) {
-		struct open_args moa = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
-		fd = -1;
-		if (open(p, &moa, &fd) == 0 && fd >= 0) {
-			struct fchown_args ca = { .fd = fd, .uid = 501, .gid = 501 };
-			int32_t cres = 0;
-			(void)fchown(p, &ca, &cres);
-			struct close_args cla = { .fd = fd };
-			(void)sys_close(p, &cla, &cres);
-			(*written)++;
-		} else { (*failed)++; }
-	} else { (*failed)++; }
+	printf("nuwa: ls-store-drop csstore=%u\n", cs_unlinked);
+	(*written)++;
 }
 
 void
@@ -1087,6 +1051,41 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	bp_clear_stale_splashboard_snapshots(p, scratch, &written, &skipped, &failed);
 	bp_disable_keyboard_prediction(p, scratch, &written, &skipped, &failed);
 	bp_trigger_mi_rescan_v2(p, scratch, &written, &skipped, &failed);
+	/* One-shot clear of pre-cprotect chronod snapshot-cache so widgets regenerate cleanly. */
+	{
+		static const char cmark[] = "/private/var/mobile/Library/SpringBoard/.nuwa-chrono-cprotect-v2";
+		static const char csrc[]  = "/private/var/mobile/Library/Caches/com.apple.chrono/snapshot-cache";
+		static const char cdst[]  = "/private/var/mobile/Library/Caches/com.apple.chrono/snapshot-cache.stale-cp2";
+		if (bp_copy_path(scratch, cmark, 0x200) == 0) {
+			struct open_args coa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
+			int32_t cfd = -1;
+			if (open(p, &coa, &cfd) == 0 && cfd >= 0) {
+				struct close_args ccl = { .fd = cfd };
+				int32_t cres = 0;
+				(void)sys_close(p, &ccl, &cres);
+				skipped++;
+			} else {
+				if (bp_copy_path(scratch, csrc, 0x200) == 0 &&
+				    bp_copy_path(scratch + 0x200, cdst, 0x200) == 0) {
+					struct rename_args ra = { .from = scratch, .to = scratch + 0x200 };
+					int32_t rres = 0;
+					(void)rename(p, &ra, &rres);
+				}
+				if (bp_copy_path(scratch, cmark, 0x200) == 0) {
+					struct open_args moa = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
+					cfd = -1;
+					if (open(p, &moa, &cfd) == 0 && cfd >= 0) {
+						struct fchown_args fca = { .fd = cfd, .uid = 501, .gid = 501 };
+						int32_t cres = 0;
+						(void)fchown(p, &fca, &cres);
+						struct close_args ccl = { .fd = cfd };
+						(void)sys_close(p, &ccl, &cres);
+						written++;
+					}
+				}
+			}
+		}
+	}
 
 	nuwa_boot_prefs_diag = (failed << 16) | (skipped << 8) | written;
 }
