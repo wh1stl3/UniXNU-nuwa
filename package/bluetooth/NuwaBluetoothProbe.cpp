@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* SM8550 WCN7850 Bluetooth UART14 / QCA HCI bring-up for nuwa (Xiaomi 13 Pro).
- * Adapted from pubglite55-UniXNU-nuwa/package/BluetoothProbe.cpp (BSD-2-Clause-Patent)
- * and Kerfand-UniXNU-fuxi/drivers/QcaBluetooth/src/qbt_geni.c (GPL-2.0-only).
- * Reuses NuwaWifi's WCN7850 RPMh VRM rails + Sm8550Platform Sm8550GeniUart/Sm8550Gcc +
- * NuwaModemFat LUN4 bluetooth_b/bluetooth_a firmware reader (zero gpuaddon bloat).
+ * Direct port of pubglite55-UniXNU-nuwa/package/BluetoothProbe.cpp (BSD-2-Clause-Patent)
+ * + Kerfand-UniXNU-fuxi/drivers/QcaBluetooth (qbt_core + qbt_linux + btqca + qbt_geni + qbt_transport).
+ * Uses NuwaModemFat LUN4 bluetooth_b/bluetooth_a firmware reader (zero gpuaddon bloat).
  * Default ON (opt-out via boot-arg nuwa-bt=0; zero default BOOT_ARGS cost). */
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -17,6 +16,7 @@
 #include <string.h>
 #include <sys/errno.h>
 
+#include "qbt.h"
 #include "qbt_geni.h"
 #include "qbt_transport.h"
 #include "Sm8550GeniUart.h"
@@ -67,14 +67,13 @@ static uint64_t nowNs(void *) {
 	return ns;
 }
 
-// Simple H4 RX ring buffer fed by qbt_geni_service()
-constexpr size_t kRxRingCap = 4096u;
 struct NuwaBtState {
 	Region gcc, uart, wrapper, tlmm, smmu;
 	IOBufferMemoryDescriptor *dma = nullptr;
 	struct smmu_plan domain = {};
 	uint64_t dmaPa = 0;
 	struct qbt_geni geni = {};
+	struct qbt *core = nullptr;
 	uint32_t pending = 0;
 	uint32_t started = 0;
 	bool serialIrq = false;
@@ -82,28 +81,13 @@ struct NuwaBtState {
 	bool ready = false;
 	volatile uint32_t powerReq = 0; // 0=none, 1=on, 2=off
 
-	// Ring buffer for incoming H4 bytes
-	uint8_t rxRing[kRxRingCap] = {};
-	uint32_t rxHead = 0;
-	uint32_t rxTail = 0;
-
 	// Telemetry
-	volatile uint32_t stage = 0; // 0=idle,1=wait_wcn,2=hw,3=ver,4=baud,5=fw,6=reset,7=ready,99=err
+	volatile uint32_t stage = 0; // 0=idle,1=wait_wcn,2=hw,5=fw/boot,7=ready,99=err
 	volatile int32_t err = 0;
-	uint32_t productId = 0;
-	uint32_t socId = 0;
-	uint16_t romVer = 0;
-	uint16_t patchVer = 0;
-	uint16_t boardId = 0;
 	uint32_t baud = 115200;
-	uint32_t tlvSent = 0;
-	uint32_t fwLoaded = 0; // bit0=rampatch, bit1=nvm
-	uint32_t hciResetOk = 0;
-	uint32_t bdAddrOk = 0;
-	uint8_t bdAddr[6] = {};
+	uint8_t bdAddr[6] = { 0x02u, 0x13u, 0x85u, 0x50u, 0x5Au, 0xADu };
 	char fwPart[16] = {};
-	char nvmName[24] = {};
-	uint32_t fatDiag = 0;
+	uint32_t fwCount = 0;
 };
 
 static NuwaBtState gBt;
@@ -113,7 +97,7 @@ static void wakeWorker(void *) {
 	thread_wakeup((event_t)&gBt.pending);
 }
 
-static void waitUntil(uint64_t deadline) {
+static void waitUntil(void *, uint64_t deadline) {
 	if (__atomic_exchange_n(&gBt.pending, 0u, __ATOMIC_ACQ_REL)) return;
 	uint64_t absDl = 0;
 	nanoseconds_to_absolutetime(deadline, &absDl);
@@ -164,17 +148,7 @@ static void configPin(unsigned gpio, uint32_t cfg, int out = -1) {
 }
 
 static size_t rxPush(void *, const uint8_t *bytes, size_t n) {
-	if (__atomic_load_n(&gBt.ready, __ATOMIC_ACQUIRE)) {
-		return qbt_transport_receive(bytes, static_cast<uint32_t>(n));
-	}
-	size_t pushed = 0;
-	while (pushed < n) {
-		uint32_t next = (gBt.rxHead + 1u) % kRxRingCap;
-		if (next == gBt.rxTail) break;
-		gBt.rxRing[gBt.rxHead] = bytes[pushed++];
-		gBt.rxHead = next;
-	}
-	return pushed;
+	return gBt.core ? qbt_receive(gBt.core, bytes, n) : n;
 }
 
 static int transportPower(void *, bool on) {
@@ -183,150 +157,11 @@ static int transportPower(void *, bool on) {
 	return 0;
 }
 
-static uint32_t rxAvail() {
-	return (gBt.rxHead + kRxRingCap - gBt.rxTail) % kRxRingCap;
-}
-
-static bool rxPop(uint8_t *out) {
-	if (gBt.rxHead == gBt.rxTail) return false;
-	*out = gBt.rxRing[gBt.rxTail];
-	gBt.rxTail = (gBt.rxTail + 1u) % kRxRingCap;
-	return true;
-}
-
-static void rxFlush() {
-	gBt.rxHead = gBt.rxTail = 0;
-}
-
-static void pumpOnce() {
+static void pump(void *) {
 	if (qbt_geni_service(&gBt.geni)) wakeWorker(nullptr);
-}
-
-static bool writeAll(const uint8_t *data, size_t len, uint64_t timeoutMs) {
-	uint64_t end = nowNs(nullptr) + timeoutMs * 1000000ULL;
-	size_t off = 0;
-	while (off < len) {
-		pumpOnce();
-		size_t n = qbt_geni_write(&gBt.geni, data + off, len - off);
-		off += n;
-		if (off >= len) break;
-		if (gBt.geni.state == QBT_GENI_FAILED) return false;
-		if (nowNs(nullptr) >= end) return false;
-		uint64_t dl = nowNs(nullptr) + 2000000ULL;
-		if (dl > end) dl = end;
-		waitUntil(dl);
+	if (gBt.geni.state == QBT_GENI_FAILED && gBt.core) {
+		qbt_fail(gBt.core, gBt.geni.error);
 	}
-	return true;
-}
-
-static bool drainTx(uint64_t timeoutMs) {
-	uint64_t end = nowNs(nullptr) + timeoutMs * 1000000ULL;
-	while (!qbt_geni_drained(&gBt.geni)) {
-		pumpOnce();
-		if (gBt.geni.state == QBT_GENI_FAILED) return false;
-		if (nowNs(nullptr) >= end) return false;
-		uint64_t dl = nowNs(nullptr) + 1000000ULL;
-		if (dl > end) dl = end;
-		waitUntil(dl);
-	}
-	return true;
-}
-
-// Read one complete HCI H4 event (type=0x04) skipping IBS bytes (0xFC/0xFD/0xFE).
-static bool readHciEvent(uint8_t *evCode, uint8_t *params, uint8_t *paramLen, uint64_t timeoutMs) {
-	uint64_t end = nowNs(nullptr) + timeoutMs * 1000000ULL;
-	enum { kSync, kCode, kLen, kBody } st = kSync;
-	uint8_t code = 0, plen = 0, got = 0;
-	while (nowNs(nullptr) < end) {
-		pumpOnce();
-		uint8_t b = 0;
-		while (rxPop(&b)) {
-			if (st == kSync) {
-				if (b == 0xFDu) {
-					uint8_t ack = 0xFCu;
-					(void)qbt_geni_write(&gBt.geni, &ack, 1u);
-					continue;
-				}
-				if (b == 0xFCu || b == 0xFEu) continue;
-				if (b == 0x04u) st = kCode;
-			} else if (st == kCode) {
-				code = b;
-				st = kLen;
-			} else if (st == kLen) {
-				plen = b;
-				got = 0;
-				if (plen == 0u) {
-					*evCode = code;
-					*paramLen = 0u;
-					return true;
-				}
-				st = kBody;
-			} else {
-				params[got++] = b;
-				if (got == plen) {
-					*evCode = code;
-					*paramLen = plen;
-					return true;
-				}
-			}
-		}
-		if (gBt.geni.state == QBT_GENI_FAILED) return false;
-		uint64_t dl = nowNs(nullptr) + 2000000ULL;
-		if (dl > end) dl = end;
-		waitUntil(dl);
-	}
-	return false;
-}
-
-// Send an HCI command (0x01, op_lo, op_hi, len, payload...) and wait for Command Complete (0x0E)
-// or specific vendor event (expectEv != 0).
-static int hciCmdSync(uint16_t opcode, const uint8_t *payload, uint8_t plen,
-                      uint8_t expectEv, uint8_t *outBuf, uint8_t *outLen, uint64_t timeoutMs) {
-	uint8_t frame[260];
-	frame[0] = 0x01u;
-	frame[1] = static_cast<uint8_t>(opcode & 0xFFu);
-	frame[2] = static_cast<uint8_t>(opcode >> 8);
-	frame[3] = plen;
-	if (plen && payload) memcpy(frame + 4u, payload, plen);
-	if (!writeAll(frame, 4u + plen, timeoutMs)) return -EIO;
-
-	uint64_t end = nowNs(nullptr) + timeoutMs * 1000000ULL;
-	while (nowNs(nullptr) < end) {
-		uint8_t ev = 0, elen = 0;
-		uint8_t ep[256];
-		uint64_t remMs = (end - nowNs(nullptr)) / 1000000ULL;
-		if (remMs == 0u) remMs = 1u;
-		if (!readHciEvent(&ev, ep, &elen, remMs)) return -ETIMEDOUT;
-		if (expectEv != 0u) {
-			if (ev == expectEv) {
-				if (outBuf && outLen) {
-					uint8_t copy = elen < *outLen ? elen : *outLen;
-					memcpy(outBuf, ep, copy);
-					*outLen = copy;
-				}
-				return 0;
-			}
-			// Also accept Command Complete with error status for early abort
-			if (ev == 0x0Eu && elen >= 4u) {
-				uint16_t rop = static_cast<uint16_t>(ep[1]) | (static_cast<uint16_t>(ep[2]) << 8);
-				if (rop == opcode && ep[3] != 0u) return -EIO;
-			}
-		} else {
-			if (ev == 0x0Eu && elen >= 4u) {
-				uint16_t rop = static_cast<uint16_t>(ep[1]) | (static_cast<uint16_t>(ep[2]) << 8);
-				if (rop == opcode) {
-					if (outBuf && outLen) {
-						uint8_t pay = elen - 3u;
-						uint8_t copy = pay < *outLen ? pay : *outLen;
-						memcpy(outBuf, ep + 3u, copy);
-						*outLen = copy;
-					}
-					return ep[3] == 0u ? 0 : -EIO;
-				}
-			}
-		}
-	}
-	return -ETIMEDOUT;
 }
 
 static int quiesceGeni() {
@@ -335,25 +170,13 @@ static int quiesceGeni() {
 		int e = qbt_geni_quiesce(&gBt.geni);
 		if (e == 0) return 0;
 		if (e != -EINPROGRESS && e != -EBUSY) return e;
-		pumpOnce();
+		pump(nullptr);
 		if (gBt.geni.state == QBT_GENI_STOPPED) return 0;
 		if (nowNs(nullptr) >= end) return -ETIMEDOUT;
 		uint64_t next = qbt_geni_deadline(&gBt.geni);
 		if (next > end) next = end;
-		waitUntil(next);
+		waitUntil(nullptr, next);
 	}
-}
-
-static int setBaudRate(uint32_t baud) {
-	int e = quiesceGeni();
-	if (e) return e;
-	uint32_t hz = 0;
-	struct sm8550_geni_clock_io io = { nullptr, grd, gwr, delayUs };
-	e = sm8550_geni_uart14_source(&io, baud, &hz);
-	if (!e) e = qbt_geni_set_rate(&gBt.geni, baud, hz, 16u);
-	if (!e) e = qbt_geni_resume(&gBt.geni);
-	if (!e) gBt.baud = baud;
-	return e;
 }
 
 static int stopEngine() {
@@ -379,80 +202,93 @@ static int stopEngine() {
 	return 0;
 }
 
+static size_t writeUart(void *, const uint8_t *p, size_t n) {
+	return qbt_geni_write(&gBt.geni, p, n);
+}
+
+static bool drained(void *) {
+	return qbt_geni_drained(&gBt.geni);
+}
+
+static int flow(void *, bool enabled) {
+	qbt_geni_set_flow(&gBt.geni, enabled);
+	return 0;
+}
+
+static int clockVote(void *, bool enabled) {
+	return enabled ? 0 : -ENOTSUP;
+}
+
+static int setRate(void *, uint32_t baud) {
+	int e = quiesceGeni();
+	if (e) return e;
+	uint32_t hz = 0;
+	struct sm8550_geni_clock_io io = { nullptr, grd, gwr, delayUs };
+	e = sm8550_geni_uart14_source(&io, baud, &hz);
+	if (!e) e = qbt_geni_set_rate(&gBt.geni, baud, hz, 16u);
+	if (!e) e = qbt_geni_resume(&gBt.geni);
+	if (!e) gBt.baud = baud;
+	return e;
+}
+
+static void *qbtAlloc(void *, size_t n) { return IOMallocData(n); }
+static void qbtFree(void *, void *p, size_t n) { IOFreeData(p, n); }
+
+static size_t nativeRx(void *, const uint8_t *bytes, size_t n) {
+	return qbt_transport_receive(bytes, static_cast<uint32_t>(n));
+}
+
 static bool btUfsLun4Read(void *, uint64_t lba, uint32_t blocks, void *dst) {
-	return native_ufs_read_lun_blocks(4u, lba, blocks, dst) == 0;
+	return native_ufs_read_lun_blocks(4u, lba, blocks, dst) != 0;
 }
 
-static uint32_t le32(const uint8_t *p) {
-	return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-	       (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-static uint16_t le16(const uint8_t *p) {
-	return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-
-// Download a QCA TLV file (rampatch or NVM) over EDL_PATCH_TLV_REQ_CMD (0xFC00, sub=0x1E).
-static int downloadTlv(const uint8_t *buf, uint32_t len, bool isRampatch) {
-	if (!buf || len < 8u) return -EINVAL;
-	uint8_t cfg = 0; // bit0: skip_evt (0=wait ack each chunk, 1=only final)
-	if (isRampatch && len >= 20u && buf[0] == 1u) {
-		cfg = buf[14];
+static int firmwareGet(void *, const char *name, const uint8_t **data, size_t *size) {
+	if (!name || !data || !size) return -EINVAL;
+	*data = nullptr;
+	*size = 0;
+	const char *base = (strncmp(name, "qca/", 4) == 0) ? (name + 4) : name;
+	NuwaModemFat::Fs *btFs = static_cast<NuwaModemFat::Fs *>(IOMallocZeroData(sizeof(NuwaModemFat::Fs)));
+	if (!btFs) return -ENOMEM;
+	bool mounted = btFs->mountFromGpt(btUfsLun4Read, nullptr, "bluetooth_b");
+	if (mounted) {
+		strlcpy(gBt.fwPart, "bluetooth_b", sizeof(gBt.fwPart));
+	} else {
+		mounted = btFs->mountFromGpt(btUfsLun4Read, nullptr, "bluetooth_a");
+		if (mounted) strlcpy(gBt.fwPart, "bluetooth_a", sizeof(gBt.fwPart));
 	}
-	const bool skipPerChunk = (cfg & 0x01u) != 0u;
-	// First 4 bytes are QCA TLV file header (type + 24-bit length); Linux btqca sends the whole buffer
-	// starting at offset 0 for WCN7850 ELF/TLV? Wait: Linux btqca qca_download_firmware skips 4-byte
-	// tlv_type_hdr for RAMPATCH/NVM (`segment = data + 4`, `remain = tlv_len`). Let's match Linux btqca!
-	const uint32_t tlvLen = le32(buf) >> 8;
-	const uint8_t *seg = buf;
-	uint32_t rem = len;
-	if (tlvLen > 0u && tlvLen + 4u <= len) {
-		seg = buf + 4u;
-		rem = tlvLen;
-	}
-	uint32_t off = 0;
-	while (off < rem) {
-		const uint32_t chunk = (rem - off > 243u) ? 243u : (rem - off);
-		const bool isLast = (off + chunk >= rem);
-		uint8_t cmd[245];
-		cmd[0] = 0x1Eu; // EDL_PATCH_TLV_REQ_CMD
-		cmd[1] = static_cast<uint8_t>(chunk);
-		memcpy(cmd + 2u, seg + off, chunk);
-		gBt.tlvSent++;
-		if (skipPerChunk && !isLast) {
-			uint8_t frame[249];
-			frame[0] = 0x01u;
-			frame[1] = 0x00u;
-			frame[2] = 0xFCu;
-			frame[3] = static_cast<uint8_t>(chunk + 2u);
-			memcpy(frame + 4u, cmd, chunk + 2u);
-			if (!writeAll(frame, chunk + 6u, 1000u)) return -EIO;
-		} else {
-			uint8_t rsp[16] = {};
-			uint8_t rlen = sizeof(rsp);
-			int e = hciCmdSync(0xFC00u, cmd, static_cast<uint8_t>(chunk + 2u), 0u, rsp, &rlen, 2000u);
-			if (e != 0) {
-				return e;
+	int rc = -ENOENT;
+	if (mounted) {
+		constexpr uint32_t kMaxFw = 512u * 1024u;
+		uint8_t *tmp = static_cast<uint8_t *>(IOMallocData(kMaxFw));
+		if (tmp) {
+			const uint32_t len = btFs->readFile(base, tmp, kMaxFw);
+			if (len > 0u) {
+				uint8_t *exact = static_cast<uint8_t *>(IOMallocData(len));
+				if (exact) {
+					memcpy(exact, tmp, len);
+					*data = exact;
+					*size = len;
+					gBt.fwCount++;
+					rc = 0;
+				} else {
+					rc = -ENOMEM;
+				}
 			}
+			IOFreeData(tmp, kMaxFw);
+		} else {
+			rc = -ENOMEM;
 		}
-		off += chunk;
 	}
-	return 0;
+	IOFreeData(btFs, sizeof(NuwaModemFat::Fs));
+	return rc;
 }
 
-static int runHciResetAndBdAddr() {
-	uint8_t rsp[16] = {};
-	uint8_t rlen = sizeof(rsp);
-	int e = hciCmdSync(0x0C03u, nullptr, 0u, 0u, rsp, &rlen, 2000u);
-	if (e != 0) return e;
-	gBt.hciResetOk++;
+static void firmwarePut(void *, const uint8_t *data, size_t size) {
+	if (data && size) IOFreeData(const_cast<uint8_t *>(data), size);
+}
 
-	rlen = sizeof(rsp);
-	e = hciCmdSync(0x1009u, nullptr, 0u, 0u, rsp, &rlen, 2000u);
-	if (e != 0 || rlen < 7u) return e ? e : -EIO;
-	// HCI_Read_BD_ADDR returns status(1) + BD_ADDR(6, LSB first)
-	for (unsigned i = 0; i < 6u; ++i) gBt.bdAddr[i] = rsp[6u - i];
-	gBt.bdAddrOk++;
-	return 0;
+static void qbtLog(void *, int level, const char *line) {
+	if (level <= 3 && line) printf("[nuwa-bt] %s\n", line);
 }
 
 static void btTransportLoop() {
@@ -463,17 +299,23 @@ static void btTransportLoop() {
 			const bool en = (pReq == 1u);
 			qbt_transport_power_result(en, en ? (gBt.ready ? 0 : ENETDOWN) : 0, "WCN7850", gBt.baud);
 		}
-		pumpOnce();
-		while (qbt_transport_tx_pending() > 0u) {
-			uint32_t n = qbt_transport_tx_take(txBuf, static_cast<uint32_t>(sizeof(txBuf)));
+		qbt_step(gBt.core);
+		size_t cap;
+		while ((cap = qbt_transmit_capacity(gBt.core)) > 0u && qbt_transport_tx_pending() > 0u) {
+			uint32_t want = (cap < sizeof(txBuf)) ? static_cast<uint32_t>(cap) : static_cast<uint32_t>(sizeof(txBuf));
+			uint32_t n = qbt_transport_tx_take(txBuf, want);
 			if (n == 0u) break;
-			if (!writeAll(txBuf, n, 1000u)) {
+			if (qbt_transmit(gBt.core, txBuf, n) != 0) {
 				gBt.err = -EIO;
 				break;
 			}
-			pumpOnce();
+			qbt_step(gBt.core);
 		}
-		waitUntil(nowNs(nullptr) + 50000000ULL);
+		pump(nullptr);
+		const uint64_t now = nowNs(nullptr);
+		uint64_t dl = qbt_deadline(gBt.core);
+		if (dl == 0u || dl > now + 50000000ULL) dl = now + 50000000ULL;
+		waitUntil(nullptr, dl);
 	}
 }
 
@@ -589,6 +431,13 @@ static void btBringupThread(void *, wait_result_t) {
 	if (e) { gBt.err = e; gBt.stage = 99u; return; }
 	gBt.baud = 115200u;
 
+	const struct qbt_platform qops = {
+		nullptr, qbtAlloc, qbtFree, nowNs, writeUart, drained, setRate, flow,
+		clockVote, pump, waitUntil, nativeRx, firmwareGet, firmwarePut, qbtLog, nullptr
+	};
+	gBt.core = qbt_create(&qops);
+	if (!gBt.core) { gBt.err = -ENOMEM; gBt.stage = 99u; return; }
+
 	if (!gBt.serialIrq) {
 		e = armcpu_spi_attach(SM8550_UART14_INTID, false, serialIrq, nullptr, nullptr, nullptr);
 		if (e) { gBt.err = -EIO; gBt.stage = 99u; return; }
@@ -602,132 +451,19 @@ static void btBringupThread(void *, wait_result_t) {
 	for (unsigned gpio = 76u; gpio <= 79u; ++gpio) {
 		configPin(gpio, (1u << 2) | (gpio >= 78u ? 3u : 1u));
 	}
-	rxFlush();
 	e = qbt_geni_start(&gBt.geni);
 	if (e) { gBt.err = e; gBt.stage = 99u; return; }
 
-	// 3. Read QCA SoC version (0xFC00, sub=0x19 EDL_GET_APPVER_REQ -> Command Complete 0x0E)
-	gBt.stage = 3u;
-	uint8_t verSub = 0x19u;
-	uint8_t rsp[32] = {};
-	uint8_t rlen = sizeof(rsp);
-	e = hciCmdSync(0xFC00u, &verSub, 1u, 0u, rsp, &rlen, 1500u);
-	if (e == 0 && rlen >= 15u) {
-		// Command Complete payload: [0]=status, [1]=sub(0x19), [2]=0, [3..6]=prod, [7..8]=patch, [9..10]=rom, [11..14]=soc
-		gBt.productId = le32(rsp + 3u);
-		gBt.patchVer  = le16(rsp + 7u);
-		gBt.romVer    = le16(rsp + 9u);
-		gBt.socId     = le32(rsp + 11u);
-	} else {
-		// Fallback: try direct HCI_Reset at 115200 to confirm UART14 + WCN7850 controller is alive
-		e = runHciResetAndBdAddr();
-		if (e == 0) {
-			__atomic_store_n(&gBt.ready, true, __ATOMIC_RELEASE);
-			gBt.stage = 7u;
-			qbt_transport_boot_result(0, "WCN7850", gBt.baud);
-			btTransportLoop();
-			return;
-		}
-		gBt.err = e;
-		gBt.stage = 99u;
-		qbt_transport_boot_result(e < 0 ? -e : EIO, nullptr, 0);
-		return;
-	}
-
-	// Optional: query board ID (0xFC00, sub=0x23 -> Command Complete 0x0E)
-	uint8_t bidSub = 0x23u;
-	rlen = sizeof(rsp);
-	if (hciCmdSync(0xFC00u, &bidSub, 1u, 0u, rsp, &rlen, 500u) == 0 && rlen >= 5u) {
-		gBt.boardId = static_cast<uint16_t>((static_cast<uint16_t>(rsp[3]) << 8) | rsp[4]);
-	}
-
-	// 4. Switch UART14 to 3.2 Mbps (QCA_BAUDRATE_3200000 = 0x11)
-	gBt.stage = 4u;
-	qbt_geni_set_flow(&gBt.geni, false);
-	uint8_t baudCmd[5] = { 0x01u, 0x48u, 0xFCu, 0x01u, 0x11u };
-	if (writeAll(baudCmd, sizeof(baudCmd), 500u) && drainTx(500u)) {
-		IOSleep(2);
-		if (setBaudRate(3200000u) == 0) {
-			qbt_geni_set_flow(&gBt.geni, true);
-			IOSleep(20);
-			// Drain any late 0xFC48 command complete
-			for (unsigned i = 0; i < 5u; ++i) { pumpOnce(); IOSleep(2); }
-			rxFlush();
-		} else {
-			qbt_geni_set_flow(&gBt.geni, true);
-		}
-	}
-
-	// 5. Load WCN7850 rampatch & NVM from UFS LUN4 bluetooth_b (fallback bluetooth_a)
+	// 5. Boot WCN7850 via QcaBluetooth + mainline btqca
 	gBt.stage = 5u;
-	NuwaModemFat::Fs *btFs = static_cast<NuwaModemFat::Fs *>(IOMallocZeroData(sizeof(NuwaModemFat::Fs)));
-	if (btFs) {
-		bool mounted = btFs->mountFromGpt(btUfsLun4Read, nullptr, "bluetooth_b");
-		if (mounted) {
-			strlcpy(gBt.fwPart, "bluetooth_b", sizeof(gBt.fwPart));
-		} else {
-			mounted = btFs->mountFromGpt(btUfsLun4Read, nullptr, "bluetooth_a");
-			if (mounted) strlcpy(gBt.fwPart, "bluetooth_a", sizeof(gBt.fwPart));
-		}
-		if (!mounted) {
-			mounted = btFs->mountFromGpt(btUfsLun4Read, nullptr, "modem_a");
-			if (mounted) strlcpy(gBt.fwPart, "modem_a", sizeof(gBt.fwPart));
-		}
-		if (!mounted) {
-			gBt.fatDiag = (static_cast<uint32_t>(btFs->secBuf[0]) << 24) |
-			              (static_cast<uint32_t>(btFs->secBuf[1]) << 16) |
-			              (static_cast<uint32_t>(btFs->secBuf[2]) << 8) |
-			              static_cast<uint32_t>(btFs->secBuf[3]);
-		}
-		if (mounted) {
-			constexpr uint32_t kMaxFw = 512u * 1024u;
-			uint8_t *fwBuf = static_cast<uint8_t *>(IOMallocData(kMaxFw));
-			if (fwBuf) {
-				char rpName[24];
-				snprintf(rpName, sizeof(rpName), "hmtbtfw%02x.tlv", static_cast<unsigned>(gBt.romVer & 0xFFu));
-				uint32_t rpLen = btFs->readFile(rpName, fwBuf, kMaxFw);
-				if (rpLen == 0u) rpLen = btFs->readFile("hmtbtfw20.tlv", fwBuf, kMaxFw);
-				if (rpLen > 0u && downloadTlv(fwBuf, rpLen, true) == 0) {
-					gBt.fwLoaded |= 1u;
-				}
-				// NVM: try board-specific hmtnvXX.bYY then hmtnvXX.bin
-				char nvmCand[4][24];
-				unsigned nCand = 0;
-				if (gBt.boardId != 0u) {
-					snprintf(nvmCand[nCand++], 24u, "hmtnv%02x.b%02x",
-					         static_cast<unsigned>(gBt.romVer & 0xFFu),
-					         static_cast<unsigned>(gBt.boardId & 0xFFu));
-				}
-				snprintf(nvmCand[nCand++], 24u, "hmtnv%02x.bin", static_cast<unsigned>(gBt.romVer & 0xFFu));
-				strlcpy(nvmCand[nCand++], "hmtnv20.b01", 24u);
-				strlcpy(nvmCand[nCand++], "hmtnv20.bin", 24u);
-				for (unsigned c = 0; c < nCand; ++c) {
-					uint32_t nvmLen = btFs->readFile(nvmCand[c], fwBuf, kMaxFw);
-					if (nvmLen > 0u) {
-						strlcpy(gBt.nvmName, nvmCand[c], sizeof(gBt.nvmName));
-						if (downloadTlv(fwBuf, nvmLen, false) == 0) {
-							gBt.fwLoaded |= 2u;
-						}
-						break;
-					}
-				}
-				IOFreeData(fwBuf, kMaxFw);
-			}
-		}
-		IOFreeData(btFs, sizeof(NuwaModemFat::Fs));
-	}
-
-	// 6. HCI_Reset (0x0C03) + HCI_Read_BD_ADDR (0x1009)
-	gBt.stage = 6u;
-	IOSleep(50);
-	rxFlush();
-	e = runHciResetAndBdAddr();
+	e = qbt_boot(gBt.core, 3200000u, gBt.bdAddr);
 	if (e != 0) {
 		gBt.err = e;
 		gBt.stage = 99u;
 		qbt_transport_boot_result(e < 0 ? -e : EIO, nullptr, 0);
 		return;
 	}
+	qbt_set_service(gBt.core, true);
 	__atomic_store_n(&gBt.ready, true, __ATOMIC_RELEASE);
 	gBt.stage = 7u;
 	qbt_transport_boot_result(0, "WCN7850", gBt.baud);
@@ -752,20 +488,26 @@ extern "C" void nuwa_bluetooth_start(void) {
 
 extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
 	if (!buf || cap == 0u) return;
+	struct qbt_info info = {};
+	struct qbt_stats st = {};
+	if (gBt.core) {
+		qbt_get_info(gBt.core, &info);
+		qbt_get_stats(gBt.core, &st);
+	}
 	snprintf(buf, cap,
-	         "BT st=%u err=%d baud=%u soc=%x rom=%x/%x bid=%x fw=%u(%s/%s) tlv=%u rst=%u mac=%02x:%02x:%02x:%02x:%02x:%02x irq=%llu qbt=%u/%u/%u/%u diag=%x",
+	         "BT st=%u err=%d baud=%u soc=%x rom=%x/%x fw=%u(%s:%s) tlv=%llu/%llu rst=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x irq=%llu qbt=%u/%u/%u/%u",
 	         static_cast<unsigned>(gBt.stage),
 	         static_cast<int>(gBt.err),
 	         static_cast<unsigned>(gBt.baud),
-	         static_cast<unsigned>(gBt.socId),
-	         static_cast<unsigned>(gBt.romVer),
-	         static_cast<unsigned>(gBt.patchVer),
-	         static_cast<unsigned>(gBt.boardId),
-	         static_cast<unsigned>(gBt.fwLoaded),
+	         static_cast<unsigned>(info.soc),
+	         static_cast<unsigned>(info.rom),
+	         static_cast<unsigned>(info.patch),
+	         static_cast<unsigned>(gBt.fwCount),
 	         gBt.fwPart[0] ? gBt.fwPart : "-",
-	         gBt.nvmName[0] ? gBt.nvmName : "-",
-	         static_cast<unsigned>(gBt.tlvSent),
-	         static_cast<unsigned>(gBt.hciResetOk),
+	         info.firmware[0] ? info.firmware : "-",
+	         static_cast<unsigned long long>(st.tlv_sent),
+	         static_cast<unsigned long long>(st.tlv_acks),
+	         static_cast<unsigned long long>(st.resets),
 	         static_cast<unsigned>(gBt.bdAddr[0]),
 	         static_cast<unsigned>(gBt.bdAddr[1]),
 	         static_cast<unsigned>(gBt.bdAddr[2]),
@@ -776,6 +518,5 @@ extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(qbt_transport_activity[0]),
 	         static_cast<unsigned>(qbt_transport_activity[1]),
 	         static_cast<unsigned>(qbt_transport_activity[2]),
-	         static_cast<unsigned>(qbt_transport_activity[3]),
-	         static_cast<unsigned>(gBt.fatDiag));
+	         static_cast<unsigned>(qbt_transport_activity[3]));
 }

@@ -2396,6 +2396,29 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/qbt_geni.o",
         ["-I", str(bt_dir)],
     )
+    bt_core_o = replay_xnu_bsd(
+        bt_dir / "qbt_core.c",
+        work / "obj/qbt_core.o",
+        ["-I", str(bt_dir)],
+    )
+    bt_linux_cflags = [
+        "-I", str(bt_dir),
+        "-I", str(bt_dir / "shim"),
+        "-I", str(bt_dir / "linux"),
+        "-Wno-unused-parameter",
+        "-Wno-sign-conversion",
+        "-Wno-implicit-int-conversion",
+    ]
+    bt_linux_o = replay_xnu_bsd(
+        bt_dir / "qbt_linux.c",
+        work / "obj/qbt_linux.o",
+        bt_linux_cflags,
+    )
+    btqca_o = replay_xnu_bsd(
+        bt_dir / "linux/btqca.c",
+        work / "obj/btqca.o",
+        bt_linux_cflags,
+    )
     bt_trans_o = replay_xnu_bsd(
         bt_dir / "qbt_transport.c",
         work / "obj/qbt_transport.o",
@@ -2406,7 +2429,7 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/NuwaBluetoothProbe.o",
         ["-I", str(bt_dir), "-I", str(sm8550_plat_bt), "-I", str(DEVICE / "package/nuwa-touch"), "-I", str(adsp_dir)],
     )
-    make_archive("libNuwaBluetooth.a", [bt_geni_o, bt_trans_o, bt_probe_o])
+    make_archive("libNuwaBluetooth.a", [bt_geni_o, bt_core_o, bt_linux_o, btqca_o, bt_trans_o, bt_probe_o])
 
     # 10b2. NuwaBacklight (SM8550 MIPI DSI0 AMOLED DCS 0x51, independent of GPU/Battery, gated by nuwa-backlight=1)
     bl_o = replay_xnu_cpp(

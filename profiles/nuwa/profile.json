@@ -310,6 +310,10 @@
           "kind": "source"
         },
         {
+          "path": "package/bluetooth",
+          "kind": "source"
+        },
+        {
           "path": "../../UniXNU/drivers/Adreno740",
           "kind": "source"
         },

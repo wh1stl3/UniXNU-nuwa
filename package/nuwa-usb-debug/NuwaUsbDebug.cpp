@@ -107,6 +107,7 @@ void nuwa_rtc_persist_stats(int64_t *outOff, uint32_t *outRestored, uint32_t *ou
 extern volatile int32_t native_flash_stats[16] __attribute__((weak_import));
 int nuwa_flash_pulse_safe(uint32_t ma, uint32_t ms) __attribute__((weak_import));
 extern volatile int32_t native_haptics_stats[10] __attribute__((weak_import));
+extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 int nuwa_haptics_tap(uint32_t strength_milli) __attribute__((weak_import));
 int nuwa_adsp_mic_test(uint32_t durationMs, uint32_t *outFrames, uint32_t *outPeriods,
                        uint32_t *outNonZero, int32_t *outPeak) __attribute__((weak_import));
@@ -1250,6 +1251,18 @@ static void dumpStatusToUsb() {
 			         static_cast<int>(native_haptics_stats[8]),
 			         static_cast<unsigned>((native_haptics_stats[5] >> 8) & 0xff));
 			logRingPush(hrow, strlen(hrow));
+			logRingPush("\r\n", 2);
+		}
+		if (&native_buttons_stats[0] != nullptr) {
+			char brow[128];
+			snprintf(brow, sizeof(brow),
+			         "BTN st=%d irq=%d rep=%d mask=0x%x err=%d",
+			         static_cast<int>(native_buttons_stats[0]),
+			         static_cast<int>(native_buttons_stats[1]),
+			         static_cast<int>(native_buttons_stats[2]),
+			         static_cast<unsigned>(native_buttons_stats[3]),
+			         static_cast<int>(native_buttons_stats[8]));
+			logRingPush(brow, strlen(brow));
 			logRingPush("\r\n", 2);
 		}
 		if (&native_flash_stats[0] != nullptr) {
