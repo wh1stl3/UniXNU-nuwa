@@ -175,7 +175,7 @@ constexpr uint32_t kOpUsbPropGet         = 0x32u;
 constexpr uint32_t kOpUsbPropSet         = 0x33u;
 constexpr uint32_t kOpBoardPropGet       = 0x50u;
 constexpr uint32_t kOpBoardPropSet       = 0x51u;
-constexpr uint32_t kXmPropMtbfCurrent    = 0x55u; /* 85: XM_PROP_MTBF_CURRENT (mA) */
+constexpr uint32_t kXmPropMtbfCurrent    = 0x5Du; /* 93: SM8550 XM_PROP_MTBF_CURRENT (mA, LineageOS/android_kernel_xiaomi_sm8550 qti_battery_charger.c:252) */
 
 // Battery property IDs
 constexpr uint32_t kBattPropStatus       = 0u;
@@ -2836,7 +2836,7 @@ static void adspThreadEntry(void *, wait_result_t) {
 						__atomic_store_n(&gChgBoostApplied, wantMa, __ATOMIC_RELEASE);
 					}
 				}
-				// Xiaomi XM_PROP_MTBF_CURRENT (0x55): readback via op=0x50; on SDP write 1500 mA via op=0x51
+				// Xiaomi XM_PROP_MTBF_CURRENT (0x5D / 93 on SM8550): readback via op=0x50; on SDP write 1500 mA via op=0x51
 				// with ~15s periodic keep-alive while VBUS >= 4600 mV.
 				uint32_t mtbfRb = 0u;
 				if (glink.queryBattmgrProp(kOpBoardPropGet, kXmPropMtbfCurrent, &mtbfRb)) {
