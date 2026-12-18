@@ -25,3 +25,7 @@
 - **`COM3 ls /Applications`（全部 32 个原厂 App 完整可见）**：`Health.app`、`MobileStore.app`、`News.app`、`Shortcuts.app`、`Stocks.app`、`Podcasts.app`、`Reminders.app`、`Measure.app`、`Fitness.app`、`Compass.app`、`Home.app`、`Bridge.app`、`Magnifier.app`、`Freeform.app`、`Calculator.app`、`AppleTV.app`、`Passbook.app`、`MobileNotes.app`、`Tips.app`、`VoiceMemos.app`、`MobileTimer.app`、`SequoiaTranslator.app`、`FaceTime.app`、`FindMy.app`、`Maps.app`、`Contacts.app`、`Files.app`、`Books.app`、`MobileCal.app`、`Music.app`、`Weather.app`、`MobileMail.app`；
 - **小组件与渲染**：`chronod`、`SpringBoard`、`backboardd`、`PosterBoard`、`FitnessWidget` 全部正常打开 GPU 客户端（`ref=0` 零沙盒拒绝），`flips=314 dir=314 cpy=0`、`pk=60.8 FPS`、`VB irq=351 sp=0 flt=0`、`GPU8 flt=0`、`BO[0] mb=9/28`；
 - **全栈零回归**：`WIFI bss=21 ctl=sess:1/conn:1/disc:0`、`SPK st=3 otp=69/0`、`AUD svc=1/1/2/3`、`DATA st=2 er=0`、`MEM 9214MB`、`PSCI att=102 pd=102 err=0`；本次 SDP 450 mA 实测非净充（`+239 mA`），验完自动退回 `fastboot` 待机。
+
+## 2026-12-18 实机目视更正
+- VFS 层 `/Applications` 已可见全部 32 个 staged 原厂 App（`APPS staged=5/0`），且桌面小组件较此前多出 1 个；
+- **SpringBoard 桌面 App 图标与此前无区别**（仍仅显示原有几个图标），`.nuwa-mi-rescan-v2` 尚未触发 `MobileInstallation` 将新增 `/Applications/*.app` 刷到 SpringBoard 图标层，列为后续专项排查项。
