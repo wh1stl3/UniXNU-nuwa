@@ -16,7 +16,14 @@
 #include <stdarg.h>
 #include <string.h>
 
+#include <sys/errno.h>
+#include <sys/kern_control.h>
+#include <sys/kpi_mbuf.h>
 #include "nw_abi.h"
+#include "nw_control_endpoint.h"
+
+extern "C" void _disable_preemption(void);
+extern "C" void _enable_preemption(void);
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -58,6 +65,22 @@ uint64_t pNow() {
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000000ULL;
+}
+
+uint64_t pNowNs() {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+uint64_t pBootNs() {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+	return ns;
+}
+
+void pBusyDelayUs(unsigned int us) {
+	if (us > 0u) IODelay(us);
 }
 
 void pLog(int level, const char *line) {
@@ -435,6 +458,109 @@ void workerWait(unsigned ms) {
 	(void)thread_block(THREAD_CONTINUE_NULL);
 }
 
+struct ControlClient { uint64_t session; uint32_t unit; };
+kern_ctl_ref gControlRef = nullptr;
+IOLock *gControlLock = nullptr;
+ControlClient *gControlClient = nullptr;
+volatile int32_t gControlRc = -1;
+
+errno_t controlError(int status) {
+	switch (status) {
+	case NW_CONTROL_OK: return 0;
+	case NW_CONTROL_INVALID: return EINVAL;
+	case NW_CONTROL_BUSY: return EWOULDBLOCK;
+	case NW_CONTROL_NOT_READY: return ENXIO;
+	case NW_CONTROL_AUTH_FAILED: return EACCES;
+	case NW_CONTROL_TIMED_OUT: return ETIMEDOUT;
+	case NW_CONTROL_UNSUPPORTED: return EOPNOTSUPP;
+	case NW_CONTROL_NO_MEMORY: return ENOBUFS;
+	case NW_CONTROL_NOT_FOUND: return ENOENT;
+	case NW_CONTROL_STALE: return ESTALE;
+	default: return EIO;
+	}
+}
+
+errno_t controlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information) {
+	auto *owner = static_cast<ControlClient *>(IOMallocData(sizeof(ControlClient)));
+	if (!owner) return ENOMEM;
+	const int status = nw_wifi_control_attach(&owner->session);
+	if (status) { IOFreeData(owner, sizeof(*owner)); return controlError(status); }
+	owner->unit = address->sc_unit;
+	IOLockLock(gControlLock); gControlClient = owner; IOLockUnlock(gControlLock);
+	*information = owner;
+	return 0;
+}
+
+errno_t controlDisconnect(kern_ctl_ref, uint32_t, void *information) {
+	if (!information) return 0;
+	auto *owner = static_cast<ControlClient *>(information);
+	nw_wifi_control_detach(owner->session);
+	IOLockLock(gControlLock); if (gControlClient == owner) gControlClient = nullptr; IOLockUnlock(gControlLock);
+	IOFreeData(owner, sizeof(*owner));
+	return 0;
+}
+
+int controlReadMbuf(void *source, void *destination, size_t length) {
+	return mbuf_copydata(static_cast<mbuf_t>(source), 0, length, destination);
+}
+
+errno_t controlReceive(kern_ctl_ref, uint32_t, void *information, mbuf_t packet, int) {
+	auto *owner = static_cast<ControlClient *>(information);
+	const int status = nw_wifi_control_receive(owner->session, mbuf_pkthdr_len(packet), controlReadMbuf, packet);
+	mbuf_freem(packet);
+	return controlError(status);
+}
+
+void controlReceived(kern_ctl_ref, uint32_t, void *information, int) {
+	nw_wifi_control_writable(static_cast<ControlClient *>(information)->session);
+}
+
+errno_t controlGetOption(kern_ctl_ref, uint32_t, void *information, int option, void *bytes, size_t *length) {
+	if (option != NW_CONTROL_GET_SESSION) return ENOPROTOOPT;
+	if (!length) return EINVAL;
+	if (!bytes || *length < sizeof(uint64_t)) { *length = sizeof(uint64_t); return EMSGSIZE; }
+	const uint64_t session = static_cast<ControlClient *>(information)->session;
+	memcpy(bytes, &session, sizeof(session));
+	*length = sizeof(session);
+	return 0;
+}
+
+int controlSend(void *, uint64_t session, const void *bytes, size_t length) {
+	IOLockLock(gControlLock);
+	const bool active = gControlClient && gControlClient->session == session;
+	const uint32_t unit = active ? gControlClient->unit : 0u;
+	IOLockUnlock(gControlLock);
+	if (!active) return NW_CONTROL_SEND_CLOSED;
+	const errno_t result = ctl_enqueuedata(gControlRef, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
+	if (!result) return NW_CONTROL_SEND_OK;
+	if (result == ENOBUFS || result == EWOULDBLOCK) return NW_CONTROL_SEND_AGAIN;
+	return NW_CONTROL_SEND_CLOSED;
+}
+
+void controlWake(void *) { wakeWorker(); }
+
+int controlStart() {
+	if (gControlRef) return 0;
+	if (!gControlLock) gControlLock = IOLockAlloc();
+	if (!gControlLock) return ENOMEM;
+	kern_ctl_reg registration{};
+	snprintf(registration.ctl_name, sizeof(registration.ctl_name), "%s", NW_CONTROL_NAME);
+	registration.ctl_flags = CTL_FLAG_PRIVILEGED | CTL_FLAG_REG_EXTENDED;
+	registration.ctl_sendsize = 256 * 1024;
+	registration.ctl_recvsize = 512 * 1024;
+	registration.ctl_connect = controlConnect;
+	registration.ctl_disconnect = controlDisconnect;
+	registration.ctl_send = controlReceive;
+	registration.ctl_getopt = controlGetOption;
+	registration.ctl_rcvd = controlReceived;
+	const errno_t result = ctl_register(&registration, &gControlRef);
+	if (result) return result;
+	const nw_control_transport transport{ nullptr, controlSend, controlWake };
+	const int status = nw_wifi_control_transport_set(&transport);
+	if (status) { ctl_deregister(gControlRef); gControlRef = nullptr; return controlError(status); }
+	return 0;
+}
+
 bool netStart() {
 	struct nw_wifi_status status;
 	nw_wifi_status_get(&status);
@@ -496,17 +622,60 @@ extern "C" void nuwa_wifi_nw_diag(char *buf, size_t cap) {
 	const uint32_t dpDi = (&nuwa_wifi_dp_stats != nullptr) ? __atomic_load_n(&nuwa_wifi_dp_stats[3], __ATOMIC_RELAXED) : 0u;
 	const uint32_t ip4 = (&nuwa_wifi_ip4_be != nullptr) ? __atomic_load_n(&nuwa_wifi_ip4_be, __ATOMIC_ACQUIRE) : 0u;
 	const uint8_t *ipb = reinterpret_cast<const uint8_t *>(&ip4);
-	snprintf(buf, cap, "mhi=%x ee=%x flt=%x aspm=%u/%u/%x dp=%u/%u/%u/%u ip=%u.%u.%u.%u net=%u/%u/%u/%u[%s] log=[%.32s]",
+	struct nw_control_stats cstat{};
+	nw_wifi_control_stats_get(&cstat);
+	snprintf(buf, cap, "mhi=%x ee=%x flt=%x aspm=%u/%u/%x ctl=sess:%llu/conn:%llu/disc:%llu dma_fail=%u dp=%u/%u/%u/%u ip=%u.%u.%u.%u net=%u/%u/%u/%u[%s] log=[%.24s]",
 	         mhiSt, ee, gFault ? static_cast<unsigned>(*gFault) : 0u,
 	         __atomic_load_n(&gAspmEn, __ATOMIC_RELAXED),
 	         __atomic_load_n(&gAspmSup, __ATOMIC_RELAXED),
 	         __atomic_load_n(&gAspmCtl, __ATOMIC_RELAXED),
+	         static_cast<unsigned long long>(cstat.active_session ? 1ULL : 0ULL),
+	         static_cast<unsigned long long>(cstat.connections),
+	         static_cast<unsigned long long>(cstat.disconnections),
+	         gArena.failures,
 	         dpTx, dpRx, dpDo, dpDi, ipb[0], ipb[1], ipb[2], ipb[3],
 	         __atomic_load_n(&nuwa_wifi_net_stats[0], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[1], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[2], __ATOMIC_RELAXED),
 	         __atomic_load_n(&nuwa_wifi_net_stats[3], __ATOMIC_RELAXED),
 	         hist, gLastNwLog);
+}
+
+extern "C" void nuwa_wifi_scan_now(char *buf, size_t cap) {
+	if (!buf || cap == 0u) return;
+	const uint32_t before = nw_wifi_stats.scans;
+	(void)nw_wifi_scan(nullptr, 0);
+	wakeWorker();
+	for (unsigned i = 0; i < 60u && nw_wifi_stats.scans == before; ++i) IOSleep(100);
+	const int n = nw_wifi_bss_count();
+	size_t off = static_cast<size_t>(snprintf(buf, cap, "WIFI_SCAN_NOW bss=%d scans=%u\r\n", n, nw_wifi_stats.scans));
+	for (int i = 0; i < n && i < 16 && off + 88u < cap; ++i) {
+		struct nw_bss_info b{};
+		if (nw_wifi_bss_get(i, &b) != 0) continue;
+		char ssid[33];
+		const size_t sl = b.ssid_len <= 32u ? b.ssid_len : 32u;
+		memcpy(ssid, b.ssid, sl);
+		ssid[sl] = '\0';
+		const char *sec = (b.caps & 0x0010u) ? "WPA" : "OPEN";
+		for (size_t p = 0; p + 2u <= b.ie_len; ) {
+			const uint8_t eid = b.ie[p], elen = b.ie[p + 1u];
+			if (p + 2u + elen > b.ie_len) break;
+			if (eid == 48u && elen >= 8u) {
+				sec = "WPA2";
+				for (size_t q = p + 2u; q + 4u <= p + 2u + elen; ++q) {
+					if (b.ie[q] == 0x00u && b.ie[q + 1u] == 0x0fu && b.ie[q + 2u] == 0xacu && b.ie[q + 3u] == 0x08u) {
+						sec = "WPA3";
+						break;
+					}
+				}
+			}
+			p += 2u + elen;
+		}
+		off += static_cast<size_t>(snprintf(buf + off, cap - off,
+		    "  [%02d] %uMHz %ddBm %s bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=%s\r\n",
+		    i, b.freq_mhz, static_cast<int>(b.signal_dbm), sec,
+		    b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5], ssid));
+	}
 }
 
 extern "C" void nuwa_wifi_nw_status(uint32_t *outStart, int32_t *outRc, uint32_t *outStage,
@@ -528,7 +697,14 @@ extern "C" void nuwa_wifi_nw_run(volatile uint32_t *bar, size_t barBytes,
 	if (!arenaInit(va, iova, streamInit(va, iova, bytes))) { gStartRc = -20; return; }
 	if (!findCaps()) { gStartRc = -21; return; }
 	publishMac();
-	static const struct lx_platform plat = { pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree, pDmaAlloc, pDmaFree, pDmaMap, pDmaSync, pFwGet };
+	static const struct lx_platform plat = {
+		pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree, pDmaAlloc, pDmaFree, pDmaMap, pDmaSync, pFwGet,
+		pNowNs, pBootNs, pBusyDelayUs, _disable_preemption, _enable_preemption
+	};
+	nw_wifi_set_platform(&plat);
+	const int ctlRc = controlStart();
+	__atomic_store_n(&gControlRc, ctlRc, __ATOMIC_RELEASE);
+	nwLog(ctlRc ? 3 : 5, "wifi: control socket %s rc=%d", NW_CONTROL_NAME, ctlRc);
 	static struct nw_board board;
 	board.bar = const_cast<uint32_t *>(bar);
 	board.bar_len = barBytes;
@@ -539,6 +715,8 @@ extern "C" void nuwa_wifi_nw_run(volatile uint32_t *bar, size_t barBytes,
 	board.cfg_write = pCfgWrite;
 	board.msi_target = pMsiTarget;
 	board.map_phys = nullptr;
+	board.diagnostics = 0u;
+	board.pci_mrrs = 512u;
 
 	const int r = nw_wifi_start(&plat, &board);
 	__atomic_store_n(&gStartRc, r, __ATOMIC_RELEASE);

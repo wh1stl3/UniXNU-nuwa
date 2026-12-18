@@ -38,6 +38,7 @@ extern uint32_t ml_outside_memory_pages __attribute__((weak_import));
 extern uint32_t ml_outside_memory_refused __attribute__((weak_import));
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted) __attribute__((weak_import));
+void nuwa_wifi_scan_now(char *buf, size_t cap) __attribute__((weak_import));
 }
 
 #include "../common/AppsSmmuLock.h"
@@ -1298,10 +1299,15 @@ static void handleBulkCmd(const char *cmd) {
 		         (&native_adreno_fence_wait[0] != nullptr ? static_cast<unsigned>(native_adreno_fence_wait[3]) : 0u));
 		logRingPush(row, strlen(row));
 	} else if (strcmp(cmd, "wifi") == 0) {
-		char wrow[160] = {};
+		char wrow[300] = {};
 		if (&nuwa_wifi_status_row != nullptr) nuwa_wifi_status_row(wrow, sizeof(wrow));
 		logRingPush(wrow[0] ? wrow : "WIFI unavailable", wrow[0] ? strlen(wrow) : 16u);
 		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "wifi-scan") == 0) {
+		static char sbuf[1536];
+		sbuf[0] = '\0';
+		if (&nuwa_wifi_scan_now != nullptr) nuwa_wifi_scan_now(sbuf, sizeof(sbuf));
+		logRingPush(sbuf[0] ? sbuf : "WIFI_SCAN_NOW unavailable\r\n", sbuf[0] ? strlen(sbuf) : 27u);
 	} else if (strcmp(cmd, "adsp") == 0) {
 		char arow[200] = {};
 		if (&nuwa_adsp_status_row != nullptr) nuwa_adsp_status_row(arow, sizeof(arow));
