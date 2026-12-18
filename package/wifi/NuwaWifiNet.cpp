@@ -63,6 +63,7 @@ extern "C" volatile uint32_t nuwa_wifi_dp_stats[4];
 extern "C" volatile uint32_t nuwa_wifi_ip4_be;
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
+extern "C" volatile uint32_t nuwa_wifi_aj_stats[6];
 
 namespace {
 
@@ -79,14 +80,14 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
   kAbortScan = 382, kVirtualIfState = 503, kProtocolCleanupComplete = 560,
 };
 // events
 enum { kScanTypeCached = 3 };
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
 // results of an association, as the framework numbers them
-enum { kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
+enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
 struct channel { uint32_t version, channel, flags; };
 struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
@@ -108,6 +109,7 @@ static_assert(sizeof(link_event) == 32, "link event layout");
 
 ifnet_t gIf;
 IOService *gController;
+volatile uint32_t gCtlAttached = 0;
 volatile bpf_tap_mode gBpfMode = BPF_MODE_DISABLED;
 volatile bpf_packet_func gBpfTap = nullptr;
 uint8_t gMac[6];
@@ -115,6 +117,7 @@ lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
 bool gKeyed;   // the last join used a passphrase
+uint32_t gAuthLower = 1, gAuthUpper = 0;
 uint32_t gRxFrames, gRxErrors; int gRxLastError;
 uint32_t gRxNoBuffer, gRxChains, gRxLongest;   // frames dropped for want of a buffer, frames that took a chain, the longest frame
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
@@ -139,6 +142,9 @@ void log(int level, const char *fmt, ...) {
 
 // ---- events to the framework: class IEEE 802.11 (6), subclass 1, data starting with the interface name ----
 void post_event(uint32_t code, const void *payload, size_t length) {
+  if (code == kEvPowerChanged) {
+    __atomic_fetch_add(&nuwa_wifi_aj_stats[5], 1u, __ATOMIC_RELAXED);
+  }
   uint8_t data[128]; if (length > sizeof data - 16) length = sizeof data - 16;
   memset(data, 0, 16); snprintf(reinterpret_cast<char *>(data), 16, "en0"); if (length) memcpy(data + 16, payload, length);
   struct kev_msg msg; memset(&msg, 0, sizeof msg);
@@ -170,6 +176,7 @@ thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
 void on_connect_done(int result) {
   gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
+  __atomic_store_n(&nuwa_wifi_aj_stats[4], static_cast<uint32_t>(gAssocResult), __ATOMIC_RELAXED);
   log(6, "wifi-net: join finished: module result %d", result);
   if (result == NW_RES_OK) { post_link(true); }
   post_event(kEvAssocDone, nullptr, 0);
@@ -450,7 +457,17 @@ int apple80211(bool set, apple80211req &rq) {
         sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
       }
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan req type=%d st=%u ssid=%u ch=%u held=%d", type, scanType, ssidLength, frequencies, nw_wifi_bss_count()); }
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+        __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE); gScanCursor = 0; gResultsShown = 24;
+        if (gCachedScan) {
+          uint64_t at; clock_interval_to_deadline(10, kMillisecondScale, &at);
+          thread_call_enter_delayed(gCachedScan, at);
+        } else {
+          on_scan_done();
+        }
+        return 0;
+      }
       const uint64_t now = continuous_ms();
       if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
@@ -475,25 +492,50 @@ int apple80211(bool set, apple80211req &rq) {
       unsigned keyLength = a.key_length;
       if (hasKey && a.key_cipher == 6 && a.key_length == 32) { static const char hex[] = "0123456789abcdef"; for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; } keyLength = 64; }
       else if (hasKey && a.key_cipher == 10 && (a.key_length < 8 || a.key_length > 63)) { memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a); return EINVAL; }
-      gAssocResult = kAssocFailed; gUserJoin = true;
+      gAuthLower = a.auth_lower ? a.auth_lower : 1u;
+      gAuthUpper = a.auth_upper ? a.auth_upper : (hasKey ? 8u : 0u);
+      gAssocResult = kAssocPending; gUserJoin = true;
       log(6, "wifi-net: join: ssid length %u, bssid given %d, key length %u cipher %u", a.ssid_length, hasBssid, a.key_length, a.key_cipher);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
+      if (!r) nuwa_wifi_wake();
+      else gAssocResult = kAssocFailed;
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
-    case kDisassociate: case kDeauth: gUserJoin = true; log(6, "wifi-net: leave"); nw_wifi_disconnect(); post_link(false); return 0;
+    case kDisassociate: case kDeauth:
+      gUserJoin = true; gAuthUpper = 0; gKeyed = false;
+      log(6, "wifi-net: leave"); nw_wifi_disconnect(); nuwa_wifi_wake(); post_link(false); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey:
     case kSsid: case kBssid: case kChannel: return 0;
+    // Ported from rui12366B/UniXNU-gts7xlwifi T970WifiNet.cpp:620-633 (BSD-2-Clause-Patent):
+    // 20H392 Apple80211SetProperty XML plist {key: value} (WifidEnumeratedInfra, IPConfigurationBusy, etc.) + power/mode switches.
+    case 383: {
+      uint8_t head[512];
+      if (copy_in(rq, head, sizeof head)) return EFAULT;
+      char key[64] = "?";
+      for (size_t i = 8; i + 6 < sizeof head && head[i]; i++) {
+        if (!memcmp(head + i, "<key>", 5)) {
+          size_t k = 0; i += 5;
+          while (i < sizeof head && head[i] != '<' && k + 1 < sizeof key) key[k++] = static_cast<char>(head[i++]);
+          key[k] = 0; break;
+        }
+      }
+      static char seen[16][64]; static unsigned seenCount; bool known = false;
+      for (unsigned i = 0; i < seenCount; i++) if (!strcmp(seen[i], key)) known = true;
+      if (!known) { if (seenCount < 16) strlcpy(seen[seenCount++], key, sizeof seen[0]); log(6, "wifi-net: property %s set (accepted)", key); }
+      return 0; }
+    case 470: case 471: case 473: return 0;
     default: return EOPNOTSUPP;
     }
   }
   switch (type) {
-  case kPower:
-    rq.req_val = gPower ? 1 : 0;
-    if (rq.req_data && rq.req_len > 0) { w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24); }
-    return 0;
+  case kPower: {
+    const uint32_t pwr = (gPower && st.state != NW_STA_OFF) ? 1u : 0u;
+    rq.req_val = static_cast<int32_t>(pwr);
+    if (rq.req_data && rq.req_len > 0) { w[0] = 1; w[1] = 1; w[2] = pwr; return copy_out(rq, w, 24); }
+    return 0; }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
-  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);   // {version, lower: open system, upper: WPA2 personal or none}
+  case kAuthType: w[0] = 1; w[1] = gAuthLower; w[2] = (st.state >= NW_STA_ASSOC) ? gAuthUpper : 0u; w[3] = 0u; return copy_out(rq, w, 16);   // {version, lower, upper, ext}
   case kCipherKey: w[0] = 1; w[1] = 0; w[2] = gKeyed ? 4u : 0u; return copy_out(rq, out.raw, 92);   // struct apple80211_key: {version, key_len=0, key_cipher_type(0=NONE,4=CCMP)}
   case kPowerSave: return answer_value(rq, 1);
   case kCardCaps: {   // TKIP, AES, AES-CCM, PM, short slot/preamble, WPA1, WPA2, WME, SGI-20, named-scan(22), scan-done(46), MFP(48,49), SAE(75,76)
@@ -538,6 +580,12 @@ int apple80211(bool set, apple80211req &rq) {
     out.res.noise_known = 1; out.res.noise = -95; out.res.rssi = st.signal_dbm; out.res.snr = st.signal_dbm + 95;
     memcpy(out.res.bssid, st.bssid, 6); out.res.ssid_length = st.ssid_len <= 32 ? st.ssid_len : 32; memcpy(out.res.ssid, st.ssid, out.res.ssid_length);
     return copy_out(rq, &out.res, sizeof out.res); }
+  case kRssiBounds: {   // {version, rssi_min, rssi_max, rssi_threshold} in dBm; without this 20H392 wifid keeps threshold=+7 and rejects all auto-join candidates
+    const int32_t b[4] = { 1, -100, -10, -85 };
+    return copy_out(rq, b, sizeof b); }
+  case kChannelsInfo: {
+    const uint32_t hdr[4] = { 1, 0, 0, 0 };
+    return copy_out(rq, hdr, sizeof hdr); }
   default: return EOPNOTSUPP;
   }
 }
@@ -573,6 +621,13 @@ errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
     }
     __atomic_store_n(&nuwa_wifi_net_stats[3], static_cast<uint32_t>(rq.req_type), __ATOMIC_RELAXED);
     int e = apple80211(is_set, rq);
+    if (is_set && rq.req_type == kScanReqMultiple) {
+      __atomic_fetch_add(&nuwa_wifi_aj_stats[0], 1u, __ATOMIC_RELAXED);
+      __atomic_store_n(&nuwa_wifi_aj_stats[1], static_cast<uint32_t>(e), __ATOMIC_RELAXED);
+    } else if (is_set && rq.req_type == kAssociate) {
+      __atomic_fetch_add(&nuwa_wifi_aj_stats[2], 1u, __ATOMIC_RELAXED);
+      __atomic_store_n(&nuwa_wifi_aj_stats[3], static_cast<uint32_t>(e), __ATOMIC_RELAXED);
+    }
     memcpy(raw + 20u, &rq.req_val, sizeof(rq.req_val));
     memcpy(raw + 24u, &rq.req_len, sizeof(rq.req_len));
     {
@@ -669,6 +724,7 @@ extern "C" volatile uint32_t nuwa_wifi_dp_stats[4];
 extern "C" volatile uint32_t nuwa_wifi_ip4_be;
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8];
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos;
+extern "C" volatile uint32_t nuwa_wifi_aj_stats[6];
 
 namespace {
 
@@ -805,9 +861,19 @@ void log_busy() {
 }
 
 // While joined, every 10 s: the address, the packet counts and the kinds of traffic (whoever made the join).
+// Also nudge wifid with kEvPowerChanged at 2s/8s/15s after en0 + supplicant + radio are ready if no kAssociate arrived.
 void trafficLog(void *, wait_result_t) {
+  unsigned readySec = 0;
   for (unsigned second = 1;; ++second) {
     IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
+    if (gIf && gPower && __atomic_load_n(&gCtlAttached, __ATOMIC_ACQUIRE) &&
+        st.state >= NW_STA_IDLE && st.state < NW_STA_AUTH && !gUserJoin) {
+      ++readySec;
+      if ((readySec == 2u || readySec == 8u || readySec == 15u) &&
+          __atomic_load_n(&nuwa_wifi_aj_stats[2], __ATOMIC_RELAXED) == 0u) {
+        post_event(kEvPowerChanged, nullptr, 0);
+      }
+    }
     if (st.state != NW_STA_UP) continue;
     check_input(); if (second % 10 == 0) log_traffic();
   }
@@ -883,12 +949,14 @@ extern "C" volatile uint32_t nuwa_wifi_dp_stats[4] = { 0, 0, 0, 0 };
 extern "C" volatile uint32_t nuwa_wifi_ip4_be = 0;
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8] = { 0 };
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos = 0;
+extern "C" volatile uint32_t nuwa_wifi_aj_stats[6] = { 0, 0, 0, 0, 0, 0 };
 
 extern "C" void nuwa_wifi_net_flush_rx(void) { flush_rx(); }
 
 // Called from NuwaWifiNw::controlConnect() when unixnu-wpa_supplicant attaches to org.unixnu.wifi.control:
 // if en0 is already up, re-emit kEvPowerChanged so wifid retries auto-join after boot race.
 extern "C" void nuwa_wifi_net_on_control_attached(void) {
+  __atomic_store_n(&gCtlAttached, 1u, __ATOMIC_RELEASE);
   if (gIf && gPower) {
     log(6, "wifi-net: supplicant attached, posting power event for auto-join");
     post_event(kEvPowerChanged, nullptr, 0);
@@ -919,6 +987,7 @@ extern "C" void nuwa_wifi_net_start(const uint8_t mac[6]) {
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
   __atomic_store_n(&nuwa_wifi_net_stats[0], 2u, __ATOMIC_RELEASE);
   nw_wifi_set_events(&gEvents);
+  if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
   publish_registry("en0");
   // nuwa-wifi-aj=0 leaves joining to Settings even when the container holds join.txt.
   { uint32_t aj = 1; PE_parse_boot_argn("nuwa-wifi-aj", &aj, sizeof aj);

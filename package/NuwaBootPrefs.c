@@ -1010,6 +1010,74 @@ bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
 	(*written)++;
 }
 
+static void
+bp_ensure_dir_owner(proc_t p, user_addr_t scratch, const char *dir,
+    uid_t uid, gid_t gid, mode_t mode,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	if (bp_mkdir_p(p, scratch, dir, mode) != 0 ||
+	    bp_copy_path(scratch, dir, 0x200) != 0) {
+		(*failed)++;
+		return;
+	}
+	vnode_t vp = NULLVP;
+	vfs_context_t ctx = vfs_context_current();
+	if (vnode_lookup(dir, 0, &vp, ctx) != 0 || !vp) {
+		(*failed)++;
+		return;
+	}
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_uid);
+	VATTR_WANTED(&va, va_gid);
+	VATTR_WANTED(&va, va_mode);
+	int need_chown = 0, need_chmod = 0;
+	if (vnode_getattr(vp, &va, ctx) == 0) {
+		if (VATTR_IS_SUPPORTED(&va, va_uid) && VATTR_IS_SUPPORTED(&va, va_gid) &&
+		    (va.va_uid != uid || va.va_gid != gid)) {
+			need_chown = 1;
+		}
+		if (VATTR_IS_SUPPORTED(&va, va_mode) && (va.va_mode & 0777) != mode) {
+			need_chmod = 1;
+		}
+	}
+	vnode_put(vp);
+	if (!need_chown && !need_chmod) {
+		(*skipped)++;
+		return;
+	}
+	struct open_args oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW, .mode = 0 };
+	int32_t fd = -1;
+	if (open(p, &oa, &fd) != 0 || fd < 0) {
+		(*failed)++;
+		return;
+	}
+	if (need_chown) {
+		struct fchown_args ca = { .fd = fd, .uid = (int)uid, .gid = (int)gid };
+		int32_t cres = 0;
+		(void)fchown(p, &ca, &cres);
+	}
+	if (need_chmod) {
+		struct fchmod_args ma = { .fd = fd, .mode = mode };
+		int32_t mres = 0;
+		(void)fchmod(p, &ma, &mres);
+	}
+	struct close_args cla = { .fd = fd };
+	int32_t clres = 0;
+	(void)sys_close(p, &cla, &clres);
+	(*written)++;
+}
+
+static void
+bp_ensure_wifi_persist_dirs(proc_t p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	bp_ensure_dir_owner(p, scratch, "/private/var/Keychains", 64, 64, 0755, written, skipped, failed);
+	bp_ensure_dir_owner(p, scratch, "/private/var/preferences/SystemConfiguration", 0, 0, 0755, written, skipped, failed);
+	bp_ensure_dir_owner(p, scratch, "/private/var/db/dhcpclient", 0, 0, 0755, written, skipped, failed);
+	bp_ensure_dir_owner(p, scratch, "/private/var/db/dhcpclient/leases", 0, 0, 0755, written, skipped, failed);
+}
+
 void
 nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 {
@@ -1027,6 +1095,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	 */
 	/* Keep skip_setup seed's native Apple com.apple.purplebuddy.plist intact. */
 	bp_mount_cryptex_os_view(p, scratch);
+	bp_ensure_wifi_persist_dirs(p, scratch, &written, &skipped, &failed);
 	bp_drop_user_ls_store(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_wallpaper_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_icons_cache(p, scratch, &written, &skipped, &failed);
