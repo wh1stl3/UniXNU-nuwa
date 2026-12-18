@@ -18,6 +18,7 @@ extern "C" {
 #include "FtsTouchCore.h"
 #include "GeniSpi.h"
 #include "NuwaTouchBoard.h"
+#include "NuwaEdgeFilter.h"
 #include "../nuwa-usb-debug/NuwaAutotestCore.h"
 #include "SmmuBypass.h"
 
@@ -503,37 +504,29 @@ void stage4PollLoop(Session &s) {
             if (&nuwa_backlight_in_sleep_guard && nuwa_backlight_in_sleep_guard()) {
                 n = 0;
             }
-            static bool palmSuppressed = false;
-            static int palmStartX = 0;
+            static struct nuwa_edge_filter_state edgeFilter = {false, 0};
             if (n > 0) {
-                /* Curved-screen edge palm rejection (outer 16px on left/right curved edges,
-                 * above the keyboard/bottom area ry < 21000 so '123'/shift/enter keys work). */
-                const int rx = pts[0].x;
-                const int ry = pts[0].y;
-                const bool inCurvedEdge = (ry < 21000) && (rx < 160 || rx > 14240);
-                if (!s.hidDown) {
-                    if (inCurvedEdge && !palmSuppressed) {
-                        palmSuppressed = true;
-                        palmStartX = rx;
-                    }
-                    if (palmSuppressed) {
-                        int dx = rx - palmStartX;
-                        if (dx < 0) dx = -dx;
-                        if (dx < 240 && inCurvedEdge) {
-                            publishRow(s);
-                            IOSleep(2);
-                            continue;
-                        }
-                        palmSuppressed = false;
-                    }
+                struct nuwa_edge_point epts[FTS_SLOTS];
+                unsigned en = 0;
+                for (unsigned i = 0; i < n && i < FTS_SLOTS; ++i) {
+                    epts[en].x = pts[i].x;
+                    epts[en].y = pts[i].y;
+                    epts[en].id = static_cast<uint8_t>(pts[i].id);
+                    ++en;
+                }
+                const int sel = nuwa_edge_filter_select(&edgeFilter, s.hidDown, epts, en);
+                if (sel < 0) {
+                    publishRow(s);
+                    IOSleep(2);
+                    continue;
                 }
                 int hx = 0, hy = 0;
-                fts_map_point(&s.map, pts[0].x, pts[0].y, &hx, &hy);
-                s.lastX = pts[0].x;
-                s.lastY = pts[0].y;
+                fts_map_point(&s.map, pts[sel].x, pts[sel].y, &hx, &hy);
+                s.lastX = pts[sel].x;
+                s.lastY = pts[sel].y;
                 s.lastHx = hx;
                 s.lastHy = hy;
-                s.lastId = static_cast<uint8_t>(pts[0].id);
+                s.lastId = static_cast<uint8_t>(pts[sel].id);
                 s.hidDown = true;
                 if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&
                     __atomic_load_n(&nuwa_hid_stage, __ATOMIC_ACQUIRE) == 5u) {
@@ -543,7 +536,7 @@ void stage4PollLoop(Session &s) {
                                                 s.lastId, 1);
                 }
             } else {
-                palmSuppressed = false;
+                edgeFilter.palm_suppressed = false;
                 if (s.hidDown) {
                     s.hidDown = false;
                     if (hidEnabled && &nuwa_hid_send_1finger && &nuwa_hid_stage &&

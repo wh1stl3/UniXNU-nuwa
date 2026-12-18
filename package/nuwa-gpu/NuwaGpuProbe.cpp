@@ -1352,14 +1352,16 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 					acc->setProperty("IOClass", "AGXAccelerator");
 					acc->setProperty("NativeSandboxGrantProcess",
 					                 "backboardd,SpringBoard,iconservicesagent,Preferences,MobileSafari,kbd,InputUI,MobilePhone,MobileSlideShow,chronod,"
-					                 "com.apple.WebKit.GPU,com.apple.WebKit.WebContent,"
-					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,PhotosPosterProvider,"
+					                 "com.apple.WebKit.GPU,com.apple.WebKit.WebContent,com.apple.WebKit.Networking,"
+					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,KaleidoscopePoster,PhotosPosterProvider,"
 					                 "GradientPosterExtension,EmojiPosterExtension,PridePosterExtension,"
 					                 "UnityPosterExtension,ExtragalacticPoster,WallpaperPosterExtension,"
 					                 "WidgetRenderer_Default,WidgetRenderer_System,WeatherWidget,CalendarWidgetExtension,"
 					                 "ClockWidget,ClockWidgetExtension,NotesWidget,PhotosWidget,FilesWidget,"
 					                 "BatteriesWidget,TipsWidget,StocksWidget,SiriSuggestionsWidget,"
 					                 "NewsToday2,RemindersWidgetExtension,ShortcutsWidgetExtension,ContactsWidget");
+					acc->setProperty("NativeSandboxGrantEntitlement",
+					                 "com.apple.security.ts.opengl-or-metal,com.apple.posterkit.provider");
 					if (!acc->attach(plat)) {
 						acc->release();
 						accSt = 6;
