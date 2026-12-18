@@ -19,6 +19,8 @@ void nuwa_battery_static_init(void) __asm__("__GLOBAL__sub_I_NuwaBattery.cpp");
 void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
 void nuwa_haptics_probe(void) __attribute__((weak_import));
 void nuwa_bluetooth_start(void) __attribute__((weak_import));
+void nuwa_flash_probe(void) __attribute__((weak_import));
+void nuwa_rtc_persist_start(void) __attribute__((weak_import));
 volatile uint32_t nuwa_rtc_raw = 0;
 volatile int32_t nuwa_rtc_status = -1;
 }
@@ -738,6 +740,8 @@ bool nuwa_battery_install_with_transport(const NuwaSpmiTransport *transport) {
   nuwa_wifi_start();
   if (&nuwa_haptics_probe != nullptr) nuwa_haptics_probe();
   if (&nuwa_bluetooth_start != nullptr) nuwa_bluetooth_start();
+  if (&nuwa_flash_probe != nullptr) nuwa_flash_probe();
+  if (&nuwa_rtc_persist_start != nullptr) nuwa_rtc_persist_start();
   nuwa_camera_start();
   nuwa_baseband_start();
 #endif

@@ -135,6 +135,7 @@ def build(xnu_dir, archives_dir, output):
         "libNuwaCamera.a",
         "libNuwaBaseband.a",
         "libNuwaHaptics.a",
+        "libNuwaFlash.a",
         "libNuwaBluetooth.a",
         "libNuwaBacklight.a",
         "libNuwaTouch.a",
