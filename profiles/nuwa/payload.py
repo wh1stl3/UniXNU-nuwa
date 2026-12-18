@@ -21,8 +21,8 @@ GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
 GPU_PROFILES = {
     "nativemetal": {
-        "trustcache_sha256": "3df2b30839df114a6a9defc3182d987641fa7259e7d3b6e50298509f1ba495e1",
-        "addon_sha256": "53e6e92a20acb7d0379557cff44e30ff27907dd1faa35109dc41edb3b9b65d0f",
+        "trustcache_sha256": "07fdc7a756695a65929949ffa8ea8708a80746428b69bc53d376f93ee369d106",
+        "addon_sha256": "6ff7da8ce0a9ff3ff74838e1cbbfab73443499f5ed488144f6292869a2671f6f",
     },
     "adrenometal": {
         "trustcache_sha256": "9b7ed7211b8f1106fef9f0d4747c3463af16778663dd69a5ce3120b01491638f",

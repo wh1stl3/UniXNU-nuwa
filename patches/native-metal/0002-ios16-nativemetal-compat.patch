@@ -24,18 +24,55 @@
          return YES;
      }
      // Also honor explicit env override for standalone CLI harness testing on macOS.
-@@ -36192,8 +36197,9 @@
+@@ -36019,6 +36024,14 @@
+     if (nm_v2_ios_feature_sets_enabled(nm_v2_state_chip_id(nm_v2_state(self))) &&
+         (featureSet <= 10 || (featureSet >= 12 && featureSet <= 14))) {
++        if (featureSet == 2 || featureSet == 5 || featureSet == 8 || featureSet == 12) {
++            Dl_info caller{};
++            if (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
++                strstr(caller.dli_fname, "/RenderBox.framework/") != nullptr) {
++                return NO;
++            }
++        }
+         return YES;
+     }
+     return NO;
+@@ -36192,8 +36205,12 @@
  - (BOOL)supportsTextureSwizzle { return YES; }
  - (BOOL)supportsSRGBwrites { return YES; }
  - (BOOL)supportsBGR10A2 { return YES; }
 -- (BOOL)supportsExtendedXR10Formats { return YES; }
 -- (BOOL)supportsExtendedYUVFormats { return YES; }
-+- (BOOL)supportsExtendedXR10Formats { return NO; }
++- (BOOL)supportsExtendedXR10Formats {
++    const char *pn = getprogname();
++    return (pn && strstr(pn, "Poster") != nullptr && strcmp(pn, "PosterBoard") != 0) ? YES : NO;
++}
 +- (BOOL)isRGB10A2GammaSupported { return NO; }
 +- (BOOL)supportsExtendedYUVFormats { return NO; }
  - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
  - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
  - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
+@@ -36446,11 +36463,21 @@
+ #if !TARGET_OS_OSX
+-        // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
+-        // extensions require Apple1..3.
++        // iOS/iPadOS: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
++        // extensions require Apple1..3. However RenderBox.framework must NOT see Apple3+ on Adreno
++        // (matches AdrenoMetal familyForCaller: Apple3 enables Apple-TBDR RenderBox paths that
++        // corrupt WidgetKit snapshots).
+         case MTLGPUFamilyApple1:
+         case MTLGPUFamilyApple2:
+-        case MTLGPUFamilyApple3:
+             return YES;
++        case MTLGPUFamilyApple3: {
++            Dl_info caller{};
++            if (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
++                strstr(caller.dli_fname, "/RenderBox.framework/") != nullptr) {
++                return NO;
++            }
++            return YES;
++        }
+ #else
 @@ -39395,6 +39401,11 @@
          if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
          return nil;
