@@ -1053,9 +1053,9 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	bp_trigger_mi_rescan_v2(p, scratch, &written, &skipped, &failed);
 	/* One-shot clear of pre-cprotect chronod snapshot-cache so widgets regenerate cleanly. */
 	{
-		static const char cmark[] = "/private/var/mobile/Library/SpringBoard/.nuwa-chrono-cprotect-v2";
+		static const char cmark[] = "/private/var/mobile/Library/SpringBoard/.nuwa-chrono-cprotect-v3";
 		static const char csrc[]  = "/private/var/mobile/Library/Caches/com.apple.chrono/snapshot-cache";
-		static const char cdst[]  = "/private/var/mobile/Library/Caches/com.apple.chrono/snapshot-cache.stale-cp2";
+		static const char cdst[]  = "/private/var/mobile/Library/Caches/com.apple.chrono/snapshot-cache.stale-cp3";
 		if (bp_copy_path(scratch, cmark, 0x200) == 0) {
 			struct open_args coa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
 			int32_t cfd = -1;
