@@ -44,7 +44,15 @@ nuwa_hap_dev_t gDev;
 IOLock *gLock;
 Request gReq;
 uint64_t gStopDeadline;
+uint64_t gLastClickNs = 0;
+constexpr uint64_t kClickCooldownNs = 45000000ULL;
 int gMode = 1;
+
+uint64_t nowNs(void) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
@@ -172,8 +180,11 @@ void workerThread(void *, wait_result_t) {
             gReq.stop_req = 0;
             if (!gDev.streaming && dur_ms <= 16u) {
                 gStopDeadline = 0;
+                const uint64_t now = nowNs();
+                const bool fire = (gLastClickNs == 0u) || (now - gLastClickNs >= kClickCooldownNs);
+                if (fire) gLastClickNs = now;
                 IOLockUnlock(gLock);
-                rc = nuwa_hap_play_click(&gDev, amp);
+                rc = fire ? nuwa_hap_play_click(&gDev, amp) : 0;
             } else {
                 clock_interval_to_deadline(dur_ms, kMillisecondScale, &gStopDeadline);
                 IOLockUnlock(gLock);
