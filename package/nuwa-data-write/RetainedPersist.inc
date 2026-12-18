@@ -167,7 +167,7 @@ static bool persistClearLegacyAnchorLocked(uint64_t lba, const uint8_t *zeroBloc
 }
 
 static constexpr unsigned persistMax = CombinedRead::Max / Block;
-static_assert(persistMax == 32);
+static_assert(persistMax == 128);
 }
 
 extern "C" unsigned native_ufs_store_mode (void)
