@@ -2122,7 +2122,11 @@ def build(headers_archive, xnu_dir, output):
         )
         wifi_objs.extend([wifi_fw_store_o, fw_o])
     # Bundle prefix-mapped Ath12kWifiLegacy arm64-apple-ios16.0 objects into libNuwaWifi.a
-    ath12k_dir = DEVICE / ".bk-cache/ath12k-ios16-obj"
+    ath12k_dir = (
+        DEVICE / ".bk-cache/ath12k-ios16-obj"
+        if os.environ.get("NUWA_WIFI_LEGACY") == "1"
+        else DEVICE / ".bk-cache/ath12k-work/out-ios16"
+    )
     ath12k_objs = sorted(ath12k_dir.glob("*.o")) if ath12k_dir.is_dir() else []
     make_archive("libNuwaWifi.a", wifi_objs + ath12k_objs)
 

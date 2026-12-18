@@ -697,6 +697,15 @@ bp_mount_cryptex_os_view(struct proc *p, user_addr_t scratch)
 		nuwa_cryptex_os_stage = 5;
 	}
 	nuwa_cryptex_os_status = error;
+	/* Pre-create /private/var/ngpu/{xpc,wifi-bin} and union-bind them over /System/Library/xpc
+	 * and /usr/libexec before native_gpu_addon_prepare() extracts into them, so even a fresh
+	 * Data volume picks up org.unixnu.wifi.supplicant on the very first boot. */
+	if (bp_mkdir_p(p, scratch, "/private/var/ngpu/xpc", 0755) == 0) {
+		(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/xpc", "/System/Library/xpc", MNT_UNION);
+	}
+	if (bp_mkdir_p(p, scratch, "/private/var/ngpu/wifi-bin", 0755) == 0) {
+		(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/wifi-bin", "/usr/libexec", MNT_UNION);
+	}
 }
 
 /*

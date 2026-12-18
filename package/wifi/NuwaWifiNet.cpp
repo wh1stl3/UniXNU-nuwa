@@ -419,9 +419,10 @@ int apple80211(bool set, apple80211req &rq) {
       if (a.ssid_length > 32) return EINVAL;
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64; char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
-      // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
+      // cipher 6: 32-byte PMK -> 64 hex digits; cipher 10: 8..63 byte WPA3-SAE passphrase passthrough
       unsigned keyLength = a.key_length;
       if (hasKey && a.key_cipher == 6 && a.key_length == 32) { static const char hex[] = "0123456789abcdef"; for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; } keyLength = 64; }
+      else if (hasKey && a.key_cipher == 10 && (a.key_length < 8 || a.key_length > 63)) { memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a); return EINVAL; }
       gAssocResult = kAssocFailed; gUserJoin = true;
       log(6, "wifi-net: join: ssid length %u, bssid given %d, key length %u cipher %u", a.ssid_length, hasBssid, a.key_length, a.key_cipher);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
@@ -442,9 +443,9 @@ int apple80211(bool set, apple80211req &rq) {
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);   // {version, lower: open system, upper: WPA2 personal or none}
   case kCipherKey: w[0] = 1; w[1] = 0; w[2] = gKeyed ? 4u : 0u; return copy_out(rq, out.raw, 92);   // struct apple80211_key: {version, key_len=0, key_cipher_type(0=NONE,4=CCMP)}
-  case kPowerSave: return answer_value(rq, 0);
-  case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
-    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+  case kPowerSave: return answer_value(rq, 1);
+  case kCardCaps: {   // AES, AES-CCM, PM, short slot/preamble, WPA2, WME, SGI-20, named-scan(22), scan-done(46), WPA3-SAE(75)
+    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 22, 46, 75 };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
     return answer_bytes(rq, out.raw, 12); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
