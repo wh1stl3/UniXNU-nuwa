@@ -250,6 +250,22 @@ static size_t nativeRx(void *, const uint8_t *bytes, size_t n) {
 		if (bytes[1] == 0x0Eu && n >= 7u) {
 			gBt.lastRxOp = static_cast<uint16_t>(bytes[4] | (bytes[5] << 8));
 			gBt.lastRxSt = bytes[6];
+			if (gBt.lastRxSt == 0x00u && n <= 128u) {
+				if (gBt.lastRxOp == 0x2003u && n >= 15u) {
+					uint8_t patched[128];
+					memcpy(patched, bytes, n);
+					patched[8] &= static_cast<uint8_t>(~0x30u); // mask LE Extended/Periodic Advertising
+					return qbt_transport_receive(patched, static_cast<uint32_t>(n));
+				}
+				if (gBt.lastRxOp == 0x1002u && n >= 71u) {
+					uint8_t patched[128];
+					memcpy(patched, bytes, n);
+					patched[7 + 36] &= static_cast<uint8_t>(~0xFEu); // 0x2035..0x203B
+					patched[7 + 37] = 0x00u;                         // 0x203C..0x2043
+					patched[7 + 38] &= static_cast<uint8_t>(~0x7Fu); // 0x2044..0x204A
+					return qbt_transport_receive(patched, static_cast<uint32_t>(n));
+				}
+			}
 		} else if (bytes[1] == 0x0Fu && n >= 7u) {
 			gBt.lastRxOp = static_cast<uint16_t>(bytes[5] | (bytes[6] << 8));
 			gBt.lastRxSt = bytes[3];
