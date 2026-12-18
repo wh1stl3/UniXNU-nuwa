@@ -50,6 +50,7 @@ static const char nuwa_lite_jobs[] =
     "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.modelcatalogd,"
+    "com.apple.Wallpaper.KaleidoscopePoster,com.apple.Wallpaper.AegirPoster,"
     "com.apple.mobileactivationd";
 
 static char nuwa_policy[2048];
