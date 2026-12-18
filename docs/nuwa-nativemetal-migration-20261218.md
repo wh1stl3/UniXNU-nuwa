@@ -68,5 +68,10 @@ NUWA_GPU_DRIVER=adrenometal python3 profiles/nuwa/build.py --to vendor-boot --al
 ```
 或直接刷回备份镜像：`.bk-cache/adrenometal-backup-0fae086/vendor-boot-0fae086.bin`。
 
-## 6. 附属修复
+## 6. 离线预编译 `air-cache.nmpack`（2026-12-18 补充）
+- 在 `macos-vm` 构建原生 macOS Mesa 编译器静态库（`libnir.a`/`libfreedreno_ir3.a`，46 s），使用 `UniXNU-NativeMetal/cpp/air-to-nir/tools/{precompile_corpus.py,pack_air_cache.py}`（封装脚本 `scripts/precompile_nuwa_aircache_macos.py`）离线扫描全量 `20H392` `139` 个去重 `.metallib`（`8,326 / 9,379` 着色器通过，**88.77%**，`fc0=6196`、`synthetic_fc=2130`），打包 **`6,434`** 个 A740 IR3 着色器为单文件 `NMAIRPK1` 索引包 `NativeAdrenoMetal.bundle/air-cache.nmpack`（原始 `23.28 MiB`，zlib 压缩 `8.09 MiB`，`SHA-256=11998a744a358a4e...`）。
+- 4 KiB 重签 `NativeAdrenoMetal.bundle`（`CDHash=30a3653f5e67656fe0aac80ff892866e14b800ba`）并打入 `kernel.macho.gpuaddon`（总大小 `24.38 MiB` / `25,568,912 B`，仍小于旧 `AdrenoMetal` 的 `25.0 MiB`；`NGPUADD2 entries=59`，`SHA-256=53e6e92a...`；`trustcache SHA-256=3df2b308...`）。
+- 实机 `fe5ed56e` 验证（`vendor-boot-0.bin SHA-256=8d46685f...`）：`crashes=0`、`flips=302 dir=302 cpy=0`、`pk=61.2 FPS`、`VB irq=338 sp=0 flt=0`、`GPU8 flt=0`、`BO[0] mb=6/28`、`WIFI bss=24`、BC 1.2 CDP 净充留驻系统；同时实测定位冷启大头为 UFS 读取（`total read=60.6s`，占 ~65%），`air-cache.nmpack` 主要消除系统框架与 App 首次打开时的现场着色器编译卡顿。
+
+## 7. 附属修复
 - `package/nuwa-watchdog/nuwa_watchdog_policy.c`：同步将 `lite_jobs` 中锁屏壁纸进程名更新为实机真实 Bundle ID（`com.apple.WatchFacesWallpaperSupport.KaleidoscopePoster`、`com.apple.NanoUniverse.AegirProxyApp.AegirPoster`）。

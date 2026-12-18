@@ -134,6 +134,10 @@ def main() -> int:
         ),
         "addons/NativeAdrenoMetal.bundle/gpu-build.json": (0o644, (bundle / "gpu-build.json").read_bytes()),
     }
+    air_pack = bundle / "air-cache.nmpack"
+    if air_pack.is_file():
+        replacements["addons/NativeAdrenoMetal.bundle/air-cache.nmpack"] = (0o644, air_pack.read_bytes())
+        print(f"Adding NativeMetal precompiled air-cache.nmpack ({air_pack.stat().st_size} B)")
     drop = {"addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib"}
 
     new_entries: list[tuple[str, int, bytes]] = []
