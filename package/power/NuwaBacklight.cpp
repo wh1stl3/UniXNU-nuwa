@@ -17,6 +17,7 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
+#include "NuwaPanelCore.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -27,6 +28,12 @@ int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 void nuwa_backlight_static_init(void) __asm__("__GLOBAL__sub_I_NuwaBacklight.cpp");
 void nuwa_backlight_install(void);
 void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
+void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
+                          uint32_t *teBeforeUs, uint32_t *teAfterUs,
+                          uint32_t *vsyncBase, uint32_t *vsyncCur,
+                          uint32_t *lastDbv, int32_t *lastRc);
+uint32_t nuwa_panel_measure_te_us(void);
+unsigned native_legacy_refresh_hz(void);
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted);
 void nuwa_backlight_force(uint32_t level);
 bool nuwa_backlight_in_sleep_guard(void);
@@ -338,6 +345,146 @@ static int dsiSendDcsRetry(uint8_t dt, const uint8_t *bytes, unsigned len) {
 	return rc;
 }
 
+// Samsung E6 LTPO dynamic 120Hz/60Hz refresh engine (ported from pubglite55-UniXNU-nuwa).
+nuwa_panel::PanelRefreshState gPanelState = {};
+bool gTeSyncEnabled = true;
+volatile uint32_t gPanelMode = 122u;
+volatile uint32_t gPanelPeakHz = 60u;
+volatile uint32_t gPanelSwitches = 0u;
+volatile uint32_t gTeBeforeUs = 0u;
+volatile uint32_t gTeAfterUs = 0u;
+volatile uint32_t gBaseVsyncCfg = 0u;
+volatile uint32_t gCurVsyncCfg = 0u;
+
+static void ensureIntf1Mapped(void) {
+	if (gIntf1Va) return;
+	ensureVblankInit();
+	if (gIntf1Va) return;
+	IODeviceMemory *mIntf = IODeviceMemory::withRange(kIntf1PageBase, kIntf1PageSize);
+	IOMemoryMap *pIntf = mIntf ? mIntf->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (mIntf) mIntf->release();
+	if (pIntf) {
+		gIntf1Map = pIntf;
+		gIntf1Va = reinterpret_cast<volatile uint32_t *>(pIntf->getVirtualAddress());
+	}
+}
+
+static uint32_t measureTePeriodUsNow(void) {
+	if (!gIntf1Va || __atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0u) return 0u;
+	const uint64_t began = mach_absolute_time();
+	uint64_t lastWrap = 0;
+	uint32_t best = 0;
+	uint32_t wraps = 0;
+	uint32_t prev = rdOff(gIntf1Va, nuwa_panel::kTearLineCount) & nuwa_panel::kTearLineCountMask;
+	for (;;) {
+		const uint32_t line = rdOff(gIntf1Va, nuwa_panel::kTearLineCount) & nuwa_panel::kTearLineCountMask;
+		const uint64_t now = mach_absolute_time();
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(now - began, &ns);
+		if (ns > 100000000ULL) break;
+		if (prev > 16u && line < (prev / 2u)) {
+			if (lastWrap != 0ULL) {
+				uint64_t gap = 0;
+				absolutetime_to_nanoseconds(now - lastWrap, &gap);
+				const uint32_t us = static_cast<uint32_t>(gap / 1000ULL);
+				if (us > 1000u && (best == 0u || us < best)) {
+					best = us;
+				}
+				if (++wraps >= 3u) break;
+			}
+			lastWrap = now;
+		}
+		prev = line;
+		IODelay(10);
+	}
+	return best;
+}
+
+static int dsiSendDcsCmdRetry(const nuwa_panel::DcsCmd &cmd) {
+	uint32_t words[5] = {};
+	const size_t wc = nuwa_panel::packDcsWords(cmd, words);
+	if (wc == 0u) return 7;
+	int rc = 7;
+	for (unsigned attempt = 0; attempt < 10u; ++attempt) {
+		rc = dsiSendWords(words, static_cast<unsigned>(wc));
+		if (rc != 2 && rc != 3) break;
+		IOSleep(2);
+	}
+	return rc;
+}
+
+static int dsiSendSeqLocked(const nuwa_panel::DcsCmd *cmds, size_t count) {
+	for (size_t i = 0; i < count; ++i) {
+		const int rc = dsiSendDcsCmdRetry(cmds[i]);
+		if (rc != 0) {
+			return static_cast<int>(i * 10u + static_cast<unsigned>(rc));
+		}
+	}
+	return 0;
+}
+
+static void panelOnSleepLocked(void) {
+	gPanelState.onSleep();
+	__atomic_store_n(&gPanelPeakHz, 60u, __ATOMIC_RELEASE);
+	const uint32_t baseCfg = __atomic_load_n(&gBaseVsyncCfg, __ATOMIC_ACQUIRE);
+	if (gTeSyncEnabled && gIntf1Va && baseCfg != 0u) {
+		wrOff(gIntf1Va, nuwa_panel::kTearSyncCfgVsync, baseCfg);
+		__atomic_store_n(&gCurVsyncCfg, baseCfg, __ATOMIC_RELEASE);
+	}
+}
+
+static int applyPanelRefreshLocked(uint32_t dbv, bool forceReapply) {
+	if (__atomic_load_n(&gDsiHalt, __ATOMIC_ACQUIRE) || !gDsiVa) return -1;
+	const nuwa_panel::RefreshDecision d = gPanelState.evaluate(dbv, forceReapply);
+	if (d.action == nuwa_panel::RefreshAction::kNone) return 0;
+
+	int rc = 0;
+	if (d.sendFixTe) {
+		rc = dsiSendSeqLocked(nuwa_panel::kFixTe120,
+		                      sizeof(nuwa_panel::kFixTe120) / sizeof(nuwa_panel::kFixTe120[0]));
+		if (rc != 0) {
+			__atomic_store_n(&gHz120Rc, rc, __ATOMIC_RELAXED);
+			IOLog("nuwa-backlight: FIX TE 120Hz failed rc=%d\n", rc);
+			return rc;
+		}
+	}
+	if (d.action == nuwa_panel::RefreshAction::kEnter120Auto) {
+		rc = dsiSendSeqLocked(nuwa_panel::kAuto120,
+		                      sizeof(nuwa_panel::kAuto120) / sizeof(nuwa_panel::kAuto120[0]));
+	} else if (d.action == nuwa_panel::RefreshAction::kEnter120Manual) {
+		rc = dsiSendSeqLocked(nuwa_panel::kManual120,
+		                      sizeof(nuwa_panel::kManual120) / sizeof(nuwa_panel::kManual120[0]));
+	} else {
+		rc = dsiSendSeqLocked(nuwa_panel::kManual60,
+		                      sizeof(nuwa_panel::kManual60) / sizeof(nuwa_panel::kManual60[0]));
+	}
+	__atomic_store_n(&gHz120Rc, rc, __ATOMIC_RELAXED);
+	if (rc != 0) {
+		IOLog("nuwa-backlight: panel refresh switch action=%u failed rc=%d\n",
+		      static_cast<unsigned>(d.action), rc);
+		return rc;
+	}
+
+	const uint32_t baseCfg = __atomic_load_n(&gBaseVsyncCfg, __ATOMIC_ACQUIRE);
+	if (gTeSyncEnabled && gIntf1Va && baseCfg != 0u) {
+		const uint32_t targetCfg = d.halveVsync ? nuwa_panel::halveVsyncCount(baseCfg) : baseCfg;
+		wrOff(gIntf1Va, nuwa_panel::kTearSyncCfgVsync, targetCfg);
+		__atomic_store_n(&gCurVsyncCfg, targetCfg, __ATOMIC_RELEASE);
+	}
+
+	gPanelState.commit(d);
+	__atomic_store_n(&gPanelPeakHz, gPanelState.activePeakHz, __ATOMIC_RELEASE);
+	const uint32_t sw = __atomic_add_fetch(&gPanelSwitches, 1u, __ATOMIC_RELAXED);
+	const uint32_t teNow = measureTePeriodUsNow();
+	if (teNow != 0u) {
+		__atomic_store_n(&gTeAfterUs, teNow, __ATOMIC_RELEASE);
+	}
+	IOLog("nuwa-backlight: panel mode=%u peak=%uHz dbv=%u sw=%u te=%uus vsync=%08x->%08x\n",
+	      gPanelState.mode, gPanelState.activePeakHz, dbv, sw, teNow,
+	      baseCfg, __atomic_load_n(&gCurVsyncCfg, __ATOMIC_RELAXED));
+	return 0;
+}
+
 // True Samsung E6 AMOLED standby: DCS 0x28 (Display OFF) + 0x10 (Sleep IN)
 // Prevents OLED burn-in and cuts panel + DPU VBlank power while screen is off.
 static int dsiEnterSleepLocked() {
@@ -370,6 +517,7 @@ static int dsiEnterSleepLocked() {
 	}
 	__atomic_store_n(&gLastWrittenDbv, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&gLastWr, 0u, __ATOMIC_RELEASE);
+	panelOnSleepLocked();
 	IOLog("nuwa-backlight: DSI 0x28+0x10 standby enter rc=0\n");
 	return 0;
 }
@@ -396,58 +544,16 @@ static int dsiExitSleepLocked() {
 		__atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
 	}
 	__atomic_store_n(&gSleepEnterNs, 0ULL, __ATOMIC_RELEASE);
+	const uint32_t req = __atomic_load_n(&gLastReq, __ATOMIC_RELAXED);
+	const uint32_t mapped = uiToDbv(req > 0u ? req : kInitLevel);
+	const uint32_t wakeDbv = mapped > kMaxLevel ? kMaxLevel : (mapped < kMinLevel ? kMinLevel : mapped);
+	(void)applyPanelRefreshLocked(wakeDbv, true);
 	__atomic_store_n(&gVblankSuspended, 0u, __ATOMIC_RELEASE);
 	if (__atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE) != 0u) {
 		vblankApplyHw(true);
 	}
 	__atomic_store_n(&gLastWrittenDbv, -1, __ATOMIC_RELEASE);
 	IOLog("nuwa-backlight: DSI 0x11+0x29 standby exit rc=0\n");
-	return 0;
-}
-
-// Exact 32-packet timing@wqhd_120hz_index_01 DCS sequence from nuwa live.dts (L34826).
-static int dsiSwitch120Hz() {
-	struct DcsPkt { uint8_t dt; uint8_t len; uint8_t data[15]; };
-	static const DcsPkt kSeq[32] = {
-		{0x39,  5, {0x2a,0x00,0x00,0x05,0x9f}},
-		{0x39,  5, {0x2b,0x00,0x00,0x0c,0x7f}},
-		{0x39,  3, {0xf0,0x5a,0x5a}},
-		{0x39,  2, {0xc3,0x0c}},
-		{0x39,  3, {0xf0,0xa5,0xa5}},
-		{0x39,  3, {0xf0,0x5a,0x5a}},
-		{0x15,  2, {0xb9,0x41}},
-		{0x39,  4, {0xb0,0x00,0x06,0xb9}},
-		{0x39,  7, {0xb9,0x0c,0x9e,0x0c,0x9e,0x00,0x1d}},
-		{0x39,  2, {0xf7,0x0f}},
-		{0x39,  3, {0xf0,0xa5,0xa5}},
-		{0x39,  3, {0xf0,0x5a,0x5a}},
-		{0x39,  4, {0xb0,0x00,0x08,0xcb}},
-		{0x39,  2, {0xcb,0x12}},
-		{0x39,  3, {0xbd,0x21,0x02}},
-		{0x39,  4, {0xb0,0x00,0x10,0xbd}},
-		{0x39,  2, {0xbd,0x00}},
-		{0x39,  4, {0xb0,0x00,0x21,0xbd}},
-		{0x39, 15, {0xbd,0x01,0x00,0x02,0x00,0x03,0x00,0x04,0x00,0x05,0x00,0x07,0x00,0x0b,0x00}},
-		{0x39,  4, {0xb0,0x00,0x61,0xbd}},
-		{0x39, 10, {0xbd,0x01,0x00,0x02,0x00,0x03,0x00,0x04,0x00,0x1d}},
-		{0x39,  4, {0xb0,0x00,0x12,0xbd}},
-		{0x39,  2, {0xbd,0x00}},
-		{0x39,  4, {0xb0,0x00,0x17,0xbd}},
-		{0x39,  2, {0xbd,0x00}},
-		{0x39,  2, {0xbd,0x23}},
-		{0x39,  4, {0xb0,0x00,0x14,0xbd}},
-		{0x39,  2, {0xbd,0x01}},
-		{0x39,  4, {0xb0,0x00,0x16,0xbd}},
-		{0x39,  3, {0xbd,0x00,0x00}},
-		{0x39,  2, {0xf7,0x0f}},
-		{0x39,  3, {0xf0,0xa5,0xa5}},
-	};
-	for (unsigned i = 0; i < 32u; ++i) {
-		int rc = dsiSendDcs(kSeq[i].dt, kSeq[i].data, kSeq[i].len);
-		if (rc != 0) {
-			return static_cast<int>(i * 10u + static_cast<unsigned>(rc));
-		}
-	}
 	return 0;
 }
 
@@ -502,6 +608,9 @@ class NuwaBacklight : public IOService {
 				__atomic_store_n(&gDsiHalt, 1u, __ATOMIC_RELEASE);
 				IOLog("nuwa-backlight: DSI write halt lvl=%u rc=%d\n", clamped, rc);
 			}
+		}
+		if (!__atomic_load_n(&gDsiHalt, __ATOMIC_ACQUIRE)) {
+			(void)applyPanelRefreshLocked(clamped, false);
 		}
 		if (gDsiLock) IOLockUnlock(gDsiLock);
 	}
@@ -611,19 +720,34 @@ public:
 			setProperty("NativeSandboxGrantProcess", "backboardd");
 			setProperty("backlight-control", true);
 		}
-		unsigned vsyncHz = 0u;
-		(void)PE_parse_boot_argn("sheng-vsync", &vsyncHz, sizeof(vsyncHz));
-		unsigned hz120 = 0u; // R66 A/B: skip 120Hz DCS switch to isolate bottom ~12px rainbow/black strip
-		(void)PE_parse_boot_argn("nuwa-120hz", &hz120, sizeof(hz120));
-		if (hz120) {
-			if (gDsiLock) IOLockLock(gDsiLock);
-			const int rc120 = dsiSwitch120Hz();
-			if (gDsiLock) IOLockUnlock(gDsiLock);
-			__atomic_store_n(&gHz120Rc, rc120, __ATOMIC_RELAXED);
-			IOLog("nuwa-backlight: 120Hz DCS switch rc=%d\n", rc120);
+		unsigned panelHz = 122u; // Default: brightness-gated Auto 120-60Hz (DBV > 328 -> 120Hz, <= 328 -> 60Hz)
+		(void)PE_parse_boot_argn("nuwa-panel-hz", &panelHz, sizeof(panelHz));
+		const uint32_t sanitizedMode = nuwa_panel::PanelRefreshState::sanitizeMode(panelHz);
+		unsigned teSync = 1u;
+		(void)PE_parse_boot_argn("nuwa-te-sync", &teSync, sizeof(teSync));
+		gTeSyncEnabled = (teSync != 0u);
+		ensureIntf1Mapped();
+		if (gIntf1Va) {
+			const uint32_t baseCfg = rdOff(gIntf1Va, nuwa_panel::kTearSyncCfgVsync);
+			__atomic_store_n(&gBaseVsyncCfg, baseCfg, __ATOMIC_RELEASE);
+			__atomic_store_n(&gCurVsyncCfg, baseCfg, __ATOMIC_RELEASE);
+			__atomic_store_n(&gTeBeforeUs, measureTePeriodUsNow(), __ATOMIC_RELEASE);
 		}
-		if (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u) {
-			if (gDsiLock) IOLockLock(gDsiLock);
+		gPanelState.mode = sanitizedMode;
+		__atomic_store_n(&gPanelMode, sanitizedMode, __ATOMIC_RELEASE);
+		const bool preUiBoot = (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) <= 3u);
+		const uint32_t startDbv = preUiBoot ? kBootDimLevel : uiToDbv(kInitLevel);
+		if (gDsiLock) IOLockLock(gDsiLock);
+		if (sanitizedMode != 60u && gPanelState.wantsHigh(startDbv)) {
+			(void)applyPanelRefreshLocked(startDbv, true);
+		} else {
+			gPanelState.initialized = true;
+			gPanelState.activePeakHz = 60u;
+			gPanelState.vsyncHalved = false;
+			__atomic_store_n(&gPanelPeakHz, 60u, __ATOMIC_RELEASE);
+			__atomic_store_n(&gTeAfterUs, __atomic_load_n(&gTeBeforeUs, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+		}
+		if (preUiBoot) {
 			const int rcDim = dsiSetBrightness(kBootDimLevel);
 			if (rcDim == 0) {
 				__atomic_store_n(&gLastWrittenDbv, static_cast<int32_t>(kBootDimLevel), __ATOMIC_RELEASE);
@@ -633,9 +757,9 @@ public:
 				bootDimmed_ = true;
 				__atomic_store_n(&gLastWr, kBootDimLevel, __ATOMIC_RELAXED);
 			}
-			if (gDsiLock) IOLockUnlock(gDsiLock);
 			IOLog("nuwa-backlight: pre-UI boot dim lvl=%u rc=%d\n", kBootDimLevel, rcDim);
 		}
+		if (gDsiLock) IOLockUnlock(gDsiLock);
 		published_ = true;
 		__atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
 		if (bootDimmed_) {
@@ -690,6 +814,41 @@ extern "C" void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, in
 	if (lastReq) *lastReq = __atomic_load_n(&gLastReq, __ATOMIC_RELAXED);
 	if (lastWr)  *lastWr  = __atomic_load_n(&gLastWr, __ATOMIC_RELAXED);
 	if (hz120Rc) *hz120Rc = __atomic_load_n(&gHz120Rc, __ATOMIC_RELAXED);
+}
+
+extern "C" void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
+                                     uint32_t *teBeforeUs, uint32_t *teAfterUs,
+                                     uint32_t *vsyncBase, uint32_t *vsyncCur,
+                                     uint32_t *lastDbv, int32_t *lastRc) {
+	if (mode)       *mode       = __atomic_load_n(&gPanelMode, __ATOMIC_RELAXED);
+	if (peakHz)     *peakHz     = __atomic_load_n(&gPanelPeakHz, __ATOMIC_RELAXED);
+	if (switches)   *switches   = __atomic_load_n(&gPanelSwitches, __ATOMIC_RELAXED);
+	if (teBeforeUs) *teBeforeUs = __atomic_load_n(&gTeBeforeUs, __ATOMIC_RELAXED);
+	if (teAfterUs)  *teAfterUs  = __atomic_load_n(&gTeAfterUs, __ATOMIC_RELAXED);
+	if (vsyncBase)  *vsyncBase  = __atomic_load_n(&gBaseVsyncCfg, __ATOMIC_RELAXED);
+	if (vsyncCur)   *vsyncCur   = __atomic_load_n(&gCurVsyncCfg, __ATOMIC_RELAXED);
+	if (lastDbv)    *lastDbv    = __atomic_load_n(&gLastWr, __ATOMIC_RELAXED);
+	if (lastRc)     *lastRc     = __atomic_load_n(&gHz120Rc, __ATOMIC_RELAXED);
+}
+
+extern "C" uint32_t nuwa_panel_measure_te_us(void) {
+	const uint32_t us = measureTePeriodUsNow();
+	if (us != 0u) {
+		__atomic_store_n(&gTeAfterUs, us, __ATOMIC_RELEASE);
+	}
+	return us;
+}
+
+// Strong override of GopFramebuffer's weak native_legacy_refresh_hz():
+// defaults to 120Hz (no new BOOT_ARGS needed), while allowing one-arg rollback via nuwa-panel-hz=60.
+extern "C" unsigned native_legacy_refresh_hz(void) {
+	unsigned panelHz = 122u;
+	(void)PE_parse_boot_argn("nuwa-panel-hz", &panelHz, sizeof(panelHz));
+	if (panelHz == 60u) return 60u;
+	unsigned vsyncHz = 120u;
+	(void)PE_parse_boot_argn("vsync", &vsyncHz, sizeof(vsyncHz));
+	if (vsyncHz < 60u || vsyncHz > 240u) vsyncHz = 120u;
+	return vsyncHz;
 }
 
 extern "C" void nuwa_backlight_force(uint32_t level) {
