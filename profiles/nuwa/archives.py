@@ -720,7 +720,7 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "StoreGeometry gStoreGeometry;\n"
         "uint64_t gStoreRegionFirst, gStoreRegionBlocks;\n",
         "StoreGeometry gStoreGeometry;\n"
-        "static constexpr NuwaData::GptIdentity nuwaDataIdentity = "
+        "static NuwaData::GptIdentity nuwaDataIdentity = "
         "{61850624, 6, 61850618, 3110976, 61850618, " + guids + "};\n",
         "NativeUfs.cpp nuwaDataIdentity",
     )
@@ -2209,6 +2209,30 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libNuwaBaseband.a", [bb_o])
 
+    # 10b1f. NuwaHaptics (PM8550B HAP525_HV 130 Hz X-axis LRA linear motor)
+    hap_dir = DEVICE / "package/haptics"
+    hap_o = replay_xnu_cpp(
+        hap_dir / "NuwaHapticsProbe.cpp",
+        work / "obj/NuwaHapticsProbe.o",
+        ["-I", str(hap_dir), "-I", str(DEVICE / "package/nuwa-touch")],
+    )
+    make_archive("libNuwaHaptics.a", [hap_o])
+
+    # 10b1g. NuwaBluetooth (SM8550 QUP2 UART14 + WCN7850 QCA HCI bring-up)
+    bt_dir = DEVICE / "package/bluetooth"
+    sm8550_plat_bt = WORKSPACE / "UniXNU-sm8550-common/kits/Sm8550Platform"
+    bt_geni_o = replay_xnu_bsd(
+        bt_dir / "qbt_geni.c",
+        work / "obj/qbt_geni.o",
+        ["-I", str(bt_dir)],
+    )
+    bt_probe_o = replay_xnu_cpp(
+        bt_dir / "NuwaBluetoothProbe.cpp",
+        work / "obj/NuwaBluetoothProbe.o",
+        ["-I", str(bt_dir), "-I", str(sm8550_plat_bt), "-I", str(DEVICE / "package/nuwa-touch"), "-I", str(adsp_dir)],
+    )
+    make_archive("libNuwaBluetooth.a", [bt_geni_o, bt_probe_o])
+
     # 10b2. NuwaBacklight (SM8550 MIPI DSI0 AMOLED DCS 0x51, independent of GPU/Battery, gated by nuwa-backlight=1)
     bl_o = replay_xnu_cpp(
         bat_dir / "NuwaBacklight.cpp",
@@ -2307,7 +2331,7 @@ def build(headers_archive, xnu_dir, output):
         ]
         plat_objs = [
             compile_obj(CLANG, sm8550_plat / name, work / f"obj/gpu-plat/{Path(name).stem}.o", plat_flags)
-            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c", "Sm8550Gcc.c")
+            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c", "Sm8550Gcc.c", "Sm8550GeniUart.c")
         ]
         plat_objs.append(
             compile_obj(CLANG, gpu_dir / "NuwaGmuVotes.c", work / "obj/gpu-plat/NuwaGmuVotes.o", plat_flags)

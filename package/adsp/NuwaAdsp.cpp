@@ -2305,9 +2305,9 @@ static void serveAudioInputSession(GlinkRing &glink) {
 			asked++;
 		}
 		const uint32_t want = __atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE);
-		if (want & NuwaAudioOutputRunning) break;
 		if (want & NuwaAudioInputRunning) idleMs = 0u;
 		else idleMs++;
+		if ((want & NuwaAudioOutputRunning) && !(want & NuwaAudioInputRunning)) break;
 		IOSleep(1);
 	}
 	__atomic_and_fetch(&gAudioCtl->state, ~NuwaAudioInputRunning, __ATOMIC_ACQ_REL);
@@ -2878,6 +2878,43 @@ extern "C" IOBufferMemoryDescriptor *nuwa_audio_memory(uint32_t type) {
 	                              (type == NuwaAudioMemoryInput)   ? gAudioInMem  : nullptr;
 	if (m) m->retain();
 	return m;
+}
+
+extern "C" int nuwa_adsp_mic_test(uint32_t durationMs, uint32_t *outFrames, uint32_t *outPeriods,
+                                   uint32_t *outNonZero, int32_t *outPeak) {
+	if (!__atomic_load_n(&gAudioServing, __ATOMIC_ACQUIRE) || !gAudioCtl || !gAudioInRing) return -19;
+	if (durationMs < 50u) durationMs = 50u;
+	if (durationMs > 1000u) durationMs = 1000u;
+	const uint64_t f0 = gAudioCtl->in_frames;
+	const uint32_t p0 = __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED);
+	const uint64_t w0 = gAudioCtl->in_written;
+	__atomic_or_fetch(&gAudioWant, NuwaAudioInputRunning, __ATOMIC_ACQ_REL);
+	// Wait up to 3.5s for adspThreadEntry to finish any in-flight battmgr RPC and start SPF capture
+	for (unsigned w = 0; w < 175u; ++w) {
+		if ((__atomic_load_n(&gAudioCtl->state, __ATOMIC_ACQUIRE) & NuwaAudioInputRunning) != 0u) {
+			break;
+		}
+		IOSleep(20);
+	}
+	IOSleep(durationMs);
+	__atomic_and_fetch(&gAudioWant, ~NuwaAudioInputRunning, __ATOMIC_ACQ_REL);
+	const uint64_t f1 = gAudioCtl->in_frames;
+	const uint32_t p1 = __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED);
+	const uint64_t w1 = gAudioCtl->in_written;
+	uint32_t nz = 0u;
+	int32_t pk = 0;
+	const uint64_t n = (w1 > w0) ? ((w1 - w0 > NUWA_AUDIO_RING_FRAMES) ? NUWA_AUDIO_RING_FRAMES : (w1 - w0)) : 0ULL;
+	for (uint64_t i = 0; i < n; ++i) {
+		const int16_t s = gAudioInRing[static_cast<uint32_t>((w0 + i) & (NUWA_AUDIO_RING_FRAMES - 1u))];
+		if (s != 0) nz++;
+		const int32_t a = (s < 0) ? -static_cast<int32_t>(s) : static_cast<int32_t>(s);
+		if (a > pk) pk = a;
+	}
+	if (outFrames) *outFrames = static_cast<uint32_t>(f1 - f0);
+	if (outPeriods) *outPeriods = p1 - p0;
+	if (outNonZero) *outNonZero = nz;
+	if (outPeak) *outPeak = pk;
+	return 0;
 }
 
 extern "C" int nuwa_audio_request(uint32_t selector) {

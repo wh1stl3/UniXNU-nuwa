@@ -175,6 +175,53 @@ inline bool gptCopy(const GptCopy &g, const GptIdentity &id, bool back) {
          le32(h + 16) == crc(h, size, 16) && le32(h + 88) == crc(g.entries, Block);
 }
 
+// Discover GptIdentity dynamically from live LUN0 capacity and primary GPT (supports 128G/256G/512G/1T).
+inline bool discoverIdentity(uint64_t capacity, const uint8_t (&primaryHeader)[Block],
+                             const uint8_t (&primaryEntries)[Block], GptIdentity &out) {
+  const auto *h = primaryHeader;
+  const uint32_t size = le32(h + 12);
+  const uint32_t nent = le32(h + 80);
+  const uint32_t entsz = le32(h + 84);
+  if (capacity < 64 || capacity - 1 > UINT32_MAX ||
+      memcmp(h, "EFI PART", 8) || le32(h + 8) != 0x10000 ||
+      size != 92 || le32(h + 20) ||
+      le64(h + 24) != 1 || le64(h + 32) != capacity - 1 ||
+      le64(h + 72) != 2 || nent != 32 || entsz != 128 ||
+      le32(h + 16) != crc(h, size, 16) || le32(h + 88) != crc(primaryEntries, Block)) {
+    return false;
+  }
+  const uint64_t firstU = le64(h + 40), lastU = le64(h + 48);
+  if (firstU <= 2 || firstU > lastU || lastU >= capacity || capacity - lastU < 3) return false;
+  constexpr uint8_t name[] = {'u',0,'s',0,'e',0,'r',0,'d',0,'a',0,'t',0,'a',0};
+  int udSlot = -1;
+  for (unsigned i = 0; i < 32; ++i) {
+    const uint8_t *e = primaryEntries + i * 128;
+    if (zero(e, 16)) continue;
+    if (!memcmp(e + 56, name, sizeof(name)) && zero(e + 56 + sizeof(name), 72 - sizeof(name))) {
+      if (udSlot >= 0) return false; // duplicate userdata entry
+      udSlot = static_cast<int>(i);
+    }
+  }
+  if (udSlot < 0) return false;
+  const uint8_t *e = primaryEntries + udSlot * 128;
+  GptIdentity cand{};
+  cand.capacity = capacity;
+  cand.firstUsable = firstU;
+  cand.lastUsable = lastU;
+  cand.userdataFirst = le64(e + 32);
+  cand.userdataLast = le64(e + 40);
+  memcpy(cand.disk, h + 56, 16);
+  memcpy(cand.type, e, 16);
+  memcpy(cand.partition, e + 16, 16);
+  if (cand.userdataFirst < firstU || cand.userdataFirst > cand.userdataLast ||
+      cand.userdataLast > lastU || zero(cand.disk, 16) || zero(cand.type, 16) ||
+      zero(cand.partition, 16)) {
+    return false;
+  }
+  out = cand;
+  return true;
+}
+
 inline bool gpt(unsigned lun, unsigned block, const GptIdentity &id,
                 const GptCopy &primary, const GptCopy &backup) {
   if (lun != 0 || block != Block || id.firstUsable <= 2 ||
@@ -184,13 +231,23 @@ inline bool gpt(unsigned lun, unsigned block, const GptIdentity &id,
       zero(id.disk, 16) || zero(id.type, 16) || zero(id.partition, 16) ||
       !gptCopy(primary, id, false) || !gptCopy(backup, id, true) ||
       memcmp(primary.entries, backup.entries, Block)) return false;
-  const uint8_t *e = primary.entries + 31 * 128; // sda32
   constexpr uint8_t name[] = {'u',0,'s',0,'e',0,'r',0,'d',0,'a',0,'t',0,'a',0};
+  int udSlot = -1;
+  for (unsigned i = 0; i < 32; ++i) {
+    const uint8_t *e = primary.entries + i * 128;
+    if (zero(e, 16)) continue;
+    if (!memcmp(e + 56, name, sizeof(name)) && zero(e + 56 + sizeof(name), 72 - sizeof(name))) {
+      if (udSlot >= 0) return false;
+      udSlot = static_cast<int>(i);
+    }
+  }
+  if (udSlot < 0) return false;
+  const uint8_t *e = primary.entries + udSlot * 128;
   if (memcmp(e, id.type, 16) || memcmp(e + 16, id.partition, 16) ||
-      le64(e + 32) != id.userdataFirst || le64(e + 40) != id.userdataLast ||
-      memcmp(e + 56, name, sizeof(name)) || !zero(e + 56 + sizeof(name), 72 - sizeof(name)))
+      le64(e + 32) != id.userdataFirst || le64(e + 40) != id.userdataLast)
     return false;
-  for (unsigned i = 0; i < 31; ++i) {
+  for (unsigned i = 0; i < 32; ++i) {
+    if (static_cast<int>(i) == udSlot) continue;
     const uint8_t *other = primary.entries + i * 128;
     if (zero(other, 16)) continue;
     const uint64_t first = le64(other + 32), last = le64(other + 40);
