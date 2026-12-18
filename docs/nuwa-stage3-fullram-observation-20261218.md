@@ -36,3 +36,18 @@
   - `DISP flips=23 lat=23 ret=23 dir=23 cpy=0 dpu=80000003`
   - `WIFI st=12 ... aspm=1/1/a0002`、`SPK st=3 ... otp=69/0:69/0`、`MTL op=9 nr=5 c=582 s=8/0 o=SpringBoar r=P4 e0`、`AES rc=1 kat=1 reg=1 done=16`
 - 验证完成后立即经 `COM3` `reboot-fastboot` 停机至 `fastboot`（`slot b`）省电待命。
+
+## 5. 《5 分钟人工验收清单》实机验收与现场热修复（`1f5016a`）
+- **真熄屏与唤醒（三星 E6 OLED `DSI 0x28+0x10` / `0x11+0x29`）**：**PASS**
+  - 实按电源键熄屏，`klog` 确认 `[565.700279]: nuwa-backlight: setProperties req=0 goal=0 ms=184` → `[566.053499]: nuwa-backlight: DSI 0x28+0x10 standby enter rc=0`；
+  - 息屏稳态 `bl=0/0`、`iova=b8000000`、`flips=21740→21740`（0 帧空转）、`CPU d0:672 d1:844 d2:1132 gpu:220(L1)`、CPU 温度由 `64.4°C` 降至 `47.5°C`、净充电流由亮屏静置 `-161 mA` 提升至 **`-248 ~ -287 mA`**（约 `1.23 W` 净充）；唤醒后 `DISP fps=60.5 dir=cpy0` 画面正常。
+- **双 CS35L41 按需上下电实耳听感**：**PASS**
+  - 用户实耳验收确认外放听感正常；`COM3` `SPK act=0 pwr=7/7 otp=69/0:69/0`、`AUD io=9/9 wr=1318/1549312`，已完成 7 次上下电闭环，空闲自动断电。
+- **BC 1.2 Hub 闪电标口热拔插与充电功率**：**PASS**
+  - 实机反复物理拔插 5 次（`USB hp=2/1/1/4/6/5/0`），每次均自动恢复 `COM3` 并稳定命中 BC 1.2 CDP（`t1,3/b3,0`、`4836–4840 mV / 828 mA ≈ 4.01 W`、`max900/icl900/lim1500`）。
+- **现场暴露 3 项体验问题已即时修复并通过实机验收（`1f5016a`，独立方案 B 审查 `PASS`，主机单测全过）**：
+  1. **UI 电量卡在初始 `80%` 不随充电上涨**：对照 `pubglite55-UniXNU-nuwa/package/ShengBattery.cpp`，在 `NuwaBattery.{h,cpp}` 补齐 `AppleRawExternalConnected`、`InstantAmperage`、`NominalChargeCapacity`、`FullyCharged`、将 `setAmperage(-t.currentMa)` 符号对齐 Apple 约定并无条件 `updateStatus()` → 刷机实测 UI 与 `ADSP` 同步准确显示 **`89%`**。
+  2. **热重启偶发不枚举 `COM3`**：在 `NuwaUsbDebug.cpp` 将开机 SE0 断开窗由 `150 ms` 增至 `450 ms`，软重连改为真实挂钟 `4 s` 周期（最多 6 次、每次 `450 ms` SE0）→ 刷机冷启零拔插自动枚举 `COM3` 并命中 BC 1.2 CDP（`-179 mA` 亮屏净充、`crashes=0`）。
+  3. **按电源键熄屏瞬间偶发秒亮**：保留全程曲面边缘防误触（`NuwaTouchProbe.cpp`）与轻点/双击唤醒前提下，在 `FuxiButtonsCore.h` 补齐对称 8 ms 按下消抖 + 电源键释放后 200 ms 死区（新增单测 `tests/test_nuwa_buttons_debounce.cpp` PASS），并在 `NuwaBacklight.cpp` / `NuwaTouchProbe.cpp` 新增 `DSI 0x28+0x10` 进入后 500 ms 保护窗。
+- 实测结束后设备留在系统内继续 BC 1.2 CDP 净充电（`89%`、`-179 mA`、`crashes=0`）。
+
