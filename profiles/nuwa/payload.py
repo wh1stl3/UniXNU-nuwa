@@ -18,9 +18,22 @@ BOARD_TOML = DEVICE / "board.toml"
 VARIANT_JSON = DEVICE / "profiles/nuwa/variant.json"
 TRUSTCACHE = DEVICE / "out/ios16-system-trust-bundle-20261115-r1/kernel.macho.trustcache"
 GPU_TRUSTCACHE = DEVICE / "out/gpu-ios16-20261214/kernel.macho.trustcache"
-GPU_TRUSTCACHE_SHA256 = "9b7ed7211b8f1106fef9f0d4747c3463af16778663dd69a5ce3120b01491638f"
 GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
-GPU_ADDON_SHA256 = "89a27e6970993f0debb7eae324ef9da208944f36cd15c3ae8eda36462ffa7875"
+GPU_PROFILES = {
+    "nativemetal": {
+        "trustcache_sha256": "1d22ea056a1290d22e0c372f6d0a90508d3dd5a807a4b6385e90a93bbc5bb92b",
+        "addon_sha256": "a9a87a3abaa4cf9417eaedc14cf8d8f91f099e79fa43ca422f5b7e6dd07602f7",
+    },
+    "adrenometal": {
+        "trustcache_sha256": "9b7ed7211b8f1106fef9f0d4747c3463af16778663dd69a5ce3120b01491638f",
+        "addon_sha256": "89a27e6970993f0debb7eae324ef9da208944f36cd15c3ae8eda36462ffa7875",
+    },
+}
+GPU_DRIVER_MODE = os.environ.get("NUWA_GPU_DRIVER", "nativemetal")
+if GPU_DRIVER_MODE not in GPU_PROFILES:
+    raise ValueError(f"invalid NUWA_GPU_DRIVER: {GPU_DRIVER_MODE!r}")
+GPU_TRUSTCACHE_SHA256 = GPU_PROFILES[GPU_DRIVER_MODE]["trustcache_sha256"]
+GPU_ADDON_SHA256 = GPU_PROFILES[GPU_DRIVER_MODE]["addon_sha256"]
 SEED_PROFILES = {
     "default": {
         "path": DEVICE / "out/apple-inputs/scratch-data.img",

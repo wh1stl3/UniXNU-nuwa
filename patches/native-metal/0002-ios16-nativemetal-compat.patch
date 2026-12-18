@@ -1,0 +1,99 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1684,12 +1684,17 @@
+         return YES;
+     }
+     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
+-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+-    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
+-        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+-    NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
+-    NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+-    if (access(marker.fileSystemRepresentation, F_OK) == 0) {
++    // iOS shallow bundle: .../NativeAdrenoMetal.bundle/NativeAdrenoMetal (2 levels up)
++    NSString *iosParent = [[exePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
++    NSString *iosMarker = [iosParent stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
++    if (access(iosMarker.fileSystemRepresentation, F_OK) == 0) {
++        return YES;
++    }
++    // macOS deep bundle: .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal (4 levels up)
++    NSString *macParent = [[[[exePath stringByDeletingLastPathComponent]
++        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
++    NSString *macMarker = [macParent stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
++    if (access(macMarker.fileSystemRepresentation, F_OK) == 0) {
+         return YES;
+     }
+     // Also honor explicit env override for standalone CLI harness testing on macOS.
+@@ -36192,8 +36197,9 @@
+ - (BOOL)supportsTextureSwizzle { return YES; }
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
+-- (BOOL)supportsExtendedXR10Formats { return YES; }
+-- (BOOL)supportsExtendedYUVFormats { return YES; }
++- (BOOL)supportsExtendedXR10Formats { return NO; }
++- (BOOL)isRGB10A2GammaSupported { return NO; }
++- (BOOL)supportsExtendedYUVFormats { return NO; }
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+ - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
+@@ -39395,6 +39401,11 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
++    // MetalFX passes a bundle's absolute path through +URLWithString:.
++    // NSData needs a file URL for this form of local resource.
++    if (!url.scheme && !url.host && !url.baseURL && [url.path hasPrefix:@"/"]) {
++        url = [NSURL fileURLWithPath:url.path isDirectory:NO];
++    }
+     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     if (!data && url.isFileURL && url.path.length > 0) {
+         data = nm_v2_mmap_read_file(url.path.UTF8String);
+@@ -43805,6 +43816,13 @@
+     if (!port || !nm_check_publish_marker()) {
+         return nil;
+     }
++#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED < 170000
++    // iOS 16.7.16 (20H392) QuartzCore: suppress deep/EDR framebuffers on 8-bit BGRX scanout.
++    setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
++    setenv("CA_FORCE_FP16_FRAMEBUFFER", "0", 1);
++    setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
++    CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++#endif
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+     if (!state) {
+         return nil;
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -12699,6 +12699,9 @@
+         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
+         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
+         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
++        // Apple extended-range 10-bit XR10 formats (used by iOS 16 QuartzCore warmup_shaders)
++        550 | 551 | 554 | 555 => PixelFormat::Bgr10A2Unorm as u16, // BGR10_XR / _sRGB / internal 550-551
++        552 | 553 => PixelFormat::Rgba16Float as u16,              // BGRA10_XR / _sRGB (64-bit)
+         _ => PixelFormat::None as u16,
+     }
+ }
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5122,6 +5122,20 @@
+                 out.ptr.is_constant_space = (cur_mod_->types[res_tid].addr_space == 2u);
+                 return true;
+             }
++            if (ptr.kind == PtrKind::Sampler || ptr.kind == PtrKind::InlineSampler ||
++                ptr.kind == PtrKind::Texture) {
++                out.is_ptr = true;
++                out.ptr = ptr;
++                return true;
++            }
++            if (ptr.kind == PtrKind::ConstGlobalData || ptr.kind == PtrKind::Invalid) {
++                out.is_ptr = true;
++                out.ptr = PointerRef{};
++                out.ptr.kind = PtrKind::Invalid;
++                out.ptr.is_null_or_dead_const = true;
++                out.ptr.pointee_tid = cur_mod_->types[res_tid].elem_type;
++                return true;
++            }
+             if (ptr.kind == PtrKind::ArgumentBuffer) {
+                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                             "argument buffer '" + ptr.argbuf_name + "' pointer load failed");
