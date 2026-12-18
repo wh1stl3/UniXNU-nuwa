@@ -22,16 +22,16 @@ static inline uint32_t fuxi_buttons_sample(FuxiButtonsState *s,uint32_t raw,bool
   if(s->cooldown[i]>0)--s->cooldown[i];
   if((raw&bit)!=(s->candidate&bit)){s->candidate=(s->candidate&~bit)|(raw&bit);s->count[i]=1;}
   else if(s->count[i]<2)++s->count[i];
-  // Require 2 consecutive samples on press (8 ms) and release, plus 30-tick hold floor
-  // and 50-tick (200 ms) post-release dead-time on Power (i == 0).
-  if((s->stable&bit) && s->held[i]<30)++s->held[i];
+  // Require 2 consecutive samples on press (8 ms) and release, plus 8-tick (32 ms) hold floor
+  // and 20-tick (80 ms) post-release dead-time on Power (i == 0) for crisp short-press response.
+  if((s->stable&bit) && s->held[i]<8)++s->held[i];
   if(raw&bit){
    if(!(s->stable&bit) && s->count[i]>=2 && s->cooldown[i]==0){s->stable|=bit;s->held[i]=0;}
   }
   else if(s->stable&bit){
-   if(s->count[i]>=2 && s->held[i]>=30){
+   if(s->count[i]>=2 && s->held[i]>=8){
     s->stable&=~bit;
-    if(i==0)s->cooldown[i]=50;
+    if(i==0)s->cooldown[i]=20;
    }
   }
  }
