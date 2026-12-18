@@ -79,6 +79,16 @@ bool nuwa_vfs_path_allowed(const char *path) {
 		"/Library/Logs",
 		"/private/var/db/diagnostics",
 		"/Applications",
+		"/private/var/staged_system_apps",
+		"/private/var/installd/Library/MobileInstallation",
+		"/private/var/mobile/Library/MobileInstallation",
+		"/private/var/mobile/Library/SpringBoard",
+		"/private/var/db/lsd",
+		"/private/var/mobile/Containers/Data/InternalDaemon",
+		"/private/var/containers/Data/InternalDaemon",
+		"/private/var/containers/Data/System",
+		"/private/var/containers/Shared/SystemGroup",
+		"/private/var/mobile/Library/Caches",
 	};
 	for (size_t i = 0u; i < sizeof(kAllowed) / sizeof(kAllowed[0]); ++i) {
 		const size_t plen = strlen(kAllowed[i]);

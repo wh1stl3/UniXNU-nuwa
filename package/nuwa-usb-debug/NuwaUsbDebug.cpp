@@ -28,6 +28,7 @@
 #include <sys/dirent.h>
 #include <sys/fcntl.h>
 #include <sys/msgbuf.h>
+#include <sys/proc.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -327,7 +328,7 @@ static IOMemoryMap *gTsensMap[3] = { nullptr, nullptr, nullptr };
 static volatile uint32_t *gTsensVa[3] = { nullptr, nullptr, nullptr };
 static volatile uint32_t gRebootAction = 0; /* 1=normal, 2=fastboot */
 static bool     gStarted = false;
-static char     gCmdLine[128] = "";
+static char     gCmdLine[320] = "";
 static size_t   gCmdLen = 0;
 
 static inline uint32_t rd32(volatile uint8_t *base, uint32_t off) {
@@ -658,6 +659,7 @@ enum PendingOp : uint8_t {
 	kPendKlog,
 	kPendCrash,
 	kPendTraceDump,
+	kPendProcs,
 };
 static volatile uint8_t gPendOp = kPendNone;
 static char     gPendPath[256] = {};
@@ -782,9 +784,35 @@ static void execLs(const char *path) {
 			const struct dirent *de = reinterpret_cast<const struct dirent *>(dbuf + pos);
 			if (de->d_reclen < offsetof(struct dirent, d_name) || pos + de->d_reclen > got) break;
 			if (de->d_ino != 0 && de->d_namlen > 0) {
-				char line[300];
+				char line[340];
 				const char t = (de->d_type == DT_DIR) ? 'd' : ((de->d_type == DT_REG) ? 'f' : '?');
-				snprintf(line, sizeof(line), "%c %.*s\r\n", t, static_cast<int>(de->d_namlen), de->d_name);
+				uint64_t fsz = 0;
+				int64_t fmtime = 0;
+				const bool isDot = (de->d_namlen == 1 && de->d_name[0] == '.') ||
+				                   (de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.');
+				if (!isDot && de->d_type == DT_REG) {
+					char full[300];
+					snprintf(full, sizeof(full), "%s/%.*s", path, static_cast<int>(de->d_namlen), de->d_name);
+					vnode_t cvp = NULLVP;
+					if (vnode_lookup(full, 0, &cvp, ctx) == 0 && cvp) {
+						struct vnode_attr va;
+						VATTR_INIT(&va);
+						VATTR_WANTED(&va, va_data_size);
+						VATTR_WANTED(&va, va_modify_time);
+						if (vnode_getattr(cvp, &va, ctx) == 0) {
+							if (VATTR_IS_SUPPORTED(&va, va_data_size)) fsz = va.va_data_size;
+							if (VATTR_IS_SUPPORTED(&va, va_modify_time)) fmtime = va.va_modify_time.tv_sec;
+						}
+						vnode_put(cvp);
+					}
+				}
+				if (de->d_type == DT_REG) {
+					snprintf(line, sizeof(line), "%c %9llu %lld %.*s\r\n", t,
+					         static_cast<unsigned long long>(fsz), static_cast<long long>(fmtime),
+					         static_cast<int>(de->d_namlen), de->d_name);
+				} else {
+					snprintf(line, sizeof(line), "%c %.*s\r\n", t, static_cast<int>(de->d_namlen), de->d_name);
+				}
 				(void)usbStreamDrain();
 				logRingPush(line, strlen(line));
 				++count;
@@ -923,6 +951,26 @@ static void runPendingOp() {
 	case kPendKlog:        execKlog(gPendLen); break;
 	case kPendCrash:       execCrash(); break;
 	case kPendTraceDump:   execTraceDump(); break;
+	case kPendProcs: {
+		const char *hdr = "=== PROCS BEGIN ===\r\n";
+		logRingPush(hdr, strlen(hdr));
+		for (int pid = 1; pid <= 512; ++pid) {
+			proc_t p = proc_find(pid);
+			if (!p) continue;
+			char nm[64] = {};
+			proc_name(pid, nm, static_cast<int>(sizeof(nm)));
+			proc_rele(p);
+			if (!nm[0]) continue;
+			char row[96];
+			snprintf(row, sizeof(row), "%4d %s\r\n", pid, nm);
+			(void)usbStreamDrain();
+			logRingPush(row, strlen(row));
+		}
+		(void)usbStreamDrain();
+		const char *ftr = "=== PROCS END ===\r\n";
+		logRingPush(ftr, strlen(ftr));
+		break;
+	}
 	default: break;
 	}
 }
@@ -1616,6 +1664,8 @@ static void handleBulkCmd(const char *cmd) {
 		__atomic_store_n(&gPendOp, kPendKlog, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "crash") == 0) {
 		__atomic_store_n(&gPendOp, kPendCrash, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "procs") == 0) {
+		__atomic_store_n(&gPendOp, kPendProcs, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "trace-start") == 0) {
 		nuwa_trace_start();
 		const char *r = "OK trace-start\r\n"; logRingPush(r, strlen(r));

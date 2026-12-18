@@ -899,20 +899,82 @@ bp_disable_keyboard_prediction(proc_t p, user_addr_t scratch,
 }
 
 static void
+bp_unlink_ls_csstores_in_dir(struct proc *p, user_addr_t scratch, vfs_context_t ctx,
+    const char *dir, uint32_t *unlinked)
+{
+	static const char p1[] = "com.apple.LaunchServices-";
+	static const char p2[] = "SystemDataOnly-com.apple.LaunchServices-";
+	static uint8_t c_entries[4096];
+	vnode_t cvp = NULLVP;
+	if (vnode_lookup(dir, VNODE_LOOKUP_NOFOLLOW, &cvp, ctx) != 0 || cvp == NULLVP) {
+		return;
+	}
+	if (VNOP_OPEN(cvp, FREAD, ctx) == 0) {
+		char victims[16][128];
+		unsigned nv = 0;
+		off_t coff = 0;
+		for (int ceof = 0; !ceof && nv < 16;) {
+			uio_t cuio = uio_create(1, coff, UIO_SYSSPACE, UIO_READ);
+			if (!cuio) break;
+			uio_addiov(cuio, CAST_USER_ADDR_T(c_entries), sizeof(c_entries));
+			int ccnt = 0;
+			int cerr = vnode_readdir64(cvp, cuio, VNODE_READDIR_EXTENDED, &ceof, &ccnt, ctx);
+			uint32_t cfilled = (uint32_t)sizeof(c_entries) - (uint32_t)uio_resid(cuio);
+			coff = uio_offset(cuio);
+			uio_free(cuio);
+			if (cerr || !cfilled) break;
+			for (uint32_t cat = 0; cat + offsetof(struct direntry, d_name) < cfilled && nv < 16;) {
+				struct direntry *cent = (struct direntry *)(c_entries + cat);
+				if (!cent->d_reclen || cat + cent->d_reclen > cfilled) break;
+				cat += cent->d_reclen;
+				if (!cent->d_ino || cent->d_name[0] == '.') continue;
+				if (strncmp(cent->d_name, p1, sizeof(p1) - 1) == 0 ||
+				    strncmp(cent->d_name, p2, sizeof(p2) - 1) == 0) {
+					strlcpy(victims[nv], cent->d_name, sizeof(victims[nv]));
+					nv++;
+				}
+			}
+		}
+		VNOP_CLOSE(cvp, FREAD, ctx);
+		for (unsigned i = 0; i < nv; ++i) {
+			char full[384];
+			snprintf(full, sizeof(full), "%s/%s", dir, victims[i]);
+			if (bp_copy_path(scratch, full, 0x200) == 0) {
+				struct unlink_args ua = { .path = scratch };
+				int32_t ures = 0;
+				if (unlink(p, &ua, &ures) == 0) {
+					(*unlinked)++;
+				}
+			}
+		}
+	}
+	vnode_put(cvp);
+}
+
+static void
 bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	/*
-	 * One-shot MobileInstallation + SpringBoard IconState rescan after
-	 * /private/var/staged_system_apps bindfs union-mount over /Applications.
-	 * NEVER deletes /private/var/db/lsd/*.csstore (R72 proved deleting csstore
-	 * causes SpringBoard sig=6 on 20H392). Removing LastBuildInfo.plist makes
-	 * installd incrementally register all 32 staged /Applications/*.app bundles.
+	 * One-shot LaunchServices (both com.apple.LaunchServices-* AND
+	 * SystemDataOnly-com.apple.LaunchServices-*) + MobileInstallation +
+	 * SpringBoard IconState rebuild after /private/var/staged_system_apps
+	 * bindfs union-mount over /Applications (now that bindfs_vget +
+	 * MNTK_PATH_FROM_ID are active).
 	 */
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-mi-rescan-v2";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-ls-mi-v3";
+	static const char *const parents[] = {
+		"/private/var/mobile/Containers/Data/InternalDaemon",
+		"/private/var/containers/Data/InternalDaemon",
+		"/private/var/containers/Data/System",
+	};
 	static const char *const targets[] = {
 		"/private/var/mobile/Library/MobileInstallation/LastBuildInfo.plist",
+		"/private/var/mobile/Library/MobileInstallation/SystemAppInstallState.plist",
+		"/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist",
+		"/private/var/installd/Library/MobileInstallation/SystemAppInstallState.plist",
+		"/private/var/mobile/Library/Caches/com.apple.mobile.installation.plist",
 		"/private/var/mobile/Library/SpringBoard/IconState.plist",
 		"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
 	};
@@ -936,13 +998,52 @@ bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
 		return;
 	}
 
+	vfs_context_t ctx = vfs_context_current();
+	uint32_t cs_unlinked = 0, mi_unlinked = 0;
+	bp_unlink_ls_csstores_in_dir(p, scratch, ctx, "/private/var/db/lsd", &cs_unlinked);
+	static uint8_t d_entries[4096];
+	for (size_t pi = 0; pi < sizeof(parents) / sizeof(parents[0]); ++pi) {
+		vnode_t dvp = NULLVP;
+		if (vnode_lookup(parents[pi], VNODE_LOOKUP_NOFOLLOW, &dvp, ctx) != 0 || dvp == NULLVP) {
+			continue;
+		}
+		if (VNOP_OPEN(dvp, FREAD, ctx) == 0) {
+			off_t doff = 0;
+			for (int deof = 0; !deof;) {
+				uio_t duio = uio_create(1, doff, UIO_SYSSPACE, UIO_READ);
+				if (!duio) break;
+				uio_addiov(duio, CAST_USER_ADDR_T(d_entries), sizeof(d_entries));
+				int dcnt = 0;
+				int derr = vnode_readdir64(dvp, duio, VNODE_READDIR_EXTENDED, &deof, &dcnt, ctx);
+				uint32_t dfilled = (uint32_t)sizeof(d_entries) - (uint32_t)uio_resid(duio);
+				doff = uio_offset(duio);
+				uio_free(duio);
+				if (derr || !dfilled) break;
+				for (uint32_t dat = 0; dat + offsetof(struct direntry, d_name) < dfilled;) {
+					struct direntry *dent = (struct direntry *)(d_entries + dat);
+					if (!dent->d_reclen || dat + dent->d_reclen > dfilled) break;
+					dat += dent->d_reclen;
+					if (!dent->d_ino || dent->d_name[0] == '.') continue;
+					char cdir[256];
+					snprintf(cdir, sizeof(cdir), "%s/%s/Library/Caches", parents[pi], dent->d_name);
+					bp_unlink_ls_csstores_in_dir(p, scratch, ctx, cdir, &cs_unlinked);
+				}
+			}
+			VNOP_CLOSE(dvp, FREAD, ctx);
+		}
+		vnode_put(dvp);
+	}
+
 	for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
 		if (bp_copy_path(scratch, targets[i], 0x200) == 0) {
 			struct unlink_args ua = { .path = scratch };
 			int32_t ures = 0;
-			(void)unlink(p, &ua, &ures);
+			if (unlink(p, &ua, &ures) == 0) {
+				mi_unlinked++;
+			}
 		}
 	}
+	printf("nuwa: ls-mi-v3 csstore=%u mi=%u\n", cs_unlinked, mi_unlinked);
 
 	if (bp_copy_path(scratch, marker, 0x200) == 0) {
 		struct open_args moa = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
