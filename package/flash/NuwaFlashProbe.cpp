@@ -173,3 +173,12 @@ extern "C" int nuwa_flash_pulse_safe(uint32_t ma, uint32_t ms) {
     native_flash_stats[10] = rc;
     return rc;
 }
+
+extern "C" int nuwa_flash_set_pct(uint32_t pct) {
+    if (pct > 100u) pct = 100u;
+    const uint32_t ma = (pct == 0u) ? 0u : ((pct * NUWA_FLASH_TORCH_MAX_MA + 50u) / 100u);
+    const uint32_t clamped = (pct > 0u && ma < 5u) ? 5u : ma;
+    const int rc = setTorch(clamped);
+    native_flash_stats[9] = native_flash_stats[9] + 1;
+    return rc;
+}

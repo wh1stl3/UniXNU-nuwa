@@ -32,6 +32,8 @@ enum {
 	NuwaAudioStartInput   = 2,
 	NuwaAudioStopInput    = 3,
 	NuwaAudioSetHostClock = 4,
+	NuwaAudioSetHaptic    = 5,
+	NuwaAudioSetTorch     = 6,
 };
 
 enum {
@@ -88,6 +90,10 @@ typedef struct {
 	volatile int32_t  host_clock_result;
 	volatile uint32_t va_path_len;
 	char              va_path[192];
+	volatile uint32_t in_reads;
+	volatile uint32_t in_misses;
+	volatile uint32_t act_writes;
+	volatile uint32_t act_signals;
 } NuwaAudioDiag;
 
 #endif /* NUWA_AUDIO_ABI_H */

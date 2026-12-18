@@ -1977,7 +1977,7 @@ static bool initAudioServiceShared(void) {
 	gAudioCtl->ticks_per_frame_q32 = tpfQ32;
 	gAudioCtl->out_anchor_host     = nowHost;
 	gAudioCtl->in_anchor_host      = nowHost;
-	__atomic_store_n(&gAudioCtl->state, NuwaAudioOutputReady, __ATOMIC_RELEASE);
+	__atomic_store_n(&gAudioCtl->state, NuwaAudioOutputReady | NuwaAudioInputReady, __ATOMIC_RELEASE);
 	__atomic_store_n(&gAudioServing, 1u, __ATOMIC_RELEASE);
 
 	if (&nuwa_audio_service_static_init != nullptr && &nuwa_audio_service_start != nullptr) {
@@ -3100,12 +3100,13 @@ extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
 	}
 	va[vo] = '\0';
 	snprintf(buf, cap,
-	         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u/%u unk=%u(%s) va=[%s]",
+	         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u/%u in=%u/%u act=%u/%u unk=%u(%s) va=[%s]",
 	         s0, s1, s3, s5, dg->loads, dg->volume_milli, dg->volume_sets, dg->muted,
 	         dg->start_io_calls, dg->stop_io_calls, dg->writes, dg->frames_total,
 	         dg->mix_peak, dg->host_clock, dg->host_clock_result,
 	         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED),
-	         __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED), dg->count, unk, va);
+	         __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED),
+	         dg->in_reads, dg->in_misses, dg->act_writes, dg->act_signals, dg->count, unk, va);
 }
 
 extern "C" int nuwa_adsp_xm_scan(char *buf, size_t cap) {
