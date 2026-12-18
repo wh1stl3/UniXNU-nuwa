@@ -271,8 +271,11 @@ static Float32  gVolumeScalar = 0.50f;
 static UInt32   gMuted = 0u;
 static UInt32   gStreamActive[kNumDevices][2] = { { 1u, 1u }, { 1u, 1u }, { 1u, 1u }, { 1u, 1u } };
 static UInt32   gDevIoClients[kNumDevices] = { 0u, 0u, 0u, 0u };
+static UInt64   gDevAnchorHost[kNumDevices] = { 0u, 0u, 0u, 0u };
 static UInt64   gDevZeroOrigin[kNumDevices] = { 0u, 0u, 0u, 0u };
 static UInt64   gDevZeroSeed[kNumDevices] = { 1u, 1u, 1u, 1u };
+static UInt32   gActStreaming = 0u;
+static UInt32   gActSilentFrames = 0u;
 static UInt32   gDevExsm[kNumDevices] = { 0u, 0u, 0u, 0u };
 static UInt32   gDevSiso[kNumDevices] = { 0u, 0u, 0u, 0u };
 static UInt32   gDevDrte[kNumDevices] = { 0u, 0u, 0u, 0u };
@@ -1066,11 +1069,27 @@ static OSStatus drvStartIO(void *d, AudioObjectID id, UInt32 cid) {
 			}
 		} else if (idx == kDevIdxCodec) {
 			if (connectServiceLocked(1) == 0 && gControl) {
-				(void)callServiceLocked(NuwaAudioStartInput);
+				patchHostClockLocked();
+				if (callServiceLocked(NuwaAudioStartInput) == KERN_SUCCESS) {
+					const uint64_t host = mach_absolute_time();
+					const uint64_t anchor = gControl->in_anchor_host;
+					gDevZeroOrigin[idx] = (host > anchor) ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0u;
+					gDevZeroSeed[idx]++;
+				} else {
+					r = kAudioHardwareNotRunningError;
+				}
+			} else {
+				gDevAnchorHost[idx] = mach_absolute_time();
+				gDevZeroOrigin[idx] = 0u;
+				gDevZeroSeed[idx]++;
 			}
-			gDevZeroOrigin[idx] = 0u;
-			gDevZeroSeed[idx]++;
 		} else {
+			if (idx == kDevIdxActuator) {
+				(void)connectServiceLocked(1);
+				gActStreaming = 0u;
+				gActSilentFrames = 0u;
+			}
+			gDevAnchorHost[idx] = mach_absolute_time();
 			gDevZeroOrigin[idx] = 0u;
 			gDevZeroSeed[idx]++;
 		}
@@ -1093,6 +1112,13 @@ static OSStatus drvStopIO(void *d, AudioObjectID id, UInt32 cid) {
 				if (dg) dg->stop_io_calls += 1u;
 			} else if (idx == kDevIdxCodec) {
 				(void)callServiceLocked(NuwaAudioStopInput);
+			} else if (idx == kDevIdxActuator && gActStreaming) {
+				gActStreaming = 0u;
+				gActSilentFrames = 0u;
+				if (gConnect && pIOConnectCallScalarMethod) {
+					const uint64_t args[2] = { 0u, 0u };
+					(void)pIOConnectCallScalarMethod(gConnect, NuwaAudioSetHaptic, args, 2u, NULL, NULL);
+				}
 			}
 		}
 	}
@@ -1107,7 +1133,9 @@ static OSStatus drvGetZts(void *d, AudioObjectID id, UInt32 cid, Float64 *st, UI
 	const uint64_t now = mach_absolute_time();
 	pthread_mutex_lock(&gStateLock);
 	const Float64 tpf = (gHostTicksPerFrame > 0.0) ? gHostTicksPerFrame : 400.0;
-	const uint64_t anchor = (idx == kDevIdxSpeaker && gControl) ? gControl->out_anchor_host : 0u;
+	uint64_t anchor = gDevAnchorHost[idx];
+	if (idx == kDevIdxSpeaker && gControl) anchor = gControl->out_anchor_host;
+	else if (idx == kDevIdxCodec && gControl) anchor = gControl->in_anchor_host;
 	const uint64_t origin = anchor + (uint64_t)((Float64)gDevZeroOrigin[idx] * tpf);
 	const Float64 period = tpf * (Float64)NUWA_AUDIO_RING_FRAMES;
 	const uint64_t wraps = (now > origin) ? (uint64_t)((Float64)(now - origin) / period) : 0u;
@@ -1141,6 +1169,42 @@ static OSStatus drvDoIO(void *d, AudioObjectID id, AudioObjectID sid, UInt32 cid
 	if (!decodeObj(sid, &idx, &sub)) return kAudioHardwareNoError;
 
 	if (op == 'rite' && sub == kSubStreamOut) {
+		if (idx == kDevIdxActuator) {
+			/* Ported from pubglite55/UniXNU-nuwa hal/ShengAudioPlugIn.c:930-964 (BSD-2-Clause-Patent). */
+			NuwaAudioDiag *dg = getDiag();
+			if (dg) dg->act_writes += 1u;
+			const Float32 *src = (const Float32 *)m;
+			Float32 peak = 0.0f;
+			for (UInt32 i = 0; i < nf; ++i) {
+				const Float32 v = fabsf(src[i]);
+				if (v > peak && v <= 1e6f) peak = v;
+			}
+			if (peak > 0.015f) {
+				if (dg) dg->act_signals += 1u;
+				gActSilentFrames = 0u;
+				gActStreaming = 1u;
+				const Float32 norm = sqrtf(fminf(peak, 1.0f));
+				uint64_t amp = 36u + (uint64_t)(norm * 91.0f + 0.5f);
+				if (amp > 0x7fu) amp = 0x7fu;
+				uint64_t dur_ms = ((uint64_t)nf * 1000ULL + NUWA_AUDIO_RATE - 1ULL) / NUWA_AUDIO_RATE + 4ULL;
+				if (dur_ms < 8u) dur_ms = 8u;
+				if (gConnect && pIOConnectCallScalarMethod) {
+					const uint64_t args[2] = { amp, dur_ms };
+					(void)pIOConnectCallScalarMethod(gConnect, NuwaAudioSetHaptic, args, 2u, NULL, NULL);
+				}
+			} else if (gActStreaming) {
+				gActSilentFrames += nf;
+				if (gActSilentFrames >= 192u) {
+					gActStreaming = 0u;
+					gActSilentFrames = 0u;
+					if (gConnect && pIOConnectCallScalarMethod) {
+						const uint64_t args[2] = { 0u, 0u };
+						(void)pIOConnectCallScalarMethod(gConnect, NuwaAudioSetHaptic, args, 2u, NULL, NULL);
+					}
+				}
+			}
+			return kAudioHardwareNoError;
+		}
 		if (idx != kDevIdxSpeaker || !gControl || !gOutRing) return kAudioHardwareNoError;
 		NuwaAudioDiag *dg = getDiag();
 		const Float32 *src = (const Float32 *)m;
@@ -1169,8 +1233,11 @@ static OSStatus drvDoIO(void *d, AudioObjectID id, AudioObjectID sid, UInt32 cid
 		Float32 *dst = (Float32 *)m;
 		const UInt32 ch = kDevs[idx].inCh;
 		if (idx == kDevIdxCodec && gControl && gInRing) {
+			NuwaAudioDiag *dg = getDiag();
+			if (dg) dg->in_reads += 1u;
 			uint64_t t = (uint64_t)ci->mInputTime.mSampleTime;
 			const uint64_t written = gControl->in_written;
+			if (dg && t + nf > written) dg->in_misses += 1u;
 			for (UInt32 i = 0; i < nf; ++i, ++t) {
 				dst[i] = (t < written) ? (gInRing[t & (NUWA_AUDIO_RING_FRAMES - 1u)] / 32768.0f) : 0.0f;
 			}

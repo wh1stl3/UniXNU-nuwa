@@ -12,8 +12,11 @@
 extern "C" {
 IOBufferMemoryDescriptor *nuwa_audio_memory(uint32_t type);
 int nuwa_audio_request(uint32_t selector);
+int nuwa_haptics_set(uint32_t amp, uint32_t duration_ms) __attribute__((weak_import));
+int nuwa_flash_set_pct(uint32_t pct) __attribute__((weak_import));
 volatile int32_t nuwa_audio_service_stats[8];
 volatile uint64_t nuwa_audio_clock_stats[4];
+volatile int32_t nuwa_ahs_notifier_state = 0;
 vm_offset_t phystokv(uint64_t pa);
 uint64_t pmap_find_pa(void *pmap, uint64_t va);
 }
@@ -69,7 +72,7 @@ class NuwaAudio : public IOService {
 	OSDeclareDefaultStructors(NuwaAudio)
 public:
 	bool startAudio() {
-		setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd,coreaudiod");
+		setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd,coreaudiod,SpringBoard");
 		setProperty("IOUserClientClass", "NuwaAudioUserClient");
 		registerService();
 		return true;
@@ -112,6 +115,17 @@ public:
 		if (selector == NuwaAudioSetHostClock && args->scalarInputCount == 1 && !args->structureInputSize) {
 			return nuwaSetHostClock(owner, args->scalarInput[0]);
 		}
+		if (selector == NuwaAudioSetHaptic && args->scalarInputCount == 2 && !args->structureInputSize) {
+			if (&nuwa_haptics_set == nullptr) return kIOReturnUnsupported;
+			return nuwa_haptics_set(static_cast<uint32_t>(args->scalarInput[0]),
+			                        static_cast<uint32_t>(args->scalarInput[1]))
+			           ? kIOReturnNotReady : kIOReturnSuccess;
+		}
+		if (selector == NuwaAudioSetTorch && args->scalarInputCount == 1 && !args->structureInputSize) {
+			if (&nuwa_flash_set_pct == nullptr) return kIOReturnUnsupported;
+			return nuwa_flash_set_pct(static_cast<uint32_t>(args->scalarInput[0]))
+			           ? kIOReturnNotReady : kIOReturnSuccess;
+		}
 		if (selector > NuwaAudioStopInput || args->scalarInputCount || args->structureInputSize) {
 			return kIOReturnBadArgument;
 		}
@@ -124,6 +138,19 @@ public:
 	}
 };
 OSDefineMetaClassAndStructors(NuwaAudioUserClient, IOUserClient)
+
+// Ported from pubglite55/UniXNU-nuwa package/ShengAudioService.cpp (BSD-2-Clause-Patent).
+// Publishing AHSFirmwareReadyNotifier allows iOS com.apple.audio.hapticd (AVHapticServer)
+// to initialize and route system/UIKit haptics to the Actuator AudioHAL stream.
+class AHSFirmwareReadyNotifier : public IOService {
+	OSDeclareDefaultStructors(AHSFirmwareReadyNotifier)
+public:
+	bool startNotifier() {
+		registerService();
+		return true;
+	}
+};
+OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService)
 
 extern "C" void nuwa_audio_service_start(void) {
 	NuwaAudio *audio = OSTypeAlloc(NuwaAudio);
@@ -140,4 +167,20 @@ extern "C" void nuwa_audio_service_start(void) {
 	}
 	__atomic_store_n(&nuwa_audio_service_stats[0], 1, __ATOMIC_RELEASE);
 	audio->release();  // platform attachment holds reference
+
+	AHSFirmwareReadyNotifier *ahs = OSTypeAlloc(AHSFirmwareReadyNotifier);
+	if (!ahs || !ahs->init() || !ahs->attach(IOService::getPlatform())) {
+		if (ahs) ahs->release();
+		__atomic_store_n(&nuwa_ahs_notifier_state, -1, __ATOMIC_RELEASE);
+		return;
+	}
+	if (!ahs->start(IOService::getPlatform()) || !ahs->startNotifier()) {
+		__atomic_store_n(&nuwa_ahs_notifier_state, -2, __ATOMIC_RELEASE);
+		ahs->detach(IOService::getPlatform());
+		ahs->release();
+		return;
+	}
+	__atomic_store_n(&nuwa_ahs_notifier_state, 1, __ATOMIC_RELEASE);
+	ahs->release();
+	IOLog("[nuwa-haptics] AHSFirmwareReadyNotifier published\n");
 }
