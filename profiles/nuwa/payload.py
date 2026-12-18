@@ -89,9 +89,9 @@ def build_boot_args(variant):
     if variant["touch_stage"]:
         tokens.append(f"nuwa-touch={variant['touch_stage']}")
     if variant.get("smp_cpus"):
-        tokens.extend(["smp=1", "armcpu-spi-ipi=1", f"cpus={variant['smp_cpus']}"])
+        tokens.extend(["smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", f"cpus={variant['smp_cpus']}"])
         if not variant.get("diag_sb") and not variant.get("data_reset"):
-            tokens.append("armcpu-psci-idle=1")
+            tokens.append("armcpu-psci-idle=2")
     if variant.get("gpu"):
         tokens.extend(["nuwa-gpu-probe=5", "nuwa-gpu-addon=1", "nuwa-no-lc=1", "fb-gpu=1", "vsync=120"])
         if not variant.get("diag_banner", True):

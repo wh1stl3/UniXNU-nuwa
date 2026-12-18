@@ -36,6 +36,8 @@
 extern "C" {
 extern uint32_t ml_outside_memory_pages __attribute__((weak_import));
 extern uint32_t ml_outside_memory_refused __attribute__((weak_import));
+unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted) __attribute__((weak_import));
 }
 
 #include "../common/AppsSmmuLock.h"
@@ -1072,6 +1074,30 @@ static void dumpStatusToUsb() {
 			         static_cast<unsigned long long>(mm >> 20), outPages >> 8, refPages,
 			         tier.skuName, tier.nonCompBoCapMiB);
 			logRingPush(mrow, strlen(mrow));
+		}
+		if (&armcpu_stats_row != nullptr) {
+			char prow[256];
+			prow[0] = '\0';
+			if (armcpu_stats_row(0u, prow, sizeof(prow)) > 0u && prow[0]) {
+				char pline[280];
+				snprintf(pline, sizeof(pline), "CPUW %s\r\n", prow);
+				logRingPush(pline, strlen(pline));
+			}
+			prow[0] = '\0';
+			if (armcpu_stats_row(1u, prow, sizeof(prow)) > 0u && prow[0]) {
+				char pline[280];
+				snprintf(pline, sizeof(pline), "PSCI %s\r\n", prow);
+				logRingPush(pline, strlen(pline));
+			}
+		}
+		if (&nuwa_vblank_get_stats != nullptr) {
+			uint32_t vbEn = 0, vbArm = 0, vbSp = 0, vbFlt = 0;
+			uint64_t vbIrq = 0;
+			nuwa_vblank_get_stats(&vbEn, &vbArm, &vbIrq, &vbSp, &vbFlt);
+			char vrow[128];
+			snprintf(vrow, sizeof(vrow), "VB   en=%u arm=%u irq=%llu sp=%u flt=%u\r\n",
+			         vbEn, vbArm, static_cast<unsigned long long>(vbIrq), vbSp, vbFlt);
+			logRingPush(vrow, strlen(vrow));
 		}
 		if (&nuwa_adsp_status_row != nullptr) {
 			char arow[200];
