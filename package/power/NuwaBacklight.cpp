@@ -21,13 +21,20 @@
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern volatile uint32_t native_legacy_swapstat[16];
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
+int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 void nuwa_backlight_static_init(void) __asm__("__GLOBAL__sub_I_NuwaBacklight.cpp");
 void nuwa_backlight_install(void);
 void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
+void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted);
 void nuwa_backlight_force(uint32_t level);
 bool nuwa_backlight_in_sleep_guard(void);
 void sheng_display_standby_notify(bool off);
 void sheng_display_standby_wait_awake(void);
+int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
+void sheng_dpu_vblank_arm(bool enable);
+uint64_t sheng_dpu_vblank_last_abs(void);
 }
 
 namespace {
@@ -69,6 +76,155 @@ uint32_t uiToDbv(uint32_t ui) {
 	const uint32_t a = kLut[idx];
 	const uint32_t b = kLut[idx + 1u];
 	return a + (((b - a) * frac) >> 7);
+}
+
+// SM8550 MDSS / DPU 9.0 CMD-mode INTF_1 TEAR RD_PTR VBlank IRQ (mainline Linux dpu_hw_interrupts.c + dpu_9_0_sm8550.h):
+//   GIC_SPI 83 (INTID 115) -> MDSS_HW_INTR_STATUS (0x0ae00010, bit 0 = MDP)
+//   MDP_INTF_REV_7xxx_TEAR_OFF(1) = 0x35800 w.r.t. MDP base 0x0ae01000 -> phys 0x0ae36800
+//   EN=+0x800, STATUS=+0x804, CLEAR=+0x808 inside page 0x0ae36000; intr_tear_rd_ptr = BIT(2).
+constexpr uint64_t kMdssBase = 0x0ae00000ULL;
+constexpr uint64_t kMdssSize = 0x2000ULL; /* 0x0ae00000 MDSS + 0x0ae01000 MDP top INTR regs */
+constexpr uint32_t kMdssHwIntrStatus = 0x010u;
+constexpr uint32_t kMdssIntrMdpBit = (1u << 0);
+constexpr uint32_t kMdpIntrEnOff = 0x1010u;
+constexpr uint32_t kMdpIntrClearOff = 0x1018u;
+constexpr uint64_t kIntf1PageBase = 0x0ae36000ULL;
+constexpr uint64_t kIntf1PageSize = 0x1000ULL;
+constexpr uint32_t kIntf1TearIntrEn = 0x800u;
+constexpr uint32_t kIntf1TearIntrStatus = 0x804u;
+constexpr uint32_t kIntf1TearIntrClear = 0x808u;
+constexpr uint32_t kIntf1TearRdPtrBit = (1u << 2);
+constexpr uint32_t kMdssGicIntid = 32u + 83u;
+
+IOMemoryMap *gMdssMap = nullptr;
+volatile uint32_t *gMdssVa = nullptr;
+IOMemoryMap *gIntf1Map = nullptr;
+volatile uint32_t *gIntf1Va = nullptr;
+volatile uint32_t gVblankInitTried = 0;
+volatile uint32_t gVblankEnabled = 0;
+volatile uint32_t gVblankWanted = 0;
+volatile uint32_t gVblankSuspended = 0;
+volatile uint32_t gVblankFaulted = 0;
+volatile uint32_t gVblankSpurious = 0;
+volatile uint64_t gVblankIrqs = 0;
+volatile uint64_t gLastVblankAbs = 0;
+void (*volatile gVblankCb)(void *) = nullptr;
+void *volatile gVblankCtx = nullptr;
+
+static inline uint32_t rdOff(volatile uint32_t *base, uint32_t reg) {
+	uint32_t v = base[reg / 4u];
+	__asm__ volatile("dmb ld" ::: "memory");
+	return v;
+}
+
+static inline void wrOff(volatile uint32_t *base, uint32_t reg, uint32_t value) {
+	__asm__ volatile("dsb sy" ::: "memory");
+	base[reg / 4u] = value;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void vblankApplyHw(bool enable) {
+	if (!__atomic_load_n(&gVblankEnabled, __ATOMIC_ACQUIRE) || !gIntf1Va) return;
+	if (__atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
+	const uint32_t cur = rdOff(gIntf1Va, kIntf1TearIntrEn);
+	if (enable) {
+		wrOff(gIntf1Va, kIntf1TearIntrClear, kIntf1TearRdPtrBit);
+		wrOff(gIntf1Va, kIntf1TearIntrEn, cur | kIntf1TearRdPtrBit);
+	} else {
+		wrOff(gIntf1Va, kIntf1TearIntrEn, cur & ~kIntf1TearRdPtrBit);
+		wrOff(gIntf1Va, kIntf1TearIntrClear, kIntf1TearRdPtrBit);
+	}
+}
+
+static void vblankTripFault(void) {
+	__atomic_store_n(&gVblankFaulted, 1u, __ATOMIC_RELEASE);
+	if (gIntf1Va) {
+		wrOff(gIntf1Va, kIntf1TearIntrEn, rdOff(gIntf1Va, kIntf1TearIntrEn) & ~kIntf1TearRdPtrBit);
+		wrOff(gIntf1Va, kIntf1TearIntrClear, kIntf1TearRdPtrBit);
+	}
+	if (&armcpu_spi_mask) {
+		(void)armcpu_spi_mask(kMdssGicIntid, true);
+	}
+}
+
+static void nuwaMdssVblankIrq(void *) {
+	if (!gMdssVa || !gIntf1Va) return;
+	if (__atomic_load_n(&gVblankSuspended, __ATOMIC_ACQUIRE) != 0u ||
+	    __atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) != 0u) {
+		wrOff(gIntf1Va, kIntf1TearIntrEn, rdOff(gIntf1Va, kIntf1TearIntrEn) & ~kIntf1TearRdPtrBit);
+		wrOff(gIntf1Va, kIntf1TearIntrClear, kIntf1TearRdPtrBit);
+		if (__atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) != 0u && &armcpu_spi_mask) {
+			(void)armcpu_spi_mask(kMdssGicIntid, true);
+		}
+		return;
+	}
+	const uint32_t mdssSt = rdOff(gMdssVa, kMdssHwIntrStatus);
+	if ((mdssSt & kMdssIntrMdpBit) == 0u) {
+		if (__atomic_fetch_add(&gVblankSpurious, 1u, __ATOMIC_RELAXED) > 256u) {
+			vblankTripFault();
+		}
+		return;
+	}
+	const uint32_t tearSt = rdOff(gIntf1Va, kIntf1TearIntrStatus);
+	if ((tearSt & kIntf1TearRdPtrBit) != 0u) {
+		wrOff(gIntf1Va, kIntf1TearIntrClear, kIntf1TearRdPtrBit);
+		__atomic_store_n(&gLastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+		__atomic_fetch_add(&gVblankIrqs, 1ull, __ATOMIC_RELAXED);
+		void (*cb)(void *) = __atomic_load_n(&gVblankCb, __ATOMIC_ACQUIRE);
+		void *ctx = __atomic_load_n(&gVblankCtx, __ATOMIC_ACQUIRE);
+		if (cb) cb(ctx);
+	} else if (__atomic_fetch_add(&gVblankSpurious, 1u, __ATOMIC_RELAXED) > 256u) {
+		vblankTripFault();
+	}
+}
+
+static void ensureVblankInit(void) {
+	uint32_t expected = 0u;
+	if (!__atomic_compare_exchange_n(&gVblankInitTried, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		while (__atomic_load_n(&gVblankInitTried, __ATOMIC_ACQUIRE) == 1u) {
+			IOSleep(1);
+		}
+		return;
+	}
+	unsigned hwVb = 1u;
+	(void)PE_parse_boot_argn("gop-hw-vblank", &hwVb, sizeof(hwVb));
+	if (!hwVb || !&armcpu_spi_attach) {
+		__atomic_store_n(&gVblankInitTried, 2u, __ATOMIC_RELEASE);
+		return;
+	}
+	IODeviceMemory *mMdss = IODeviceMemory::withRange(kMdssBase, kMdssSize);
+	IOMemoryMap *pMdss = mMdss ? mMdss->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (mMdss) mMdss->release();
+	IODeviceMemory *mIntf = IODeviceMemory::withRange(kIntf1PageBase, kIntf1PageSize);
+	IOMemoryMap *pIntf = mIntf ? mIntf->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (mIntf) mIntf->release();
+	if (!pMdss || !pIntf || pMdss->getLength() < kMdssSize || pIntf->getLength() < kIntf1PageSize ||
+	    !pMdss->getVirtualAddress() || !pIntf->getVirtualAddress()) {
+		if (pMdss) pMdss->release();
+		if (pIntf) pIntf->release();
+		__atomic_store_n(&gVblankInitTried, 2u, __ATOMIC_RELEASE);
+		return;
+	}
+	gMdssMap = pMdss;
+	gMdssVa = reinterpret_cast<volatile uint32_t *>(pMdss->getVirtualAddress());
+	gIntf1Map = pIntf;
+	gIntf1Va = reinterpret_cast<volatile uint32_t *>(pIntf->getVirtualAddress());
+	/* Quiesce any UEFI-left MDP top-level or INTF_1_TEAR interrupt bits before unmasking shared GIC SPI 115. */
+	wrOff(gMdssVa, kMdpIntrEnOff, 0u);
+	wrOff(gMdssVa, kMdpIntrClearOff, 0xFFFFFFFFu);
+	wrOff(gIntf1Va, kIntf1TearIntrEn, 0u);
+	wrOff(gIntf1Va, kIntf1TearIntrClear, 0xFFFFFFFFu);
+	const uint32_t preSt = rdOff(gMdssVa, kMdssHwIntrStatus);
+	if ((preSt & ~kMdssIntrMdpBit) != 0u) {
+		IOLog("nuwa-vblank: non-MDP MDSS IRQ pending (0x%x), skipping SPI %u attach\n", preSt, kMdssGicIntid);
+		__atomic_store_n(&gVblankInitTried, 2u, __ATOMIC_RELEASE);
+		return;
+	}
+	if (armcpu_spi_attach(kMdssGicIntid, false, nuwaMdssVblankIrq, nullptr, nullptr, nullptr) == 0) {
+		__atomic_store_n(&gVblankEnabled, 1u, __ATOMIC_RELEASE);
+		IOLog("nuwa-vblank: attached GIC SPI %u (DPU 9.0 INTF_1_TEAR RD_PTR)\n", kMdssGicIntid);
+	}
+	__atomic_store_n(&gVblankInitTried, 2u, __ATOMIC_RELEASE);
 }
 
 IOMemoryMap *gDsiMap = nullptr;
@@ -203,10 +359,15 @@ static int dsiEnterSleepLocked() {
 		return rc;
 	}
 	IOSleep(120);
+	__atomic_store_n(&gVblankSuspended, 1u, __ATOMIC_RELEASE);
+	vblankApplyHw(false);
 	uint64_t sleepNs = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &sleepNs);
 	__atomic_store_n(&gSleepEnterNs, sleepNs, __ATOMIC_RELEASE);
 	__atomic_store_n(&gPanelSleeping, 1u, __ATOMIC_RELEASE);
+	if (&native_legacy_panel_off != nullptr) {
+		__atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE);
+	}
 	__atomic_store_n(&gLastWrittenDbv, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&gLastWr, 0u, __ATOMIC_RELEASE);
 	IOLog("nuwa-backlight: DSI 0x28+0x10 standby enter rc=0\n");
@@ -231,7 +392,14 @@ static int dsiExitSleepLocked() {
 	}
 	IOSleep(20);
 	__atomic_store_n(&gPanelSleeping, 0u, __ATOMIC_RELEASE);
+	if (&native_legacy_panel_off != nullptr) {
+		__atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
+	}
 	__atomic_store_n(&gSleepEnterNs, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&gVblankSuspended, 0u, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE) != 0u) {
+		vblankApplyHw(true);
+	}
 	__atomic_store_n(&gLastWrittenDbv, -1, __ATOMIC_RELEASE);
 	IOLog("nuwa-backlight: DSI 0x11+0x29 standby exit rc=0\n");
 	return 0;
@@ -568,7 +736,38 @@ extern "C" void sheng_display_standby_wait_awake(void) {
 	}
 }
 
+extern "C" void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted) {
+	if (enabled)  *enabled  = __atomic_load_n(&gVblankEnabled, __ATOMIC_RELAXED);
+	if (armed)    *armed    = __atomic_load_n(&gVblankWanted, __ATOMIC_RELAXED);
+	if (irqs)     *irqs     = __atomic_load_n(&gVblankIrqs, __ATOMIC_RELAXED);
+	if (spurious) *spurious = __atomic_load_n(&gVblankSpurious, __ATOMIC_RELAXED);
+	if (faulted)  *faulted  = __atomic_load_n(&gVblankFaulted, __ATOMIC_RELAXED);
+}
+
+extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+	ensureVblankInit();
+	if (!__atomic_load_n(&gVblankEnabled, __ATOMIC_ACQUIRE)) return -1;
+	__atomic_store_n(&gVblankCtx, ctx, __ATOMIC_RELEASE);
+	__atomic_store_n(&gVblankCb, cb, __ATOMIC_RELEASE);
+	return 0;
+}
+
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+	if (!__atomic_load_n(&gVblankEnabled, __ATOMIC_ACQUIRE)) return;
+	const uint32_t want = enable ? 1u : 0u;
+	const uint32_t prev = __atomic_exchange_n(&gVblankWanted, want, __ATOMIC_ACQ_REL);
+	if (prev == want) return;
+	if (__atomic_load_n(&gVblankSuspended, __ATOMIC_ACQUIRE) == 0u) {
+		vblankApplyHw(enable);
+	}
+}
+
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
+	return __atomic_load_n(&gLastVblankAbs, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void nuwa_backlight_install(void) {
+	ensureVblankInit();
 	if (gDsiVa) {
 		return;
 	}
