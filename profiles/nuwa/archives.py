@@ -2233,16 +2233,27 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/NuwaBattery.late.o",
         "__GLOBAL__sub_I_NuwaBattery.cpp",
     )
-    make_archive("libNuwaBattery.a", [bat_late_o])
+    rtc_persist_o = replay_xnu_cpp(
+        bat_dir / "NuwaRtcPersist.cpp",
+        work / "obj/NuwaRtcPersist.o",
+        ["-I", str(bat_dir)],
+    )
+    make_archive("libNuwaBattery.a", [bat_late_o, rtc_persist_o])
 
-    # 10b1. NuwaAdsp (SM8550 ADSP PAS + AOP QMP + SMEM + GLINK + qcom_battmgr, gated by nuwa-adsp=0 opt-out)
+    # 10b1. NuwaAdsp (SM8550 ADSP PAS + AOP QMP + SMEM + GLINK + qcom_battmgr + ShengChargeAuth)
     audio_dir = DEVICE / "package/audio"
     adsp_o = replay_xnu_cpp(
         adsp_dir / "NuwaAdsp.cpp",
         work / "obj/NuwaAdsp.o",
-        ["-I", str(adsp_dir), "-I", str(audio_dir)],
+        ["-I", str(adsp_dir), "-I", str(audio_dir), "-I", str(bat_dir)],
     )
-    make_archive("libNuwaAdsp.a", [adsp_o])
+    charge_auth_o = compile_obj(
+        CLANG,
+        bat_dir / "ShengChargeAuth.c",
+        work / "obj/ShengChargeAuth.o",
+        ["-std=gnu11", "-Os", "-nostdinc", "-I", str(bat_dir)],
+    )
+    make_archive("libNuwaAdsp.a", [adsp_o, charge_auth_o])
 
     # 10b1b. NuwaSpeaker (SM8550 QUPv3_2 SE0 I2C Dual CS35L41 Stage 1/2 + NuwaAudio IOService)
     spk_o = replay_xnu_cpp(
@@ -2350,6 +2361,15 @@ def build(headers_archive, xnu_dir, output):
         ["-I", str(hap_dir), "-I", str(DEVICE / "package/nuwa-touch")],
     )
     make_archive("libNuwaHaptics.a", [hap_o])
+
+    # 10b1f2. NuwaFlash (PM8550 dual-LED flashlight, SPMI PPID 0x1ee)
+    flash_dir = DEVICE / "package/flash"
+    flash_o = replay_xnu_cpp(
+        flash_dir / "NuwaFlashProbe.cpp",
+        work / "obj/NuwaFlashProbe.o",
+        ["-I", str(flash_dir), "-I", str(DEVICE / "package/nuwa-touch")],
+    )
+    make_archive("libNuwaFlash.a", [flash_o])
 
     # 10b1g. NuwaBluetooth (SM8550 QUP2 UART14 + WCN7850 QCA HCI bring-up)
     bt_dir = DEVICE / "package/bluetooth"

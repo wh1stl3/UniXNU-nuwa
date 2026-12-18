@@ -90,6 +90,10 @@ void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import))
 void nuwa_audio_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_bt_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_charge_auth_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_rtc_persist_stats(int64_t *outOff, uint32_t *outRestored, uint32_t *outSaves, uint32_t *outErrs) __attribute__((weak_import));
+extern volatile int32_t native_flash_stats[16] __attribute__((weak_import));
+int nuwa_flash_pulse_safe(uint32_t ma, uint32_t ms) __attribute__((weak_import));
 extern volatile int32_t native_haptics_stats[10] __attribute__((weak_import));
 int nuwa_haptics_tap(uint32_t strength_milli) __attribute__((weak_import));
 int nuwa_adsp_mic_test(uint32_t durationMs, uint32_t *outFrames, uint32_t *outPeriods,
@@ -1179,6 +1183,30 @@ static void dumpStatusToUsb() {
 			logRingPush(hrow, strlen(hrow));
 			logRingPush("\r\n", 2);
 		}
+		if (&native_flash_stats[0] != nullptr) {
+			char frow[160];
+			snprintf(frow, sizeof(frow),
+			         "FLASH st=%d apid=%d own=%d id=%x on=%d ma=%d sts=%x err=%d",
+			         static_cast<int>(native_flash_stats[0]),
+			         static_cast<int>(native_flash_stats[1]),
+			         static_cast<int>(native_flash_stats[2]),
+			         static_cast<unsigned>(native_flash_stats[3]),
+			         static_cast<int>(native_flash_stats[4]),
+			         static_cast<int>(native_flash_stats[5]),
+			         static_cast<unsigned>(native_flash_stats[6]),
+			         static_cast<int>(native_flash_stats[7]));
+			logRingPush(frow, strlen(frow));
+			logRingPush("\r\n", 2);
+		}
+		if (&nuwa_charge_auth_status_row != nullptr) {
+			char arow[160];
+			arow[0] = '\0';
+			nuwa_charge_auth_status_row(arow, sizeof(arow));
+			if (arow[0]) {
+				logRingPush(arow, strlen(arow));
+				logRingPush("\r\n", 2);
+			}
+		}
 		if (&nuwa_camera_status_row != nullptr) {
 			char crow[160];
 			crow[0] = '\0';
@@ -1379,6 +1407,26 @@ static void handleBulkCmd(const char *cmd) {
 		if (&nuwa_bt_status_row != nullptr) nuwa_bt_status_row(btrow, sizeof(btrow));
 		logRingPush(btrow[0] ? btrow : "BT unavailable", btrow[0] ? strlen(btrow) : 14u);
 		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "flash") == 0) {
+		int rc = (&nuwa_flash_pulse_safe != nullptr) ? nuwa_flash_pulse_safe(60u, 120u) : -19;
+		char frow[180];
+		snprintf(frow, sizeof(frow),
+		         "FLASH pulse_rc=%d st=%d apid=%d own=%d id=%x on=%d ma=%d sts=%x err=%d\r\n",
+		         rc,
+		         (&native_flash_stats[0] != nullptr) ? static_cast<int>(native_flash_stats[0]) : -99,
+		         (&native_flash_stats[0] != nullptr) ? static_cast<int>(native_flash_stats[1]) : -1,
+		         (&native_flash_stats[0] != nullptr) ? static_cast<int>(native_flash_stats[2]) : -1,
+		         (&native_flash_stats[0] != nullptr) ? static_cast<unsigned>(native_flash_stats[3]) : 0u,
+		         (&native_flash_stats[0] != nullptr) ? static_cast<int>(native_flash_stats[4]) : 0,
+		         (&native_flash_stats[0] != nullptr) ? static_cast<int>(native_flash_stats[5]) : 0,
+		         (&native_flash_stats[0] != nullptr) ? static_cast<unsigned>(native_flash_stats[6]) : 0u,
+		         (&native_flash_stats[0] != nullptr) ? static_cast<int>(native_flash_stats[7]) : 0);
+		logRingPush(frow, strlen(frow));
+	} else if (strcmp(cmd, "auth") == 0) {
+		char arow[180] = {};
+		if (&nuwa_charge_auth_status_row != nullptr) nuwa_charge_auth_status_row(arow, sizeof(arow));
+		logRingPush(arow[0] ? arow : "AUTH unavailable", arow[0] ? strlen(arow) : 16u);
+		logRingPush("\r\n", 2);
 	} else if (strcmp(cmd, "mic-test") == 0) {
 		uint32_t frames = 0, periods = 0, nz = 0;
 		int32_t peak = 0;
@@ -1392,11 +1440,18 @@ static void handleBulkCmd(const char *cmd) {
 		clock_sec_t curSec = 0;
 		clock_usec_t curUsec = 0;
 		clock_get_calendar_microtime(&curSec, &curUsec);
-		char row[128];
-		snprintf(row, sizeof(row), "RTC wall=%llu raw=%u st=%d\r\n",
+		int64_t off = 0;
+		uint32_t rest = 0, saves = 0, errs = 0;
+		if (&nuwa_rtc_persist_stats != nullptr) nuwa_rtc_persist_stats(&off, &rest, &saves, &errs);
+		char row[192];
+		snprintf(row, sizeof(row), "RTC wall=%llu raw=%u st=%d offset=%lld restored=%u saves=%u errs=%u\r\n",
 		         static_cast<unsigned long long>(curSec),
 		         (&nuwa_rtc_raw != nullptr ? __atomic_load_n(&nuwa_rtc_raw, __ATOMIC_RELAXED) : 0u),
-		         (&nuwa_rtc_status != nullptr ? __atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) : -9));
+		         (&nuwa_rtc_status != nullptr ? __atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) : -9),
+		         static_cast<long long>(off),
+		         static_cast<unsigned>(rest),
+		         static_cast<unsigned>(saves),
+		         static_cast<unsigned>(errs));
 		logRingPush(row, strlen(row));
 	} else if (strncmp(cmd, "rtc-set ", 8) == 0) {
 		uint64_t secs = 0;

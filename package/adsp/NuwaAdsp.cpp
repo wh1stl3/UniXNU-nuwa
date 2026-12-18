@@ -7,6 +7,7 @@
 #include "NuwaAdsp.h"
 #include "NuwaModemFat.h"
 #include "../common/AppsSmmuLock.h"
+#include "../power/ShengChargeAuth.h"
 #include "NuwaAudioAbi.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -23,6 +24,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
 int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
+void read_random(void *buffer, u_int numbytes);
 void nuwa_backlight_get_stats(uint32_t *outReq, uint32_t *outWr, int32_t *outHzRc) __attribute__((weak_import));
 bool nuwa_speaker_ready(void) __attribute__((weak_import));
 int  nuwa_speaker_set_active(bool enable, uint32_t *outIrq0, uint32_t *outIrq1) __attribute__((weak_import));
@@ -87,6 +89,82 @@ constexpr uint16_t kGlinkCmdRxDoneReuse  = 14u;
 
 static volatile uint32_t gXmScanReq = 0;
 static char gXmScanBuf[960] = {};
+static ShengChargeAuth gChargeAuth = {};
+
+// Pure integer freestanding SHA-256 + HMAC-SHA256 for ShengChargeAuth (zero FP/NEON in kernel)
+static inline uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+static void sha256Block(uint32_t s[8], const uint8_t b[64]) {
+	static constexpr uint32_t kK[64] = {
+		0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+		0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+		0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+		0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+		0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+		0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+		0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+		0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+	};
+	uint32_t w[64];
+	for (unsigned i = 0; i < 16u; ++i) {
+		w[i] = (uint32_t(b[i*4]) << 24) | (uint32_t(b[i*4+1]) << 16) | (uint32_t(b[i*4+2]) << 8) | b[i*4+3];
+	}
+	for (unsigned i = 16u; i < 64u; ++i) {
+		const uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+		const uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+		w[i] = w[i-16] + s0 + w[i-7] + s1;
+	}
+	uint32_t a=s[0], bb=s[1], c=s[2], d=s[3], e=s[4], f=s[5], g=s[6], h=s[7];
+	for (unsigned i = 0; i < 64u; ++i) {
+		const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+		const uint32_t ch = (e & f) ^ ((~e) & g);
+		const uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+		const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+		const uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+		const uint32_t t2 = S0 + maj;
+		h = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
+	}
+	s[0]+=a; s[1]+=bb; s[2]+=c; s[3]+=d; s[4]+=e; s[5]+=f; s[6]+=g; s[7]+=h;
+}
+static void sha256Compute(const uint8_t *p1, uint32_t n1, const uint8_t *p2, uint32_t n2, uint8_t out[32]) {
+	uint32_t s[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+	uint8_t blk[64];
+	uint32_t fill = 0u;
+	auto feed = [&](const uint8_t *p, uint32_t n) {
+		for (uint32_t i = 0; i < n; ++i) {
+			blk[fill++] = p[i];
+			if (fill == 64u) { sha256Block(s, blk); fill = 0u; }
+		}
+	};
+	feed(p1, n1);
+	feed(p2, n2);
+	const uint64_t bits = uint64_t(n1 + n2) * 8ULL;
+	blk[fill++] = 0x80u;
+	if (fill > 56u) {
+		while (fill < 64u) blk[fill++] = 0u;
+		sha256Block(s, blk);
+		fill = 0u;
+	}
+	while (fill < 56u) blk[fill++] = 0u;
+	for (unsigned i = 0; i < 8u; ++i) blk[56u + i] = static_cast<uint8_t>(bits >> ((7u - i) * 8u));
+	sha256Block(s, blk);
+	for (unsigned i = 0; i < 8u; ++i) {
+		out[i*4+0] = static_cast<uint8_t>(s[i] >> 24);
+		out[i*4+1] = static_cast<uint8_t>(s[i] >> 16);
+		out[i*4+2] = static_cast<uint8_t>(s[i] >> 8);
+		out[i*4+3] = static_cast<uint8_t>(s[i]);
+	}
+}
+static void nuwaChargeRandom(void *dst, uint32_t n) { read_random(dst, n); }
+static void nuwaChargeHmac(const uint8_t *key, uint32_t keyLen, const uint8_t *msg, uint32_t msgLen, uint8_t out[32]) {
+	uint8_t k0[64] = {};
+	if (keyLen > 64u) sha256Compute(key, keyLen, nullptr, 0u, k0);
+	else memcpy(k0, key, keyLen);
+	uint8_t ipad[64], opad[64];
+	for (unsigned i = 0; i < 64u; ++i) { ipad[i] = k0[i] ^ 0x36u; opad[i] = k0[i] ^ 0x5cu; }
+	uint8_t inner[32];
+	sha256Compute(ipad, 64u, msg, msgLen, inner);
+	sha256Compute(opad, 64u, inner, 32u, out);
+}
 
 // pmic_glink / qcom_battmgr (QCOM_BATTMGR_SM8350 / SM8550)
 constexpr uint32_t kPmicOwnerBattmgr     = 32778u;
@@ -956,6 +1034,28 @@ struct GlinkRing {
 				const uint32_t rRes   = NuwaModemFat::rdLe32(rxBuf + 20);
 				if (rOwner == kPmicOwnerBattmgr && rOp == opcode && rProp == propId) {
 					return (rRes == 0u);
+				}
+			}
+			IODelay(1000);
+		}
+		return false;
+	}
+
+	bool exchangeBattmgrRaw(const uint8_t *req, uint32_t reqLen, uint8_t *rxBuf, uint32_t rxCap, uint32_t *outLen) {
+		if (!openDone || !remoteIid || !req || reqLen == 0u || !rxBuf || !outLen) return false;
+		uint32_t txHdr[4] = {
+			(static_cast<uint32_t>(1u) << 16) | kGlinkCmdTxData,
+			remoteIid,
+			reqLen,
+			0u
+		};
+		txWrite(txHdr, sizeof(txHdr), req, reqLen);
+		for (unsigned t = 0; t < 150u; ++t) {
+			uint32_t rxLen = 0;
+			if (pollOnce(rxBuf, rxCap, &rxLen) && rxLen >= 16u) {
+				if (NuwaModemFat::rdLe32(rxBuf + 0) == kPmicOwnerBattmgr) {
+					*outLen = rxLen;
+					return true;
 				}
 			}
 			IODelay(1000);
@@ -2752,6 +2852,31 @@ static void adspThreadEntry(void *, wait_result_t) {
 					}
 				}
 			}
+			// Append A: Xiaomi PD/PPS HMAC charge authentication framework (ShengChargeAuth).
+			// Strictly runs only on PD attachments (usb_type 6/7/8); zero effect on BC 1.2 CDP/SDP.
+			{
+				if (!gChargeAuth.enabled) {
+					const ShengChargeCrypto crypto = { nuwaChargeRandom, nuwaChargeHmac };
+					sheng_charge_auth_init(&gChargeAuth, &crypto);
+				}
+				uint64_t nowNs = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+				const uint64_t nowMs = nowNs / 1000000ULL;
+				sheng_charge_auth_observe(&gChargeAuth, uOn != 0u ? 1 : 0, static_cast<int>(uUsbType), nowMs);
+				for (unsigned step = 0; step < 4u; ++step) {
+					uint8_t authReq[SHENG_CHARGE_REQUEST_BYTES];
+					const uint32_t reqLen = sheng_charge_auth_next(&gChargeAuth, nowMs, authReq);
+					if (reqLen == 0u) break;
+					uint8_t authRsp[128];
+					uint32_t rspLen = 0;
+					if (glink.exchangeBattmgrRaw(authReq, reqLen, authRsp, sizeof(authRsp), &rspLen)) {
+						(void)sheng_charge_auth_receive(&gChargeAuth, authRsp, rspLen, nowMs);
+					} else {
+						sheng_charge_auth_timeout(&gChargeAuth, nowMs);
+						break;
+					}
+				}
+			}
 		}
 		if (__atomic_load_n(&gXmScanReq, __ATOMIC_ACQUIRE) == 1u) {
 			size_t pos = 0;
@@ -2998,4 +3123,19 @@ extern "C" int nuwa_adsp_xm_scan(char *buf, size_t cap) {
 	snprintf(buf, cap, "XM:%s\r\n", gXmScanBuf);
 	__atomic_store_n(&gXmScanReq, 0u, __ATOMIC_RELEASE);
 	return 0;
+}
+
+extern "C" void nuwa_charge_auth_status_row(char *buf, size_t cap) {
+	if (!buf || !cap) return;
+	snprintf(buf, cap, "AUTH en=%u st=%u on=%u gv=%x av=%x rd=%u wr=%u err=%u to=%u res=%d",
+	         static_cast<unsigned>(gChargeAuth.enabled),
+	         static_cast<unsigned>(gChargeAuth.state),
+	         static_cast<unsigned>(gChargeAuth.online),
+	         static_cast<unsigned>(gChargeAuth.gauge_verified),
+	         static_cast<unsigned>(gChargeAuth.adapter_verified),
+	         static_cast<unsigned>(gChargeAuth.reads),
+	         static_cast<unsigned>(gChargeAuth.writes),
+	         static_cast<unsigned>(gChargeAuth.errors),
+	         static_cast<unsigned>(gChargeAuth.timeouts),
+	         static_cast<int>(gChargeAuth.result));
 }
