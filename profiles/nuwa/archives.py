@@ -175,6 +175,15 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
     (ufs_src / "DisposableData.h").write_text(disp_txt, encoding="utf-8")
     shutil.copyfile(data_write_dir / "RetainedPersist.inc", ufs_src / "RetainedPersist.inc")
 
+    layout_h = ufs_src / "RootTransportLayout.h"
+    layout_txt = replace_exact(
+        layout_h.read_text(),
+        "  kDataMax = 131072,\n",
+        "  kDataMax = 524288,\n",
+        "RootTransportLayout.h 512 KiB kDataMax",
+    )
+    layout_h.write_text(layout_txt)
+
     poll_h = ufs_src / "TransferPoll.h"
     poll_txt = replace_exact(
         poll_h.read_text(),
@@ -481,21 +490,28 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    uint8_t *ucd = virt + kUcdOffset;\n"
         "    uint32_t *ucdWords = reinterpret_cast<uint32_t *> (ucd);\n"
         "    for (unsigned i = 0; i < 8; ++i) utrd[i] = 0;\n"
-        "    for (unsigned i = 0; i < (kPrdtOffset + 16) / 4; ++i) ucdWords[i] = 0;\n"
+        "    for (unsigned i = 0; i < (kPrdtOffset + 32) / 4; ++i) ucdWords[i] = 0;\n"
         "    const uint64_t ucdPhys = pa + kUcdOffset;\n"
         "    utrd[0] = 0x10000000U | (n ? (writeSource ? 1U : 2U) << 25 : 0);\n"
         "    utrd[2] = 0x0fU;\n"
         "    utrd[4] = uint32_t (ucdPhys);\n"
         "    utrd[5] = uint32_t (ucdPhys >> 32);\n"
         "    utrd[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);\n"
-        "    utrd[7] = (n ? 1U : 0U) | ((kPrdtOffset >> 2) << 16);\n"
+        "    const unsigned prdCount = n ? ((n + 262143U) / 262144U) : 0U;\n"
+        "    utrd[7] = prdCount | ((kPrdtOffset >> 2) << 16);\n"
         "    if (n) {\n"
-        "      const uint64_t dataPhys = pa + Data;\n"
         "      uint32_t *prd = reinterpret_cast<uint32_t *> (ucd + kPrdtOffset);\n"
-        "      prd[0] = uint32_t (dataPhys);\n"
-        "      prd[1] = uint32_t (dataPhys >> 32);\n"
-        "      prd[2] = 0;\n"
-        "      prd[3] = n - 1;\n"
+        "      unsigned rem = n, off = 0;\n"
+        "      for (unsigned idx = 0; idx < prdCount; ++idx) {\n"
+        "        const unsigned seg = rem > 262144U ? 262144U : rem;\n"
+        "        const uint64_t dataPhys = pa + Data + off;\n"
+        "        prd[idx * 4 + 0] = uint32_t (dataPhys);\n"
+        "        prd[idx * 4 + 1] = uint32_t (dataPhys >> 32);\n"
+        "        prd[idx * 4 + 2] = 0;\n"
+        "        prd[idx * 4 + 3] = seg - 1;\n"
+        "        off += seg;\n"
+        "        rem -= seg;\n"
+        "      }\n"
         "    }\n"
         "    ucd[0] = (c == Command::Query || c == Command::QueryDesc) ? 0x16 : 0x01;\n"
         "    ucd[1] = n ? (writeSource ? 0x20 : 0x40) : 0;\n"
@@ -572,7 +588,14 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "    gRootDiagnostic.protocol = 0;\n"
         "    gRootDiagnostic.residual = 0;\n"
         "    gRootDiagnostic.sense = 0;\n"
-        "    cacheCivac (hw.virt, kDataOffset + dataBytes);\n"
+        "    cacheCivac (hw.virt, 64);\n"
+        "    cacheCivac (hw.virt + kUcdOffset, 64);\n"
+        "    if (dataBytes) cacheCivac (hw.virt + kUcdOffset + kPrdtOffset, 64);\n"
+        "    cacheInvalidate (hw.virt + kUcdOffset + kRspOffset, 512);\n"
+        "    if (dataBytes) {\n"
+        "      if (toHost) cacheInvalidate (hw.virt + kDataOffset, dataBytes);\n"
+        "      else cacheCivac (hw.virt + kDataOffset, dataBytes);\n"
+        "    }\n"
         "    if (!guard (hw, s)) {\n"
         "      s.quarantined = true;\n"
         "      hw.poisoned = true;\n"
@@ -600,7 +623,8 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "      recordTransport (pollEnd == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, s.poll.ocs);\n"
         "      return End::Transport;\n"
         "    }\n"
-        "    cacheInvalidate (hw.virt, toHost ? kDataOffset + dataBytes : kDataOffset);\n"
+        "    cacheInvalidate (hw.virt + kUcdOffset + kRspOffset, 512);\n"
+        "    if (toHost) cacheInvalidate (hw.virt + kDataOffset, dataBytes);\n"
         "    const volatile uint8_t *rsp = hw.virt + kUcdOffset + kRspOffset;\n"
         "    gRootDiagnostic.response = be32 (rsp);\n"
         "    const End end = response (s, rsp);\n"
@@ -766,6 +790,43 @@ def splice_retained_shengufs(ufs_src, data_write_dir, gpt_path=GPT_SDA, seed_pro
         "        sig[index][0] = NuwaData::le32 (gScratch + 512);\n"
         "        sig[index][1] = NuwaData::le32 (gScratch + 516);\n",
         "NativeUfs.cpp probe 11 le32",
+    )
+    text = replace_exact(
+        text,
+        "bool NativeUfsBlock::start (IOService *provider)\n"
+        "{\n"
+        "  if (!bounce || !windowLock || !IOBlockStorageDevice::start (provider)) {\n"
+        "    return false;\n"
+        "  }\n"
+        "  online = true;\n"
+        "  registerService ();\n"
+        "  return true;\n"
+        "}\n",
+        "bool NativeUfsBlock::start (IOService *provider)\n"
+        "{\n"
+        "  if (!bounce || !windowLock || !IOBlockStorageDevice::start (provider)) {\n"
+        "    return false;\n"
+        "  }\n"
+        "  OSDictionary *characteristics = OSDictionary::withCapacity (1);\n"
+        "  OSString *medium = OSString::withCString (\"Solid State\");\n"
+        "  if (characteristics && medium && characteristics->setObject (\"Medium Type\", medium)) {\n"
+        "    setProperty (\"Device Characteristics\", characteristics);\n"
+        "  }\n"
+        "  OSSafeReleaseNULL (medium);\n"
+        "  OSSafeReleaseNULL (characteristics);\n"
+        "  static const struct { const char *key; uint64_t value; } kReadLimits[] = {\n"
+        "    {\"IOMaximumBlockCountRead\", (4ull << 20) / 512},\n"
+        "    {\"IOMaximumByteCountRead\", 4ull << 20},\n"
+        "    {\"IOMaximumSegmentCountRead\", (4ull << 20) / 4096},\n"
+        "  };\n"
+        "  for (const auto &limit : kReadLimits) {\n"
+        "    if (OSNumber *number = OSNumber::withNumber (limit.value, 64)) { setProperty (limit.key, number); number->release (); }\n"
+        "  }\n"
+        "  online = true;\n"
+        "  registerService ();\n"
+        "  return true;\n"
+        "}\n",
+        "NativeUfsBlock::start SSD and 4 MiB read limits",
     )
     if any(forbidden in text for forbidden in ("WriteFua", "SyncCache", "hostWrite4k", "hostSyncCache")):
         raise ValueError("NativeUfs.cpp retained splice left forbidden write/sync symbol")

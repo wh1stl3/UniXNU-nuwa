@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOLib.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -72,6 +74,11 @@ volatile int32_t nuwa_ram_block_reject = 0;
 volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
                   native_data_persist_present = 0;
+// Upstream RamBlock@847e720 data disk I/O telemetry counters (mach_absolute_time ticks).
+volatile uint64_t native_data_io_reads = 0, native_data_io_read_bytes = 0, native_data_io_read_ticks = 0,
+                  native_data_io_writes = 0, native_data_io_write_bytes = 0, native_data_io_write_ticks = 0,
+                  native_data_io_gate_ticks = 0, native_data_io_max_ticks = 0;
+volatile uint32_t native_data_write_back = 0;
 #if defined(NUWA_V1_NODUR)
 // High word: diagnostic source; low word: the actual IOReturn. Separate
 // latches retain the first failure overall and the first after attach begins.
@@ -114,7 +121,15 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint8_t seedHash[32] = {};
   persist::Overlay overlay;
   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
-  static constexpr uint32_t kStagePages = 32;
+  static constexpr uint32_t kStagePages = 64;
+  static constexpr uint32_t kStagePool = 16, kRanges = 32;
+  static constexpr uint64_t kMaxTransferBytes = 4ull << 20;
+  static constexpr unsigned kReadExtra = 3;
+  uint8_t *stagePool[kStagePool] = {};
+  uint32_t stageFree = 0, stageCount = 0;
+  IOLock *poolLock = nullptr, *rangeLock = nullptr, *bitLock = nullptr;
+  struct PageRange { uint64_t first, last; bool used; } ranges[kRanges] = {};
+  uint32_t inflight = 0;
   bool storeAttached = false;
   // Direct mode (the store is open read-write): changed pages live in the store window only, never in RAM; reads of them go to the
   // window. A failed store write stops further writes. In v1, directFailed also records a failed mode-2 attach.
@@ -165,6 +180,62 @@ class NativeRamBlock : public IOBlockStorageDevice {
     bool sync() { return native_ufs_store_order(); } // Internal sequencing only.
   };
 #endif
+  uint8_t *takeStage() {
+    IOLockLock(poolLock);
+    while (!stageFree) IOLockSleep(poolLock, &stageFree, THREAD_UNINT);
+    const unsigned k = static_cast<unsigned>(__builtin_ctz(stageFree));
+    stageFree &= ~(1u << k);
+    IOLockUnlock(poolLock);
+    return stagePool[k];
+  }
+  uint8_t *tryTakeStage() {
+    IOLockLock(poolLock);
+    uint8_t *buffer = nullptr;
+    if (stageFree) {
+      const unsigned k = static_cast<unsigned>(__builtin_ctz(stageFree));
+      stageFree &= ~(1u << k);
+      buffer = stagePool[k];
+    }
+    IOLockUnlock(poolLock);
+    return buffer;
+  }
+  void giveStage(uint8_t *buffer) {
+    IOLockLock(poolLock);
+    for (unsigned k = 0; k < stageCount; ++k) if (stagePool[k] == buffer) stageFree |= 1u << k;
+    IOLockWakeup(poolLock, &stageFree, true);
+    IOLockUnlock(poolLock);
+  }
+  void takeRange(uint64_t first, uint64_t last) {
+    IOLockLock(rangeLock);
+    for (;;) {
+      int slot = -1;
+      bool busy = false;
+      for (unsigned k = 0; k < kRanges; ++k) {
+        if (!ranges[k].used) { if (slot < 0) slot = static_cast<int>(k); continue; }
+        if (ranges[k].first <= last && first <= ranges[k].last) busy = true;
+      }
+      if (!busy && slot >= 0) { ranges[slot] = {first, last, true}; break; }
+      IOLockSleep(rangeLock, ranges, THREAD_UNINT);
+    }
+    IOLockUnlock(rangeLock);
+  }
+  void giveRange(uint64_t first, uint64_t last) {
+    IOLockLock(rangeLock);
+    for (unsigned k = 0; k < kRanges; ++k)
+      if (ranges[k].used && ranges[k].first == first && ranges[k].last == last) { ranges[k].used = false; break; }
+    IOLockWakeup(rangeLock, ranges, false);
+    IOLockUnlock(rangeLock);
+  }
+  struct BitCommit {
+    NativeRamBlock *disk; StoreOps &store;
+    bool operator()(uint64_t index, uint32_t count) {
+      IOLockLock(disk->bitLock);
+      const bool ok = disk->overlay.commitRun(store, index, count);
+      IOLockUnlock(disk->bitLock);
+      return ok;
+    }
+  };
+  IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);
   void persistFailed() { overlay.active = false; native_data_persist_state = 5; __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED); }
 #if defined(NUWA_DATA_CANDIDATE)
   // Caller holds gate. Bytes in a write run are acknowledged only after its
@@ -239,7 +310,12 @@ public:
   // sheng-data-reset=1 or 2 (the boot menu's Install and boot) starts the overlay over (the old pages are dropped, not applied); 2 also
   // asks for Setup (BootWatchdogPolicy.c). It is the only way the store is made anew: a store of another seed, a blank or a damaged one
   // is kept as it is on any other boot.
-  static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("sheng-data-reset", &v, sizeof v) && (v == 1 || v == 2); }
+  static bool discardRequested() {
+    uint32_t v = 0;
+    if (PE_parse_boot_argn("sheng-data-reset", &v, sizeof v) && (v == 1 || v == 2)) return true;
+    v = 0;
+    return PE_parse_boot_argn("data-reset", &v, sizeof v) && (v == 1 || v == 2);
+  }
   void attachStore() {
     if (!gate) return;
     IOLockLock(gate);
@@ -387,6 +463,20 @@ public:
             overlay.active = false;
           }
         }
+        if (stage) {
+          stagePool[0] = stage;
+          stageCount = 1;
+          stageFree = 1u;
+          if (direct && overlay.active && !overlay.readOnly) {
+            for (unsigned k = 1; k < kStagePool; ++k) {
+              uint8_t *extra = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
+              if (!extra) break;
+              stagePool[stageCount] = extra;
+              stageFree |= 1u << stageCount;
+              ++stageCount;
+            }
+          }
+        }
         native_data_persist_present = overlay.present;
         native_data_persist_gpt_after = native_ufs_store_gpt_check();
       }
@@ -515,7 +605,8 @@ bool NativeRamBlock::start(IOService *provider)
     return false;
   }
   memory = reinterpret_cast<uint8_t *>(ml_static_ptovirt(physical));
-  if (!memory || !(gate = IOLockAlloc())) {
+  if (!memory || !(gate = IOLockAlloc()) || !(poolLock = IOLockAlloc()) ||
+      !(rangeLock = IOLockAlloc()) || !(bitLock = IOLockAlloc())) {
     nuwa_ram_block_reject = 5; IOLog("NativeRamBlock: start reject 5: ptovirt/IOLockAlloc\n");
     return false;
   }
@@ -556,10 +647,25 @@ bool NativeRamBlock::start(IOService *provider)
   native_ram_block_bytes = logical;
   native_ram_block_sparse=(sparse.pages||isBig)?1:0;
   native_ram_block_resident_bytes=isBig?big.resident:sparse.pages?sparse.resident:logical;
+  OSDictionary *characteristics = OSDictionary::withCapacity(1);
+  OSString *medium = OSString::withCString(kIOPropertyMediumTypeSolidStateKey);
+  if (characteristics && medium && characteristics->setObject(kIOPropertyMediumTypeKey, medium)) {
+    setProperty(kIOPropertyDeviceCharacteristicsKey, characteristics);
+  }
+  OSSafeReleaseNULL(medium);
+  OSSafeReleaseNULL(characteristics);
+  static const struct { const char *key; uint64_t value; } kLimits[] = {
+    {kIOMaximumBlockCountReadKey, kMaxTransferBytes / 512}, {kIOMaximumBlockCountWriteKey, kMaxTransferBytes / 512},
+    {kIOMaximumByteCountReadKey, kMaxTransferBytes}, {kIOMaximumByteCountWriteKey, kMaxTransferBytes},
+    {kIOMaximumSegmentCountReadKey, kMaxTransferBytes / 4096}, {kIOMaximumSegmentCountWriteKey, kMaxTransferBytes / 4096},
+  };
+  for (const auto &limit : kLimits) {
+    if (OSNumber *number = OSNumber::withNumber(limit.value, 64)) { setProperty(limit.key, number); number->release(); }
+  }
   online = true;
   native_ram_block_ready = 1;
-  IOLog("NativeRamBlock: ready logical=%llu packed=%d resident=%llu\n",
-      logical, packedInput ? 1 : 0, native_ram_block_resident_bytes);
+  IOLog("NativeRamBlock: ready logical=%llu packed=%d resident=%llu ssd=1 maxXfer=%llu\n",
+      logical, packedInput ? 1 : 0, native_ram_block_resident_bytes, kMaxTransferBytes);
   registerService();
   return true;
 }
@@ -596,13 +702,38 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
     return kIOReturnNotReady;
   }
   const uint64_t bytes = count * 512;
+  const uint64_t entered = mach_absolute_time();
   IOLockLock(gate);
+  const uint64_t gated = mach_absolute_time();
   if (!online) {
 #if defined(NUWA_V1_NODUR)
     if (buffer->getDirection() == kIODirectionOut) nuwaV1WriteFailure(3, kIOReturnNotReady, storeAttached);
 #endif
     IOLockUnlock(gate); return kIOReturnNotReady;
   }
+#if !defined(NUWA_DATA_CANDIDATE)
+  if (direct && stageCount > 0) {
+    ++inflight;
+    IOLockUnlock(gate);
+    uint64_t done = 0, waited = gated - entered;
+    const IOReturn result = directReadWrite(buffer, block * 512, bytes, &done, &waited);
+    const uint64_t spent = mach_absolute_time() - entered;
+    const bool out = buffer->getDirection() == kIODirectionOut;
+    __atomic_fetch_add(out ? &native_data_io_writes : &native_data_io_reads, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(out ? &native_data_io_write_bytes : &native_data_io_read_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(out ? &native_data_io_write_ticks : &native_data_io_read_ticks, spent, __ATOMIC_RELAXED);
+    __atomic_fetch_add(out ? &native_ram_block_writes : &native_ram_block_reads, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_data_io_gate_ticks, waited, __ATOMIC_RELAXED);
+    for (uint64_t seen = __atomic_load_n(&native_data_io_max_ticks, __ATOMIC_RELAXED); spent > seen &&
+         !__atomic_compare_exchange_n(&native_data_io_max_ticks, &seen, spent, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}
+    if (result) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
+    IOLockLock(gate);
+    if (!--inflight && !online) IOLockWakeup(gate, &inflight, false);
+    IOLockUnlock(gate);
+    completion->action(completion->target, completion->parameter, result, done);
+    return kIOReturnSuccess;
+  }
+#endif
 #if defined(NUWA_V1_NODUR)
   unsigned writeFailureSource = 8; // descriptor short copy unless a more specific failure is seen
 #endif
@@ -707,9 +838,78 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   return kIOReturnSuccess;
 }
 
+IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes,
+                                         uint64_t *actual, uint64_t *waited)
+{
+  struct BufferOps {
+    IOMemoryDescriptor *buffer;
+    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(at, p, n); }
+    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(at, p, n); }
+  } bops = {buffer};
+  const bool write = buffer->getDirection() == kIODirectionOut;
+  const uint64_t first = offset / 4096, last = (offset + bytes - 1) / 4096;
+  *actual = 0;
+  if (write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) {
+#if defined(NUWA_V1_NODUR)
+    nuwaV1WriteFailure(5, kIOReturnIOError, storeAttached);
+#endif
+    return kIOReturnIOError;
+  }
+  if (write && (!overlay.active || overlay.readOnly)) {
+#if defined(NUWA_V1_NODUR)
+    nuwaV1WriteFailure(4, kIOReturnIOError, storeAttached);
+#endif
+    return kIOReturnIOError;
+  }
+  const uint64_t t0 = mach_absolute_time();
+  uint8_t *buf = takeStage();
+  if (write) takeRange(first, last);
+  *waited += mach_absolute_time() - t0;
+  StoreOps store;
+  BitCommit commit = {this, store};
+  bool storeError = false;
+  uint8_t *extra[kReadExtra] = {};
+  unsigned extraCount = 0;
+  if (!write && bytes > (uint64_t) kStagePages * 4096) {
+    while (extraCount < kReadExtra && (uint64_t) (extraCount + 1) * kStagePages * 4096 < bytes) {
+      uint8_t *more = tryTakeStage();
+      if (!more) break;
+      extra[extraCount++] = more;
+    }
+  }
+  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)
+                  : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);
+  for (unsigned k = 0; k < extraCount; ++k) giveStage(extra[k]);
+  if (storeError) {
+    if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+    native_data_persist_state = 5;
+    __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
+  }
+  if (write && *actual) {
+    __atomic_fetch_add(&native_data_persist_writes, (*actual + 4095) / 4096, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
+    native_data_persist_present = overlay.present;
+  }
+  if (write) giveRange(first, last);
+  giveStage(buf);
+  const IOReturn status = *actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
+#if defined(NUWA_V1_NODUR)
+  if (status && write) {
+    const unsigned src = storeError ? (store.failedOp == 1 ? 6 : store.failedOp == 2 ? 7 : 9) : 8;
+    nuwaV1WriteFailure(src, status, storeAttached);
+  }
+#endif
+  return status;
+}
+
 void NativeRamBlock::stop(IOService *provider)
 {
-  if (gate) { IOLockLock(gate); online = false; IOLockUnlock(gate); }
+  if (gate) {
+    IOLockLock(gate);
+    online = false;
+    while (inflight) IOLockSleep(gate, &inflight, THREAD_UNINT);
+    IOLockUnlock(gate);
+  }
   IOBlockStorageDevice::stop(provider);
 }
 
@@ -719,6 +919,8 @@ void NativeRamBlock::free()
   if (dataWorkspace) { IOFree(dataWorkspace, sizeof(DataOverlay::Workspace)); dataWorkspace = nullptr; }
 #endif
   if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
+  for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], kStagePages * persist::kBlock); stagePool[k] = nullptr; }
+  stageCount = 0;
   if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
   if (isBig) {
     for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);
@@ -727,6 +929,9 @@ void NativeRamBlock::free()
     big = {}; isBig = false;
   }
   if (gate) { IOLockFree(gate); gate = nullptr; }
+  if (poolLock) { IOLockFree(poolLock); poolLock = nullptr; }
+  if (rangeLock) { IOLockFree(rangeLock); rangeLock = nullptr; }
+  if (bitLock) { IOLockFree(bitLock); bitLock = nullptr; }
   if(sparse.pages){
     for(uint64_t i=0;i<sparse.bytes/4096;++i)if(sparse.pages[i])IOFree(sparse.pages[i],4096);
     IOFree(sparse.pages,(sparse.bytes/4096)*sizeof(uint8_t *));sparse={};

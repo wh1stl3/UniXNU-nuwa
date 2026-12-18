@@ -1,10 +1,10 @@
 # package/nuwa-ramblock — fork of the upstream RamBlock driver
 
-Upstream: `UniXNU/drivers/RamBlock` @ `4be2d7eb05ef5a98126c91e0302c149140c0e3e1`
-("fix(persist): make the Data store anew only on Install and boot"), BSD-2-Clause-Patent
-(that component's `LICENSE`). Only `NativeRamBlock.cpp` is copied here; `SparseDisk.h`,
-`PersistOverlay.h`, `DirectDisk.h` and `SeedDisk.h` are used from the upstream checkout,
-which stays on the compiler's include path.
+Upstream: `UniXNU/drivers/RamBlock` @ `847e7207056bd9d2b93543b43cc272fdf6ebf57d`
+("Merge pull request #7 from zus12873/perf/storage-4mib-pipelined-readv"), BSD-2-Clause-Patent
+(that component's `LICENSE`). `NativeRamBlock.cpp`, `DirectDisk.h`, and `PersistOverlay.h` are
+synced here (keeping `UniXNU/drivers/RamBlock` read-only); `SparseDisk.h` and `SeedDisk.h`
+remain on the upstream include path.
 
 Fork reason (r24): diagnostics only. The Data volume has never mounted on nuwa; the r23 row
 (`DATA mnt st=0 err=2 ro=-1 dev=ffffffff seed=0 devpath=- pub=0 serr=1`) can only say "the
