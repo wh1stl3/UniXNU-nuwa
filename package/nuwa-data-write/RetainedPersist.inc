@@ -41,12 +41,19 @@ static bool persistWriteLocked(uint64_t lba, unsigned n, const uint8_t *src);
 
 static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool &reset,
                                     bool &autoReset, GptBuffers &g, unsigned &cleared, const char **why) {
-  const auto &id = nuwaDataIdentity;
-  const auto cap = id.capacity;
-  if (!retainedReadyLocked() || combined_state.blocks != cap ||
+  const uint64_t cap = combined_state.blocks;
+  if (!retainedReadyLocked() || cap < 64 ||
       !RootReadSession::media(combined_state, 0) ||
       !persistReadLocked(1, 1, g.ph) || !persistReadLocked(2, 1, g.pe) ||
       !persistReadLocked(cap - 1, 1, g.bh)) return false;
+  // Dynamically discover LUN0 GPT identity so 128G / 256G / 512G / 1T nuwa units all work.
+  GptIdentity liveId{};
+  if (!discoverIdentity(cap, g.ph, g.pe, liveId)) {
+    __atomic_store_n(&persistGptStatus, unsigned(LiveGpt::Bad), __ATOMIC_RELAXED);
+    return false;
+  }
+  nuwaDataIdentity = liveId;
+  const auto &id = nuwaDataIdentity;
   const auto backup = le64(g.bh + 72);
   const bool valid = backup > id.lastUsable && backup < cap - 1 &&
       persistReadLocked(backup, 1, g.be) &&

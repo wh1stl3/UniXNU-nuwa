@@ -1234,6 +1234,10 @@ extern "C" int nuwa_wifi_firmware_get(const char *name, const uint8_t **data, si
 	return 0;
 }
 
+extern "C" bool nuwa_wifi_wcn_ready(void) {
+	return gWifiRailsOk >= 6u && (gWifiStage == 12u || gWifiStage >= 15u);
+}
+
 extern "C" void nuwa_wifi_start(void) {
 	if (gStarted) return;
 	gStarted = true;

@@ -89,6 +89,11 @@ void nuwa_adsp_get_glink_ring(uint32_t out[4]) __attribute__((weak_import));
 void nuwa_speaker_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_audio_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_bt_status_row(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile int32_t native_haptics_stats[10] __attribute__((weak_import));
+int nuwa_haptics_tap(uint32_t strength_milli) __attribute__((weak_import));
+int nuwa_adsp_mic_test(uint32_t durationMs, uint32_t *outFrames, uint32_t *outPeriods,
+                       uint32_t *outNonZero, int32_t *outPeak) __attribute__((weak_import));
 void nuwa_camera_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_baseband_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char *r47, size_t n47) __attribute__((weak_import));
@@ -1150,6 +1155,30 @@ static void dumpStatusToUsb() {
 				logRingPush("\r\n", 2);
 			}
 		}
+		if (&nuwa_bt_status_row != nullptr) {
+			char btrow[192];
+			btrow[0] = '\0';
+			nuwa_bt_status_row(btrow, sizeof(btrow));
+			if (btrow[0]) {
+				logRingPush(btrow, strlen(btrow));
+				logRingPush("\r\n", 2);
+			}
+		}
+		if (&native_haptics_stats[0] != nullptr) {
+			char hrow[160];
+			snprintf(hrow, sizeof(hrow),
+			         "HAPTICS st=%d id=%x/%x rev=%x taps=%d pulses=%d err=%d flt=%x",
+			         static_cast<int>(native_haptics_stats[0]),
+			         static_cast<unsigned>(native_haptics_stats[1]),
+			         static_cast<unsigned>(native_haptics_stats[2]),
+			         static_cast<unsigned>(native_haptics_stats[4]),
+			         static_cast<int>(native_haptics_stats[6]),
+			         static_cast<int>(native_haptics_stats[7]),
+			         static_cast<int>(native_haptics_stats[8]),
+			         static_cast<unsigned>((native_haptics_stats[5] >> 8) & 0xff));
+			logRingPush(hrow, strlen(hrow));
+			logRingPush("\r\n", 2);
+		}
 		if (&nuwa_camera_status_row != nullptr) {
 			char crow[160];
 			crow[0] = '\0';
@@ -1329,6 +1358,36 @@ static void handleBulkCmd(const char *cmd) {
 		if (&nuwa_speaker_status_row != nullptr) nuwa_speaker_status_row(srow, sizeof(srow));
 		logRingPush(srow[0] ? srow : "SPK unavailable", srow[0] ? strlen(srow) : 15u);
 		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "haptics") == 0) {
+		int rc = (&nuwa_haptics_tap != nullptr) ? nuwa_haptics_tap(500u) : -19;
+		IOSleep(80);
+		char hrow[192];
+		snprintf(hrow, sizeof(hrow),
+		         "HAPTICS tap_rc=%d st=%d id=%x/%x rev=%x taps=%d pulses=%d err=%d flt=%x\r\n",
+		         rc,
+		         (&native_haptics_stats[0] != nullptr) ? static_cast<int>(native_haptics_stats[0]) : -99,
+		         (&native_haptics_stats[0] != nullptr) ? static_cast<unsigned>(native_haptics_stats[1]) : 0u,
+		         (&native_haptics_stats[0] != nullptr) ? static_cast<unsigned>(native_haptics_stats[2]) : 0u,
+		         (&native_haptics_stats[0] != nullptr) ? static_cast<unsigned>(native_haptics_stats[4]) : 0u,
+		         (&native_haptics_stats[0] != nullptr) ? static_cast<int>(native_haptics_stats[6]) : 0,
+		         (&native_haptics_stats[0] != nullptr) ? static_cast<int>(native_haptics_stats[7]) : 0,
+		         (&native_haptics_stats[0] != nullptr) ? static_cast<int>(native_haptics_stats[8]) : 0,
+		         (&native_haptics_stats[0] != nullptr) ? static_cast<unsigned>((native_haptics_stats[5] >> 8) & 0xff) : 0u);
+		logRingPush(hrow, strlen(hrow));
+	} else if (strcmp(cmd, "bt") == 0) {
+		char btrow[224] = {};
+		if (&nuwa_bt_status_row != nullptr) nuwa_bt_status_row(btrow, sizeof(btrow));
+		logRingPush(btrow[0] ? btrow : "BT unavailable", btrow[0] ? strlen(btrow) : 14u);
+		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "mic-test") == 0) {
+		uint32_t frames = 0, periods = 0, nz = 0;
+		int32_t peak = 0;
+		int rc = (&nuwa_adsp_mic_test != nullptr) ? nuwa_adsp_mic_test(400u, &frames, &periods, &nz, &peak) : -19;
+		char mrow[160];
+		snprintf(mrow, sizeof(mrow), "MIC_TEST rc=%d frames=%u periods=%u nz=%u peak=%d\r\n",
+		         rc, static_cast<unsigned>(frames), static_cast<unsigned>(periods),
+		         static_cast<unsigned>(nz), static_cast<int>(peak));
+		logRingPush(mrow, strlen(mrow));
 	} else if (strcmp(cmd, "rtc") == 0) {
 		clock_sec_t curSec = 0;
 		clock_usec_t curUsec = 0;
