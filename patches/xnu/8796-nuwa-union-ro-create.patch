@@ -1,0 +1,21 @@
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -1326,7 +1326,17 @@
+ 	if (error) {
+ lookup_error:
+ #if CONFIG_UNION_MOUNTS
+-		if ((error == ENOENT) &&
++		/*
++		 * Ported from rui12366B/UniXNU-gts7xlwifi t970-union-ro-create.patch (APSL-2.0):
++		 * "/" is the read-only MNT_UNION SystemOS view over the writable OS root.
++		 * For CREATE/RENAME on the last component, a read-only upper layer returns
++		 * EROFS/EJUSTRETURN instead of ENOENT, breaking mkdir -p walks from "/"
++		 * (e.g. /var/db/dhcpclient/leases, SCPreferences parent dirs). Traverse
++		 * into the covered layer in that case too.
++		 */
++		if ((error == ENOENT ||
++		    ((error == EROFS || error == EJUSTRETURN) && (cnp->cn_flags & ISLASTCN) &&
++		    dp->v_mount != NULL && (dp->v_mount->mnt_flag & MNT_RDONLY))) &&
+ 		    (dp->v_mount != NULL) &&
+ 		    (dp->v_mount->mnt_flag & MNT_UNION)) {
+ 			tdp = dp;

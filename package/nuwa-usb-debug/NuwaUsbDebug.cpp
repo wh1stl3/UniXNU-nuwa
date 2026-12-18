@@ -38,6 +38,7 @@ extern "C" {
 extern uint32_t ml_outside_memory_pages __attribute__((weak_import));
 extern uint32_t ml_outside_memory_refused __attribute__((weak_import));
 extern volatile uint32_t nuwa_aks_identity_bytes __attribute__((weak_import));
+extern volatile uint32_t nuwa_wifi_aj_stats[6] __attribute__((weak_import));
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted) __attribute__((weak_import));
 void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
@@ -750,6 +751,21 @@ static void execSnap(bool full) {
 	}
 	__atomic_store_n(&gBinTxActive, 0u, __ATOMIC_RELEASE);
 	map->release();
+}
+
+static int64_t probeFileSize(const char *path) {
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	if (vnode_lookup(path, 0, &vp, ctx) != 0 || !vp) return -1;
+	int64_t sz = 0;
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_data_size);
+	if (vnode_getattr(vp, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) {
+		sz = static_cast<int64_t>(va.va_data_size);
+	}
+	vnode_put(vp);
+	return sz;
 }
 
 static void execLs(const char *path) {
@@ -1511,6 +1527,21 @@ static void handleBulkCmd(const char *cmd) {
 		if (&nuwa_wifi_status_row != nullptr) nuwa_wifi_status_row(wrow, sizeof(wrow));
 		logRingPush(wrow[0] ? wrow : "WIFI unavailable", wrow[0] ? strlen(wrow) : 16u);
 		logRingPush("\r\n", 2);
+		char prow[220];
+		const uint32_t aks = (&nuwa_aks_identity_bytes != nullptr) ? __atomic_load_n(&nuwa_aks_identity_bytes, __ATOMIC_RELAXED) : 0u;
+		const uint32_t m86c = (&nuwa_wifi_aj_stats[0] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[0], __ATOMIC_RELAXED) : 0u;
+		const uint32_t m86e = (&nuwa_wifi_aj_stats[1] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[1], __ATOMIC_RELAXED) : 0u;
+		const uint32_t ac   = (&nuwa_wifi_aj_stats[2] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[2], __ATOMIC_RELAXED) : 0u;
+		const uint32_t ae   = (&nuwa_wifi_aj_stats[3] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[3], __ATOMIC_RELAXED) : 0u;
+		const uint32_t ar   = (&nuwa_wifi_aj_stats[4] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[4], __ATOMIC_RELAXED) : 0u;
+		const uint32_t pe   = (&nuwa_wifi_aj_stats[5] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[5], __ATOMIC_RELAXED) : 0u;
+		snprintf(prow, sizeof(prow),
+		         "WIFIP known=%lld scwifi=%lld kc=%lld aks=%u aj=m86:%u/%u assoc:%u/%u/%u pwr_ev:%u\r\n",
+		         static_cast<long long>(probeFileSize("/private/var/preferences/com.apple.wifi.known-networks.plist")),
+		         static_cast<long long>(probeFileSize("/private/var/preferences/SystemConfiguration/com.apple.wifi.plist")),
+		         static_cast<long long>(probeFileSize("/private/var/Keychains/keychain-2.db")),
+		         aks, m86c, m86e, ac, ae, ar, pe);
+		logRingPush(prow, strlen(prow));
 	} else if (strcmp(cmd, "wifi-scan") == 0) {
 		static char sbuf[1536];
 		sbuf[0] = '\0';
