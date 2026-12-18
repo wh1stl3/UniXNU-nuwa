@@ -93,6 +93,10 @@ struct NuwaBtState {
 	char fwPart[16] = {};
 	uint32_t fwCount = 0;
 	IOService *radio = nullptr;
+	uint32_t txBytes = 0, rxBytes = 0;
+	uint16_t lastTxOp[3] = { 0, 0, 0 };
+	uint8_t lastRxEvt = 0, lastRxSt = 0;
+	uint16_t lastRxOp = 0;
 };
 
 static NuwaBtState gBt;
@@ -240,6 +244,17 @@ static void *qbtAlloc(void *, size_t n) { return IOMallocData(n); }
 static void qbtFree(void *, void *p, size_t n) { IOFreeData(p, n); }
 
 static size_t nativeRx(void *, const uint8_t *bytes, size_t n) {
+	gBt.rxBytes += static_cast<uint32_t>(n);
+	if (n >= 2u && bytes[0] == 0x04u) {
+		gBt.lastRxEvt = bytes[1];
+		if (bytes[1] == 0x0Eu && n >= 7u) {
+			gBt.lastRxOp = static_cast<uint16_t>(bytes[4] | (bytes[5] << 8));
+			gBt.lastRxSt = bytes[6];
+		} else if (bytes[1] == 0x0Fu && n >= 7u) {
+			gBt.lastRxOp = static_cast<uint16_t>(bytes[5] | (bytes[6] << 8));
+			gBt.lastRxSt = bytes[3];
+		}
+	}
 	return qbt_transport_receive(bytes, static_cast<uint32_t>(n));
 }
 
@@ -350,6 +365,12 @@ static void btTransportLoop() {
 			uint32_t want = (cap < sizeof(txBuf)) ? static_cast<uint32_t>(cap) : static_cast<uint32_t>(sizeof(txBuf));
 			uint32_t n = qbt_transport_tx_take(txBuf, want);
 			if (n == 0u) break;
+			gBt.txBytes += n;
+			if (n >= 3u && txBuf[0] == 0x01u) {
+				gBt.lastTxOp[0] = gBt.lastTxOp[1];
+				gBt.lastTxOp[1] = gBt.lastTxOp[2];
+				gBt.lastTxOp[2] = static_cast<uint16_t>(txBuf[1] | (txBuf[2] << 8));
+			}
 			if (qbt_transmit(gBt.core, txBuf, n) != 0) {
 				gBt.err = -EIO;
 				break;
@@ -541,7 +562,7 @@ extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
 		qbt_get_stats(gBt.core, &st);
 	}
 	snprintf(buf, cap,
-	         "BT st=%u err=%d baud=%u soc=%x rom=%x/%x fw=%u(%s:%s) tlv=%llu/%llu rst=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x irq=%llu qbt=%u/%u/%u/%u",
+	         "BT st=%u err=%d baud=%u soc=%x rom=%x/%x fw=%u(%s) tlv=%llu/%llu rst=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x irq=%llu qbt=%u/%u/%u/%u tx=%u rx=%u op=%04x/%04x/%04x ev=%02x:%04x:%02x",
 	         static_cast<unsigned>(gBt.stage),
 	         static_cast<int>(gBt.err),
 	         static_cast<unsigned>(gBt.baud),
@@ -550,7 +571,6 @@ extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(info.patch),
 	         static_cast<unsigned>(gBt.fwCount),
 	         gBt.fwPart[0] ? gBt.fwPart : "-",
-	         info.firmware[0] ? info.firmware : "-",
 	         static_cast<unsigned long long>(st.tlv_sent),
 	         static_cast<unsigned long long>(st.tlv_acks),
 	         static_cast<unsigned long long>(st.resets),
@@ -564,5 +584,13 @@ extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
 	         static_cast<unsigned>(qbt_transport_activity[0]),
 	         static_cast<unsigned>(qbt_transport_activity[1]),
 	         static_cast<unsigned>(qbt_transport_activity[2]),
-	         static_cast<unsigned>(qbt_transport_activity[3]));
+	         static_cast<unsigned>(qbt_transport_activity[3]),
+	         static_cast<unsigned>(gBt.txBytes),
+	         static_cast<unsigned>(gBt.rxBytes),
+	         static_cast<unsigned>(gBt.lastTxOp[0]),
+	         static_cast<unsigned>(gBt.lastTxOp[1]),
+	         static_cast<unsigned>(gBt.lastTxOp[2]),
+	         static_cast<unsigned>(gBt.lastRxEvt),
+	         static_cast<unsigned>(gBt.lastRxOp),
+	         static_cast<unsigned>(gBt.lastRxSt));
 }

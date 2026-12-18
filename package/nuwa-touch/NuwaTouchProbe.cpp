@@ -143,10 +143,10 @@ void publishRow(const Session &s) {
     uint32_t evCount = s.core.enters + s.core.motions + s.core.leaves;
     if (evCount > 0) {
         snprintf(nuwa_fts_row, sizeof nuwa_fts_row,
-                 "FTS s%u/%u e%d id%02x%02x fw%04x irq%u ev%u c%u %d,%d btn%d/%x/%u",
+                 "FTS s%u/%u e%d fw%04x irq%u ev%u c%u r%u rst%u/%u %d,%d btn%d/%x/%u",
                  nuwa_fts_stage_done, nuwa_fts_stage_req, nuwa_fts_error,
-                 s.chip.id[0], s.chip.id[1], s.fwVer, irq, evCount,
-                 s.core.down, s.lastX, s.lastY,
+                 s.fwVer, irq, evCount, s.core.down, s.reads,
+                 s.core.readies, s.core.errors, s.lastX, s.lastY,
                  nuwa_btn_state, nuwa_btn_mask, nuwa_btn_events);
     } else {
         unsigned rst = s.tlmm.va ? (rd32(s.tlmm.va, NTB_GPIO_RESET * NTB_GPIO_STRIDE + 4) & 3u) : 9u;
@@ -307,10 +307,10 @@ bool stage2PowerClocksGeni(Session &s) {
         fail(s, 21, -19);
         return false;
     }
-    // Assert reset low before powering rails, then vote ldob12 (1.8 V, mode 4) and ldom6 (3.2 V, mode 7 HPM).
+    // Assert reset low before powering rails, then vote ldob12 (1.8 V, mode 7 HPM) and ldom6 (3.2 V, mode 7 HPM).
     wr32(s.tlmm.va, NTB_GPIO_RESET * NTB_GPIO_STRIDE, pinCfg(0, kPullUp, 3, true));
     pinOut(s.tlmm.va, NTB_GPIO_RESET, false);
-    int rc = rpmhEnableVrm(s, s.railAddr[0], NTB_VDD_MV, 4u);
+    int rc = rpmhEnableVrm(s, s.railAddr[0], NTB_VDD_MV, 7u);
     if (rc) { fail(s, 22, rc); return false; }
     IODelay(1000);
     rc = rpmhEnableVrm(s, s.railAddr[1], NTB_AVDD_MV, 7u);
@@ -450,26 +450,34 @@ bool stage3ChipId(Session &s) {
     return true;
 }
 
+int ftsArmSensing(Session &s, unsigned &failStep) {
+    // nuwa uses THP-capable firmware (st_fts_m2 / support-thp-fw); switch THP OFF so 0x87 FIFO
+    // reports standard coordinate events (matches stock fts_touch_spi.ko fts_enable_thp_onoff(0)).
+    int rc = fts_set_scan(&s.chip, FTS_SCAN_ACTIVE, FTS_SCAN_SENSE_OFF);
+    if (rc) { failStep = 41; return rc; }
+    IOSleep(20);
+    s.txbuf[0] = 0xC0;
+    s.txbuf[1] = 0x21;
+    s.txbuf[2] = 0x01;
+    rc = s.bus.xfer(s.bus.ctx, s.txbuf, s.rxbuf, 3);
+    if (rc) { failStep = 43; return rc; }
+    IOSleep(10);
+    const uint8_t clrIrq = 0x02;
+    (void)fts_hw_write(&s.chip, 0x20000029u, &clrIrq, 1);
+    rc = fts_set_scan(&s.chip, FTS_SCAN_ACTIVE, FTS_SCAN_SENSE_ON);
+    if (rc) { failStep = 44; return rc; }
+    IOSleep(12);
+    return 0;
+}
+
 void stage4PollLoop(Session &s) {
     mark(s, 4);
     fts_touch_init(&s.core, NTB_SUPER_RES, NTB_X_MAX, NTB_Y_MAX);
     s.map = (struct fts_map){NTB_X_MAX - 1, NTB_Y_MAX - 1, NTB_HID_MAX, NTB_HID_MAX, 0u};
     s.irq4a = static_cast<uint8_t>(rd32(s.tlmm.va, NTB_GPIO_IRQ * NTB_GPIO_STRIDE + 4) & 1u);
-    // nuwa uses THP-capable firmware (st_fts_m2 / support-thp-fw); switch THP OFF so 0x87 FIFO
-    // reports standard coordinate events (matches stock fts_touch_spi.ko fts_enable_thp_onoff(0)).
-    int rc = fts_set_scan(&s.chip, FTS_SCAN_ACTIVE, FTS_SCAN_SENSE_OFF);
-    if (rc) { fail(s, 41, rc); return; }
-    IOSleep(50);
-    s.txbuf[0] = 0xC0;
-    s.txbuf[1] = 0x21;
-    s.txbuf[2] = 0x01;
-    rc = s.bus.xfer(s.bus.ctx, s.txbuf, s.rxbuf, 3);
-    if (rc) { fail(s, 43, rc); return; }
-    const uint8_t clrIrq = 0x02;
-    (void)fts_hw_write(&s.chip, 0x20000029u, &clrIrq, 1);
-    rc = fts_set_scan(&s.chip, FTS_SCAN_ACTIVE, FTS_SCAN_SENSE_ON);
-    if (rc) { fail(s, 44, rc); return; }
-    IOSleep(12);
+    unsigned armStep = 41;
+    int rc = ftsArmSensing(s, armStep);
+    if (rc) { fail(s, armStep, rc); return; }
     s.irq4b = static_cast<uint8_t>(rd32(s.tlmm.va, NTB_GPIO_IRQ * NTB_GPIO_STRIDE + 4) & 1u);
     nuwa_fts_stage_done = 4;
     publishRow(s);
@@ -477,8 +485,14 @@ void stage4PollLoop(Session &s) {
     unsigned hidOpt = 1;
     bool hidEnabled = !PE_parse_boot_argn("nuwa-touch-hid", &hidOpt, sizeof(hidOpt)) || hidOpt != 0;
     struct fts_point pts[FTS_SLOTS];
+    unsigned idleTicks = 0;
 
     for (;;) {
+        const bool irqLow = (rd32(s.tlmm.va, NTB_GPIO_IRQ * NTB_GPIO_STRIDE + 4) & 1u) == 0u;
+        if (!irqLow && s.core.down == 0u && ((++idleTicks % 12u) != 0u)) {
+            IOSleep(4);
+            continue;
+        }
         unsigned count = 0;
         rc = fts_read_events(&s.chip, s.events, &count);
         ++s.reads;
@@ -495,7 +509,8 @@ void stage4PollLoop(Session &s) {
         bool changed = count && fts_touch_apply_events(&s.core, s.events, count);
         if (s.core.reset_needed) {
             s.core.reset_needed = 0;
-            (void)fts_set_scan(&s.chip, FTS_SCAN_ACTIVE, FTS_SCAN_SENSE_ON);
+            unsigned dummyStep = 0;
+            (void)ftsArmSensing(s, dummyStep);
         }
         if (changed) {
             unsigned n = fts_touch_contacts(&s.core, pts, FTS_SLOTS);
