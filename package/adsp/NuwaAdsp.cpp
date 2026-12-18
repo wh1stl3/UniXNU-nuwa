@@ -31,6 +31,7 @@ void nuwa_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_NuwaAudioServ
 void nuwa_audio_service_start(void) __attribute__((weak_import));
 extern volatile int32_t nuwa_audio_service_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16];
+extern volatile uint32_t nuwa_psci_early_gate __attribute__((weak_import));
 volatile uint32_t nuwa_adsp_ipcc_id = 0;
 volatile uint32_t nuwa_adsp_qmp_st = 0;
 }
@@ -2326,8 +2327,11 @@ static void adspThreadEntry(void *, wait_result_t) {
 	} lun4DoneGuard;
 	// Wait until first lock-screen frames appear (flips >= 3) + 1s so ADSP never collides
 	// with early kernel/UFS boot storm, while delivering real battery % & audio right at lock screen.
-	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 3u) {
+	while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 4u) {
 		IOSleep(250);
+	}
+	if (&nuwa_psci_early_gate != nullptr) {
+		__atomic_store_n(&nuwa_psci_early_gate, 1u, __ATOMIC_RELEASE);
 	}
 	IOSleep(1000);
 

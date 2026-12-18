@@ -898,6 +898,66 @@ bp_disable_keyboard_prediction(proc_t p, user_addr_t scratch,
 	}
 }
 
+static void
+bp_trigger_mi_rescan_v2(struct proc *p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	/*
+	 * One-shot MobileInstallation + SpringBoard IconState rescan after
+	 * /private/var/staged_system_apps bindfs union-mount over /Applications.
+	 * NEVER deletes /private/var/db/lsd/*.csstore (R72 proved deleting csstore
+	 * causes SpringBoard sig=6 on 20H392). Removing LastBuildInfo.plist makes
+	 * installd incrementally register all 32 staged /Applications/*.app bundles.
+	 */
+	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-mi-rescan-v2";
+	static const char *const targets[] = {
+		"/private/var/mobile/Library/MobileInstallation/LastBuildInfo.plist",
+		"/private/var/mobile/Library/SpringBoard/IconState.plist",
+		"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
+	};
+
+	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
+	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };
+	int32_t dfd = -1;
+	if (open(p, &dir_oa, &dfd) != 0 || dfd < 0) { (*skipped)++; return; }
+	struct close_args dcl = { .fd = dfd };
+	int32_t dres = 0;
+	(void)sys_close(p, &dcl, &dres);
+
+	if (bp_copy_path(scratch, marker, 0x200) != 0) { (*failed)++; return; }
+	struct open_args check_oa = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
+	int32_t fd = -1;
+	if (open(p, &check_oa, &fd) == 0 && fd >= 0) {
+		struct close_args cla = { .fd = fd };
+		int32_t cres = 0;
+		(void)sys_close(p, &cla, &cres);
+		(*skipped)++;
+		return;
+	}
+
+	for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+		if (bp_copy_path(scratch, targets[i], 0x200) == 0) {
+			struct unlink_args ua = { .path = scratch };
+			int32_t ures = 0;
+			(void)unlink(p, &ua, &ures);
+		}
+	}
+
+	if (bp_copy_path(scratch, marker, 0x200) == 0) {
+		struct open_args moa = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
+		fd = -1;
+		if (open(p, &moa, &fd) == 0 && fd >= 0) {
+			struct fchown_args ca = { .fd = fd, .uid = 501, .gid = 501 };
+			int32_t cres = 0;
+			(void)fchown(p, &ca, &cres);
+			struct close_args cla = { .fd = fd };
+			(void)sys_close(p, &cla, &cres);
+			(*written)++;
+		} else { (*failed)++; }
+	} else { (*failed)++; }
+}
+
 void
 nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 {
@@ -925,6 +985,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	bp_ensure_no_surface_flush(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_splashboard_snapshots(p, scratch, &written, &skipped, &failed);
 	bp_disable_keyboard_prediction(p, scratch, &written, &skipped, &failed);
+	bp_trigger_mi_rescan_v2(p, scratch, &written, &skipped, &failed);
 
 	nuwa_boot_prefs_diag = (failed << 16) | (skipped << 8) | written;
 }

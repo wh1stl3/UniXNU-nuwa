@@ -270,6 +270,119 @@ extern "C" int native_ufs_store_sync (void)
          retainedOwnershipLocked();
 }
 
+// Stage 3: Multi-slot (up to 4 concurrent UTRD slots) vectored store read for RamBlock.
+// Submits up to 4 independent reads (<= 64 KiB each) in a single UTRLDBR doorbell write.
+// Falls back cleanly to single-slot persistReadLocked() for single or >64 KiB entries.
+extern "C" int native_ufs_store_readv (const uint64_t *rels, const uint32_t *counts,
+                                       void *const *dsts, uint32_t n)
+{
+  if (!gHost.lock || !rels || !counts || !dsts || n == 0) return 0;
+  PersistHostLock lock;
+  if (!persistWindow.blocks || !retainedReadyLocked()) return 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!counts[i] || !dsts[i] || rels[i] >= persistWindow.blocks ||
+        !persistWindow.contains(0, Block, persistWindow.first + rels[i], counts[i])) {
+      return 0;
+    }
+  }
+  uint32_t idx = 0;
+  while (idx < n) {
+    // Check if we can batch 2..4 slots (each <= 16 blocks = 64 KiB, fits inside kDataMax=512 KiB)
+    uint32_t batch = 0;
+    while (idx + batch < n && batch < 4u && counts[idx + batch] <= 16u) {
+      ++batch;
+    }
+    if (batch <= 1u || !CombinedRead::fastGuard(combined_hardware, combined_state)) {
+      const uint32_t total = counts[idx];
+      auto *p = static_cast<uint8_t *>(dsts[idx]);
+      for (uint32_t done = 0; done < total;) {
+        const uint32_t c = total - done > persistMax ? persistMax : total - done;
+        if (!persistReadLocked(persistWindow.first + rels[idx] + done, c, p + uint64_t(done) * Block)) {
+          return 0;
+        }
+        done += c;
+      }
+      ++idx;
+      continue;
+    }
+    // Encode `batch` slots (0..batch-1) into UTRD[slot], UCD[slot] (1 KiB stride), Data[slot] (64 KiB stride)
+    uint32_t mask = 0;
+    for (uint32_t s = 0; s < batch; ++s) {
+      combined_state.tag = combined_state.tag == 255 ? 1 : uint8_t(combined_state.tag + 1);
+      const uint32_t nBytes = counts[idx + s] * Block;
+      const uint64_t lba = persistWindow.first + rels[idx + s];
+      uint32_t *utrd = reinterpret_cast<uint32_t *>(combined_hardware.virt + s * 32u);
+      const uint32_t ucdOff = kUcdOffset + s * 2048u;
+      const uint32_t dataOff = CombinedRead::Data + s * 65536u;
+      uint8_t *ucd = combined_hardware.virt + ucdOff;
+      memset(utrd, 0, 32u);
+      memset(ucd, 0, kPrdtOffset + 32u);
+      const uint64_t ucdPhys = combined_hardware.phys + ucdOff;
+      utrd[0] = 0x10000000U | (2U << 25);
+      utrd[2] = 0x0fU;
+      utrd[4] = uint32_t(ucdPhys);
+      utrd[5] = uint32_t(ucdPhys >> 32);
+      utrd[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);
+      utrd[7] = 1U | ((kPrdtOffset >> 2) << 16);
+      uint32_t *prd = reinterpret_cast<uint32_t *>(ucd + kPrdtOffset);
+      const uint64_t dataPhys = combined_hardware.phys + dataOff;
+      prd[0] = uint32_t(dataPhys);
+      prd[1] = uint32_t(dataPhys >> 32);
+      prd[2] = 0;
+      prd[3] = nBytes - 1U;
+      ucd[0] = 0x01;
+      ucd[1] = 0x40;
+      ucd[2] = 0;
+      ucd[3] = combined_state.tag;
+      CombinedRead::put32(ucd + 12, nBytes);
+      ucd[16] = 0x28;
+      CombinedRead::put32(ucd + 18, uint32_t(lba));
+      ucd[23] = uint8_t(counts[idx + s] >> 8);
+      ucd[24] = uint8_t(counts[idx + s]);
+      cacheCivac(ucd, 64);
+      cacheCivac(ucd + kPrdtOffset, 64);
+      cacheInvalidate(ucd + kRspOffset, 512);
+      mask |= (1u << s);
+    }
+    cacheCivac(combined_hardware.virt, batch * 32u);
+    hostWrite(0x20, 1);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1000000U, kMicrosecondScale, &deadline);
+    hostWrite(0x58, mask);
+    uint32_t polls = 0;
+    while ((read32(combined_hardware.hc, 0x58) & mask) != 0) {
+      if (read32(combined_hardware.hc, 0x20) & kUfsFatalStatus) {
+        retainQuarantineLocked();
+        return 0;
+      }
+      if (mach_absolute_time() >= deadline) {
+        retainQuarantineLocked();
+        return 0;
+      }
+      if (++polls < 32u) __asm__ volatile("yield" ::: "memory");
+      else if (polls < 80u) IODelay(1);
+      else IODelay(5);
+    }
+    cacheInvalidate(combined_hardware.virt, batch * 32u);
+    for (uint32_t s = 0; s < batch; ++s) {
+      const uint32_t ocs = *reinterpret_cast<volatile uint32_t *>(combined_hardware.virt + s * 32u + 8u) & 0xffU;
+      const uint32_t ucdOff = kUcdOffset + s * 2048u;
+      const uint32_t dataOff = CombinedRead::Data + s * 65536u;
+      const uint32_t nBytes = counts[idx + s] * Block;
+      cacheInvalidate(combined_hardware.virt + ucdOff + kRspOffset, 512);
+      const volatile uint8_t *rsp = combined_hardware.virt + ucdOff + kRspOffset;
+      if (ocs != 0 || rsp[0] != 0x21 || rsp[6] != 0 || rsp[7] != 0) {
+        retainQuarantineLocked();
+        return 0;
+      }
+      cacheInvalidate(combined_hardware.virt + dataOff, nBytes);
+      memcpy(dsts[idx + s], combined_hardware.virt + dataOff, nBytes);
+    }
+    idx += batch;
+  }
+  return 1;
+}
+
 // Read-only helper for non-root LUNs (e.g. LUN 4 sde / modem_a firmware).
 // Serialized under gHost.lock; never touches WriteVolatile or retainedSlot.writeError_.
 extern "C" int native_ufs_read_lun_blocks (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
