@@ -101,6 +101,10 @@ void nuwa_audio_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_wifi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_bt_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern char nuwa_fts_row[120] __attribute__((weak_import));
+extern volatile uint32_t nuwa_hid_rpt_ok __attribute__((weak_import));
+extern volatile uint32_t nuwa_hid_rpt_err __attribute__((weak_import));
+extern volatile uint32_t nuwa_hid_rpt_offline __attribute__((weak_import));
+extern volatile int32_t nuwa_hid_rpt_last_err __attribute__((weak_import));
 void nuwa_charge_auth_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_sleep_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_video_status_row(char *buf, size_t cap) __attribute__((weak_import));
@@ -1269,6 +1273,17 @@ static void dumpStatusToUsb() {
 		if (&nuwa_fts_row[0] != nullptr && nuwa_fts_row[0] != '\0') {
 			logRingPush(nuwa_fts_row, strnlen(nuwa_fts_row, sizeof(nuwa_fts_row)));
 			logRingPush("\r\n", 2);
+		}
+		if (&nuwa_hid_stage != nullptr) {
+			char hrow[96];
+			snprintf(hrow, sizeof(hrow),
+			         "HID  st=%u ok=%u err=%u off=%u last=%x\r\n",
+			         __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED),
+			         (&nuwa_hid_rpt_ok != nullptr) ? __atomic_load_n(&nuwa_hid_rpt_ok, __ATOMIC_RELAXED) : 0u,
+			         (&nuwa_hid_rpt_err != nullptr) ? __atomic_load_n(&nuwa_hid_rpt_err, __ATOMIC_RELAXED) : 0u,
+			         (&nuwa_hid_rpt_offline != nullptr) ? __atomic_load_n(&nuwa_hid_rpt_offline, __ATOMIC_RELAXED) : 0u,
+			         (&nuwa_hid_rpt_last_err != nullptr) ? static_cast<unsigned>(__atomic_load_n(&nuwa_hid_rpt_last_err, __ATOMIC_RELAXED)) : 0u);
+			logRingPush(hrow, strlen(hrow));
 		}
 		if (&native_flash_stats[0] != nullptr) {
 			char frow[160];

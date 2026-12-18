@@ -3,6 +3,7 @@
 #include "OriginalHidDeviceABI.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSArray.h>
@@ -41,6 +42,7 @@ namespace {
 bool g_nuwa_hid_kbd_first = false;
 bool g_nuwa_hid_rpt_optin = false;
 NuwaHidStandin *g_nuwa_hid_device = nullptr;
+IOLock *g_nuwa_hid_lock = nullptr;
 
 void nuwa_hid_read_boot_opts() {
     unsigned kf = 0, rpt = 0;
@@ -213,7 +215,9 @@ extern "C" IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y,
         __atomic_store_n(&nuwa_hid_rpt_last_err, kIOReturnNoMemory, __ATOMIC_RELAXED);
         return kIOReturnNoMemory;
     }
+    if (g_nuwa_hid_lock) IOLockLock(g_nuwa_hid_lock);
     IOReturn rc = dev->handleReport(desc, kIOHIDReportTypeInput, 0);
+    if (g_nuwa_hid_lock) IOLockUnlock(g_nuwa_hid_lock);
     desc->release();
     __atomic_store_n(&nuwa_hid_rpt_last_err, static_cast<int32_t>(rc), __ATOMIC_RELAXED);
     if (rc == kIOReturnSuccess) {
@@ -241,7 +245,9 @@ extern "C" IOReturn nuwa_hid_send_buttons(uint8_t mask) {
     if (!desc) {
         return kIOReturnNoMemory;
     }
+    if (g_nuwa_hid_lock) IOLockLock(g_nuwa_hid_lock);
     IOReturn rc = dev->handleReport(desc, kIOHIDReportTypeInput, 0);
+    if (g_nuwa_hid_lock) IOLockUnlock(g_nuwa_hid_lock);
     desc->release();
     if (rc == kIOReturnSuccess) {
         __atomic_fetch_add(&nuwa_hid_rpt_ok, 1u, __ATOMIC_RELAXED);
@@ -378,6 +384,7 @@ extern "C" void nuwa_hid_standin_probe() {
     (void)PE_parse_boot_argn("nuwa-hid-standin", &enabled, sizeof(enabled));
     if (enabled == 0)
         return;
+    if (!g_nuwa_hid_lock) g_nuwa_hid_lock = IOLockAlloc();
     __atomic_store_n(&nuwa_hid_stage, 1u, __ATOMIC_RELAXED);
     kern_return_t status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if (!status)
