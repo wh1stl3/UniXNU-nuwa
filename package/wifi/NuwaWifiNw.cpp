@@ -480,6 +480,8 @@ errno_t controlError(int status) {
 	}
 }
 
+extern "C" void nuwa_wifi_net_on_control_attached(void) __attribute__((weak_import));
+
 errno_t controlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information) {
 	auto *owner = static_cast<ControlClient *>(IOMallocData(sizeof(ControlClient)));
 	if (!owner) return ENOMEM;
@@ -488,6 +490,7 @@ errno_t controlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information) 
 	owner->unit = address->sc_unit;
 	IOLockLock(gControlLock); gControlClient = owner; IOLockUnlock(gControlLock);
 	*information = owner;
+	if (&nuwa_wifi_net_on_control_attached != nullptr) nuwa_wifi_net_on_control_attached();
 	return 0;
 }
 

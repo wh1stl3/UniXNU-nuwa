@@ -1179,14 +1179,14 @@ static OSStatus drvDoIO(void *d, AudioObjectID id, AudioObjectID sid, UInt32 cid
 				const Float32 v = fabsf(src[i]);
 				if (v > peak && v <= 1e6f) peak = v;
 			}
-			if (peak > 0.015f) {
+			if (peak > 0.03f) {
 				if (dg) dg->act_signals += 1u;
 				gActSilentFrames = 0u;
 				gActStreaming = 1u;
 				const Float32 norm = sqrtf(fminf(peak, 1.0f));
 				uint64_t amp = 36u + (uint64_t)(norm * 91.0f + 0.5f);
 				if (amp > 0x7fu) amp = 0x7fu;
-				uint64_t dur_ms = ((uint64_t)nf * 1000ULL + NUWA_AUDIO_RATE - 1ULL) / NUWA_AUDIO_RATE + 4ULL;
+				uint64_t dur_ms = ((uint64_t)nf * 1000ULL + NUWA_AUDIO_RATE - 1ULL) / NUWA_AUDIO_RATE;
 				if (dur_ms < 8u) dur_ms = 8u;
 				if (gConnect && pIOConnectCallScalarMethod) {
 					const uint64_t args[2] = { amp, dur_ms };
@@ -1194,7 +1194,7 @@ static OSStatus drvDoIO(void *d, AudioObjectID id, AudioObjectID sid, UInt32 cid
 				}
 			} else if (gActStreaming) {
 				gActSilentFrames += nf;
-				if (gActSilentFrames >= 192u) {
+				if (gActSilentFrames >= 48u) {
 					gActStreaming = 0u;
 					gActSilentFrames = 0u;
 					if (gConnect && pIOConnectCallScalarMethod) {

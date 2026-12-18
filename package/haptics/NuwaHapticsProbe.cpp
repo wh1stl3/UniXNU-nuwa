@@ -272,7 +272,7 @@ extern "C" int nuwa_haptics_set(uint32_t amp, uint32_t duration_ms) {
         return 0;
     }
     if (amp > NUWA_HAP_MAX_SINE_AMP) amp = NUWA_HAP_MAX_SINE_AMP;
-    if (duration_ms < 12u) duration_ms = 12u;
+    if (duration_ms < 8u) duration_ms = 8u;
     if (duration_ms > 500u) duration_ms = 500u;
     static volatile uint32_t gSetCalls = 0;
     const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED);

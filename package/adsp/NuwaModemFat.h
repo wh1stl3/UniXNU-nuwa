@@ -53,11 +53,12 @@ struct Fs {
 	void *ctx = nullptr;
 	uint64_t partStartLba = 0;
 	uint64_t partBlocks = 0;
-	uint32_t spc = 0;          // sectors (4 KiB blocks) per cluster
-	uint32_t fatStart = 0;     // relative to partStartLba
-	uint32_t rootStart = 0;    // relative to partStartLba
-	uint32_t rootBlocks = 0;
-	uint32_t dataStart = 0;    // relative to partStartLba
+	uint32_t bps = 0;          // bytes per FAT sector (512 or 4096)
+	uint32_t spc = 0;          // sectors per cluster
+	uint32_t fatStart = 0;     // relative sector to partStartLba
+	uint32_t rootStart = 0;    // relative sector to partStartLba
+	uint32_t rootBlocks = 0;   // root directory sectors
+	uint32_t dataStart = 0;    // relative sector to partStartLba
 	uint32_t totalClusters = 0;
 	uint16_t imageFirstClus = 0;
 	uint8_t secBuf[4096];
@@ -67,12 +68,24 @@ struct Fs {
 		return readBlocks(ctx, partStartLba + relLba, 1u, dst);
 	}
 
+	bool readPartSector(uint32_t relSec, void *dst) {
+		if (bps == 4096u) return readPartBlock(relSec, dst);
+		if (bps == 0u || (4096u % bps) != 0u) return false;
+		const uint32_t perBlk = 4096u / bps;
+		const uint32_t relLba = relSec / perBlk;
+		const uint32_t off = (relSec % perBlk) * bps;
+		uint8_t blkBuf[4096];
+		if (!readPartBlock(relLba, blkBuf)) return false;
+		memcpy(dst, blkBuf + off, bps);
+		return true;
+	}
+
 	uint16_t nextCluster(uint16_t clus) {
 		if (clus < 2u || clus >= totalClusters + 2u) return 0xFFFFu;
 		const uint32_t fatByte = static_cast<uint32_t>(clus) * 2u;
-		const uint32_t fatSec = fatStart + (fatByte / 4096u);
-		if (!readPartBlock(fatSec, secBuf)) return 0xFFFFu;
-		return rdLe16(secBuf + (fatByte % 4096u));
+		const uint32_t fatSec = fatStart + (fatByte / bps);
+		if (!readPartSector(fatSec, secBuf)) return 0xFFFFu;
+		return rdLe16(secBuf + (fatByte % bps));
 	}
 
 	// Scan GPT on LUN 4 for partition named `partName` (ASCII, e.g. "modem_a") and mount FAT16.
@@ -119,27 +132,29 @@ struct Fs {
 		partStartLba = startLba;
 		partBlocks = blocks;
 		if (!readPartBlock(0u, secBuf)) return false;
-		const uint16_t bps = rdLe16(secBuf + 11);
+		bps = rdLe16(secBuf + 11);
 		spc = secBuf[13];
 		const uint16_t rsv = rdLe16(secBuf + 14);
 		const uint8_t nfats = secBuf[16];
 		const uint16_t rootEnt = rdLe16(secBuf + 17);
 		const uint16_t spf16 = rdLe16(secBuf + 22);
 		const uint32_t totSec = rdLe16(secBuf + 19) ? rdLe16(secBuf + 19) : rdLe32(secBuf + 32);
-		if (bps != 4096u || spc == 0u || nfats == 0u || spf16 == 0u || rootEnt == 0u) return false;
+		if ((bps != 4096u && bps != 512u && bps != 1024u && bps != 2048u) ||
+		    spc == 0u || nfats == 0u || spf16 == 0u || rootEnt == 0u) return false;
 		fatStart = rsv;
 		rootStart = rsv + static_cast<uint32_t>(nfats) * spf16;
-		rootBlocks = (static_cast<uint32_t>(rootEnt) * 32u + 4095u) / 4096u;
+		rootBlocks = (static_cast<uint32_t>(rootEnt) * 32u + bps - 1u) / bps;
 		dataStart = rootStart + rootBlocks;
 		if (totSec <= dataStart) return false;
 		totalClusters = (totSec - dataStart) / spc;
-		// Locate "image" directory in root (supports both 8.3 and VFAT LFN entries).
+		// Locate "image" directory in root (supports both 8.3 and VFAT LFN entries);
+		// partitions without /image (e.g. bluetooth_a/b) fall back to root directory.
 		imageFirstClus = 0;
 		char lfn[260];
 		bool lfnValid = false;
 		for (uint32_t b = 0; b < rootBlocks && !imageFirstClus; ++b) {
-			if (!readPartBlock(rootStart + b, secBuf)) return false;
-			for (uint32_t off = 0; off < 4096u; off += 32u) {
+			if (!readPartSector(rootStart + b, secBuf)) return false;
+			for (uint32_t off = 0; off < bps; off += 32u) {
 				const uint8_t *d = secBuf + off;
 				if (d[0] == 0x00u) break;
 				if (d[0] == 0xE5u) { lfnValid = false; continue; }
@@ -174,20 +189,22 @@ struct Fs {
 				}
 			}
 		}
-		return imageFirstClus >= 2u;
+		return true;
 	}
 
-	// Find an entry inside a FAT16 directory cluster chain (supports 8.3 and VFAT LFN).
+	// Find an entry inside a FAT16 directory (startClus == 0 searches root directory).
 	bool findInDir(uint16_t startClus, const char *filename, uint16_t *outClus, uint32_t *outSize) {
 		uint16_t clus = startClus;
 		char lfn[260];
 		bool lfnValid = false;
 		unsigned guard = 0;
-		while (clus >= 2u && clus < 0xFFF8u && ++guard < 256u) {
-			const uint32_t baseLba = dataStart + (static_cast<uint32_t>(clus - 2u) * spc);
-			for (uint32_t s = 0; s < spc; ++s) {
-				if (!readPartBlock(baseLba + s, secBuf)) return false;
-				for (uint32_t off = 0; off < 4096u; off += 32u) {
+		const bool isRoot = (startClus == 0u);
+		while ((isRoot ? (guard == 0u) : (clus >= 2u && clus < 0xFFF8u)) && ++guard < 256u) {
+			const uint32_t secCount = isRoot ? rootBlocks : spc;
+			const uint32_t baseSec = isRoot ? rootStart : (dataStart + (static_cast<uint32_t>(clus - 2u) * spc));
+			for (uint32_t s = 0; s < secCount; ++s) {
+				if (!readPartSector(baseSec + s, secBuf)) return false;
+				for (uint32_t off = 0; off < bps; off += 32u) {
 					const uint8_t *d = secBuf + off;
 					if (d[0] == 0x00u) return false;
 					if (d[0] == 0xE5u) { lfnValid = false; continue; }
@@ -228,23 +245,25 @@ struct Fs {
 					}
 				}
 			}
-			clus = nextCluster(clus);
+			if (!isRoot) clus = nextCluster(clus);
 		}
 		return false;
 	}
 
 	bool findInImage(const char *filename, uint16_t *outClus, uint32_t *outSize) {
-		return findInDir(imageFirstClus, filename, outClus, outSize);
+		if (imageFirstClus >= 2u && findInDir(imageFirstClus, filename, outClus, outSize)) return true;
+		return findInDir(0u, filename, outClus, outSize);
 	}
 
 	bool findInSubdir(const char *subdir, const char *filename, uint16_t *outClus, uint32_t *outSize) {
 		uint16_t subClus = 0;
 		uint32_t subSz = 0;
-		if (!findInDir(imageFirstClus, subdir, &subClus, &subSz) || subClus < 2u) return false;
+		const uint16_t base = (imageFirstClus >= 2u) ? imageFirstClus : 0u;
+		if (!findInDir(base, subdir, &subClus, &subSz) || subClus < 2u) return false;
 		return findInDir(subClus, filename, outClus, outSize);
 	}
 
-	// Read up to `maxBytes` of `/image/<filename>` into `dst`. Returns actual bytes read, or 0 on error.
+	// Read up to `maxBytes` of `/image/<filename>` (or `/<filename>`) into `dst`. Returns actual bytes read, or 0 on error.
 	uint32_t readFile(const char *filename, void *dst, uint32_t maxBytes) {
 		uint16_t clus = 0;
 		uint32_t size = 0;
@@ -253,10 +272,10 @@ struct Fs {
 		uint32_t rem = size;
 		unsigned guard = 0;
 		while (rem > 0u && clus >= 2u && clus < 0xFFF8u && ++guard < 8192u) {
-			const uint32_t baseLba = dataStart + (static_cast<uint32_t>(clus - 2u) * spc);
+			const uint32_t baseSec = dataStart + (static_cast<uint32_t>(clus - 2u) * spc);
 			for (uint32_t s = 0; s < spc && rem > 0u; ++s) {
-				if (!readPartBlock(baseLba + s, secBuf)) return 0u;
-				const uint32_t take = rem < 4096u ? rem : 4096u;
+				if (!readPartSector(baseSec + s, secBuf)) return 0u;
+				const uint32_t take = rem < bps ? rem : bps;
 				memcpy(out, secBuf, take);
 				out += take;
 				rem -= take;

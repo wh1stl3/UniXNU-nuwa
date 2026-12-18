@@ -89,6 +89,8 @@ bool nuwa_vfs_path_allowed(const char *path) {
 		"/private/var/containers/Data/System",
 		"/private/var/containers/Shared/SystemGroup",
 		"/private/var/mobile/Library/Caches",
+		"/private/var/preferences",
+		"/private/var/Keychains",
 	};
 	for (size_t i = 0u; i < sizeof(kAllowed) / sizeof(kAllowed[0]); ++i) {
 		const size_t plen = strlen(kAllowed[i]);
