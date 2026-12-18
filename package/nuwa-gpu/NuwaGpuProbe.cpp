@@ -154,6 +154,8 @@ struct NuwaGpuWindow {
 	size_t bytes;
 };
 static NuwaGpuWindow gGpuWin = {};
+extern "C" volatile uint8_t *nuwa_gpu_mmio_base = nullptr;
+extern "C" size_t nuwa_gpu_mmio_bytes = 0u;
 static NativeAdrenoRingIo gRingIo = {};
 static NativeAdrenoRingCache gRingCache = {};
 static NativeAdrenoRingClock gRingClock = {};
@@ -1106,6 +1108,8 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 
 	gGpuWin.bytes = nuwa_gmu_window_bytes[ShengGmuGpu];
 	__atomic_store_n(&gGpuWin.base, gpuBase, __ATOMIC_RELEASE);
+	__atomic_store_n(&nuwa_gpu_mmio_bytes, gGpuWin.bytes, __ATOMIC_RELAXED);
+	__atomic_store_n(&nuwa_gpu_mmio_base, gpuBase, __ATOMIC_RELEASE);
 
 	/* 7.3 A740 hw_init (pinned from a6xx_gpu.c + NativeAdrenoA740HwInit.h). */
 	gpuWrite(A740_GBIF_HALT, 0u);
