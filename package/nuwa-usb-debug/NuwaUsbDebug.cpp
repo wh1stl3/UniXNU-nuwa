@@ -43,6 +43,9 @@ void nuwa_wifi_scan_now(char *buf, size_t cap) __attribute__((weak_import));
 }
 
 #include "../common/AppsSmmuLock.h"
+#include "NuwaLastHangCore.h"
+extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason);
+extern "C" void nuwa_lasthang_dump_to_usb(bool withKlog);
 #include "../common/NuwaRamTier.h"
 #include "NuwaUsbHotplugCore.h"
 #include "NuwaAutotestCore.h"
@@ -1380,7 +1383,7 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "pong nuwa-usb-debug\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "help") == 0) {
-		const char *r = "cmds: ping|status|dpu|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|snap|ls|cat|klog|crash|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
+		const char *r = "cmds: ping|status|dpu|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|snap|ls|cat|klog|crash|last-hang|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
@@ -1855,6 +1858,13 @@ static void handleBulkCmd(const char *cmd) {
 		} else {
 			const char *r = "ERR nuwa_aes_install missing\r\n"; logRingPush(r, strlen(r));
 		}
+	} else if (strcmp(cmd, "last-hang") == 0) {
+		nuwa_lasthang_dump_to_usb(false);
+	} else if (strcmp(cmd, "last-hang klog") == 0) {
+		nuwa_lasthang_dump_to_usb(true);
+	} else if (strcmp(cmd, "!!!FB") == 0) {
+		nuwa_lasthang_capture_lockless(NUWA_LH_REASON_OOB_FASTBOOT);
+		__atomic_store_n(&gRebootAction, 2u, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "reboot-fastboot") == 0 || strcmp(cmd, "fastboot") == 0) {
 		const char *r = "OK reboot-fastboot\r\n";
 		logRingPush(r, strlen(r));
@@ -2183,6 +2193,9 @@ static void executeReboot(uint32_t action) {
 		IOSleep(2);
 	}
 
+	/* Capture lockless DRAM last-hang snapshot before dropping USB / PSCI reset. */
+	nuwa_lasthang_capture_lockless(action == 2u ? NUWA_LH_REASON_REBOOT_FASTBOOT : NUWA_LH_REASON_REBOOT);
+
 	/* Quiesce DWC3 before rebooting so host sees clean USB disconnect. */
 	if (gDwc3) {
 		wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) & ~(1u << 31));
@@ -2190,8 +2203,8 @@ static void executeReboot(uint32_t action) {
 	}
 
 	/* On SM8550, PSCI_1_1_FN64_SYSTEM_RESET2 (0xc4000012, reset_type=0 SYSTEM_WARM_RESET)
-	 * preserves PMIC SDAM 0x7148 and reboots into fastboot instead of offline charger mode. */
-	if (action == 2u) {
+	 * preserves PMIC SDAM 0x7148 (fastboot) AND DRAM last-hang snapshot (0xA6FE0000). */
+	if (action == 1u || action == 2u) {
 		register uint64_t x0 __asm__("x0") = 0xc4000012ULL;
 		register uint64_t x1 __asm__("x1") = 0; /* SYSTEM_WARM_RESET */
 		register uint64_t x2 __asm__("x2") = 0;
@@ -2212,6 +2225,143 @@ static void executeReboot(uint32_t action) {
 }
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+extern "C" {
+extern volatile uint8_t *nuwa_gpu_mmio_base __attribute__((weak_import));
+extern size_t nuwa_gpu_mmio_bytes __attribute__((weak_import));
+extern volatile uint32_t native_gpu_dcvs[16] __attribute__((weak_import));
+}
+
+static volatile uint8_t *gLastHangVa = nullptr;
+static struct nuwa_lasthang_record gPrevHang = {};
+static bool gPrevHangValid = false;
+static struct nuwa_lasthang_record gCapHang = {};
+
+static void initLastHangRamoops(void) {
+	vm_offset_t va = ml_io_map(NUWA_LASTHANG_PHYS, NUWA_LASTHANG_SIZE);
+	if (!va) return;
+	gLastHangVa = reinterpret_cast<volatile uint8_t *>(va);
+	uint8_t *dst = reinterpret_cast<uint8_t *>(&gPrevHang);
+	for (size_t i = 0; i < sizeof(gPrevHang); ++i)
+		dst[i] = gLastHangVa[i];
+	if (nuwa_lasthang_verify(&gPrevHang)) {
+		gPrevHangValid = true;
+		*reinterpret_cast<volatile uint32_t *>(gLastHangVa) = 0u;
+		nuwa_lasthang_flush_poc(gLastHangVa, 64u);
+	} else {
+		memset(&gPrevHang, 0, sizeof(gPrevHang));
+		gPrevHangValid = false;
+	}
+}
+
+extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason) {
+	if (!gLastHangVa) return;
+	struct nuwa_lasthang_record *r = &gCapHang;
+	memset(r, 0, sizeof(*r));
+	uint64_t ns = 0ULL;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	r->uptime_ns = ns;
+#if defined(__aarch64__)
+	uint64_t mpidr = 0ULL, pc = 0ULL, lr = 0ULL, sp = 0ULL;
+	__asm__ volatile(
+		"mrs %0, mpidr_el1\n"
+		"adr %1, .\n"
+		"mov %2, x30\n"
+		"mov %3, sp\n"
+		: "=r"(mpidr), "=r"(pc), "=r"(lr), "=r"(sp));
+	r->cpu_id = mpidr & 0xFFFFFFULL;
+	r->pc = pc;
+	r->lr = lr;
+	r->sp = sp;
+#endif
+	volatile uint8_t *gm = (&nuwa_gpu_mmio_base != nullptr)
+		? __atomic_load_n(&nuwa_gpu_mmio_base, __ATOMIC_ACQUIRE) : nullptr;
+	const size_t gmSz = (&nuwa_gpu_mmio_bytes != nullptr)
+		? __atomic_load_n(&nuwa_gpu_mmio_bytes, __ATOMIC_RELAXED) : 0u;
+	if (gm && gmSz >= (0x0930u * 4u)) {
+		auto rd = [gm](uint32_t reg) -> uint32_t {
+			return *reinterpret_cast<volatile uint32_t *>(gm + reg * 4u);
+		};
+		r->hw_valid   = 1u;
+		r->hw_rbbm    = rd(0x0210u);
+		r->hw_rptr    = rd(0x0806u);
+		r->hw_wptr    = rd(0x0807u);
+		r->hw_ib1_lo  = rd(0x0928u);
+		r->hw_ib1_hi  = rd(0x0929u);
+		r->hw_ib1_rem = rd(0x092au);
+		r->hw_ib2_lo  = rd(0x092bu);
+		r->hw_ib2_hi  = rd(0x092cu);
+		r->hw_ib2_rem = rd(0x092du);
+		r->hw_cp_flt  = rd(0x0821u);
+		r->hw_cp_ist  = rd(0x0823u);
+	}
+	if (&native_adreno_fence_wait != nullptr) {
+		for (unsigned i = 0; i < 8u; ++i) r->gpu_fence[i] = native_adreno_fence_wait[i];
+	}
+	if (&native_legacy_swapstat != nullptr) r->fps_flips = native_legacy_swapstat[11];
+	if (&native_legacy_direct != nullptr) r->fps_dir = native_legacy_direct[0];
+	if (&native_gpu_dcvs != nullptr) {
+		r->gpu_busy = native_gpu_dcvs[4];
+		r->gpu_mhz  = native_gpu_dcvs[2];
+	}
+	if (msgbufp && msgbufp->msg_magic == MSG_MAGIC && msgbufp->msg_bufc && msgbufp->msg_size > 0) {
+		r->klog_len = nuwa_lasthang_copy_klog_tail(
+			msgbufp->msg_bufc, static_cast<uint32_t>(msgbufp->msg_size),
+			static_cast<uint32_t>(msgbufp->msg_bufx), r->klog, NUWA_LASTHANG_KLOG_CAP);
+	}
+	nuwa_lasthang_seal(r, reason);
+	const uint8_t *src = reinterpret_cast<const uint8_t *>(r);
+	for (size_t i = 0; i < sizeof(*r); ++i) gLastHangVa[i] = src[i];
+	nuwa_lasthang_flush_poc(gLastHangVa, sizeof(*r));
+}
+
+extern "C" void nuwa_lasthang_dump_to_usb(bool withKlog) {
+	if (!gPrevHangValid) {
+		const char *none = "LAST_HANG none\r\n";
+		logRingPush(none, strlen(none));
+		return;
+	}
+	const struct nuwa_lasthang_record *r = &gPrevHang;
+	char line[256];
+	logRingPush("=== LAST_HANG ===\r\n", 19);
+	snprintf(line, sizeof(line),
+	         "LH_HDR reason=%s uptime=%llu.%03llus cpu=0x%llx pc=0x%llx lr=0x%llx sp=0x%llx klog=%uB\r\n",
+	         nuwa_lasthang_reason_str(r->reason),
+	         static_cast<unsigned long long>(r->uptime_ns / 1000000000ULL),
+	         static_cast<unsigned long long>((r->uptime_ns / 1000000ULL) % 1000ULL),
+	         static_cast<unsigned long long>(r->cpu_id),
+	         static_cast<unsigned long long>(r->pc),
+	         static_cast<unsigned long long>(r->lr),
+	         static_cast<unsigned long long>(r->sp),
+	         r->klog_len);
+	logRingPush(line, strlen(line));
+	if (r->hw_valid) {
+		const uint64_t ib1 = (static_cast<uint64_t>(r->hw_ib1_hi) << 32) | r->hw_ib1_lo;
+		const uint64_t ib2 = (static_cast<uint64_t>(r->hw_ib2_hi) << 32) | r->hw_ib2_lo;
+		snprintf(line, sizeof(line),
+		         "LH_GPU_HW rbbm=0x%x rptr=0x%x wptr=0x%x ib1=0x%llx(rem=%u) ib2=0x%llx(rem=%u) flt=0x%x ist=0x%x\r\n",
+		         r->hw_rbbm, r->hw_rptr, r->hw_wptr,
+		         static_cast<unsigned long long>(ib1), r->hw_ib1_rem,
+		         static_cast<unsigned long long>(ib2), r->hw_ib2_rem,
+		         r->hw_cp_flt, r->hw_cp_ist);
+		logRingPush(line, strlen(line));
+	}
+	snprintf(line, sizeof(line),
+	         "LH_STATE flips=%u dir=%u gpu=%uMHz busy=%u%% | FENCE=%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+	         r->fps_flips, r->fps_dir, r->gpu_mhz, r->gpu_busy,
+	         r->gpu_fence[0], r->gpu_fence[1], r->gpu_fence[2], r->gpu_fence[3],
+	         r->gpu_fence[4], r->gpu_fence[5], r->gpu_fence[6], r->gpu_fence[7]);
+	logRingPush(line, strlen(line));
+	if (withKlog && r->klog_len > 0u) {
+		logRingPush("--- LH_KLOG ---\r\n", 17);
+		for (uint32_t off = 0u; off < r->klog_len; off += 512u) {
+			const uint32_t n = (r->klog_len - off < 512u) ? (r->klog_len - off) : 512u;
+			logRingPush(r->klog + off, n);
+		}
+		logRingPush("\r\n--- END LH_KLOG ---\r\n", 23);
+	}
+	logRingPush("=== END LAST_HANG ===\r\n", 23);
+}
 
 /* Pre-mapped SPMI v7 pointers for zero-allocation panic-to-fastboot (36 KiB total). */
 static volatile uint32_t *gPanicSpmiCore = nullptr;
@@ -2385,6 +2535,7 @@ extern "C" void nuwa_panic_reboot_fastboot(void) {
 	if (__atomic_exchange_n(&gInPanicFastboot, 1u, __ATOMIC_ACQ_REL) != 0u) {
 		return;
 	}
+	nuwa_lasthang_capture_lockless(NUWA_LH_REASON_PANIC);
 	uint64_t freq = 0, t0 = 0, now = 0;
 	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
 	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
@@ -2842,6 +2993,7 @@ extern "C" void nuwa_usb_debug_install(void) {
 	}
 
 	premapPanicSpmi();
+	initLastHangRamoops();
 	const char *hello = "\r\n[nuwa-usb-debug] DWC3 HS CDC-ACM ready (cmds: ping|status|reboot|reboot-fastboot)\r\n";
 	logRingPush(hello, strlen(hello));
 	snprintf(nuwa_usb_debug_row, sizeof(nuwa_usb_debug_row), "USB id=%x up", snpsid & 0xffffu);
@@ -2850,4 +3002,9 @@ extern "C" void nuwa_usb_debug_install(void) {
 	if (kernel_thread_start(usbDebugThread, nullptr, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);
 	}
+}
+
+extern "C" int32_t nuwa_usb_vbus_state(void) {
+	if (gPmicUsbApid < 0 || !gPmicUsbObsChVa) return -1;
+	return __atomic_load_n(&gHp.lastVbus, __ATOMIC_RELAXED) ? 1 : 0;
 }
