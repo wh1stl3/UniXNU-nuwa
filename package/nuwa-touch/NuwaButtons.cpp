@@ -21,6 +21,10 @@ volatile uint32_t nuwa_btn_events;
 volatile int32_t nuwa_btn_state;
 }
 
+static volatile uint32_t *gNuwaPonObs = nullptr;
+static br_arbiter gNuwaPonArb = {};
+static int gNuwaPonApid = -1;
+
 namespace {
 constexpr uint64_t kSpmiCore = 0x0c400000ULL;
 constexpr uint64_t kSpmiCnfg = 0x0c42d000ULL;
@@ -83,6 +87,9 @@ void buttonsWorker(void *, wait_result_t) {
         nuwa_btn_state = -3;
         return;
     }
+    gNuwaPonArb = arb;
+    gNuwaPonApid = ponApid;
+    __atomic_store_n(&gNuwaPonObs, obs.va, __ATOMIC_RELEASE);
 
     nuwa_btn_state = 1;
     FuxiButtonsState st = {};
@@ -111,6 +118,17 @@ void buttonsWorker(void *, wait_result_t) {
 }  // namespace
 
 static IOLock *gSpmiLock = nullptr;
+
+// Called on boot core with IRQs masked during platform sleep (ShengSleep.cpp):
+// strictly read-only check of PMK8550 PON RT_STS (0x10) | INT_LATCHED_STS (0x18) bit 7 (KPDPWR_N).
+extern "C" int sheng_buttons_sleep_check(void) {
+    volatile uint32_t *obs = __atomic_load_n(&gNuwaPonObs, __ATOMIC_ACQUIRE);
+    if (!obs || gNuwaPonApid < 0) return 0;
+    uint8_t rt = 0, latched = 0;
+    (void)br_read8(obs, &gNuwaPonArb, gNuwaPonApid, 0x10u, &rt);
+    (void)br_read8(obs, &gNuwaPonArb, gNuwaPonApid, 0x18u, &latched);
+    return ((rt | latched) & 0x80u) != 0u ? 1 : 0;
+}
 
 extern "C" void nuwa_spmi_lock(void) {
     if (gSpmiLock) IOLockLock(gSpmiLock);
