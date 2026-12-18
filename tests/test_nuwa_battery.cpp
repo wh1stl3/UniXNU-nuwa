@@ -95,6 +95,8 @@ static void nuwa_host_on_static_init() {
 
 static bool gBootArgPresent = false;
 static unsigned gBootArgValue = 0;
+static int32_t gMockUsbVbusState = -1;
+extern "C" int32_t nuwa_usb_vbus_state(void) { return gMockUsbVbusState; }
 
 static bool PE_parse_boot_argn(const char *arg, void *dst, size_t maxArg) {
   ++gStats.bootArgLookups;
@@ -1148,6 +1150,39 @@ static void testKernelMappedMmioPath(uint32_t baselineLiveObjects) {
   std::printf("[PASS] testKernelMappedMmioPath\n");
 }
 
+static void testUsbVbusEarlyFallbackBeforeAdsp(uint32_t baselineLiveObjects) {
+  gStats.resetCounters();
+  gBootArgPresent = true;
+  gBootArgValue = 1;
+  gMockUsbVbusState = 1; // Plugged in before ADSP st=5
+
+  NuwaSpmiTransport t = NuwaSpmiTransport::defaults();
+  t.readByte = [](void *, uint8_t, uint16_t, uint8_t *) -> bool { return false; };
+  assert(nuwa_battery_install_with_transport(&t));
+  NuwaBattery *bat = gNuwaBattery;
+  assert(bat != nullptr);
+  assert(bat->lastReadValid());
+  assert(bat->externalConnected());
+  assert(readRegistryBool(bat, kIOPMPSExternalConnectedKey));
+  assert(readRegistryBool(bat, "AppleRawExternalConnected"));
+  assert(readRegistryBool(bat, kIOPMPSIsChargingKey));
+
+  // Unplug while ADSP still not ready -> immediately clears charging state
+  gMockUsbVbusState = 0;
+  IOTimerEventSource *timer = findTimerOnBattery(bat);
+  timer->fireForTest();
+  assert(bat->lastReadValid());
+  assert(!bat->externalConnected());
+  assert(!readRegistryBool(bat, kIOPMPSExternalConnectedKey));
+  assert(!readRegistryBool(bat, "AppleRawExternalConnected"));
+  assert(!readRegistryBool(bat, kIOPMPSIsChargingKey));
+
+  gMockUsbVbusState = -1;
+  teardownBattery(gMockResourceService, bat);
+  assert(gStats.liveOSObjects == baselineLiveObjects);
+  std::printf("[PASS] testUsbVbusEarlyFallbackBeforeAdsp\n");
+}
+
 int main() {
   IOService *resources = new IOService();
   gMockResourceService = resources;
@@ -1158,12 +1193,13 @@ int main() {
   testSpmiReadCallbackPlugUnplug(baselineLiveObjects);
   testSpmiObserverV7MmioStateMachine(baselineLiveObjects);
   testKernelMappedMmioPath(baselineLiveObjects);
+  testUsbVbusEarlyFallbackBeforeAdsp(baselineLiveObjects);
 
   gMockResourceService = nullptr;
   resources->release();
   // Two immortal kOSBooleanTrue / kOSBooleanFalse globals remain.
   assert(gStats.liveOSObjects == 2U);
 
-  std::printf("ALL NuwaBattery host tests PASSED (5/5)\n");
+  std::printf("ALL NuwaBattery host tests PASSED (6/6)\n");
   return 0;
 }

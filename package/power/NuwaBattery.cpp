@@ -23,6 +23,7 @@ void nuwa_flash_probe(void) __attribute__((weak_import));
 void nuwa_rtc_persist_start(void) __attribute__((weak_import));
 void nuwa_sleep_probe(void) __attribute__((weak_import));
 void nuwa_video_probe(void) __attribute__((weak_import));
+int32_t nuwa_usb_vbus_state(void) __attribute__((weak_import));
 volatile uint32_t nuwa_rtc_raw = 0;
 volatile int32_t nuwa_rtc_status = -1;
 }
@@ -30,6 +31,7 @@ volatile int32_t nuwa_rtc_status = -1;
 static void nuwa_battery_static_init(void) {
   nuwa_host_on_static_init();
 }
+extern "C" int32_t nuwa_usb_vbus_state(void);
 #endif
 
 namespace {
@@ -667,6 +669,23 @@ void NuwaBattery::pollOnce(void) {
     return;
   }
 #endif
+#if !defined(NUWA_BATTERY_HOST_TEST)
+  const bool hasUsbVbus = (&nuwa_usb_vbus_state != nullptr);
+#else
+  const bool hasUsbVbus = true;
+#endif
+  if (hasUsbVbus) {
+    const int32_t vbus = nuwa_usb_vbus_state();
+    if (vbus >= 0) {
+      lastReadValid_ = true;
+      ++usbinReadSuccessCount_;
+      applyExternalPowerState(vbus != 0);
+      if (settingsChangedSinceUpdate) {
+        updateStatus();
+      }
+      return;
+    }
+  }
   bool externalConnected = lastExternalConnected_;
   if (readUsbinPresent(&externalConnected)) {
     lastReadValid_ = true;

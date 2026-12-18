@@ -36,7 +36,14 @@ int main(void) {
     // 4. Steady connected -> no-op
     assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x04, 700000000ULL) == kNuwaHpActNone);
 
-    // 5. Unplug VBUS=0 -> Disconnect immediately!
+    // 5. Transient 1-2 poll VBUS=0 glitch (e.g. ADSP APSD SDP->CDP) is absorbed; 3rd poll disconnects!
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 750000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpHostData);
+    assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x04, 760000000ULL) == kNuwaHpActNone);
+    assert(m.state == kNuwaHpHostData);
+    assert(m.vbusDropStreak == 0u);
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 780000000ULL) == kNuwaHpActNone);
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 790000000ULL) == kNuwaHpActNone);
     assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 800000000ULL) == kNuwaHpActDisconnect);
     assert(m.state == kNuwaHpUnplugged);
     assert(m.unplugCnt == 1u);
@@ -58,19 +65,25 @@ int main(void) {
     assert(m.state == kNuwaHpHostData);
     assert(m.attachCnt == 2u);
 
-    // 9. Unplug -> Plug-in SDP (0x01) -> Connect
+    // 9. Unplug (3 polls) -> Plug-in SDP (0x01) -> Connect
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 2880000000ULL) == kNuwaHpActNone);
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 2890000000ULL) == kNuwaHpActNone);
     assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 2900000000ULL) == kNuwaHpActDisconnect);
     assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x01, 3000000000ULL) == kNuwaHpActConnect);
     assert(m.state == kNuwaHpHostData);
     assert(m.attachCnt == 3u);
 
-    // 10. Unplug -> Plug-in mixed DCP|CDP (0x0C) -> NOT pure DCP -> Connect
+    // 10. Unplug (3 polls) -> Plug-in mixed DCP|CDP (0x0C) -> NOT pure DCP -> Connect
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3080000000ULL) == kNuwaHpActNone);
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3090000000ULL) == kNuwaHpActNone);
     assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3100000000ULL) == kNuwaHpActDisconnect);
     assert(nuwa_usb_hp_step(&m, 0x02, 0x01, 0x0C, 3200000000ULL) == kNuwaHpActConnect);
     assert(m.state == kNuwaHpHostData);
     assert(m.attachCnt == 4u);
 
     // 11. Rapid unplug during WaitApsd before APSD_DONE -> returns to Unplugged with no disconnect
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3280000000ULL) == kNuwaHpActNone);
+    assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3290000000ULL) == kNuwaHpActNone);
     assert(nuwa_usb_hp_step(&m, 0x00, 0x00, 0x00, 3300000000ULL) == kNuwaHpActDisconnect);
     assert(nuwa_usb_hp_step(&m, 0x02, 0x00, 0x00, 3400000000ULL) == kNuwaHpActNone);
     assert(m.state == kNuwaHpWaitApsd);

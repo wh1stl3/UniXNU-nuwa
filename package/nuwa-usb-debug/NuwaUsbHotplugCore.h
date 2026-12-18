@@ -26,6 +26,7 @@ static constexpr uint8_t kPmUsbResSdpBit   = 0x01u; /* 0x290B bit 0: SDP */
 static constexpr uint8_t kPmUsbResCdpBit   = 0x04u; /* 0x290B bit 2: CDP */
 static constexpr uint8_t kPmUsbResDcpBit   = 0x08u; /* 0x290B bit 3: DCP */
 static constexpr uint64_t kNuwaApsdTimeoutNs = 800000000ULL; /* 800 ms */
+static constexpr uint8_t  kNuwaVbusDropDebounce = 3u;        /* 3 polls (~360 ms) to ignore ADSP APSD glitches */
 
 struct NuwaUsbHpMachine {
 	uint32_t state = kNuwaHpUnplugged;
@@ -34,6 +35,7 @@ struct NuwaUsbHpMachine {
 	uint8_t  lastApsdSts = 0;
 	uint8_t  lastApsdRes = 0;
 	uint8_t  forcePullup = 0;
+	uint8_t  vbusDropStreak = 0;
 	uint32_t attachCnt = 0;
 	uint32_t unplugCnt = 0;
 	uint32_t dcpCnt = 0;
@@ -58,15 +60,24 @@ static inline NuwaUsbHpAction nuwa_usb_hp_step(NuwaUsbHpMachine *m,
 	if (vbus == 0u) {
 		if (m->state != kNuwaHpUnplugged) {
 			const bool wasHost = (m->state == kNuwaHpHostData);
+			if (wasHost) {
+				if (m->vbusDropStreak < 255u) m->vbusDropStreak++;
+				if (m->vbusDropStreak < kNuwaVbusDropDebounce) {
+					return kNuwaHpActNone;
+				}
+			}
 			m->state = kNuwaHpUnplugged;
 			m->apsdStartNs = 0;
+			m->vbusDropStreak = 0;
 			m->unplugCnt++;
 			return wasHost ? kNuwaHpActDisconnect : kNuwaHpActNone;
 		}
+		m->vbusDropStreak = 0;
 		return kNuwaHpActNone;
 	}
 
 	/* vbus == 1 */
+	m->vbusDropStreak = 0;
 	if (m->state == kNuwaHpUnplugged) {
 		m->state = kNuwaHpWaitApsd;
 		m->apsdStartNs = nowNs;
