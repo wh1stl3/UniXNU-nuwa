@@ -672,8 +672,8 @@ extern "C" void nuwa_wifi_scan_now(char *buf, size_t cap) {
 			p += 2u + elen;
 		}
 		off += static_cast<size_t>(snprintf(buf + off, cap - off,
-		    "  [%02d] %uMHz %ddBm %s bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=%s\r\n",
-		    i, b.freq_mhz, static_cast<int>(b.signal_dbm), sec,
+		    "  [%02d] %uMHz %ddBm %s ie=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=%s\r\n",
+		    i, b.freq_mhz, static_cast<int>(b.signal_dbm), sec, static_cast<unsigned>(b.ie_len),
 		    b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5], ssid));
 	}
 }
