@@ -101,7 +101,7 @@ enum {
     NUWA_HAP_TAP_PERIOD_US = 7692u,      /* resonant 130 Hz PATTERN1 period (8 samples = 61.5 ms) */
     NUWA_HAP_NOMINAL_VMAX_MV = 1650u,    /* nuwa DTS qcom,vmax-mv = 1650 RMS baseline */
     NUWA_HAP_MAX_DIRECT_VMAX_MV = 2200u, /* continuous direct-play HV peak cap (44 * 50 mV, 1.33x DTS RMS, well below 5 V clamp) */
-    NUWA_HAP_MAX_STREAM_VMAX_MV = 1650u, /* real-time CoreHaptics/Actuator stream HV cap (factory 1650 mV crisp linear LRA) */
+    NUWA_HAP_MAX_STREAM_VMAX_MV = 2200u, /* real-time CoreHaptics/Actuator stream HV peak cap (matches pubglite55-nuwa) */
     NUWA_HAP_MAX_TAP_VMAX_MV = 3600u,    /* short 61 ms PATTERN1 transient tap ceiling (matches factory 0xe10 peak) */
     NUWA_HAP_MAX_SINE_AMP = 0x7Fu,       /* 2's complement signed 8-bit positive max for WF_SINE */
     NUWA_HAP_MIN_DURATION_MS = 10u,
@@ -349,8 +349,8 @@ static inline int nuwa_hap_play_tap(nuwa_hap_dev_t *d, uint32_t strength_milli) 
         return rc;
     }
 
-    /* 1 full 130 Hz cycle (7.69 ms) + 2.8 ms settle before closed-loop active braking. */
-    d->bus.sleep_us(d->bus.ctx, 10500u);
+    /* 1 full 130 Hz cycle (7.69 ms) + 300 us margin before closed-loop active braking. */
+    d->bus.sleep_us(d->bus.ctx, 8000u);
 
     rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY,
                        (uint8_t)(NUWA_HAP_BRAKE_EN_BIT | NUWA_HAP_PAT_SRC_PATTERN1));
@@ -370,8 +370,8 @@ static inline int nuwa_hap_play_click(nuwa_hap_dev_t *d, uint8_t amp) {
     if (!d || !d->initialized) return -19;
     if (amp == 0u) return 0;
     if (amp > NUWA_HAP_MAX_SINE_AMP) amp = NUWA_HAP_MAX_SINE_AMP;
-    uint32_t strength_milli = ((uint32_t)amp * 1000u + 63u) / 127u;
-    if (strength_milli < 250u) strength_milli = 250u;
+    uint32_t strength_milli = 620u + (((uint32_t)amp * 380u + 63u) / 127u);
+    if (strength_milli < 620u) strength_milli = 620u;
     if (strength_milli > 1000u) strength_milli = 1000u;
     return nuwa_hap_play_tap(d, strength_milli);
 }

@@ -251,6 +251,7 @@ volatile uint32_t gAudioServing = 0;
 volatile uint32_t gAudioWant = 0;
 volatile uint32_t gAudioServedPeriods = 0;
 volatile uint32_t gAudioServedInPeriods = 0;
+volatile uint32_t gMicSrvErr = 0;
 char gGlinkLastChan[24] = "";
 NuwaBattmgrTelemetry gTelem = {};
 
@@ -1962,8 +1963,9 @@ static bool initAudioServiceShared(void) {
 	mach_timebase_info_data_t tb = { 1u, 1u };
 	clock_timebase_info(&tb);
 	if (tb.numer == 0u || tb.denom == 0u) { tb.numer = 1u; tb.denom = 1u; }
-	const uint64_t ticksPerSec = 1000000000ULL * tb.denom / tb.numer;
-	const uint64_t tpfQ32 = (ticksPerSec << 32) / NUWA_AUDIO_RATE;
+	const uint64_t num = 1000000000ULL * tb.denom;
+	const uint64_t den = static_cast<uint64_t>(NUWA_AUDIO_RATE) * tb.numer;
+	const uint64_t tpfQ32 = ((num / den) << 32) | (((num % den) << 32) / den);
 	const uint64_t nowHost = mach_absolute_time();
 
 	gAudioCtl->magic               = NUWA_AUDIO_MAGIC;
@@ -2358,6 +2360,7 @@ static void serveAudioInputSession(GlinkRing &glink) {
 		     graphCmd(0x01001002u, kSgCap, 0x708u);
 	}
 	if (!ok) {
+		__atomic_fetch_add(&gMicSrvErr, 1u, __ATOMIC_RELAXED);
 		(void)graphCmd(0x01001004u, kSgCap, 0x70Eu);
 		(void)graphCmd(0x01001004u, kSgMic, 0x70Fu);
 		return;
@@ -2370,6 +2373,9 @@ static void serveAudioInputSession(GlinkRing &glink) {
 	uint64_t capFrame = (nowHost > anchor && tpf16 > 0u)
 	                        ? (((nowHost - anchor) << 16) / tpf16)
 	                        : 0ULL;
+	capFrame += 4u * NUWA_AUDIO_PERIOD_FRAMES;
+	gAudioCtl->in_written = capFrame;
+	__asm__ volatile("dsb sy" ::: "memory");
 	glink.readDoneCnt = 0u;
 	uint32_t asked = 0u, lastSeen = 0u;
 	auto queueRead = [&](uint32_t idx) -> bool {
@@ -2906,6 +2912,10 @@ static void adspThreadEntry(void *, wait_result_t) {
 			}
 			if (want & NuwaAudioOutputRunning) {
 				serveAudioOutputSession(glink);
+				if ((__atomic_load_n(&gAudioWant, __ATOMIC_ACQUIRE) & NuwaAudioInputRunning) != 0u) {
+					serveAudioInputSession(glink);
+					break;
+				}
 				/* Stay responsive for rapid follow-up UI key-clicks before blocking on battmgr RPCs. */
 				if (slice < 560u) { slice = 560u; continue; }
 				break;
@@ -3106,14 +3116,27 @@ extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
 		va[vo++] = (c >= 32 && c < 127) ? c : '.';
 	}
 	va[vo] = '\0';
-	snprintf(buf, cap,
-	         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u/%u in=%u/%u act=%u/%u unk=%u(%s) va=[%s]",
-	         s0, s1, s3, s5, dg->loads, dg->volume_milli, dg->volume_sets, dg->muted,
-	         dg->start_io_calls, dg->stop_io_calls, dg->writes, dg->frames_total,
-	         dg->mix_peak, dg->host_clock, dg->host_clock_result,
-	         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED),
-	         __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED),
-	         dg->in_reads, dg->in_misses, dg->act_writes, dg->act_signals, dg->count, unk, va);
+	const uint32_t micErr = __atomic_load_n(&gMicSrvErr, __ATOMIC_RELAXED);
+	if (micErr > 0u) {
+		snprintf(buf, cap,
+		         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u/%u/%u in=%u/%u act=%u/%u unk=%u(%s) va=[%s]",
+		         s0, s1, s3, s5, dg->loads, dg->volume_milli, dg->volume_sets, dg->muted,
+		         dg->start_io_calls, dg->stop_io_calls, dg->writes, dg->frames_total,
+		         dg->mix_peak, dg->host_clock, dg->host_clock_result,
+		         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED),
+		         micErr,
+		         dg->in_reads, dg->in_misses, dg->act_writes, dg->act_signals, dg->count, unk, va);
+	} else {
+		snprintf(buf, cap,
+		         "AUD svc=%d/%d/%d/%d ld=%u vol=%u/%u m=%u io=%u/%u wr=%u/%u pk=%u clk=%u/%d sp=%u/%u in=%u/%u act=%u/%u unk=%u(%s) va=[%s]",
+		         s0, s1, s3, s5, dg->loads, dg->volume_milli, dg->volume_sets, dg->muted,
+		         dg->start_io_calls, dg->stop_io_calls, dg->writes, dg->frames_total,
+		         dg->mix_peak, dg->host_clock, dg->host_clock_result,
+		         __atomic_load_n(&gAudioServedPeriods, __ATOMIC_RELAXED),
+		         __atomic_load_n(&gAudioServedInPeriods, __ATOMIC_RELAXED),
+		         dg->in_reads, dg->in_misses, dg->act_writes, dg->act_signals, dg->count, unk, va);
+	}
 }
 
 extern "C" int nuwa_adsp_xm_scan(char *buf, size_t cap) {
