@@ -94,6 +94,77 @@ extern volatile uint64_t native_ram_block_bytes __attribute__((weak_import));
  * its UUID/BSD properties, 4 = no NativeRamBlock in the provider chain, 5 = the disk has no
  * usable seed.  Weak: a build without the fork reports 1, i.e. the old two-state answer. */
 extern volatile uint32_t native_ram_block_seed_reason __attribute__((weak_import));
+extern volatile int native_bindfs_boot_mount __attribute__((weak_import));
+
+volatile int nuwa_staged_union_stage = 0;
+volatile int nuwa_staged_union_status = -1;
+
+/* Mount OS volume's /private/var/staged_system_apps as a read-only bindfs union
+ * over /Applications BEFORE the writable Data volume covers /private/var.
+ * Default enabled; opt-out via owner-staged-apps=0 (zero default BOOT_ARGS cost). */
+static void
+nuwa_staged_apps_union(proc_t p, user_addr_t scratch)
+{
+	uint32_t enabled = 1;
+	(void)PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled));
+	if (enabled == 0) {
+		nuwa_staged_union_stage = 0;
+		nuwa_staged_union_status = 0;
+		return;
+	}
+	static const char src[] = "/private/var/staged_system_apps";
+	static const char dst[] = "/Applications";
+	vnode_t vp = NULLVP;
+	int err = vnode_lookup(src, 0, &vp, vfs_context_current());
+	if (err) {
+		nuwa_staged_union_stage = 1;
+		nuwa_staged_union_status = err;
+		return;
+	}
+	vnode_put(vp);
+	nuwa_staged_union_stage = 2;
+
+	user_addr_t u_type = scratch + 0x800;
+	user_addr_t u_path = scratch + 0x820;
+	user_addr_t u_data = scratch + 0x860;
+	if ((err = copyout("bindfs", u_type, 7)) != 0 ||
+	    (err = copyout(dst, u_path, sizeof(dst))) != 0 ||
+	    (err = copyout(src, u_data, sizeof(src))) != 0) {
+		nuwa_staged_union_status = err;
+		return;
+	}
+	nuwa_staged_union_stage = 3;
+	struct mount_args ma = {
+		.type = u_type,
+		.path = u_path,
+		.flags = MNT_RDONLY | MNT_UNION,
+		.data = u_data,
+	};
+	int32_t mres = 0;
+	if (&native_bindfs_boot_mount != NULL) {
+		native_bindfs_boot_mount = 1;
+	}
+	err = mount(p, &ma, &mres);
+	if (&native_bindfs_boot_mount != NULL) {
+		native_bindfs_boot_mount = 0;
+	}
+	if (err) {
+		nuwa_staged_union_status = err;
+		return;
+	}
+	nuwa_staged_union_stage = 4;
+	err = vnode_lookup("/Applications/Weather.app/Info.plist", 0, &vp, vfs_context_current());
+	if (err) {
+		err = vnode_lookup("/Applications/MobileNotes.app/Info.plist", 0, &vp, vfs_context_current());
+	}
+	if (!err) {
+		vnode_put(vp);
+		nuwa_staged_union_stage = 5;
+	}
+	nuwa_staged_union_status = err;
+	printf("nuwa: staged_system_apps union stage=%d status=%d\n",
+	    nuwa_staged_union_stage, nuwa_staged_union_status);
+}
 
 /* r25: the same facts, published as globals for the diagnostic page.  On this board the
  * console is not captured by the progress page, so anything that only goes to printf() is
@@ -555,6 +626,8 @@ nuwa_data_mount_prepare(proc_t p, user_addr_t scratch)
 		why = "copyout of the mount request failed";
 		goto done;
 	}
+	/* /private/var still resolves to the OS volume before Data mounts over it. */
+	nuwa_staged_apps_union(p, scratch);
 	nuwa_data_stage = 2;
 	error = mount(p, &request, &result);
 	nuwa_data_status = error;

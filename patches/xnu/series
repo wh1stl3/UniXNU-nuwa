@@ -88,3 +88,5 @@ arch:../../../patches/xnu/source-pthread-bootstrap.patch
 8796-nuwa-union-getattrlistbulk.patch
 8796-nuwa-window-outside-memory-adoption.patch
 8796-nuwa-psci-idle.patch
+8796-nuwa-staged-apps-union.patch
+8796-nuwa-appsync-runtime.patch

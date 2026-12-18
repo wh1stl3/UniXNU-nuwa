@@ -720,7 +720,7 @@ bp_drop_user_ls_store(struct proc *p, user_addr_t scratch,
     uint32_t *written, uint32_t *skipped, uint32_t *failed)
 {
 	static const char sb_dir[] = "/private/var/mobile/Library/SpringBoard";
-	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-ls-user-store-v1";
+	static const char marker[] = "/private/var/mobile/Library/SpringBoard/.nuwa-ls-staged-v1";
 	static const char daemon_dir[] = "/private/var/mobile/Containers/Data/InternalDaemon";
 	static const char prefix[] = "com.apple.LaunchServices-";
 

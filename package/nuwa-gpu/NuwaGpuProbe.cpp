@@ -1351,15 +1351,16 @@ static void bringupGmuAndGpu(volatile uint8_t *smmu, bool gmuClkOk, uint32_t mod
 					acc->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 					acc->setProperty("IOClass", "AGXAccelerator");
 					acc->setProperty("NativeSandboxGrantProcess",
-					                 "backboardd,SpringBoard,iconservicesagent,Preferences,MobileSafari,kbd,InputUI,MobilePhone,MobileSlideShow,chronod,"
-					                 "com.apple.WebKit.GPU,com.apple.WebKit.WebContent,com.apple.WebKit.Networking,"
-					                 "PosterBoard,CollectionsPoster,LegacyPoster,AegirPoster,KaleidoscopePoster,PhotosPosterProvider,"
-					                 "GradientPosterExtension,EmojiPosterExtension,PridePosterExtension,"
-					                 "UnityPosterExtension,ExtragalacticPoster,WallpaperPosterExtension,"
-					                 "WidgetRenderer_Default,WidgetRenderer_System,WeatherWidget,CalendarWidgetExtension,"
-					                 "ClockWidget,ClockWidgetExtension,NotesWidget,PhotosWidget,FilesWidget,"
-					                 "BatteriesWidget,TipsWidget,StocksWidget,SiriSuggestionsWidget,"
-					                 "NewsToday2,RemindersWidgetExtension,ShortcutsWidgetExtension,ContactsWidget");
+					                 "backboardd,SpringBoard,iconservicesagen,iconservicesagent,Preferences,MobileSafari,kbd,InputUI,MobilePhone,MobileSlideShow,chronod,"
+					                 "com.apple.WebKit,com.apple.WebKit.GPU,com.apple.WebKit.WebContent,com.apple.WebKit.Networking,"
+					                 "PosterBoard,CollectionsPoste,CollectionsPoster,LegacyPoster,AegirPoster,KaleidoscopePost,KaleidoscopePoster,PhotosPosterProv,PhotosPosterProvider,"
+					                 "GradientPosterEx,GradientPosterExtension,EmojiPosterExten,EmojiPosterExtension,PridePosterExten,PridePosterExtension,"
+					                 "UnityPosterExten,UnityPosterExtension,ExtragalacticPos,ExtragalacticPoster,WallpaperPosterE,WallpaperPosterExtension,"
+					                 "WidgetRenderer_D,WidgetRenderer_S,WidgetRenderer_Default,WidgetRenderer_System,WeatherWidget,CalendarWidgetEx,CalendarWidgetExtension,"
+					                 "ClockWidget,ClockWidgetExten,ClockWidgetExtension,NotesWidget,PhotosWidget,FilesWidget,"
+					                 "BatteriesWidget,TipsWidget,StocksWidget,SiriSuggestionsW,SiriSuggestionsWidget,"
+					                 "NewsToday2,RemindersWidgetE,RemindersWidgetExtension,ShortcutsWidgetE,ShortcutsWidgetExtension,ContactsWidget,"
+					                 "MobileNotes,MobileTimer,MobileCal,Weather,Files,Maps,Books,Music,Tips,Reminders,Contacts,Shortcuts,VoiceMemos,Calculator,Spotlight");
 					acc->setProperty("NativeSandboxGrantEntitlement",
 					                 "com.apple.security.ts.opengl-or-metal,com.apple.posterkit.provider");
 					if (!acc->attach(plat)) {

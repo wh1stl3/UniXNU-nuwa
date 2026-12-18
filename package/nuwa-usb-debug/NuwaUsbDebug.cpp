@@ -80,6 +80,9 @@ extern volatile int native_staged_apps_stage __attribute__((weak_import));
 extern volatile int native_staged_apps_files __attribute__((weak_import));
 extern volatile int native_staged_apps_failed __attribute__((weak_import));
 extern volatile int native_staged_apps_error __attribute__((weak_import));
+extern volatile int nuwa_staged_union_stage __attribute__((weak_import));
+extern volatile int nuwa_staged_union_status __attribute__((weak_import));
+extern volatile uint32_t nuwa_appsync_loaded_count __attribute__((weak_import));
 extern volatile uint32_t nuwa_dsp_offer_geom[3] __attribute__((weak_import));
 void nuwa_adsp_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_adsp_get_glink_ring(uint32_t out[4]) __attribute__((weak_import));
@@ -1234,6 +1237,14 @@ static void dumpStatusToUsb() {
 			nuwa_iokit_busy_row(brow, sizeof(brow));
 			logRingPush(brow, strlen(brow));
 		}
+	}
+	{
+		char arow[128];
+		int stg = (&nuwa_staged_union_stage != nullptr) ? nuwa_staged_union_stage : -1;
+		int sts = (&nuwa_staged_union_status != nullptr) ? nuwa_staged_union_status : -1;
+		uint32_t asc = (&nuwa_appsync_loaded_count != nullptr) ? nuwa_appsync_loaded_count : 0u;
+		snprintf(arow, sizeof(arow), "APPS staged=%d/%d appsync=%u\r\n", stg, sts, asc);
+		logRingPush(arow, strlen(arow));
 	}
 	const char *ftr = "=== END STATUS ===\r\n";
 	logRingPush(ftr, strlen(ftr));
