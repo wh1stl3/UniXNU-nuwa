@@ -78,6 +78,7 @@ bool nuwa_vfs_path_allowed(const char *path) {
 		"/private/var/mobile/Library/Logs",
 		"/Library/Logs",
 		"/private/var/db/diagnostics",
+		"/Applications",
 	};
 	for (size_t i = 0u; i < sizeof(kAllowed) / sizeof(kAllowed[0]); ++i) {
 		const size_t plen = strlen(kAllowed[i]);
