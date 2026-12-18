@@ -229,6 +229,28 @@ class Patcher:
         # Expose BluetoothRestart(reason) low byte as exit status for diagnostics
         self.put(0x100090770, [0x2A1403E0], [0x52800020])  # mov w0, w20
 
+        # 5b. address_first: queue 0x2005 (LE_Set_Random_Address) before 0x200b/0x200c LE scan
+        e_addr = self.emit([
+            0xD100C3FF,                                    # sub sp, sp, #48
+            0xA9027BFD,                                    # stp x29, x30, [sp, #32]
+            0xF9000BF3,                                    # str x19, [sp, #16]
+            0xAA0003F3,                                    # mov x19, x0
+            lambda pc: branch(pc, 0x100192930, link=True), # bl GET_LE_ADDR(dst7)
+            0x39400268,                                    # ldrb w8, [x19]
+            0x340000C8,                                    # cbz w8, +24 (.done)
+            0x91000668,                                    # add x8, x19, #1
+            0xF90003E8,                                    # str x8, [sp]
+            0xAA1F03E1,                                    # mov x1, xzr
+            0x528014A0,                                    # mov w0, #165 (0xa5 = 0x2005)
+            lambda pc: branch(pc, 0x10010CA98, link=True), # bl COMMAND_SUBMIT
+            0xF9400BF3,                                    # ldr x19, [sp, #16]
+            0xA9427BFD,                                    # ldp x29, x30, [sp, #32]
+            0x9100C3FF,                                    # add sp, sp, #48
+            0xD65F03C0,                                    # ret
+        ])
+        self.put(0x100199E0C, [branch(0x100199E0C, e_addr, link=True)], [0x97FFE2C9])
+        self.put(0x10019A514, [branch(0x10019A514, e_addr, link=True)], [0x97FFE107])
+
         # 6. volatile_root_keys in readRootKeys
         for site in ROOT_KEY_READS:
             w = self.word(site)
