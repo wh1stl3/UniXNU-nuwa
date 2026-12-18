@@ -58,11 +58,13 @@ static void testPackDcsWords() {
 	assert(packDcsWords(badDt, w) == 0u);
 
 	// Validate all Samsung E6 tables pack cleanly
+	static_assert(sizeof(kWindowFull) / sizeof(kWindowFull[0]) == 2u, "kWindowFull count");
 	static_assert(sizeof(kFixTe120) / sizeof(kFixTe120[0]) == 6u, "kFixTe120 count");
 	static_assert(sizeof(kManual120) / sizeof(kManual120[0]) == 18u, "kManual120 count");
 	static_assert(sizeof(kAuto120) / sizeof(kAuto120[0]) == 21u, "kAuto120 count");
 	static_assert(sizeof(kManual60) / sizeof(kManual60[0]) == 29u, "kManual60 count");
-	for (const auto &cmd : kFixTe120)  assert(packDcsWords(cmd, w) >= 1u);
+	for (const auto &cmd : kWindowFull) assert(packDcsWords(cmd, w) == 3u);
+	for (const auto &cmd : kFixTe120)   assert(packDcsWords(cmd, w) >= 1u);
 	for (const auto &cmd : kManual120) assert(packDcsWords(cmd, w) >= 1u);
 	for (const auto &cmd : kAuto120)   assert(packDcsWords(cmd, w) >= 1u);
 	for (const auto &cmd : kManual60)  assert(packDcsWords(cmd, w) >= 1u);
@@ -86,8 +88,8 @@ static void testDbvGatingAndModes() {
 	assert(PanelRefreshState::sanitizeMode(120u) == 120u);
 	assert(PanelRefreshState::sanitizeMode(121u) == 121u);
 	assert(PanelRefreshState::sanitizeMode(122u) == 122u);
-	assert(PanelRefreshState::sanitizeMode(0u) == 122u);
-	assert(PanelRefreshState::sanitizeMode(90u) == 122u);
+	assert(PanelRefreshState::sanitizeMode(0u) == 121u);
+	assert(PanelRefreshState::sanitizeMode(90u) == 121u);
 
 	// Mode 122: brightness-gated Auto 120-60Hz at DBV > 328
 	PanelRefreshState st = {};

@@ -51,9 +51,10 @@ static const char nuwa_lite_jobs[] =
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
     "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.modelcatalogd,"
     "com.apple.WatchFacesWallpaperSupport.KaleidoscopePoster,com.apple.NanoUniverse.AegirProxyApp.AegirPoster,"
+    "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.mobileassetd,com.apple.lskdd,com.apple.airplayd,"
     "com.apple.mobileactivationd";
 
-static char nuwa_policy[2048];
+static char nuwa_policy[4096];
 static char nuwa_policy_jobs[400];
 
 volatile int32_t nuwa_watchdog_policy_status = -1;

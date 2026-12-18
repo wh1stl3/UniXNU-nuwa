@@ -260,8 +260,9 @@ extern "C" IOReturn nuwa_hid_send_buttons(uint8_t mask) {
 namespace edge {
 enum { kSlots = 219, kDispatch = 198, kGetType = 18, kGetInteger = 23, kSetInteger = 24, kGetFixed = 25, kContacts = 256 };
 enum : uint32_t { kDigitizer = 11, kX = 0xB0000, kY = 0xB0001, kIndex = 0xB0005, kMask = 0xB0007, kTouch = 0xB0009, kMaskTouch = 2, kFromEdgeTip = 0x800 };
-static constexpr int32_t kEdgeX = 72 * 65536 / 1440;
-static constexpr int32_t kEdgeY = 180 * 65536 / 3200;
+static constexpr int32_t kEdgeX = 24 * 65536 / 1440;
+static constexpr int32_t kEdgeY = 80 * 65536 / 3200;
+static constexpr int32_t kEdgeKbdY = 2100 * 65536 / 3200;  // exempt keyboard area from left/right edge-tip hijacking
 static uintptr_t wrappedVtable[kSlots];
 static uintptr_t originalDispatch;
 static bool fromEdge[kContacts];
@@ -280,7 +281,9 @@ static bool mark(void *child) {
     if ((mask & kMaskTouch) && touch) {
         const int32_t x = call<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kX, 0);
         const int32_t y = call<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kY, 0);
-        fromEdge[index] = x < kEdgeX || x > 65536 - kEdgeX || y < kEdgeY || y > 65536 - kEdgeY;
+        const bool lrEdge = (y < kEdgeKbdY) && (x < kEdgeX || x > 65536 - kEdgeX);
+        const bool tbEdge = (y < kEdgeY || y > 65536 - kEdgeY);
+        fromEdge[index] = lrEdge || tbEdge;
     }
     const bool edged = fromEdge[index];
     if (edged) call<void, uint32_t, int32_t, IOOptionBits>(child, kSetInteger, kMask, static_cast<int32_t>(mask | kFromEdgeTip), 0);
