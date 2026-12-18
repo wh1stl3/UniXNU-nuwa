@@ -1707,14 +1707,15 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 			ok = ok && swrUpd(0x308Fu, 0x01u, 0u);
 			if (ok) {
 				__atomic_store_n(&gMicCapStage, 2u, __ATOMIC_RELEASE);
-				// Route B (exact arm64e-fuxi SM8550 working route): MICBIAS3 (0x3025, 2.75V) + AMIC3/ADC2 (0x3127 bit7=1, 0x300F)
-				ok = swrUpd(0x3025u, 0x3Fu, 0x23u) && swrUpd(0x3409u, 0xF0u, 0xF0u) &&
+				// Route B (Xiaomi 13 Pro nuwa bottom main mic from pubglite55-UniXNU-nuwa AudioProbe.cpp):
+				// MICBIAS1 (0x3022, 2.75V) + AMIC1/ADC1 (0x345A bit0=1, 0x300E gain=16)
+				ok = swrUpd(0x3022u, 0x3Fu, 0x23u) && swrUpd(0x3409u, 0xF0u, 0xF0u) &&
 				     swrUpd(0x3408u, 0x10u, 0x10u) && swrUpd(0x3417u, 0x01u, 0x01u) &&
-				     swrUpd(0x3025u, 0xC0u, 0x40u) && swrUpd(0x3127u, 0x80u, 0x80u) &&
+				     swrUpd(0x3022u, 0xC0u, 0x40u) && swrUpd(0x345Au, 0x01u, 0x01u) &&
 				     swrUpd(0x3408u, 0x18u, 0x18u) && swrUpd(0x3457u, 0x03u, 0x02u) &&
-				     swrUpd(0x300Fu, 0x20u, 0x20u) && swrUpd(0x3410u, 0xFFu, 0x33u) &&
-				     swrUpd(0x3409u, 0x30u, 0x30u) && swrUpd(0x300Fu, 0x20u, 0u) &&
-				     swrUpd(0x300Fu, 0x1Fu, 18u);
+				     swrUpd(0x300Fu, 0x40u, 0x40u) && swrUpd(0x3410u, 0x0Fu, 0x03u) &&
+				     swrUpd(0x3409u, 0x10u, 0x10u) && swrUpd(0x300Fu, 0x40u, 0u) &&
+				     swrUpd(0x300Eu, 0x1Fu, 16u);
 			}
 			if (ok) {
 				__atomic_store_n(&gMicCapStage, 3u, __ATOMIC_RELEASE);
@@ -1726,27 +1727,27 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 					     swrWrite(static_cast<uint16_t>(0x126u + bank), 0xFFu) &&
 					     swrWrite(static_cast<uint16_t>(0x128u + bank), 2u);
 				}
-				// Enable Slave Data Port 1 ch2 (ADC2/AMIC3) on Lane 2 (1-column HCTRL=0xFF)
-				ok = ok && swrWrite(0x102u, 0u) && swrWrite(0x103u, 0u) && swrWrite(0x105u, 0x02u);
+				// Enable Slave Data Port 1 ch1 (ADC1/AMIC1) on Lane 2 (1-column HCTRL=0xFF)
+				ok = ok && swrWrite(0x102u, 0u) && swrWrite(0x103u, 0u) && swrWrite(0x105u, 0x01u);
 				for (uint16_t bank = 0u; bank <= 0x10u && ok; bank += 0x10u) {
-					ok = swrWrite(static_cast<uint16_t>(0x120u + bank), 0x02u);
+					ok = swrWrite(static_cast<uint16_t>(0x120u + bank), 0x01u);
 				}
 			}
 			if (ok) {
 				__atomic_store_n(&gMicCapStage, 4u, __ATOMIC_RELEASE);
 				for (uint32_t bank = 0u; bank < 2u; ++bank) {
-					swrWr32(0x1224u + 0x40u * bank, 0x01u | (0x02u << 24)); // sinterval=1, EN_CHAN=ch2 (ADC2/SWR_MIC1)
+					swrWr32(0x1224u + 0x40u * bank, 0x01u | (0x01u << 24)); // sinterval=1, EN_CHAN=ch1 (ADC1/SWR_MIC0)
 					swrWr32(0x1228u + 0x40u * bank, 0x02u);                 // LANE_CONTROL = Data Lane 2 (matches 0x128=2)
 					swrWr32(0x1234u + 0x40u * bank, 0xF0u);
 				}
 				swrWr32(0x122Cu, 0u);
-				// TX macro decimator 0: SWR_MIC1 (ch2 = ADC2/AMIC3), 48 kHz, 150 Hz HPF, clock on, muted during settle
+				// TX macro decimator 0: SWR_MIC0 (ch1 = ADC1/AMIC1), 48 kHz, 150 Hz HPF, clock on, muted during settle
 				auto txRm = [&](uint32_t off, uint32_t clr, uint32_t set) {
 					auto *p = reinterpret_cast<volatile uint32_t *>(tx + off);
 					*p = (*p & ~clr) | set;
 					__asm__ volatile("dsb sy" ::: "memory");
 				};
-				txRm(0x100u, 0xFu, 2u);
+				txRm(0x100u, 0xFu, 1u);
 				txRm(0x104u, 0x3u, 1u);
 				txRm(0x404u, (3u << 5) | (3u << 1), (2u << 5));
 				txRm(0x400u, 0x3Fu, 4u | 0x10u);
@@ -1869,7 +1870,7 @@ static void runSpeakerToneTest(GlinkRing &glink) {
 				}
 				if (gOk) {
 					__atomic_store_n(&gMicCapStage, 6u, __ATOMIC_RELEASE);
-					IOSleep(200);
+					IOSleep(300);
 					txRm(0x400u, 0x10u, 0u); // unmute TX dec 0
 					constexpr uint32_t kCapOff = 32768u;
 					constexpr uint32_t kCapBytes = 960u; // 480 frames * 1 ch * 2 B
@@ -2637,8 +2638,8 @@ static void adspThreadEntry(void *, wait_result_t) {
 					const uintptr_t rsc = static_cast<uintptr_t>(rmap->getVirtualAddress());
 					uint32_t addr = 0;
 					if (adspCmdDbFind(cdb, "ldob15", addr)) (void)adspRpmhSetVrm(rsc, addr, 1800u, 7u, 1u);
-					if (adspCmdDbFind(cdb, "bobb1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 2u, 1u);
-					else if (adspCmdDbFind(cdb, "bob1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 2u, 1u);
+					if (adspCmdDbFind(cdb, "bobb1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 6u, 1u);
+					else if (adspCmdDbFind(cdb, "bob1", addr)) (void)adspRpmhSetVrm(rsc, addr, 3300u, 6u, 1u);
 					IOSleep(5);
 				}
 				if (cmap) cmap->release();

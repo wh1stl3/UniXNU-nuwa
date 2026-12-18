@@ -44,7 +44,15 @@ nuwa_hap_dev_t gDev;
 IOLock *gLock;
 Request gReq;
 uint64_t gStopDeadline;
+uint64_t gLastClickNs = 0;
+constexpr uint64_t kClickCooldownNs = 40000000ULL;
 int gMode = 1;
+
+uint64_t nowNs(void) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
@@ -170,9 +178,18 @@ void workerThread(void *, wait_result_t) {
             const uint32_t dur_ms = gReq.stream_dur_ms;
             gReq.stream_pending = 0;
             gReq.stop_req = 0;
-            clock_interval_to_deadline(dur_ms, kMillisecondScale, &gStopDeadline);
-            IOLockUnlock(gLock);
-            rc = nuwa_hap_stream_start_or_update(&gDev, amp);
+            if (!gDev.streaming && dur_ms <= 24u) {
+                gStopDeadline = 0;
+                const uint64_t now = nowNs();
+                const bool fire = (gLastClickNs == 0u) || (now - gLastClickNs >= kClickCooldownNs);
+                if (fire) gLastClickNs = now;
+                IOLockUnlock(gLock);
+                rc = fire ? nuwa_hap_play_click(&gDev, amp) : 0;
+            } else {
+                clock_interval_to_deadline(dur_ms, kMillisecondScale, &gStopDeadline);
+                IOLockUnlock(gLock);
+                rc = nuwa_hap_stream_start_or_update(&gDev, amp);
+            }
             syncStats(rc);
             IOLockLock(gLock);
             continue;
@@ -272,7 +289,7 @@ extern "C" int nuwa_haptics_set(uint32_t amp, uint32_t duration_ms) {
         return 0;
     }
     if (amp > NUWA_HAP_MAX_SINE_AMP) amp = NUWA_HAP_MAX_SINE_AMP;
-    if (duration_ms < 12u) duration_ms = 12u;
+    if (duration_ms < 8u) duration_ms = 8u;
     if (duration_ms > 500u) duration_ms = 500u;
     static volatile uint32_t gSetCalls = 0;
     const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED);
