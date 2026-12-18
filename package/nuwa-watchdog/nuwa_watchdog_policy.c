@@ -43,7 +43,7 @@ static const char nuwa_policy_tail[] = "</dict></plist>\n";
 /* UniXNU/UniXNU-sheng 460179565a018c741b93e0b1efa07c55d4de497a,
  * package/BootWatchdogPolicy.c, MIT. */
 static const char nuwa_lite_jobs[] =
-    "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
+    "com.apple.identityservicesd,com.apple.CommCenter,"
     "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
     "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.softwareupdateservicesd,"
     "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
