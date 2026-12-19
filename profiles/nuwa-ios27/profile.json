@@ -1,0 +1,156 @@
+{
+  "root": "../..",
+  "board": "board.toml",
+  "capabilities": {
+    "images": [
+      "vendor_boot"
+    ]
+  },
+  "toolchain": "unixnu-linux LLVM 24",
+  "parameters": {
+    "xnu_revision": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+    "os_profile": "ios-27.0.1-24A446",
+    "config": "ARM64E DEVELOPMENT iOS 27.0.1 BUILD_LTO=0"
+  },
+  "source_trees": {
+    "xnu": {
+      "path": "../offline-sources/xnu-12377.121.6"
+    },
+    "sm8550": {
+      "path": "../UniXNU-sm8550-common"
+    }
+  },
+  "nodes": {
+    "kernel": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa-ios27/unixnu-stage.py",
+        "kernel",
+        "--output",
+        "{out}/kernel.macho"
+      ],
+      "inputs": [
+        {
+          "path": "profiles/nuwa-ios27/unixnu-stage.py",
+          "kind": "source"
+        },
+        {
+          "path": "board.toml",
+          "kind": "source"
+        },
+        {
+          "path": "feeds.toml",
+          "kind": "source"
+        },
+        {
+          "path": "configs/nuwa_ios27_defconfig",
+          "kind": "source"
+        },
+        {
+          "path": "patches/xnu-12377",
+          "kind": "patched-source"
+        },
+        {
+          "path": "scripts/policies/ios-27.0.1-24A446",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/build-nuwa-legacy-display-27.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/legacy-display-24A446.json",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/legacy-display-24A446-d94ap.json",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/fileset-24A446-d94ap-symbols.json",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/data/ioaccelerator-base-abi-24A446.json",
+          "kind": "source"
+        },
+        {
+          "path": "package",
+          "kind": "source"
+        },
+        {
+          "path": "drivers",
+          "kind": "source"
+        },
+        {
+          "tree": "xnu"
+        },
+        {
+          "tree": "sm8550"
+        }
+      ],
+      "outputs": [
+        "{out}/kernel.macho"
+      ]
+    },
+    "payload": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa-ios27/unixnu-stage.py",
+        "payload",
+        "--output",
+        "{out}/payload.img"
+      ],
+      "inputs": [
+        {
+          "path": "profiles/nuwa-ios27/unixnu-stage.py",
+          "kind": "source"
+        },
+        {
+          "path": "board.toml",
+          "kind": "source"
+        },
+        {
+          "node": "kernel",
+          "kind": "generated"
+        }
+      ],
+      "outputs": [
+        "{out}/payload.img"
+      ]
+    },
+    "bootimg": {
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa-ios27/unixnu-stage.py",
+        "bootimg",
+        "--output",
+        "{out}/vendor_boot.img"
+      ],
+      "inputs": [
+        {
+          "path": "profiles/nuwa-ios27/unixnu-stage.py",
+          "kind": "source"
+        },
+        {
+          "path": "board.toml",
+          "kind": "source"
+        },
+        {
+          "node": "kernel",
+          "kind": "generated"
+        },
+        {
+          "node": "payload",
+          "kind": "generated"
+        }
+      ],
+      "outputs": [
+        "{out}/vendor_boot.img"
+      ]
+    }
+  }
+}
