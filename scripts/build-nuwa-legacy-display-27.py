@@ -871,6 +871,13 @@ else:
     _late_transform_macho(USB_OUT / 'QcomDwc3.o', usb_late, '__GLOBAL__sub_I_QcomDwc3.cpp')
     usb_objects = [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o']
 
+compile_cpp(KITS / 'nuwa-usb-debug/NuwaUsbDebug.cpp', OUT / 'NuwaUsbDebug.o',
+            ('-I', str(KITS), '-I', str(KITS / 'nuwa-usb-debug'), '-I', str(KITS / 'nuwa-touch'), '-I', str(KITS / 'common')))
+compile_cpp(KITS / 'NuwaUnportedDrivers27.cpp', OUT / 'NuwaUnportedDrivers27.o',
+            ('-I', str(KITS), '-I', str(KITS / 'nuwa-usb-debug'), '-I', str(KITS / 'nuwa-touch'), '-I', str(KITS / 'common')))
+compile_c(KITS / 'nuwa-usb-debug/NuwaAutotestCore.c', OUT / 'NuwaAutotestCore.o',
+          extra=('-I', str(KITS / 'nuwa-usb-debug')))
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
@@ -878,7 +885,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'KeyStoreProbe.o', keyevents_late,
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', *adsp_objects, *hw_objects, *video_objects, *usb_objects])
+     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaUnportedDrivers27.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *usb_objects])
 
 if BUILD == '22G100':
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
@@ -977,6 +984,9 @@ sources = [
     KITS / 'GeniI2c.c',
     KITS / 'GeniI2c.h',
     ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c',
+    KITS / 'nuwa-usb-debug/NuwaUsbDebug.cpp',
+    KITS / 'NuwaUnportedDrivers27.cpp',
+    KITS / 'nuwa-usb-debug/NuwaAutotestCore.c',
     *([
         USB / 'QcomDwc3.cpp',
         USB / 'QcomDwc3Pm.h',
