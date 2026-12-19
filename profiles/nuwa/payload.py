@@ -22,7 +22,7 @@ GPU_ADDON = DEVICE / "out/gpu-ios16-20261214/kernel.macho.gpuaddon"
 GPU_PROFILES = {
     "nativemetal": {
         "trustcache_sha256": "8d5fa9f0746343ae0d3d4a01f14e192c3f92c4cff880d25b711c99fc33be2c3e",
-        "addon_sha256": "0d6005121a21663cef7a733c06e8f8b30fb4c67839ac6b60724a57752d6460e8",
+        "addon_sha256": "afcaf2165c0594a5ea1ea2157f152a22ba0acfa711be2a013f6d1fc29d4fb3ef",
     },
     "adrenometal": {
         "trustcache_sha256": "9b7ed7211b8f1106fef9f0d4747c3463af16778663dd69a5ce3120b01491638f",
@@ -201,7 +201,7 @@ def build(prelink_dir, adt_dir, firmware_dir, output):
     payload_cfg = board.get("payload", {})
     payload_mib = int(payload_cfg.get("size_mib", PAYLOAD_MIB))
     if variant.get("gpu"):
-        payload_mib = max(payload_mib, 91)
+        payload_mib = max(payload_mib, 92)
     volume_label = str(payload_cfg.get("volume", "NUWAESP"))
     title = str(payload_cfg.get("title", "UniXNU"))
     timeout = int(payload_cfg.get("timeout", 3))
