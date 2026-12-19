@@ -697,6 +697,29 @@ bp_mount_cryptex_os_view(struct proc *p, user_addr_t scratch)
 	if (bp_mkdir_p(p, scratch, "/private/var/ngpu/sbin", 0755) == 0) {
 		(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/sbin", "/usr/sbin", MNT_UNION);
 	}
+	uint32_t appsync_en = 1;
+	(void)PE_parse_boot_argn("appsync", &appsync_en, sizeof(appsync_en));
+	if (appsync_en != 0) {
+		if (bp_mkdir_p(p, scratch, "/private/var/ngpu/appsync/lib", 0755) == 0) {
+			(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/appsync/lib", "/usr/lib", MNT_UNION);
+		}
+		if (bp_mkdir_p(p, scratch, "/private/var/ngpu/appsync/libexec", 0755) == 0) {
+			(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/appsync/libexec", "/usr/libexec", MNT_UNION);
+		}
+		if (bp_mkdir_p(p, scratch, "/private/var/ngpu/appsync/helper", 0755) == 0) {
+			(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/appsync/helper",
+			    "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc",
+			    MNT_UNION);
+		}
+		if (bp_mkdir_p(p, scratch, "/private/var/ngpu/appsync/springboard", 0755) == 0) {
+			(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/appsync/springboard",
+			    "/System/Library/CoreServices/SpringBoard.app", MNT_UNION);
+		}
+		if (bp_mkdir_p(p, scratch, "/private/var/ngpu/appsync/applications", 0755) == 0) {
+			(void)bp_cryptex_os_bind(p, scratch, "/private/var/ngpu/appsync/applications",
+			    "/Applications", MNT_UNION);
+		}
+	}
 }
 
 /*
@@ -1078,6 +1101,17 @@ bp_ensure_wifi_persist_dirs(proc_t p, user_addr_t scratch,
 	bp_ensure_dir_owner(p, scratch, "/private/var/db/dhcpclient/leases", 0, 0, 0755, written, skipped, failed);
 }
 
+static void
+bp_ensure_installd_dirs(proc_t p, user_addr_t scratch,
+    uint32_t *written, uint32_t *skipped, uint32_t *failed)
+{
+	bp_ensure_dir_owner(p, scratch, "/private/var/installd", 33, 33, 0755, written, skipped, failed);
+	bp_ensure_dir_owner(p, scratch, "/private/var/installd/Library", 33, 33, 0755, written, skipped, failed);
+	bp_ensure_dir_owner(p, scratch, "/private/var/installd/Library/Caches", 33, 33, 0755, written, skipped, failed);
+	bp_ensure_dir_owner(p, scratch, "/private/var/installd/Library/Caches/com.apple.mobile.installd.staging",
+	    33, 33, 0755, written, skipped, failed);
+}
+
 void
 nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 {
@@ -1096,6 +1130,7 @@ nuwa_boot_prefs_apply(struct proc *p, user_addr_t scratch, int data_readonly)
 	/* Keep skip_setup seed's native Apple com.apple.purplebuddy.plist intact. */
 	bp_mount_cryptex_os_view(p, scratch);
 	bp_ensure_wifi_persist_dirs(p, scratch, &written, &skipped, &failed);
+	bp_ensure_installd_dirs(p, scratch, &written, &skipped, &failed);
 	bp_drop_user_ls_store(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_wallpaper_cache(p, scratch, &written, &skipped, &failed);
 	bp_clear_stale_icons_cache(p, scratch, &written, &skipped, &failed);
