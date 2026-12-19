@@ -2394,15 +2394,40 @@ def build(headers_archive, xnu_dir, output):
     )
     make_archive("libNuwaFlash.a", [flash_o])
 
-    # 10b1f3. NuwaVideo (SM8550 Iris 3.0 VPU hardware power-on & silicon probe, opt-in nuwa-vpu=1)
+    # 10b1f3. NuwaVideo (SM8550 QcomIris VPU30 + VideoToolboxParavirtualization, opt-out nuwa-vpu=0)
     vid_dir = DEVICE / "package/video"
     sm8550_plat_vid = WORKSPACE / "UniXNU-sm8550-common/kits/Sm8550Platform"
-    vid_o = replay_xnu_cpp(
-        vid_dir / "NuwaVideoProbe.cpp",
-        work / "obj/NuwaVideoProbe.o",
-        ["-I", str(vid_dir), "-I", str(sm8550_plat_vid), "-I", str(adsp_dir)],
-    )
-    make_archive("libNuwaVideo.a", [vid_o])
+    iris_inc = vid_dir / "QcomIris/include"
+    iris_kern = vid_dir / "QcomIris/kernel"
+    iris_src = vid_dir / "QcomIris/src"
+    iris_shim = vid_dir / "QcomIris/shim"
+    iris_linux = vid_dir / "QcomIris/deps/linux/drivers/media/platform/qcom/iris"
+    smmu_inc_vid = pinned_base("kits/ArmSmmu4K")
+    vid_cflags = [
+        "-I", str(vid_dir),
+        "-I", str(sm8550_plat_vid),
+        "-I", str(adsp_dir),
+        "-I", str(iris_inc),
+        "-I", str(iris_kern),
+        "-I", str(iris_shim),
+        "-I", str(iris_linux),
+        "-I", str(iris_src),
+        "-I", str(smmu_inc_vid),
+    ]
+    vid_objs = [
+        replay_xnu_cpp(vid_dir / "NuwaVideoProbe.cpp", work / "obj/NuwaVideoProbe.o", vid_cflags),
+        replay_xnu_cpp(vid_dir / "NuwaVideoToolboxProbe.cpp", work / "obj/NuwaVideoToolboxProbe.o", vid_cflags),
+        replay_xnu_bsd(vid_dir / "QcomRpmh.c", work / "obj/QcomRpmh.o", vid_cflags),
+        replay_xnu_bsd(vid_dir / "QcomMdt.c", work / "obj/QcomMdt.o", vid_cflags),
+        replay_xnu_bsd(iris_linux / "iris_vpu_buffer.c", work / "obj/iris/iris_vpu_buffer.o", vid_cflags),
+        replay_xnu_cpp(iris_kern / "IrisMedia.cpp", work / "obj/IrisMedia.o", vid_cflags),
+        replay_xnu_cpp(iris_kern / "VtHost.cpp", work / "obj/VtHost.o", vid_cflags),
+    ]
+    for src_c in sorted(iris_src.glob("*.c")):
+        vid_objs.append(replay_xnu_bsd(src_c, work / f"obj/iris/{src_c.stem}.o", vid_cflags))
+    vtpv_o = replay_xnu_cpp(iris_kern / "VtParavirt.cpp", work / "obj/VtParavirt.o", vid_cflags)
+    vid_objs.append(late_transform(vtpv_o, work / "obj/VtParavirt.late.o", "__GLOBAL__sub_I_VtParavirt.cpp"))
+    make_archive("libNuwaVideo.a", vid_objs)
 
     # 10b1g. NuwaBluetooth (SM8550 QUP2 UART14 + WCN7850 QCA HCI bring-up)
     bt_dir = DEVICE / "package/bluetooth"
@@ -2545,7 +2570,7 @@ def build(headers_archive, xnu_dir, output):
         ]
         plat_objs = [
             compile_obj(CLANG, sm8550_plat / name, work / f"obj/gpu-plat/{Path(name).stem}.o", plat_flags)
-            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c", "Sm8550Gcc.c", "Sm8550GeniUart.c", "Sm8550VideoCc.c")
+            for name in ("ShengGmu.c", "ShengGmuCommandDb.c", "ShengGpuSmmu.c", "Sm8550Gcc.c", "Sm8550GeniUart.c", "Sm8550VideoCc.c", "Sm8550AppsSmmu.c")
         ]
         plat_objs.append(
             compile_obj(CLANG, gpu_dir / "NuwaGmuVotes.c", work / "obj/gpu-plat/NuwaGmuVotes.o", plat_flags)

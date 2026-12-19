@@ -449,6 +449,10 @@
           "kind": "source"
         },
         {
+          "path": "package/video",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaBootPrefs.h",
           "kind": "source"
         },
