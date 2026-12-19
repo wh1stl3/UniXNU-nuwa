@@ -109,6 +109,13 @@ extern volatile int32_t nuwa_hid_rpt_last_err __attribute__((weak_import));
 void nuwa_charge_auth_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_sleep_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_video_status_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_video_diag_dump(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t nuwa_dsp_vo __attribute__((weak_import));
+extern volatile uint32_t nuwa_dsp_vb __attribute__((weak_import));
+extern volatile uint32_t nuwa_dsp_rej_reason __attribute__((weak_import));
+extern volatile uint32_t nuwa_dsp_rej_req[16] __attribute__((weak_import));
+extern volatile uint64_t nuwa_dsp_rej_surf[7] __attribute__((weak_import));
+extern volatile uint32_t nuwa_dsp_num_layers[2] __attribute__((weak_import));
 void nuwa_rtc_persist_stats(int64_t *outOff, uint32_t *outRestored, uint32_t *outSaves, uint32_t *outErrs) __attribute__((weak_import));
 extern volatile int32_t native_flash_stats[16] __attribute__((weak_import));
 int nuwa_flash_pulse_safe(uint32_t ma, uint32_t ms) __attribute__((weak_import));
@@ -1349,7 +1356,7 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (&nuwa_video_status_row != nullptr) {
-			char vrow[160];
+			char vrow[224];
 			vrow[0] = '\0';
 			nuwa_video_status_row(vrow, sizeof(vrow));
 			if (vrow[0]) {
@@ -1528,6 +1535,35 @@ static void handleBulkCmd(const char *cmd) {
 		         static_cast<unsigned>(native_legacy_direct[26]),
 		         static_cast<unsigned>(native_legacy_direct[27]));
 		logRingPush(row, strlen(row));
+		char srow[256];
+		snprintf(srow, sizeof(srow),
+		         "SWAP ok=%u rej=%u r=%u sm=%x m=%x/%x/%x r0=%u,%u,%u,%u r1=%u,%u,%u,%u opt=%x/%x/%x surf=%llux%llu fmt=%08x pl=%u str=%llu nl=%u->%u\r\n",
+		         (&nuwa_dsp_vo != nullptr ? __atomic_load_n(&nuwa_dsp_vo, __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_dsp_vb != nullptr ? __atomic_load_n(&nuwa_dsp_vb, __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_dsp_rej_reason != nullptr ? __atomic_load_n(&nuwa_dsp_rej_reason, __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[1]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[2]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[3]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[4]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[5]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[6]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[7]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[8]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[9]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[10]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[11]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[12]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[13]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[14]) : 0u),
+		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[15]) : 0u),
+		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned long long>(nuwa_dsp_rej_surf[0]) : 0ULL),
+		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned long long>(nuwa_dsp_rej_surf[1]) : 0ULL),
+		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_surf[2]) : 0u),
+		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_surf[3]) : 0u),
+		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned long long>(nuwa_dsp_rej_surf[4]) : 0ULL),
+		         (&nuwa_dsp_num_layers[0] != nullptr ? __atomic_load_n(&nuwa_dsp_num_layers[0], __ATOMIC_RELAXED) : 0u),
+		         (&nuwa_dsp_num_layers[0] != nullptr ? __atomic_load_n(&nuwa_dsp_num_layers[1], __ATOMIC_RELAXED) : 0u));
+		logRingPush(srow, strlen(srow));
 	} else if (strcmp(cmd, "fps") == 0) {
 		const uint32_t f10 = __atomic_load_n(&gDispFpsX10, __ATOMIC_RELAXED);
 		const uint32_t pk10 = __atomic_load_n(&gPeakFpsX10, __ATOMIC_RELAXED);
@@ -1641,10 +1677,16 @@ static void handleBulkCmd(const char *cmd) {
 		logRingPush(srow[0] ? srow : "SLEEP unavailable", srow[0] ? strlen(srow) : 17u);
 		logRingPush("\r\n", 2);
 	} else if (strcmp(cmd, "vpu") == 0) {
-		char vrow[180] = {};
-		if (&nuwa_video_status_row != nullptr) nuwa_video_status_row(vrow, sizeof(vrow));
-		logRingPush(vrow[0] ? vrow : "VPU unavailable", vrow[0] ? strlen(vrow) : 15u);
-		logRingPush("\r\n", 2);
+		if (&nuwa_video_diag_dump != nullptr) {
+			char vbuf[1536] = {};
+			nuwa_video_diag_dump(vbuf, sizeof(vbuf));
+			logRingPush(vbuf[0] ? vbuf : "VPU unavailable\r\n", vbuf[0] ? strlen(vbuf) : 17u);
+		} else {
+			char vrow[224] = {};
+			if (&nuwa_video_status_row != nullptr) nuwa_video_status_row(vrow, sizeof(vrow));
+			logRingPush(vrow[0] ? vrow : "VPU unavailable", vrow[0] ? strlen(vrow) : 15u);
+			logRingPush("\r\n", 2);
+		}
 	} else if (strcmp(cmd, "mic-test") == 0) {
 		uint32_t frames = 0, periods = 0, nz = 0;
 		int32_t peak = 0;

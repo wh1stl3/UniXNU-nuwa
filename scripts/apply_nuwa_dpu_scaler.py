@@ -22,7 +22,7 @@ def apply_dpu_scaler(src: str) -> str:
     src = _replace_exact(
         src,
         'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}',
-        'extern "C" {volatile uint32_t native_legacy_direct[32]; volatile uint64_t native_legacy_last_display_wait;}\n'
+        'extern "C" {volatile uint32_t native_legacy_direct[32]; volatile uint64_t native_legacy_last_display_wait; extern volatile uint32_t nuwa_dsp_rej_req[16] __attribute__((weak_import));}\n'
         '// DPU 9.0 QSEED3Lite words modified in scaled mode and restored on return to boot GOP.\n'
         'static constexpr uint32_t kScaleWords[]={0x00,0x08,0x38,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,\n'
         '    0xa10,0xa14,0xa18,0xa1c,0xa20,0xa40,0xa44,0xa48,0xa90,0xa94,0xa98,0xa9c,0xa04};',
@@ -649,6 +649,23 @@ def apply_dpu_scaler(src: str) -> str:
         "                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n"
         "                valid=native_legacy_gop_mapping_observed(this,bootMapping,uint32_t(video.v_width),uint32_t(video.v_height));\n",
         "startHardware logical 1284x2778",
+    )
+
+    # 16. validateSwap(): capture rejected swap request fields for COM3 dpu diagnostics
+    src = _replace_exact(
+        src,
+        "        native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;\n",
+        "        if(!accepted && request && &nuwa_dsp_rej_req[0]!=nullptr) {\n"
+        "            OSObject *rs[4]={};memcpy(rs,bytes+kRequestSurfaces,sizeof(rs));\n"
+        "            uint32_t sm=0;for(unsigned i=0;i<4;++i)if(rs[i])sm|=(1u<<i);\n"
+        "            uint32_t rr0[4]={},rr1[4]={};memcpy(rr0,bytes+kRequestRect0,sizeof(rr0));memcpy(rr1,bytes+kRequestRect1,sizeof(rr1));\n"
+        "            nuwa_dsp_rej_req[0]=reason;nuwa_dsp_rej_req[1]=sm;\n"
+        "            nuwa_dsp_rej_req[2]=word(kRequestMasks);nuwa_dsp_rej_req[3]=word(kRequestMasks+4);nuwa_dsp_rej_req[4]=word(kRequestMasks+8);\n"
+        "            for(unsigned i=0;i<4;++i){nuwa_dsp_rej_req[5+i]=rr0[i];nuwa_dsp_rej_req[9+i]=rr1[i];}\n"
+        "            nuwa_dsp_rej_req[13]=word(kRequestOptions);nuwa_dsp_rej_req[14]=word(kRequestOptions+4);nuwa_dsp_rej_req[15]=word(kRequestOptions+8);\n"
+        "        }\n"
+        "        native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;\n",
+        "validateSwap reject diag",
     )
 
     return src
