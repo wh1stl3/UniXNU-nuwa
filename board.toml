@@ -35,87 +35,6 @@ archives = [
   "build-nuwa-display-native.py --device-archive",
 ]
 
-# The OS profile ships os_volume_uuid = "REQUIRED_ROOT_VOLUME_UUID" (a placeholder) which stops the kernel bootstrap pass.
-# Stages 1-5 do not use the owner boot manifest, so it is emptied for this profile (same reasoning as the omitted
-# [payload.adt] root_match_volume_uuid). The real OS APFS volume UUID is read from the built userdata image before stage 6.
-# 8796's makedefs have no CTF stage, so the linked kernel is mach.development.bcm2837.unstripped (the profile names the 10063 file .unstripped.noctf).
-[os_overrides."ios-16.7.16-20H392".kernel.prelink]
-kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"
-# Stage 5 does not need a root volume or the math kext: com.apple.filesystems.apfs references the Apple-only kernel symbol
-# _vfs_getvfs_with_vfsops (absent from open-source 8796) and com.apple.kec.Libm has a literal pool the planner mistakes for code.
-# Both come back with the storage / GPU steps (the VFS shim belongs to stage 6).
-# com.apple.iokit.IOAVFamily and com.apple.iokit.IOMobileGraphicsFamily are also dropped for stage 5: they return with the
-# GPU/media step, and dropping them here removes the transitive Libm dependency (whose literal pool still trips the prelink planner).
-roots = [
-  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
-  "com.apple.driver.AppleARMPlatform",
-  "com.apple.driver.AppleARMWatchdogTimer",
-  "com.apple.driver.AppleAudioClockLibs",
-  "com.apple.driver.AppleEffaceableStorage",
-  "com.apple.driver.AppleIISController",
-  "com.apple.driver.AppleM2ScalerCSCDriver",
-  "com.apple.driver.AppleMobileFileIntegrity",
-  "com.apple.driver.ApplePMGR",
-  "com.apple.driver.IODARTFamily",
-  "com.apple.iokit.CoreAnalyticsFamily",
-  "com.apple.iokit.IOAudio2Family",
-  "com.apple.iokit.IOCECFamily",
-  "com.apple.iokit.IOCryptoAcceleratorFamily",
-  "com.apple.iokit.IOGPUFamily",
-  "com.apple.iokit.IOHDCPFamily",
-  "com.apple.iokit.IOReportFamily",
-  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
-  "com.apple.iokit.IOStorageFamily",
-  "com.apple.iokit.IOSurface",
-  "com.apple.kec.corecrypto",
-  "com.apple.kec.pthread",
-  "com.apple.kext.AppleMatch",
-  "com.apple.kext.CoreTrust",
-  "com.apple.security.AppleImage4",
-  "com.apple.security.sandbox",
-  "com.apple.iokit.IOHIDFamily",
-  "com.apple.iokit.IOHIDEventDriver",
-]
-
-[os_overrides."ios-16.7.16-20H392".root]
-os_volume_uuid = ""
-
-# Non-Apple boot-chain bring-up software policy: 0 means AMNM=true, not a
-# donor/fuse fact. Relaxes anti-replay token/chained-manifest-hash constraints;
-# does not disable AMFI or claim Apple secure boot. BNCH review still gates boot.
-[os_overrides."ios-16.7.16-20H392".adt.chosen.u32]
-mix-n-match-prevention-status = 0
-
-# Donor identity values the local profile leaves as TODO. Read from the 20H392 (16.7.16) donor
-# DeviceTree (Firmware/all_flash/DeviceTree.d22ap.im4p -> decoded "bvx2" ADT in out/ipsw/20H392/dt.dtb):
-# /product/product-id (20-byte MGProductType, bytes table) and /product/artwork-device-subtype
-# (u32). They are device-class (d22ap) identities, so they belong to the OS profile, but the base
-# profile is read-only here; these os_overrides carry them. See packaging findings for offsets.
-[os_overrides."ios-16.7.16-20H392".adt.product.u32]
-# Keep donor iPhone10,3 (d22ap) subtype 2436 so iOS 16.7.16 stays in Home-Indicator
-# (swipe-up unlock + notch status bar + default wallpaper) mode while DPU scales 1242x2760 -> 1440x3200.
-artwork-device-subtype = 2436
-# UDID v2 (ChipID-ECID from /chosen): prevents MobileGestalt UniqueDeviceIDData from falling back
-# to legacy v1 WifiAddress -> IONetworkController 5s hard timeout per built-in app during lsd seeding
-# (matching upstream UniXNU zizhan.md:709).
-udid-version = 2
-
-[os_overrides."ios-16.7.16-20H392".adt.product.bytes]
-product-id = "fd079b298144a7deb4d7c87fef3eb474d8f0e7eb"
-
-# The profile had compatible-device-fallback = "iPhone10,1"; the 20H392 donor DeviceTree carries
-# "iPhone9,2" (length 10 at dt.dtb offset 0x29698). Corrected to match the donor.
-[os_overrides."ios-16.7.16-20H392".adt.product.string]
-compatible-device-fallback = "iPhone9,2"
-
-# /product/haptics (ported from pubglite55/UniXNU-nuwa board.toml:261-264, BSD-2-Clause-Patent)
-# so MobileGestalt answers DeviceSupportsHaptics=true and CoreHaptics/VirtualAudio routes UI
-# haptics and ringtones to Actuator (PM8550B HAP525_HV).
-[os_overrides."ios-16.7.16-20H392".adt.product.haptics.u32]
-closed-loop = 1
-supports-3rd-party-haptics = 1
-power-control-features = 2
-
 [device_tree]
 source = "device:dts/nuwa.dts"
 include_dirs = ["soc:dts"]
@@ -227,7 +146,6 @@ dtb = "build/nuwa/sm8550-xiaomi-nuwa.dtb"
 unixnu = "../../UniXNU-upstream"
 
 [package.defconfig]
-"ios-16.7.16-20H392" = "nuwa_defconfig"
 "ios-27.0.1-24A446" = "nuwa_ios27_defconfig"
 
 [os_overrides."ios-27.0.1-24A446".ipsw]

@@ -163,3 +163,13 @@
    - 实机稳定进入 iOS 27.0.1 桌面、真实手指触控解锁与滑动流畅；
    - `NativeMetal` 渲染正常、120 Hz VBlank 稳定、`1320×2934 @3x` 满屏无黑边；
    - 重启持久化与 `BOOT_ARGS < 608 B` 门禁通过。
+
+---
+
+## 12. 工程约定与 Stage 1 构建收口记录（2026-12-20）
+
+- **分支定位**：`feat/ios-27.0.1-24a446` **专用于 iOS 27.0.1（`24A446` / `arm64e`）**，永不合并回 `main`；iOS 16.7.16（`20H392`）冻结在 `milestone/ios-16.7.16-20h392`。本分支已移除 iOS 16 构建配置（`profiles/nuwa/`、`board.toml` 中的 `ios-16.7.16-20H392` overrides 与 defconfig 项）。
+- **源码修复原则**：直接修改源码适配 `arm64e` / `-Werror` / iOS 27 内核接口，**禁止在构建脚本中通过额外 `-Wno-*` 或绕过补丁规避问题**。
+- **COM3 USB 调试收敛**：所有 USB 调试逻辑集中保留在 `package/nuwa-usb-debug/NuwaUsbDebug.cpp` 单文件（与 iOS 16 一致）；未移植的 iOS 16 驱动遥测/动作接口暂由 `package/NuwaUnportedDrivers27.cpp` 提供 Stage 1 默认占位（及基于 `IOLock` 的 `nuwa_spmi_lock/unlock`），随对应驱动移植逐组删除直至清空该文件。
+- **COM3 心跳变更**：iOS 27 上 `boot_log_export_put` 与 `boot_log_tick` 由上游 `libShengSourceStorage.a(BootLog.o)` 提供，因此移除 `NuwaUsbDebug.cpp` 中的重复定义；原 iOS 16 时代每 5 秒向 COM3 主动推送状态的心跳取消，改为按需发送 `status` 命令查询。
+- **Apple USB（`QcomDwc3`）延后**：上游 `usb-xdci-24A446.json` / `usb-xhci-24A446.json` 匹配 iPad kernelcache（`38e6d9fa…`），与 `D94AP`（`fa07057b…`）不匹配；Stage 1 保持 `NUWA_APPLE_USB` 关闭并由 `NuwaStage1Stubs.cpp` 提供 UCSI/VBUS 桩，`Sm8550Gcc.c` 无条件保留。
