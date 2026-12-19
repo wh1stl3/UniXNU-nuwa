@@ -85,8 +85,9 @@
 | --- | --- | --- |
 | WSL 工具链 | **就绪** | `/opt/unixnu-linux`（LLVM 24 XNU clang、`cctools`、`iig`、`lzfse`）`setup-toolchain.py --check` 通过；Ubuntu `clang 14.0.0` / `lld 14.0.0` / `Python 3.11.18` 就绪 |
 | `buildkit` | **就绪** | `d:\Code\PortingiOS\buildkit`（`ee6beb2`）就绪，`.bk-cache`/`.bk-work` ext4 挂载规范保持不变 |
-| `macos-vm` | **部分缺口** | 免密 SSH 正常，`Apple clang 17.0.0` 就绪；**缺口**：未激活完整 `Xcode.app`（`xcode-select` 指向 `CommandLineTools`），`~/sdks/` 仅含 `iPhoneOS16.5.sdk`，无 iOS 27 SDK。仅构建 Linux 侧核与使用 `UniXNU-upstream/scripts/build-boot-runtime.py` 不受阻塞；若需在 `macos-vm` 编译 iOS 27 arm64e 用户态组件（如 `NativeMetal`/AppSync），需补充 Xcode/新 SDK 或在 Linux `/opt/unixnu-linux` 下交叉构建 |
-| `24A446` IPSW 与 `xnu-12377` 源码 | **缺失** | 本机 `out/`、`Downloads` 与 `macos-vm` 均未缓存 `iPhone17,2_27.0.1_24A446_Restore.ipsw` 及 `xnu-12377.121.6` 源码；启动 Stage 1 前需通过 `unixnu fetch`（配置代理）拉取 `xnu-12377.121.6`、Apple OSS 依赖与 `24A446` IPSW |
+| `macos-vm` SDK | **已补齐（无需 Xcode）** | 免密 SSH 正常，`Apple clang 17.0.0`（CommandLineTools）就绪；已从 `xybp888/iOS-SDKs` 拉取 `iPhoneOS27.3.sdk`（`iPhoneOS27.3.sdk.zip` SHA-256 `9FC238E579D82ED826750933A087374DED4753C15FA98039D50371D1FE6058E3`，保留原版于 `~/sdks/iPhoneOS27.3.sdk`）。原版 SDK 可直接完成 `arm64e` 编译（`-target arm64e-apple-ios27.0 -c`）；链接阶段因 macOS 15.8.3 CLT `ld`/`tapi` 不识别 `.tbd` 中的 `arm64e.x1-ios`（WSL `/opt/unixnu-linux` `ld64-956.6` 亦报 `framework not found Foundation`），已在副本 `~/sdks/iPhoneOS27.3-ldcompat.sdk` 中剔除 `, arm64e.x1-ios` 并实测通过 `Foundation` dylib 链接（`Mach-O 64-bit dynamically linked shared library arm64e`）。**当前无需安装完整 Xcode**（未写入构建脚本，按需显式指定 `-isysroot ~/sdks/iPhoneOS27.3-ldcompat.sdk`） |
+| `24A446` IPSW | **已补齐** | 路径：`d:\Code\PortingiOS\ipsw\iPhone17,2_27.0.1_24A446_Restore.ipsw`（`12,314,041,166 B`，SHA-256 `2B846DFD495F17EB074DACC6D892529DF7F18587AFDF930645747CD42286F538`）；`tar -tf` 已核验 `BuildManifest.plist`、`kernelcache.release.iphone17`、`Firmware/all_flash/DeviceTree.d94ap.im4p` 及各 `trustcache` 成员。备注：后续拉取大包建议提前安装多线程工具（`aria2c -x16 -s16`）或使用 partial zip 按需提取 |
+| `xnu-12377.121.6` 源码与头文件 | **已补齐** | 源码路径：`nuwa\offline-sources\xnu-12377.121.6`（`ac9718fb1af618d5ce8678d0dc6e8a58f252216f`，与上游 pin 完全一致）；`TrustCache` 头文件：`nuwa\offline-sources\xnu-8796.101.5-trustcache\EXTERNAL_HEADERS\TrustCache`（`API.h`、`RawTypes.h`、`Return.h`、`Types.h`、`TypesConfig.h`）。剩余按需项：Stage 1 执行 `unixnu fetch` 时自动拉取 `libplatform`/`libdispatch`/`IOStorageFamily` 等 OSS 依赖 |
 
 ---
 
