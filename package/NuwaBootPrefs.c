@@ -460,9 +460,9 @@ bp_clear_stale_splashboard_snapshots(proc_t p, user_addr_t scratch,
 	 * cached .ktx images during app launch animations.
 	 */
 	static const char sb_dir[] = "/private/var/mobile/Library/SplashBoard";
-	static const char marker[] = "/private/var/mobile/Library/SplashBoard/.nuwa-sb-cleared-r108-1284";
+	static const char marker[] = "/private/var/mobile/Library/SplashBoard/.nuwa-sb-cleared-r109-1242";
 	static const char src[]    = "/private/var/mobile/Library/SplashBoard/Snapshots";
-	static const char dst[]    = "/private/var/mobile/Library/SplashBoard/Snapshots.stale-r108-1284";
+	static const char dst[]    = "/private/var/mobile/Library/SplashBoard/Snapshots.stale-r109-1242";
 
 	if (bp_copy_path(scratch, sb_dir, 0x200) != 0) { (*failed)++; return; }
 	struct open_args dir_oa = { .path = scratch, .flags = O_RDONLY | O_DIRECTORY, .mode = 0 };

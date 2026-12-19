@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Apply SM8550 DPU 9.0 QSEED3Lite hardware scaling + logical 1284x2778 canvas to staged NativeLegacyDisplay.cpp.
+"""Apply SM8550 DPU 9.0 QSEED3Lite hardware scaling + logical 1242x2760 canvas to staged NativeLegacyDisplay.cpp.
 
 Upstream reference:
 - pubglite55/UniXNU-nuwa patches/gopframebuffer/0001-scaled-fullframe-swap.patch (BSD-2-Clause-Patent)
@@ -59,7 +59,7 @@ def apply_dpu_scaler(src: str) -> str:
     src = _replace_exact(
         src,
         "    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x1680;\n",
-        "    // SM8550 DPU 9.0 QSEED3Lite hardware scaling (VIG0/VIG1 +0xa00): upscales 1284x2778 logical canvas to 1440x3200 panel.\n"
+        "    // SM8550 DPU 9.0 QSEED3Lite hardware scaling (VIG0/VIG1 +0xa00): upscales 1242x2760 logical canvas to 1440x3200 panel.\n"
         "    bool dpuScale=false,programmedScale=false,pendingScaled=false,shownScaled=false;\n"
         "    bool bootFlushPending=false,recoveringBoot=false,directFault=false;\n"
         "    uint32_t dpuPanelW=0,dpuPanelH=0,scaledW=0,scaledH=0;\n"
@@ -627,7 +627,7 @@ def apply_dpu_scaler(src: str) -> str:
         "kickOnce cpu scaled fallback",
     )
 
-    # 15. startHardware(): default 1284x2778 logical canvas for 1440x3200 panel (zero extra BOOT_ARGS, overridable via fb-logical-w/h)
+    # 15. startHardware(): default 1242x2760 logical canvas for 1440x3200 panel (zero extra BOOT_ARGS, overridable via fb-logical-w/h)
     src = _replace_exact(
         src,
         "            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);\n"
@@ -637,8 +637,8 @@ def apply_dpu_scaler(src: str) -> str:
         "                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n"
         "                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);\n",
         "            uint32_t logicalW=uint32_t(video.v_width),logicalH=uint32_t(video.v_height);\n"
-        "            uint32_t argW=(video.v_width==1440 && video.v_height==3200)?1284u:0u;\n"
-        "            uint32_t argH=(video.v_width==1440 && video.v_height==3200)?2778u:0u;\n"
+        "            uint32_t argW=(video.v_width==1440 && video.v_height==3200)?1242u:0u;\n"
+        "            uint32_t argH=(video.v_width==1440 && video.v_height==3200)?2760u:0u;\n"
         "            PE_parse_boot_argn(\"fb-logical-w\",&argW,sizeof(argW));\n"
         "            PE_parse_boot_argn(\"fb-logical-h\",&argH,sizeof(argH));\n"
         "            if(argW>0 && argW<=16384 && argH>0 && argH<=16384){logicalW=argW;logicalH=argH;}\n"
@@ -648,7 +648,7 @@ def apply_dpu_scaler(src: str) -> str:
         "            if(valid) {\n"
         "                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n"
         "                valid=native_legacy_gop_mapping_observed(this,bootMapping,uint32_t(video.v_width),uint32_t(video.v_height));\n",
-        "startHardware logical 1284x2778",
+        "startHardware logical 1242x2760",
     )
 
     # 16. validateSwap(): capture rejected swap request fields for COM3 dpu diagnostics
