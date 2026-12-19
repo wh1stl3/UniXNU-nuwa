@@ -1,0 +1,164 @@
+# nuwa iOS 27.0.1 (24A446 / arm64e / D94AP) 前置准备与迁移设计报告
+
+> 日期：2026-12-19
+> 分支：`feat/ios-27.0.1-24a446`（基于 `main` `@d5ab2c6`）
+> 状态：前置调研与迁移设计完成，**暂未改动构建/刷机、未触碰设备，Stage 1 待用户确认后启动**。
+
+---
+
+## 1. iOS 16.7.16 里程碑冻结与分支状态
+
+| 仓库 | 类型 | 名称 | 指向提交 | 远端推送状态 |
+| --- | --- | --- | --- | --- |
+| `nuwa/UniXNU-nuwa` | Annotated Tag | `milestone/ios-16.7.16-20h392` | `d5ab2c6`（`main`） | 已推送至 `origin` |
+| `nuwa/UniXNU-nuwa` | 分支（冻结） | `main` | `d5ab2c6` | 冻结不动，与 `origin/main` 同步 |
+| `nuwa/UniXNU-nuwa` | 新开发分支 | `feat/ios-27.0.1-24a446` | `d5ab2c6`（当前工作分支） | 已推送并跟踪 `origin/feat/ios-27.0.1-24a446` |
+| `nuwa/UniXNU-sm8550-common` | Annotated Tag | `milestone/ios-16.7.16-20h392` | `2dc650c`（`main`） | **仅本地保留**（`origin` 指向官方 `UniXNU/UniXNU-sm8550-common`，未向官方仓推送） |
+
+- `nuwa/UniXNU-nuwa` 工作树在冻结前已确认无未提交源码改动（仅保留 `.bk-cache/` 与 `.bk-work/`）。
+- `nuwa/UniXNU-sm8550-common` 本轮暂未新建 `feat/ios-27.0.1-24a446` 分支；待正式启动 Stage 1 同步 `507be68` 时再拉取同名分支。
+
+---
+
+## 2. 上游与本地参考仓同步摘要
+
+全部仓均通过 `http://127.0.0.1:7890` 以只读 `git pull --ff-only` 同步（`rc=0`，未修改全局 git 配置，未触碰根目录 `UniXNU/`）：
+
+| 仓库 | 分支 | 同步前 | 同步后 | 新增提交 | 关键新特性与破坏性变化 |
+| --- | --- | --- | --- | --- | --- |
+| `UniXNU-upstream/` | `main` | `036dcad` | `e7b934c` | +57 | 新增 **UBWC 4.0 scanout**（`GopFramebuffer` & `NativeMetal`）、`zero-config-v4` 嵌入式 payload、`CoreFP libc++_shared.so`、16K AirDrop 签名、27.0.1 userland 4K AppSync 与符号修复、`QcomGeniSpi`/`DarwinBoot`/`XnuPrelink` 更新 |
+| `UniXNU-sm8550-common-upstream/` | `main` | `2dc650c` | `507be68` | +2 | 主流化 `NativeMetal`/`QcomIris`/`NativeIOA2Audio`，新增 `kits/Sm8550Platform/dpu/`（DPU 9.0 目录/色彩/平面/同步）与 `kits/Sm8550Platform/ipc/`（Glink/MDT/QMP/RPMh/SMEM/SMP2P/AudioReach/GPR） |
+| `pubglite55-UniXNU-nuwa/` | `a-track-ios18` | `2b6a816` | `d7ed79d` | +7 | shader 内计算 extended-range blends、新机空白 Data store 自动初始化、`SHNGROOT` 4 KiB manifest hash、100 GiB Data seed 工具与取消破坏 `22G100` swap 的 `backboardd` EDR env |
+| `Kerfand-UniXNU-fuxi/` | `main` | `ec093b1` | `3646a69` | +14 | `fuxi` iOS 27 显示、电源、无线与启动文档/记录更新，蓝牙发现、手电筒 UI、Files 崩溃与自动亮度修复 |
+| `UniXNU-sheng/` | `main` | `d2e65cc` | `c47c499` | +48 | SM8550 DPU 9.0 **UBWC 4.0** 对齐（`dpu-ubwc=2`）、`ShengUfs` 栈溢出修复、`wifi` 唤醒等待 MHI M3 退出、macOS `32 KiB` 内核栈、`tmp-dyld-cs-workaround` |
+| `yigezhong011-unixnu-fuxi/` | `ios27-clean-v1` | `60d11e4` | `60d11e4` | 0 | 已是最新 |
+
+---
+
+## 3. `UniXNU-upstream` 组件与工具链版本清单（`e7b934c`）
+
+| 组件 / 工具 | 路径 | 当前 Submodule / 固定提交 | 说明 |
+| --- | --- | --- | --- |
+| `NativeMetal` | `drivers/NativeMetal` | `82c2454f2289ec37954a408a5d9f8cbb690046c2` | 零 Vulkan 原生 Metal，已合入 UBWC 4.0 与 27.0.1 修复 |
+| `Adreno740` | `drivers/Adreno740` | `0bd6c5e4528833401bd635224862c3f111587866` | Adreno 740 IOKit 加速器 |
+| `GopFramebuffer` | `drivers/GopFramebuffer` | `8bb92fc1e1704e56be1f21cc49e606846bc11f9b` | 含 UBWC 4.0 scanout 支持 |
+| `DarwinBoot` | `drivers/DarwinBoot` | `28bf7aead2e1aa5db8433c58db5d3c9bad8bc71d` | 引导器与 v4 payload 支持 |
+| `RamBlock` | `drivers/RamBlock` | `847e7207056bd9d2b93543b43cc272fdf6ebf57d` | 并发 `directReadWrite` |
+| `XnuPrelink` | `kits/XnuPrelink` | `1e1e0f006da7a807e96e91f5919cff16255aa514` | Fileset prelink 工具链 |
+| `QcomGeniSpi` | `drivers/QcomGeniSpi` | `d73c35bae52f2404477c352239920ca5df8fba01` | GENI SPI 控制器 |
+| `NativeIOA2Audio` | `drivers/NativeIOA2Audio` | `b96ef3d69b65cd8a63dbb682481dc4711539c235` | 原生音频驱动 |
+| `QcaBluetooth` | `drivers/QcaBluetooth` | `f61266ce4e54bafd0986f967201b0fcc77406f6f` | `components.toml` 声明支持 `ipados-27.0.1-24A446` |
+| `QcomIris` | `drivers/QcomIris` | `99942ebc94a8c3bfff8217fae3c12af66b0a4817` | `components.toml` 声明支持 `ipados-27.0.1-24A446` |
+| `Ath12kWifi` | `drivers/Ath12kWifi` | embedded (`drivers/Ath12kWifi`) | 主线 `nw_abi` Wi-Fi |
+
+---
+
+## 4. `iPhone 16 Pro Max (iPhone17,2 / D94AP)` + `24A446` 现成资产清单
+
+### 4.1 `UniXNU-upstream/`（官方基座）
+- **OS Profile**：`profiles/os/ipados-27.0.1-24A446/profile.toml`（官方默认指向 `iPad17,3` / `j820ap`，未直接包含 `iPhone17,2` / `D94AP`）。
+- **XNU 版本与内核补丁**：
+  - `arch = "arm64e"`，`darwin = "25.5.0"`，`xnu_version = "12377.121.6"`（`ac9718fb1af618d5ce8678d0dc6e8a58f252216f`），`driverkit_tag = "xnu-12377.121.6"`，`trustcache_tag = "xnu-8796.101.5"`。
+  - `profiles/arch/arm64e/patches/xnu/series` + `patches/xnu-12377/` 已自带完整的 `arm64e` PAC 与页表补丁（`native-pac-keys.patch`、`native-pac-arm64-user-jop.patch`、`arm64e-threaded-starts.patch`、`arm64e-workloop-active-eventsource.patch`、`darwin26-{syscalls,kpi,launch-constraint-kpi,shared-region}.patch`、`zzx-pmap-sync-64bit-pa.patch` 等）。
+  - 回归策略：`scripts/policies/ipados-27.0.1-24A446/prelink-regression.json`。
+  - 工具链脚本：`scripts/appsync/{AppSync.m,build.py,macho.py}`、`scripts/build-boot-runtime.py`、`scripts/build-adreno-metal-plugin.py`、`scripts/build-adreno740-accelerator.py`、`scripts/build-native-ioa2-audio.py`。
+
+### 4.2 `pubglite55-UniXNU-nuwa/`（`BSD-2-Clause-Patent` 同机型只读参考仓）
+- `unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch`：提供完整 `ios-27.0.1-24A446` profile（`iPhone17,2` / `D94AP` / `iPhone 16 Pro Max` IPSW URL 与 ADT 属性、`abi/original-classes.json`、`configs/ios.config`）。
+- `scripts/fileset-24A446-d94ap-symbols.json`、`scripts/data/ioaccelerator-base-abi-24A446.json`：24A446 D94AP 符号与 IOAccelerator ABI。
+- `board.toml`（`[os_overrides."ios-27.0.1-24A446"]`）：`nuwa_ios27_defconfig`、`artwork-device-subtype = 2778`、`[payload.runtime]`（`target = "ios27"`, `build = "24A446"`, `trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]`）。
+- `scripts/build-nuwa-legacy-display-27.py`、`scripts/gen-{hid27,usb27}-abi.py`、`patches/xnu-12377/`（`zzzz-sheng-ipados27-bringup.patch` 等）。
+
+---
+
+## 5. `nuwa/UniXNU-sm8550-common` 同步评估
+
+`nuwa/UniXNU-sm8550-common` 当前停留在 `2dc650c`（2026-11-07），而官方 `UniXNU-sm8550-common-upstream` 已更新至 `507be68`（2026-12-18，23 个文件、`+3683/-40` 行）：
+- **新增共享 kit**：`kits/Sm8550Platform/dpu/`（DPU 9.0 目录/色彩/平面/同步及单测）与 `kits/Sm8550Platform/ipc/`（Glink/MDT/QMP/RPMh/SMEM/SMP2P/AudioReach/GPR）。
+- **迁移影响**：`feat/ios-27.0.1-24a446` 切入 `507be68` 后，可直接使用上游共享 IPC 与 DPU 9.0 代码，减少 `nuwa/package/` 中重复的 `QcomRpmh`/`QcomMdt`/`Dpu9` 胶水；`main`（iOS 16）仍锚定在 `milestone/ios-16.7.16-20h392`（`2dc650c`），互不干扰。
+
+---
+
+## 6. 本机 / WSL / `macos-vm` 环境就绪与缺口清单
+
+| 环境 / 资产 | 当前状态 | 详情与缺口处理 |
+| --- | --- | --- |
+| WSL 工具链 | **就绪** | `/opt/unixnu-linux`（LLVM 24 XNU clang、`cctools`、`iig`、`lzfse`）`setup-toolchain.py --check` 通过；Ubuntu `clang 14.0.0` / `lld 14.0.0` / `Python 3.11.18` 就绪 |
+| `buildkit` | **就绪** | `d:\Code\PortingiOS\buildkit`（`ee6beb2`）就绪，`.bk-cache`/`.bk-work` ext4 挂载规范保持不变 |
+| `macos-vm` | **部分缺口** | 免密 SSH 正常，`Apple clang 17.0.0` 就绪；**缺口**：未激活完整 `Xcode.app`（`xcode-select` 指向 `CommandLineTools`），`~/sdks/` 仅含 `iPhoneOS16.5.sdk`，无 iOS 27 SDK。仅构建 Linux 侧核与使用 `UniXNU-upstream/scripts/build-boot-runtime.py` 不受阻塞；若需在 `macos-vm` 编译 iOS 27 arm64e 用户态组件（如 `NativeMetal`/AppSync），需补充 Xcode/新 SDK 或在 Linux `/opt/unixnu-linux` 下交叉构建 |
+| `24A446` IPSW 与 `xnu-12377` 源码 | **缺失** | 本机 `out/`、`Downloads` 与 `macos-vm` 均未缓存 `iPhone17,2_27.0.1_24A446_Restore.ipsw` 及 `xnu-12377.121.6` 源码；启动 Stage 1 前需通过 `unixnu fetch`（配置代理）拉取 `xnu-12377.121.6`、Apple OSS 依赖与 `24A446` IPSW |
+
+---
+
+## 7. `nuwa` 现有功能迁移矩阵（iOS 16 `20H392` → iOS 27 `24A446 arm64e`）
+
+| 模块 | 策略 | 迁移说明 |
+| --- | --- | --- |
+| **Display / QSEED3Lite** | **复用 + 重建 ABI** | QSEED3Lite 硬件缩放算法复用；`OriginalLegacyFramebufferABI`、`27` 系列桥接（`build-nuwa-legacy-display-27.py`）按 `24A446` `IOMobileFramebufferLegacy`（379 slots）重建，同步对接上游 UBWC 4.0 |
+| **120 Hz LTPO** | **复用** | `NuwaPanelCore.h`、`INTF_1_TE` `VSYNC_COUNT` 减半、`GIC_SPI 83` 硬件 VBlank IRQ 与亮度/唤醒恢复逻辑与 OS 版本无关，直接复用 |
+| **NativeMetal (零 Vulkan)** | **按 arm64e 重建** | 基于 `UniXNU-upstream/drivers/NativeMetal@82c2454f` 与 `scripts/build-adreno-metal-plugin.py` 为 `24A446 arm64e` 重新构建并 4K 签名；检查 QuartzCore/RenderBox 兼容补丁 |
+| **FTS 触控 + 按键** | **复用 + 重建 HID ABI** | `FtsTouchCore`、SMMU bypass `0xa3` 与 `IOLock` 串行化复用；`IOHIDDevice`（207 slots）与 `gen-hid27-abi.py` 按 `24A446` 重建 |
+| **Wi-Fi (`Ath12kWifi`)** | **复用 + 重建用户态** | 内核 `Ath12kWifi` 复用并吸收 `UniXNU-sheng` MHI M3 唤醒等待修复；`wpa_supplicant` 等用户态按 `24A446` 构建/复用 `build-boot-runtime.py` |
+| **蓝牙 (`QcaBluetooth`)** | **复用 + 核对 `bluetoothd`** | `QcaBluetooth` 主线已声明支持 `24A446`；原 `20H392 bluetoothd` 二进制补丁需按 `24A446` 核对或采用 `pubglite55` `ipados27-bluetooth-native` 方案 |
+| **音频 (`WCD938x` / `NativeIOA2Audio`)** | **升级/重建** | 评估直接采用 `UniXNU-upstream/drivers/NativeIOA2Audio@b96ef3d6` + `Sm8550AudioReach`，保留 `AMIC1/ADC1`、`bobb1` `AUTO` 与 60 ms `lead_frames` 经验 |
+| **VPU30 (`QcomIris`)** | **按 24A446 重建** | `QcomIris@99942ebc` 已支持 `24A446`，需替换 `20H392` 专有的 `VtHost` `0xa68` 偏移与沙盒白名单 |
+| **息屏休眠 + CpuFreq** | **复用** | `NuwaSleep`、`NuwaCpuFreqPolicy.h` 与 `USB` 防误睡抑制可直接复用 |
+| **AppSync / `IPAInstaller`** | **按 24A446 重建** | 复用 `UniXNU-upstream/scripts/appsync/` 的 `24A446` 4K AppSync + `arm64e` PAC 适配，替换 `20H392` 构建产物 |
+| **D10 稀疏 Data 自动扩容** | **复用** | `NuwaDataDelta.h` / 批量位图 I/O / 动态 GPT 门禁逻辑完全复用，**仅需基于 iOS 27 `skip-setup` 基础种子重新生成 4 档差量包** |
+| **`NuwaBootPrefs` / `text-fixups`** | **按 24A446 重建/退役** | **`20H392` dyld cache 专有偏移（`ls_fixup`/`madgate_fixup`/`sb_fixup`/`UIDictationController`/`WBSHistoryServiceStore`）全部退役**；按 `24A446` `owner-compat-inject` 与上游 `build-boot-runtime.py` 重建 |
+
+---
+
+## 8. 显示目标对齐评估：`1320×2934 @3x`
+
+- **几何与拉伸评估**：
+  - `nuwa` 物理面板为 `1440×3200`（精确 `20:9 = 2.2222...`）。
+  - 目标逻辑分辨率 `1320×2934 @3x`（`440×978 pt`，精确匹配 `iPhone 16 Pro Max` 440 pt 宽度）：
+    - 宽高比：`2934 / 1320 = 489 / 220 ≈ 2.222727...`；
+    - 与 `3200 / 1440 = 2.222222...` 相比，**存在约 `0.0227%` 的极微纵向拉伸**（非理论绝对 `0.000%`，肉眼不可见）；
+    - 说明：若要绝对 `20:9`，`1320 × 20 / 9 = 2933.33...`（非整数不可取），而 `1323×2940` 宽度为奇数且不能被 `3` / `2` 同时整除，因此 **`1320×2934 @3x` 是最优选**。
+- **SM8550 DPU 9.0 QSEED3Lite 兼容性**：
+  - `1320` 与 `2934` 均为 `3` 的整数倍且均为偶数；
+  - 双 VIG 分半缩放时，单 VIG 源宽 `srcW = 1320 / 2 = 660`（偶数），无奇数分半中缝错位风险；
+  - 目标搭配 120 Hz LTPO（`mode=121/122`）实现全屏无黑边 120 Hz 呈现。
+
+---
+
+## 9. 基座接入与分支隔离策略
+
+- **基座路径隔离**：`feat/ios-27.0.1-24a446` 分支通过 `-D` / 配置路径显式指向 `../UniXNU-upstream`（及同步后的 `UniXNU-sm8550-common` 同名分支），**严禁修改根目录 `UniXNU/`**，确保 `enuma` 与 `nuwa` 的 `main`（iOS 16）随时可无损回切构建。
+- **约束保留**：不修改 UEFI 菜单倒计时；`BOOT_ARGS` 严格 `< 608 B`。
+
+---
+
+## 10. 刷机前 `slot b` 回退与备份步骤
+
+在任何 iOS 27 刷机操作前，必须执行以下备份并保留锚点：
+1. 进入 fastboot 读取并备份当前可用的 `slot b` iOS 16 镜像：
+   - `fastboot -s fe5ed56e fetch vendor_boot_b backups/ios16-20h392-slotb/vendor_boot_b.img`
+   - `fastboot -s fe5ed56e fetch boot_b backups/ios16-20h392-slotb/boot_b.img`
+   - 记录两份镜像及既有原厂备份的 `SHA-256` 校验值。
+2. 保留 Git 回退锚点：`milestone/ios-16.7.16-20h392`（`UniXNU-nuwa@d5ab2c6`、`UniXNU-sm8550-common@2dc650c`）。
+3. **Data Overlay 提醒**：当前 `slot b` 上的 `210 GiB` APFS Data overlay 绑定 `20H392` `seed_sha256`；**切入 iOS 27 `24A446` 新 seed 会触发 Data overlay 重置**，如需保留当前 iOS 16 用户数据需提前做好备份或认知确认。
+
+---
+
+## 11. Stage 1 实施计划（**待用户确认后启动**）
+
+**目标**：在 `nuwa` 上完成 `iOS 27.0.1 (24A446 / arm64e / D94AP)` 最小可启动进桌面 + `NativeMetal` + FTS 触控 + 120 Hz LTPO + `1320×2934 @3x` 满屏显示。
+
+1. **基座与环境拉取**：
+   - 在 `nuwa/UniXNU-sm8550-common` 拉取 `feat/ios-27.0.1-24a446` 并快进同步至 `507be68`；
+   - 基于 `UniXNU-upstream` + `pubglite55` `D94AP`（`BSD-2-Clause-Patent`）落地 `ios-27.0.1-24A446` profile 与 `board.toml`；
+   - 使用 `unixnu fetch` 拉取 `xnu-12377.121.6`、Apple OSS 依赖及 `iPhone17,2_27.0.1_24A446_Restore.ipsw`（确认 `BOOT_ARGS < 608 B`）。
+2. **最小可启动内核与桌面**：
+   - 构建 `arm64e` XNU + `ShengUfs` + `RamBlock` + `24A446` `build-boot-runtime.py` 最小 `skip-setup` Data 种子；
+   - 备份当前 `slot b` 后刷机验证进锁屏/桌面（`crashes=0` / 关键守护进程存活）。
+3. **核心交互与显示栈合入**：
+   - 接入 `NativeMetal@82c2454f`（4K bundle + UBWC 4.0）与 `Adreno740`；
+   - 接入 FTS 触控 + 硬按键 + `24A446` HID ABI；
+   - 启用 120 Hz LTPO（`GIC_SPI 83`）+ QSEED3Lite `1320×2934 @3x`（`srcW = 660`），验证满屏无黑边、无中缝撕裂、120 FPS 滑动与键盘/触控正常。
+4. **Stage 1 验收标准**：
+   - 实机稳定进入 iOS 27.0.1 桌面、真实手指触控解锁与滑动流畅；
+   - `NativeMetal` 渲染正常、120 Hz VBlank 稳定、`1320×2934 @3x` 满屏无黑边；
+   - 重启持久化与 `BOOT_ARGS < 608 B` 门禁通过。
