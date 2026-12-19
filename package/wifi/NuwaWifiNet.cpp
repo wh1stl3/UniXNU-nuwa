@@ -950,6 +950,67 @@ extern "C" volatile uint32_t nuwa_wifi_ip4_be = 0;
 extern "C" volatile uint32_t nuwa_wifi_net_hist[8] = { 0 };
 extern "C" volatile uint32_t nuwa_wifi_net_hist_pos = 0;
 extern "C" volatile uint32_t nuwa_wifi_aj_stats[6] = { 0, 0, 0, 0, 0, 0 };
+extern "C" volatile uint32_t nuwa_wifi_sleep_stats[4] = { 0, 0, 0, 0 };
+static bool gSleepM3 = false;
+static bool gSleepSavedPower = false;
+
+extern "C" {
+int nuwa_nwk_m3_request(int enter) __asm__("_nwk_nw_wifi_m3_request");
+int nuwa_nwk_m3_state(void) __asm__("_nwk_nw_wifi_m3_state");
+int nuwa_nwk_teardown_pending(void) __asm__("_nwk_nw_wifi_teardown_pending");
+}
+
+// Ported from UniXNU-sheng/package/WifiNet.cpp:951-1010 (BSD-2-Clause-Patent):
+// radio teardown -> MHI M3 suspend on screen-off sleep, MHI M0 + radio restore on wake.
+extern "C" void nuwa_wifi_sleep_radio(int sleeping) {
+  if (!gIf) return;
+  if (sleeping) {
+    if (!gPower) {
+      __atomic_add_fetch(&nuwa_wifi_sleep_stats[2], 1u, __ATOMIC_RELAXED);
+      gSleepSavedPower = false;
+      gSleepM3 = false;
+      return;
+    }
+    gSleepSavedPower = true;
+    nw_wifi_power(0);
+    nuwa_wifi_wake();
+    for (unsigned ms = 0; ms < 1500u && nuwa_nwk_teardown_pending(); ms += 10u) {
+      nuwa_wifi_wake();
+      IOSleep(10);
+    }
+    nuwa_nwk_m3_request(1);
+    int state = NW_M3_BUSY;
+    for (unsigned ms = 0; ms < 2000u && (state = nuwa_nwk_m3_state()) == NW_M3_BUSY; ms += 10u) {
+      nuwa_wifi_wake();
+      IOSleep(10);
+    }
+    __atomic_store_n(&nuwa_wifi_sleep_stats[3], static_cast<uint32_t>(state), __ATOMIC_RELAXED);
+    gSleepM3 = (state == NW_M3_SUSPENDED || state == NW_M3_BUSY);
+    if (state == NW_M3_SUSPENDED) {
+      __atomic_add_fetch(&nuwa_wifi_sleep_stats[0], 1u, __ATOMIC_RELAXED);
+    }
+    log(6, "wifi-net: sleep radio off m3=%d", state);
+    return;
+  }
+  if (gSleepM3) {
+    nuwa_nwk_m3_request(0);
+    int state = NW_M3_BUSY;
+    for (unsigned ms = 0; ms < 2000u && (state = nuwa_nwk_m3_state()) == NW_M3_BUSY; ms += 10u) {
+      nuwa_wifi_wake();
+      IOSleep(10);
+    }
+    __atomic_store_n(&nuwa_wifi_sleep_stats[3], static_cast<uint32_t>(state), __ATOMIC_RELAXED);
+    gSleepM3 = false;
+  }
+  if (gSleepSavedPower) {
+    gSleepSavedPower = false;
+    nw_wifi_power(1);
+    nuwa_wifi_wake();
+    post_event(kEvPowerChanged, nullptr, 0);
+    __atomic_add_fetch(&nuwa_wifi_sleep_stats[1], 1u, __ATOMIC_RELAXED);
+    log(6, "wifi-net: wake radio on");
+  }
+}
 
 extern "C" void nuwa_wifi_net_flush_rx(void) { flush_rx(); }
 

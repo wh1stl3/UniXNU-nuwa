@@ -83,6 +83,7 @@ static uint32_t gBootBoostMs = 70000u;
 static bool gTurbo = false;
 static bool gStarted = false;
 static volatile uint32_t gBootBoostActive = 0u;
+static volatile uint32_t gDisplayPowered = 1u;
 static char gStage1Tag[64] = "";
 
 static inline uint32_t rd32(volatile uint8_t *base, uint32_t off) {
@@ -398,13 +399,14 @@ static void cpuFreqThread(void *, wait_result_t) {
 				quietNs[d] = (domUtilPm[d] < 300u) ? (quietNs[d] + dtNs) : 0ULL;
 			}
 		}
-		const bool heavyFraming = nuwa_cpufreq_heavy_framing(
-		    gpuFloor ? 1 : 0, touchBoost ? 1 : 0, domUtilPm[1], domUtilPm[2], sumBusyPm) != 0;
-		const bool frameIdle250ms = (nowNs >= lastFlipNs) &&
-		                            ((nowNs - lastFlipNs) >= 250ULL * 1000000ULL);
-		bool fastDropIdle = false;
-		if (idleSave && uiReady && !bootBoost && !touchBoost && !heavyFraming &&
-		    (frameIdle250ms || maxBigUtil < 120u)) {
+		const bool displayOn = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) != 0u;
+		const bool heavyFraming = displayOn && (nuwa_cpufreq_heavy_framing(
+		    gpuFloor ? 1 : 0, touchBoost ? 1 : 0, domUtilPm[1], domUtilPm[2], sumBusyPm) != 0);
+		const bool frameIdle250ms = !displayOn || ((nowNs >= lastFlipNs) &&
+		                            ((nowNs - lastFlipNs) >= 250ULL * 1000000ULL));
+		bool fastDropIdle = !displayOn;
+		if (idleSave && uiReady && !bootBoost && (!displayOn || (!touchBoost && !heavyFraming &&
+		    (frameIdle250ms || maxBigUtil < 120u)))) {
 			if (frameIdle250ms) {
 				quietTicks = 16u;
 				quietIdle = true;
@@ -509,6 +511,10 @@ static void cpuFreqThread(void *, wait_result_t) {
 }
 
 }  // namespace
+
+extern "C" void nuwa_cpufreq_display_power(bool on) {
+	__atomic_store_n(&gDisplayPowered, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
 
 extern "C" void nuwa_cpufreq_set_step(const char *msg) {
 	snprintf(native_cpufreq_row, sizeof(native_cpufreq_row), "%s", msg ? msg : "");

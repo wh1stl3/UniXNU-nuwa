@@ -470,6 +470,11 @@ int ftsArmSensing(Session &s, unsigned &failStep) {
     return 0;
 }
 
+static volatile uint32_t gTouchWakeKick = 0u;
+extern "C" void nuwa_touch_on_display_wake(void) {
+    __atomic_store_n(&gTouchWakeKick, 1u, __ATOMIC_RELEASE);
+}
+
 void stage4PollLoop(Session &s) {
     mark(s, 4);
     fts_touch_init(&s.core, NTB_SUPER_RES, NTB_X_MAX, NTB_Y_MAX);
@@ -507,7 +512,7 @@ void stage4PollLoop(Session &s) {
             memcpy(s.lastNzEv, s.events, FTS_EVENT_SIZE);
         }
         bool changed = count && fts_touch_apply_events(&s.core, s.events, count);
-        if (s.core.reset_needed) {
+        if (__atomic_exchange_n(&gTouchWakeKick, 0u, __ATOMIC_ACQ_REL) != 0u || s.core.reset_needed) {
             s.core.reset_needed = 0;
             unsigned dummyStep = 0;
             (void)ftsArmSensing(s, dummyStep);
