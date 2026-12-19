@@ -163,11 +163,11 @@ void native_legacy_display_late_probe(void) {
   }
   {
     // Match the provider's ADT u32 byte representation consumed by IOMFB.
-    // Default to native iPhone 13 Pro Max logical canvas (1284x2778 @3x = 428x926 pt) on the
+    // Default to 1242x2760 @3x (414x920 pt, exact 9:20, 0.00% stretch) on the
     // 1440x3200 panel (matching NativeLegacyDisplay::startHardware, overridable via fb-logical-w/h).
     uint32_t width = (uint32_t)v.v_width, height = (uint32_t)v.v_height;
-    uint32_t argW = (v.v_width == 1440 && v.v_height == 3200) ? 1284u : 0u;
-    uint32_t argH = (v.v_width == 1440 && v.v_height == 3200) ? 2778u : 0u;
+    uint32_t argW = (v.v_width == 1440 && v.v_height == 3200) ? 1242u : 0u;
+    uint32_t argH = (v.v_width == 1440 && v.v_height == 3200) ? 2760u : 0u;
     PE_parse_boot_argn("fb-logical-w", &argW, sizeof(argW));
     PE_parse_boot_argn("fb-logical-h", &argH, sizeof(argH));
     if (argW > 0 && argW <= 16384 && argH > 0 && argH <= 16384) {

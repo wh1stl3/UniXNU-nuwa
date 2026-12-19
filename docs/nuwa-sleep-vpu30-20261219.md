@@ -60,5 +60,5 @@
 - **补齐 `COM3` 视频与交换诊断**：`NuwaVideoProbe.cpp` 新增 `nuwa_video_diag_dump`（`COM3 vpu` 输出 `IRIS` 统计、`VT_TR[0..7]`、`FW_ERR` 与 `VtHost` `dir=<direct>/<copies>` / `e=` / `d=`）；`NuwaUsbDebug.cpp` + `apply_nuwa_dpu_scaler.py` 新增 `COM3 dpu` `SWAP` 拒帧字段遥测。
 - **已恢复 `NativeAdrenoMetal.bundle` 原始 YCbCr 路径（`c2451cad...`）并收口**：
   - **遗留问题 1（在线视频/哔哩哔哩偏色）**：Adreno `FMT6_R8_G8B8_2PLANE_420_UNORM` 输出原始 YCbCr 而无硬件 YUV→RGB 矩阵（纯通道 swizzle 无法消除偏色，而对 `MTLPixelFormat 500..505` 返回 `nil` 会导致全黑），需后续在 `VtHost.cpp` 做 CPU NV12→BGRA 转换或在 `NativeMetal` 采样路径补 YCbCr→RGB 矩阵；
-  - **遗留问题 2（网页视频音频持续播放后卡住）**：即使 `SWAP rej=0`，哔哩哔哩网页播放多秒后音频仍会卡住，待后续独立排查 `mediaparserd` / `mediaserverd` 与 `VtHost` 同步/缓冲回收链路。
+  - **遗留问题 2（网页视频音频持续播放后卡住）**：即使 `SWAP rej=0`，哔哩哔哩网页播放多秒后音频仍会卡住；进一步验证「视频开始播放后杀掉 Safari，音频仍在播放直到到达相同卡点才停」，确认音频卡顿与 Safari/WebKit 渲染及 `VtHost` 画面通路无关，属 `mediaserverd` / `mediaparserd` 侧音频缓冲（预取的音频数据耗尽后不再续供/解析停滞）问题，后续从 `mediaparserd` 取数/网络流与 `AudioQueue` 供给链路排查。
   - 最终基线：`fe5ed56e slot b`、`BOOT_ARGS = 602 B < 608 B`、`crashes=0`、`VPU st=6 state=2 err=0`、`SWAP rej=0`、`DATA gib=210`、`WIFI st=12`。

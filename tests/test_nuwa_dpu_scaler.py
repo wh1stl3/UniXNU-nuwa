@@ -24,17 +24,17 @@ def test_qseed3_math():
     phase_step = lambda src, dst: (src << 21) // dst
 
     assert pipe_size(720, 3200) == 0x0C8002D0
-    assert pipe_size(642, 2778) == (2778 << 16) | 642
+    assert pipe_size(621, 2760) == (2760 << 16) | 621
 
-    # 1284x2778 -> 1440x3200 (each half-pipe scales 642x2778 -> 720x3200)
-    step_x = phase_step(642, 720)
-    step_y = phase_step(2778, 3200)
+    # 1242x2760 -> 1440x3200 (each half-pipe scales 621x2760 -> 720x3200, exact 9:20)
+    step_x = phase_step(621, 720)
+    step_y = phase_step(2760, 3200)
     # 0 < step < (1<<21) for upscaling
     assert 0 < step_x < (1 << 21)
     assert 0 < step_y < (1 << 21)
     # Ratio accuracy within 1e-6
-    assert abs((step_x / (1 << 21)) - (1284 / 1440)) < 1e-6
-    assert abs((step_y / (1 << 21)) - (2778 / 3200)) < 1e-6
+    assert abs((step_x / (1 << 21)) - (1242 / 1440)) < 1e-6
+    assert abs((step_y / (1 << 21)) - (2760 / 3200)) < 1e-6
 
 
 def test_apply_dpu_scaler_on_staged_source():
@@ -60,8 +60,8 @@ def test_apply_dpu_scaler_on_staged_source():
     assert "mdp[(sc+0x04)/4]=(1u<<31)|(3u<<16)|(1u<<14)|1u|(alpha?((1u<<29)|(1u<<10)):0);" in out
     assert "if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);" in out
     assert "native_legacy_direct[32]" in out
-    assert "uint32_t argW=(video.v_width==1440 && video.v_height==3200)?1284u:0u;" in out
-    assert "uint32_t argH=(video.v_width==1440 && video.v_height==3200)?2778u:0u;" in out
+    assert "uint32_t argW=(video.v_width==1440 && video.v_height==3200)?1242u:0u;" in out
+    assert "uint32_t argH=(video.v_width==1440 && video.v_height==3200)?2760u:0u;" in out
 
 
 def test_touch_probe_1based_id():
