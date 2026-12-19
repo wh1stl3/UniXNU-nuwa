@@ -97,21 +97,46 @@ struct Overlay {
     if (!pages || !ops.read (0, 1, block)) return Open::Failed;
     header = checkHeader (block, pages, seed, &generation);
     if (header == 0 && reset && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
+    constexpr uint64_t kBitmapBatch = 128;
     if (header == 0) {
-      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
+      for (uint64_t b = 0; b < bb;) {
+        const uint32_t batch = static_cast<uint32_t>(bb - b > kBitmapBatch ? kBitmapBatch : bb - b);
+        if (!ops.read (1 + b, batch, bitmap + b * kBlock)) return Open::Failed;
+        b += batch;
+      }
       // Bits past the last page must be clear, or the loader would read blocks outside the window.
-      for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
-      for (uint64_t i = 0; i < pages; ++i) present += has (i);
+      const uint64_t fullBytes = pages >> 3;
+      if ((pages & 7) && (bitmap[fullBytes] >> (pages & 7))) return Open::Failed;
+      for (uint64_t byteIdx = fullBytes + ((pages & 7) ? 1 : 0); byteIdx < bb * kBlock; ++byteIdx) {
+        if (bitmap[byteIdx]) return Open::Failed;
+      }
+      uint64_t words = fullBytes >> 3;
+      const uint8_t *p = bitmap;
+      for (uint64_t w = 0; w < words; ++w) {
+        uint64_t v = 0;
+        memcpy (&v, p + w * 8, 8);
+        present += static_cast<uint64_t>(__builtin_popcountll (v));
+      }
+      for (uint64_t byteIdx = words * 8; byteIdx < fullBytes; ++byteIdx) {
+        present += static_cast<uint64_t>(__builtin_popcount (bitmap[byteIdx]));
+      }
+      if (pages & 7) {
+        const uint8_t mask = static_cast<uint8_t>((1U << (pages & 7)) - 1U);
+        present += static_cast<uint64_t>(__builtin_popcount (bitmap[fullBytes] & mask));
+      }
       active = true;
       return Open::Resumed;
     }
     memset (bitmap, 0, bb * kBlock);
     if (ro) return Open::Blank;
     if (!reset) return Open::Kept;
-    // The cleared bitmap goes out in one write (the store splits it into its largest transfers), not one command per block: a 210 GiB
-    // disk has 1680 bitmap blocks, and that many forced-unit-access writes held the medium long enough for the root volumes that
-    // share it to miss their publication deadline.
-    if (!ops.write (1, static_cast<uint32_t> (bb), bitmap)) return Open::Failed;
+    // Write the cleared bitmap in 128-block (512 KiB) batches so 210 GiB (1680 blocks)
+    // or 450 GiB (3600 blocks) finishes in a handful of transfers.
+    for (uint64_t b = 0; b < bb;) {
+      const uint32_t batch = static_cast<uint32_t>(bb - b > kBitmapBatch ? kBitmapBatch : bb - b);
+      if (!ops.write (1 + b, batch, bitmap + b * kBlock)) return Open::Failed;
+      b += batch;
+    }
     if (!ops.sync ()) return Open::Failed;
     generation = (header == 3 || header == 2) ? generation + 1 : 1;
     encodeHeader (block, pages, seed, generation);

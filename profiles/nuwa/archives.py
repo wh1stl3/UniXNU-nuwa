@@ -2083,7 +2083,23 @@ def build(headers_archive, xnu_dir, output):
         work / "obj/NuwaBootPrefs.o",
         ["-I", str(DEVICE / "package")],
     )
-    make_archive("libNativeRamBlock.a", [ram_late_o, data_mount_o, systemos_o, systemos_iokit_o, watchdog_o, mg_reset_o, boot_prefs_o])
+    deltas_bin = DEVICE / "out/nuwa-data-deltas/data-deltas.bin"
+    deltas_sha256 = "4441ac8bd302aecf80e3272a51fede4148a2b8293ad3733cb3b945a59dcd0fcf"
+    deltas_bytes = deltas_bin.read_bytes()
+    actual_deltas_sha = hashlib.sha256(deltas_bytes).hexdigest()
+    if actual_deltas_sha != deltas_sha256:
+        raise ValueError(f"data-deltas.bin sha256 mismatch: {actual_deltas_sha} != {deltas_sha256}")
+    deltas_c = work / "src/nuwa_data_deltas_blob.c"
+    deltas_c.parent.mkdir(parents=True, exist_ok=True)
+    hex_bytes = ", ".join(f"0x{b:02x}" for b in deltas_bytes)
+    deltas_c.write_text(
+        "#include <stdint.h>\n"
+        f"const uint32_t nuwa_data_deltas_size = {len(deltas_bytes)}U;\n"
+        f"const uint8_t nuwa_data_deltas_blob[{len(deltas_bytes)}] = {{ {hex_bytes} }};\n",
+        encoding="utf-8",
+    )
+    deltas_o = replay_xnu_bsd(deltas_c, work / "obj/nuwa_data_deltas_blob.o")
+    make_archive("libNativeRamBlock.a", [ram_late_o, deltas_o, data_mount_o, systemos_o, systemos_iokit_o, watchdog_o, mg_reset_o, boot_prefs_o])
 
     # 7. NuwaPlatformPower (+ 20H392 ApplePMGR donor bindings)
     pmgr_inc = work / "pmgr-inc"
