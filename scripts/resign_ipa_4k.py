@@ -25,7 +25,8 @@ in_path = Path(sys.argv[1])
 out_path = Path(sys.argv[2])
 
 def sign_one(target: Path, ent_file: Path | None = None) -> None:
-    cmd = ["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--timestamp=none"]
+    cmd = ["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+           "--digest-algorithm", "sha256", "--timestamp=none"]
     if ent_file and ent_file.is_file():
         cmd += ["--entitlements", str(ent_file)]
     cmd.append(str(target))
@@ -40,13 +41,8 @@ def extract_entitlements(target: Path, dst: Path) -> Path | None:
     return None
 
 def resign_app_bundle(app_dir: Path, work: Path) -> None:
-    # Remove obsolete provisioning profile & signature
-    for stale in (app_dir / "embedded.mobileprovision", app_dir / "_CodeSignature"):
-        if stale.is_dir():
-            shutil.rmtree(stale)
-        elif stale.exists():
-            stale.unlink()
-    # Recursively sign nested dylibs, frameworks, appexes bottom-up
+    # Recursively discover nested dylibs, frameworks, appexes bottom-up and
+    # extract existing entitlements BEFORE removing _CodeSignature.
     nested = []
     for root, dirs, files in os.walk(app_dir):
         rp = Path(root)
@@ -58,11 +54,33 @@ def resign_app_bundle(app_dir: Path, work: Path) -> None:
             p = rp / dn
             if p.suffix in (".framework", ".appex", ".plugin", ".xpc") and not p.is_symlink():
                 nested.append((len(p.parts), p))
-    for _, target in sorted(nested, key=lambda x: -x[0]):
-        ent = extract_entitlements(target, work / f"ent_{abs(hash(str(target)))}.plist")
-        sign_one(target, ent)
-    ent = extract_entitlements(app_dir, work / "ent_main.plist")
-    sign_one(app_dir, ent)
+    nested_sorted = sorted(nested, key=lambda x: -x[0])
+    nested_ents = {
+        target: extract_entitlements(target, work / f"ent_{idx}.plist")
+        for idx, (_, target) in enumerate(nested_sorted)
+    }
+    main_ent = extract_entitlements(app_dir, work / "ent_main_orig.plist")
+
+    # Remove obsolete provisioning profile & signature
+    for stale in (app_dir / "embedded.mobileprovision", app_dir / "_CodeSignature"):
+        if stale.is_dir():
+            shutil.rmtree(stale)
+        elif stale.exists():
+            stale.unlink()
+
+    for _, target in nested_sorted:
+        sign_one(target, nested_ents.get(target))
+
+    ent_dict = plistlib.loads(main_ent.read_bytes()) if main_ent else {}
+    info_plist = app_dir / "Info.plist"
+    if info_plist.is_file() and "application-identifier" not in ent_dict:
+        info = plistlib.loads(info_plist.read_bytes())
+        bundle_id = info.get("CFBundleIdentifier")
+        if bundle_id:
+            ent_dict["application-identifier"] = str(bundle_id)
+    ent_out = work / "ent_main.plist"
+    ent_out.write_bytes(plistlib.dumps(ent_dict, fmt=plistlib.FMT_XML))
+    sign_one(app_dir, ent_out)
     subprocess.check_call(["codesign", "--verify", "--deep", "--strict", str(app_dir)])
 
 with tempfile.TemporaryDirectory(prefix="nuwa_resign4k_") as td:
