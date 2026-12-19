@@ -38,6 +38,9 @@ void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, u
 void nuwa_backlight_force(uint32_t level);
 bool nuwa_backlight_in_sleep_guard(void);
 void sheng_display_standby_notify(bool off);
+void nuwa_cpufreq_display_power(bool on) __attribute__((weak_import));
+void nuwa_sleep_on_display_power(bool on) __attribute__((weak_import));
+void nuwa_touch_on_display_wake(void) __attribute__((weak_import));
 void sheng_display_standby_wait_awake(void);
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void sheng_dpu_vblank_arm(bool enable);
@@ -560,6 +563,9 @@ static int dsiExitSleepLocked() {
 		vblankApplyHw(true);
 	}
 	__atomic_store_n(&gLastWrittenDbv, -1, __ATOMIC_RELEASE);
+	if (&nuwa_cpufreq_display_power != nullptr) nuwa_cpufreq_display_power(true);
+	if (&nuwa_sleep_on_display_power != nullptr) nuwa_sleep_on_display_power(true);
+	if (&nuwa_touch_on_display_wake != nullptr) nuwa_touch_on_display_wake();
 	IOLog("nuwa-backlight: DSI 0x11+0x29 standby exit rc=0\n");
 	return 0;
 }
@@ -573,6 +579,8 @@ class NuwaBacklight : public IOService {
 	IOTimerEventSource *fade_ = nullptr;
 	IOTimerEventSource *request_ = nullptr;
 	IOTimerEventSource *bootRestore_ = nullptr;
+	IOTimerEventSource *sleepPower_ = nullptr;
+	static constexpr uint32_t kSleepPowerDelayMs = 1500u;
 	uint32_t level_ = kInitLevel;
 	uint32_t from_ = kInitLevel;
 	uint32_t to_ = kInitLevel;
@@ -643,7 +651,24 @@ class NuwaBacklight : public IOService {
 		}
 	}
 
+	static void sleepPowerFired(OSObject *, IOTimerEventSource *) {
+		if (gDsiLock) IOLockLock(gDsiLock);
+		const bool stillAsleep = (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0u);
+		if (stillAsleep) {
+			if (&nuwa_cpufreq_display_power != nullptr) nuwa_cpufreq_display_power(false);
+			if (&nuwa_sleep_on_display_power != nullptr) nuwa_sleep_on_display_power(false);
+		}
+		if (gDsiLock) IOLockUnlock(gDsiLock);
+	}
+
 	void beginFade(uint32_t goal, uint32_t ms) {
+		if (sleepPower_) {
+			if (goal == 0u) {
+				sleepPower_->setTimeoutMS(kSleepPowerDelayMs);
+			} else {
+				sleepPower_->cancelTimeout();
+			}
+		}
 		fade_->cancelTimeout();
 		from_ = level_;
 		to_ = goal;
@@ -711,16 +736,23 @@ class NuwaBacklight : public IOService {
 
 public:
 	static inline NuwaBacklight *gInstance = nullptr;
+	void armSleepPower(bool arm) {
+		if (!sleepPower_) return;
+		if (arm) sleepPower_->setTimeoutMS(kSleepPowerDelayMs);
+		else sleepPower_->cancelTimeout();
+	}
 
 	bool startBacklight() {
 		loop_ = IOWorkLoop::workLoop();
 		fade_ = IOTimerEventSource::timerEventSource(this, &NuwaBacklight::fadeStep);
 		request_ = IOTimerEventSource::timerEventSource(this, &NuwaBacklight::requestFired);
 		bootRestore_ = IOTimerEventSource::timerEventSource(this, &NuwaBacklight::bootRestoreFired);
-		if (!loop_ || !fade_ || !request_ || !bootRestore_) return false;
+		sleepPower_ = IOTimerEventSource::timerEventSource(this, &NuwaBacklight::sleepPowerFired);
+		if (!loop_ || !fade_ || !request_ || !bootRestore_ || !sleepPower_) return false;
 		if (loop_->addEventSource(fade_) != kIOReturnSuccess ||
 		    loop_->addEventSource(request_) != kIOReturnSuccess ||
-		    loop_->addEventSource(bootRestore_) != kIOReturnSuccess) {
+		    loop_->addEventSource(bootRestore_) != kIOReturnSuccess ||
+		    loop_->addEventSource(sleepPower_) != kIOReturnSuccess) {
 			return false;
 		}
 		if (impersonate()) {
@@ -876,10 +908,14 @@ extern "C" bool nuwa_backlight_in_sleep_guard(void) {
 
 extern "C" void sheng_display_standby_notify(bool off) {
 	if (!gDsiSleepEnabled || !gDsiVa || __atomic_load_n(&gDsiHalt, __ATOMIC_ACQUIRE)) return;
+	bool armSleep = false;
+	bool cancelSleep = false;
 	if (gDsiLock) IOLockLock(gDsiLock);
 	if (off) {
 		(void)dsiEnterSleepLocked();
+		armSleep = true;
 	} else if (__atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) != 0u) {
+		cancelSleep = true;
 		if (dsiExitSleepLocked() == 0) {
 			const uint32_t req = __atomic_load_n(&gLastReq, __ATOMIC_RELAXED);
 			if (req > 0u) {
@@ -894,6 +930,10 @@ extern "C" void sheng_display_standby_notify(bool off) {
 		}
 	}
 	if (gDsiLock) IOLockUnlock(gDsiLock);
+	if (NuwaBacklight *inst = __atomic_load_n(&NuwaBacklight::gInstance, __ATOMIC_ACQUIRE)) {
+		if (armSleep) inst->armSleepPower(true);
+		else if (cancelSleep) inst->armSleepPower(false);
+	}
 }
 
 extern "C" void sheng_display_standby_wait_awake(void) {
