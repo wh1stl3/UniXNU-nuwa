@@ -51,7 +51,16 @@ int main(void) {
     assert(nuwa_cpufreq_domain_thermal_cap_pct(2, 760, 750, 100) == 100);
     assert(nuwa_cpufreq_domain_thermal_cap_pct(0, 720, 750, 60) == 60);
 
-    printf("ALL 5/5 NuwaCpuFreqPolicy tests PASS\n");
+    /* 6. Quiet-idle gating: never clamp during active flips or active VPU video decode */
+    assert(nuwa_cpufreq_quiet_idle(0, 0, 0, 1, 0) == 1);
+    assert(nuwa_cpufreq_quiet_idle(0, 1, 1, 0, 1) == 1);
+    assert(nuwa_cpufreq_quiet_idle(1, 0, 0, 0, 0) == 0);
+    assert(nuwa_cpufreq_quiet_idle(1, 0, 0, 1, 1) == 0);
+    assert(nuwa_cpufreq_quiet_idle(1, 1, 0, 1, 0) == 0);
+    assert(nuwa_cpufreq_quiet_idle(1, 0, 1, 1, 0) == 0);
+    assert(nuwa_cpufreq_quiet_idle(1, 0, 0, 1, 0) == 1);
+
+    printf("ALL 6/6 NuwaCpuFreqPolicy tests PASS\n");
     return 0;
 }
 """
