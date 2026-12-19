@@ -22,6 +22,21 @@ static inline int nuwa_cpufreq_heavy_framing(
     return 0;
 }
 
+/* Enter quiet-idle lowest-OPP clamping only when the display is off or
+ * the screen has been genuinely static (>=250 ms without display flips) with
+ * no touch boost, no heavy framing, and no active VPU video decode. */
+static inline int nuwa_cpufreq_quiet_idle(
+    int display_on,
+    int touch_boost,
+    int heavy_framing,
+    int frame_idle_250ms,
+    int video_active)
+{
+    if (!display_on) return 1;
+    if (touch_boost || heavy_framing || video_active) return 0;
+    return frame_idle_250ms ? 1 : 0;
+}
+
 /* Decide shared L3 tier (0=min, 1=mid 50%, 2=max 100%). */
 static inline uint32_t nuwa_cpufreq_l3_tier(
     int display_on,

@@ -44,6 +44,8 @@ extern volatile uint32_t vt_host_sessions __attribute__((weak_import));
 extern volatile uint32_t vt_host_frames_in __attribute__((weak_import));
 extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
 extern volatile uint32_t vt_host_errors __attribute__((weak_import));
+extern volatile uint32_t vt_host_direct __attribute__((weak_import));
+extern volatile uint32_t vt_host_copies __attribute__((weak_import));
 
 volatile int32_t native_video_stats[24];
 char native_video_text[128];
@@ -791,8 +793,10 @@ extern "C" void nuwa_video_status_row(char *buf, size_t cap) {
     const uint32_t sess = (&vt_host_sessions != nullptr) ? vt_host_sessions : 0u;
     const uint32_t fin = (&vt_host_frames_in != nullptr) ? vt_host_frames_in : 0u;
     const uint32_t fout = (&vt_host_frames_out != nullptr) ? vt_host_frames_out : 0u;
+    const uint32_t vdir = (&vt_host_direct != nullptr) ? vt_host_direct : 0u;
+    const uint32_t vcpy = (&vt_host_copies != nullptr) ? vt_host_copies : 0u;
     snprintf(buf, cap,
-             "VPU st=%d state=%d err=%d fw=%d rpmh=%x cc=%x irq=%d rec=%d | VTPV st=%u/%u op=%u msg=%u ref=%u sess=%u in=%u out=%u",
+             "VPU st=%d state=%d err=%d fw=%d rpmh=%x cc=%x irq=%d rec=%d | VTPV st=%u/%u op=%u msg=%u ref=%u sess=%u in=%u out=%u dir=%u/%u",
              static_cast<int>(native_video_stats[0]),
              static_cast<int>(native_video_stats[5]),
              static_cast<int>(native_video_stats[6]),
@@ -801,5 +805,5 @@ extern "C" void nuwa_video_status_row(char *buf, size_t cap) {
              static_cast<unsigned>(native_video_stats[11]),
              static_cast<int>(native_video_stats[3]),
              static_cast<int>(native_video_stats[7]),
-             vtpvSt, pub, opens, msgs, ref, sess, fin, fout);
+             vtpvSt, pub, opens, msgs, ref, sess, fin, fout, vdir, vcpy);
 }

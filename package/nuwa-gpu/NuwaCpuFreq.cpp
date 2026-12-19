@@ -27,6 +27,7 @@ extern volatile uint64_t nuwa_last_touch_ns;
 extern volatile uint32_t native_touch_hid_reports __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_gpu_dcvs[15];
+extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
 struct NuwaCpuMetalDiag {
 	uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type;
 	uint32_t name_reads, calls, last_selector, last_status;
@@ -221,6 +222,10 @@ static void cpuFreqThread(void *, wait_result_t) {
 	uint64_t touchEndNs = 0;
 	uint64_t lastFlipNs = bootStartNs;
 	uint32_t prevDispFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
+	uint64_t lastVpuOutNs = 0ULL;
+	uint32_t prevVpuOut = (&vt_host_frames_out != nullptr)
+	                          ? __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED)
+	                          : 0u;
 	uint32_t prevTouchRep = (&native_touch_hid_reports != nullptr)
 	                            ? __atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED)
 	                            : 0u;
@@ -326,6 +331,13 @@ static void cpuFreqThread(void *, wait_result_t) {
 			prevDispFlips = dispFlips;
 			lastFlipNs = nowNs;
 		}
+		if (&vt_host_frames_out != nullptr) {
+			const uint32_t curVpuOut = __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED);
+			if (curVpuOut != prevVpuOut) {
+				prevVpuOut = curVpuOut;
+				lastVpuOutNs = nowNs;
+			}
+		}
 		nuwa_trace_event(NUWA_TR_CPU, 1u, rawThermCapPct, dispFlips);
 		const bool uiReady = (dispFlips > 3u);
 		const uint32_t thermCapPct = (!uiReady && rawThermCapPct > 78u) ? 78u : rawThermCapPct;
@@ -383,11 +395,9 @@ static void cpuFreqThread(void *, wait_result_t) {
 		ringIdx = (ringIdx + 1u) % kRingLen;
 		if (ringIdx == 0u) ringWarm = true;
 
-		uint32_t maxBigUtil = 0u;
 		uint32_t sumBusyPm = 0u;
 		for (unsigned int c = 0u; c < ncpu; ++c) {
 			sumBusyPm += cpuUtilPm[c];
-			if (c >= 3u && cpuUtilPm[c] > maxBigUtil) maxBigUtil = cpuUtilPm[c];
 		}
 		uint32_t domUtilPm[3] = {0u, 0u, 0u};
 		for (unsigned d = 0; d < 3u; ++d) {
@@ -404,20 +414,20 @@ static void cpuFreqThread(void *, wait_result_t) {
 		    gpuFloor ? 1 : 0, touchBoost ? 1 : 0, domUtilPm[1], domUtilPm[2], sumBusyPm) != 0);
 		const bool frameIdle250ms = !displayOn || ((nowNs >= lastFlipNs) &&
 		                            ((nowNs - lastFlipNs) >= 250ULL * 1000000ULL));
+		const bool videoActive = (lastVpuOutNs != 0ULL) && (nowNs >= lastVpuOutNs) &&
+		                         ((nowNs - lastVpuOutNs) < 1000ULL * 1000000ULL);
 		bool fastDropIdle = !displayOn;
-		if (idleSave && uiReady && !bootBoost && (!displayOn || (!touchBoost && !heavyFraming &&
-		    (frameIdle250ms || maxBigUtil < 120u)))) {
-			if (frameIdle250ms) {
-				quietTicks = 16u;
-				quietIdle = true;
-				fastDropIdle = true;
-			} else {
-				if (quietTicks < 16u) ++quietTicks;
-				quietIdle = (quietTicks >= 16u);
-			}
+		if (idleSave && uiReady && !bootBoost &&
+		    nuwa_cpufreq_quiet_idle(displayOn ? 1 : 0, touchBoost ? 1 : 0,
+		                            heavyFraming ? 1 : 0, frameIdle250ms ? 1 : 0,
+		                            videoActive ? 1 : 0) != 0) {
+			quietTicks = 16u;
+			quietIdle = true;
+			fastDropIdle = true;
 		} else {
 			quietTicks = 0u;
 			quietIdle = false;
+			fastDropIdle = !displayOn;
 		}
 		const uint32_t downStreakLimit = quietIdle ? 1u : 6u;
 

@@ -61,6 +61,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
 // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
+volatile uint32_t vt_host_direct, vt_host_copies;
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_error_stage;
@@ -850,6 +851,7 @@ bool setUpDirect(Session *s) {
         }
     }
     s->direct = true;
+    vt_host_direct = vt_host_direct + 1;
     IOLog("vt %u direct, %u surfaces\n", s->v4l2, s->captureCount);
     return true;
 }
@@ -891,6 +893,7 @@ bool setUpCapture(Session *s) {
 }
 
 void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
+    vt_host_copies = vt_host_copies + 1;
     // Wired and mapped for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
