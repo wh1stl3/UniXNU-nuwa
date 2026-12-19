@@ -15,6 +15,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include "../nuwa-usb-debug/NuwaAutotestCore.h"
+#include "NuwaCpuFreqPolicy.h"
 #include <string.h>
 
 extern "C" {
@@ -77,7 +78,7 @@ static EpssDom gDom[3];
 static EpssDom gL3;
 static uint32_t gCpuMode = 4u;
 static uint32_t gCapKhz = 0u;
-static uint32_t gBoostMs = 600u;
+static uint32_t gBoostMs = 200u;
 static uint32_t gBootBoostMs = 70000u;
 static bool gTurbo = false;
 static bool gStarted = false;
@@ -212,6 +213,10 @@ static void cpuFreqThread(void *, wait_result_t) {
 
 	uint64_t bootStartNs = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &bootStartNs);
+	uint64_t prevLoopNs = bootStartNs;
+	uint64_t quietNs[3] = {0ULL, 0ULL, 0ULL};
+	int32_t domDeciC[3] = {0, 0, 0};
+	int32_t pHotDeciC = 0;
 	uint64_t touchEndNs = 0;
 	uint64_t lastFlipNs = bootStartNs;
 	uint32_t prevDispFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
@@ -261,6 +266,10 @@ static void cpuFreqThread(void *, wait_result_t) {
 			int32_t gMax = readMaxDeciC(tsensVa[2], 1u, 8u);
 			int32_t socMax = (cBig > cLit) ? cBig : cLit;
 			if (gMax > socMax) socMax = gMax;
+			domDeciC[0] = cLit;
+			domDeciC[1] = cBig;
+			domDeciC[2] = cBig;
+			pHotDeciC = socMax;
 			/* Smooth integer PI thermal controller (~256ms cadence):
 			 * Target 78.0C (780 deciC), deadband < 75.0C decays integral smoothly;
 			 * >= 95.0C hard safety clamp (30% CPU / L3 GPU). */
@@ -305,6 +314,8 @@ static void cpuFreqThread(void *, wait_result_t) {
 		IOSleep(quietIdle ? 32u : 16u);
 		uint64_t nowNs = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+		const uint64_t dtNs = (nowNs > prevLoopNs) ? (nowNs - prevLoopNs) : 16000000ULL;
+		prevLoopNs = nowNs;
 
 		/* Boot boost & UI-ready guard: backend-agnostic display flip count (native_legacy_swapstat[11],
 		 * works identically for CPU, GOP, and DPU direct scanout). Cap pre-UI CPU to 78% so peak
@@ -372,13 +383,27 @@ static void cpuFreqThread(void *, wait_result_t) {
 		if (ringIdx == 0u) ringWarm = true;
 
 		uint32_t maxBigUtil = 0u;
-		for (unsigned int c = 3u; c < ncpu; ++c) {
-			if (cpuUtilPm[c] > maxBigUtil) maxBigUtil = cpuUtilPm[c];
+		uint32_t sumBusyPm = 0u;
+		for (unsigned int c = 0u; c < ncpu; ++c) {
+			sumBusyPm += cpuUtilPm[c];
+			if (c >= 3u && cpuUtilPm[c] > maxBigUtil) maxBigUtil = cpuUtilPm[c];
 		}
+		uint32_t domUtilPm[3] = {0u, 0u, 0u};
+		for (unsigned d = 0; d < 3u; ++d) {
+			for (uint32_t k = 0; k < kDomCpuCount[d]; ++k) {
+				const uint32_t c = kDomCpuStart[d] + k;
+				if (c < 8u && cpuUtilPm[c] > domUtilPm[d]) domUtilPm[d] = cpuUtilPm[c];
+			}
+			if (d > 0u) {
+				quietNs[d] = (domUtilPm[d] < 300u) ? (quietNs[d] + dtNs) : 0ULL;
+			}
+		}
+		const bool heavyFraming = nuwa_cpufreq_heavy_framing(
+		    gpuFloor ? 1 : 0, touchBoost ? 1 : 0, domUtilPm[1], domUtilPm[2], sumBusyPm) != 0;
 		const bool frameIdle250ms = (nowNs >= lastFlipNs) &&
 		                            ((nowNs - lastFlipNs) >= 250ULL * 1000000ULL);
 		bool fastDropIdle = false;
-		if (idleSave && uiReady && !bootBoost && !touchBoost && !gpuFloor &&
+		if (idleSave && uiReady && !bootBoost && !touchBoost && !heavyFraming &&
 		    (frameIdle250ms || maxBigUtil < 120u)) {
 			if (frameIdle250ms) {
 				quietTicks = 16u;
@@ -402,34 +427,26 @@ static void cpuFreqThread(void *, wait_result_t) {
 			if (bootBoost) {
 				needKhz = maxKhz;
 			} else {
-				uint32_t domUtilPm = 0u;
-				for (uint32_t k = 0; k < kDomCpuCount[d]; ++k) {
-					const uint32_t c = kDomCpuStart[d] + k;
-					if (c < 8u && cpuUtilPm[c] > domUtilPm) domUtilPm = cpuUtilPm[c];
-				}
-				needKhz = (maxKhz * domUtilPm * 5u) / 4000u; /* 1.25x headroom on busiest CPU */
+				needKhz = static_cast<uint32_t>((uint64_t(maxKhz) * domUtilPm[d] * 5u) / 4000u); /* 1.25x headroom on busiest CPU */
 				if (fastDropIdle) {
-					/* Stage 2: >250ms no-touch & no-frame bright-screen idle -> immediate lowest OPP */
+					/* Stage 2: >250ms no-touch & no-heavy-frame bright-screen idle -> immediate lowest OPP */
 					needKhz = 0u;
 				} else if (quietIdle) {
 					/* Wave B1 bright-screen idle floor: Gold (d1) -> 499 MHz, Prime (d2) -> 595 MHz */
 					if (d == 1u && needKhz > 499200u) needKhz = 499200u;
 					if (d == 2u && needKhz > 595200u) needKhz = 595200u;
 				}
-				if (touchBoost) {
-					if (d == 1u) {
-						needKhz = (maxKhz * 90u) / 100u;
-					} else if (d == 2u) {
-						needKhz = (maxKhz * 85u) / 100u;
-					}
-				}
-				if (gpuFloor) {
-					const uint32_t pct = (d == 2u) ? 70u : 60u;
-					const uint32_t floorKhz = (maxKhz * pct) / 100u;
+				const uint32_t floorPct = nuwa_cpufreq_domain_floor_pct(
+				    d, heavyFraming ? 1 : 0, touchBoost ? 1 : 0, 1, quietNs[d]);
+				if (floorPct > 0u) {
+					const uint32_t floorKhz = (maxKhz * floorPct) / 100u;
 					if (needKhz < floorKhz) needKhz = floorKhz;
 				}
 			}
-			const uint32_t thermMaxKhz = (maxKhz * thermCapPct) / 100u;
+			uint32_t domThermCapPct = nuwa_cpufreq_domain_thermal_cap_pct(
+			    d, domDeciC[d], pHotDeciC, thermCapPct);
+			if (!uiReady && domThermCapPct > 78u) domThermCapPct = 78u;
+			const uint32_t thermMaxKhz = (maxKhz * domThermCapPct) / 100u;
 			if (needKhz > thermMaxKhz) needKhz = thermMaxKhz;
 			const uint32_t want = pickLevelAtOrAbove(gDom[d], needKhz);
 			if (want > gDom[d].cur) {
@@ -438,7 +455,7 @@ static void cpuFreqThread(void *, wait_result_t) {
 			} else if (fastDropIdle && want < gDom[d].cur) {
 				writeLevel(gDom[d], want, false);
 				gDom[d].lowStreak = 0u;
-			} else if (thermCapPct < 100u && want < gDom[d].cur) {
+			} else if (domThermCapPct < 100u && want < gDom[d].cur) {
 				writeLevel(gDom[d], want, false);
 				gDom[d].lowStreak = 0u;
 			} else if (!bootBoost && gDom[d].cur > 0u &&
@@ -456,12 +473,16 @@ static void cpuFreqThread(void *, wait_result_t) {
 		}
 		if (gL3.enabled) {
 			uint32_t l3RatioPm = maxRatioPm;
-			if (bootBoost || touchBoost) {
+			const uint32_t l3Tier = nuwa_cpufreq_l3_tier(
+			    1, heavyFraming ? 1 : 0, touchBoost ? 1 : 0,
+			    domUtilPm[0], domUtilPm[1], domUtilPm[2], sumBusyPm);
+			const uint32_t tierRatioPm = (l3Tier >= 2u) ? 1000u : (l3Tier == 1u ? 500u : 0u);
+			if (bootBoost) {
 				l3RatioPm = 1000u;
-			} else if (gpuFloor && l3RatioPm < 700u) {
-				l3RatioPm = 700u;
 			} else if (quietIdle) {
 				l3RatioPm = 0u;
+			} else if (l3RatioPm < tierRatioPm) {
+				l3RatioPm = tierRatioPm;
 			}
 			if (l3RatioPm > thermCapPct * 10u) l3RatioPm = thermCapPct * 10u;
 			const uint32_t l3Need = (gL3.khz[gL3.rows - 1u] * l3RatioPm) / 1000u;
@@ -569,7 +590,7 @@ extern "C" void nuwa_cpufreq_install(void) {
 		native_cpufreq_stage = 0u;
 		return;
 	}
-	unsigned capMhz = 0u, boostMs = 500u, bootBoostMs = 70000u, turbo = 0u;
+	unsigned capMhz = 0u, boostMs = 200u, bootBoostMs = 70000u, turbo = 0u;
 	if (PE_parse_boot_argn("nuwa-cpufreq-cap", &capMhz, sizeof(capMhz)) && capMhz >= 300u) {
 		gCapKhz = capMhz * 1000u;
 	}
