@@ -7,15 +7,15 @@ name = "nuwa"
 soc = "SM8550"
 soc_source = "sm8550"
 # 官方树不自带 iOS 16 profile；本工作区在 UniXNU/profiles/os/ios-16.7.16-20H392 自建（见 docs/decisions.md D3）。
-os_profile = "ios-16.7.16-20H392"
-description = "Xiaomi 13 Pro (nuwa), SM8550, iOS 16.7.16 target"
-kit = "nuwa"
+os_profile = "ios-27.0.1-24A446"
+description = "Xiaomi 13 Pro (nuwa), SM8550, iOS 27.0.1 (24A446 / D94AP) target"
+kit = "sheng"
 
 [components]
 # 仅列输入已满足的组件；存储/输入/GPU/AES 待板级输入与 ABI 审查后按规范 ID（ShengUfs…）追加。
 # 显示：GopFramebuffer 的 build = []（build_stage = embedded），选中它不产出任何归档；
 # libNativeLegacyDisplay.late.a 仍须设备侧 builder（20H392 ABI 派生 + package/NuwaLegacyDisplay.cpp）。
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "NativeMetal", "Ath12kWifi"]
 
 [kernel]
 defconfig = "nuwa_defconfig"
@@ -224,7 +224,92 @@ ENABLE_SECUREBOOT = "0"
 dtb = "build/nuwa/sm8550-xiaomi-nuwa.dtb"
 
 [package]
-unixnu = "../../UniXNU"
+unixnu = "../../UniXNU-upstream"
 
 [package.defconfig]
 "ios-16.7.16-20H392" = "nuwa_defconfig"
+"ios-27.0.1-24A446" = "nuwa_ios27_defconfig"
+
+[os_overrides."ios-27.0.1-24A446".ipsw]
+product = "iPhone17,2"
+version = "27.0.1"
+build = "24A446"
+device_class = "d94ap"
+fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+[os_overrides."ios-27.0.1-24A446".kernel]
+defconfig = "nuwa_ios27_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0.1-24A446",
+  "component:RamBlock",
+  "component:Adreno740",
+  "fetch-sheng-dts.py",
+  "fetch-adreno-inputs.py",
+  "prepare-sheng-gmu.py",
+  "prepare-sheng-gpu-smmu.py",
+  "prepare-sheng-gmu-votes.py",
+  "build-adreno740-kits.py",
+  "build-adreno740-accelerator.py",
+  "component:AppleKeyStoreState",
+  "build-nuwa-legacy-display-27.py",
+  "build-fileset-release-reference.py --tree . --lto",
+]
+
+[os_overrides."ios-27.0.1-24A446".kernel.embedded_components]
+ShengUfs = "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0.1-24A446"
+
+[os_overrides."ios-27.0.1-24A446".payload]
+size_mib = 185
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+trust_cache_sha256 = []
+kernel_args = [
+  "-v",
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=3",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "aks=1",
+  "smp=1",
+  "armcpu-spi-ipi=1",
+  "armcpu-self-ipi=1",
+  "data-persist=2",
+  "disable-watchdogd=1",
+  "vsync=120",
+  "vsync-fixed=1",
+  "no-lc=1",
+  "fb-logical-w=1320",
+  "fb-logical-h=2934",
+  "dpu-scanout=2",
+]
+
+[os_overrides."ios-27.0.1-24A446".payload.runtime]
+tool = "scripts/build-boot-runtime.py"
+target = "ios27"
+build = "24A446"
+data_gib = 100
+skip_setup = true
+wallpapers = []
+gpu_addon = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+
+[os_overrides."ios-27.0.1-24A446".adt.product.u32]
+artwork-device-subtype = 2778
