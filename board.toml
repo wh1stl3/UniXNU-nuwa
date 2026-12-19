@@ -185,6 +185,8 @@ ShengUfs = "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0
 
 [os_overrides."ios-27.0.1-24A446".payload]
 size_mib = 185
+panic_screen = false
+pmgr_symbol = ""
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []
 kernel_args = [
@@ -195,6 +197,7 @@ kernel_args = [
   "use_contiguous_hint=0",
   "native-source-storage=1",
   "native-ufs-root=1",
+  "pmgr=2",
   "offline-mobile-graphics-load=1",
   "offline-mobile-graphics-client=1",
   "offline-legacy-register=1",
