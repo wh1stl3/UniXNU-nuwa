@@ -44,6 +44,16 @@ extern volatile uint32_t vt_host_sessions __attribute__((weak_import));
 extern volatile uint32_t vt_host_frames_in __attribute__((weak_import));
 extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
 extern volatile uint32_t vt_host_errors __attribute__((weak_import));
+extern volatile uint32_t vt_host_error_stage __attribute__((weak_import));
+extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+extern volatile uint32_t vt_host_frames_dropped __attribute__((weak_import));
+extern volatile uint32_t vt_host_frames_skipped __attribute__((weak_import));
+extern volatile uint32_t vt_host_unknown __attribute__((weak_import));
+extern volatile uint32_t vt_host_last_unknown __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_closes __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_buffer_fail __attribute__((weak_import));
+extern char vt_host_trace[8][112] __attribute__((weak_import));
+extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
 extern volatile uint32_t vt_host_direct __attribute__((weak_import));
 extern volatile uint32_t vt_host_copies __attribute__((weak_import));
 
@@ -795,8 +805,12 @@ extern "C" void nuwa_video_status_row(char *buf, size_t cap) {
     const uint32_t fout = (&vt_host_frames_out != nullptr) ? vt_host_frames_out : 0u;
     const uint32_t vdir = (&vt_host_direct != nullptr) ? vt_host_direct : 0u;
     const uint32_t vcpy = (&vt_host_copies != nullptr) ? vt_host_copies : 0u;
+    const uint32_t errs = (&vt_host_errors != nullptr) ? vt_host_errors : 0u;
+    const uint32_t estg = (&vt_host_error_stage != nullptr) ? vt_host_error_stage : 0u;
+    const int32_t eval = (&vt_host_error_value != nullptr) ? vt_host_error_value : 0;
+    const uint32_t drop = (&vt_host_frames_dropped != nullptr) ? vt_host_frames_dropped : 0u;
     snprintf(buf, cap,
-             "VPU st=%d state=%d err=%d fw=%d rpmh=%x cc=%x irq=%d rec=%d | VTPV st=%u/%u op=%u msg=%u ref=%u sess=%u in=%u out=%u dir=%u/%u",
+             "VPU st=%d state=%d err=%d fw=%d rpmh=%x cc=%x irq=%d rec=%d | VTPV st=%u/%u op=%u msg=%u ref=%u sess=%u in=%u out=%u dir=%u/%u e=%u(%u:%d) d=%u",
              static_cast<int>(native_video_stats[0]),
              static_cast<int>(native_video_stats[5]),
              static_cast<int>(native_video_stats[6]),
@@ -805,5 +819,63 @@ extern "C" void nuwa_video_status_row(char *buf, size_t cap) {
              static_cast<unsigned>(native_video_stats[11]),
              static_cast<int>(native_video_stats[3]),
              static_cast<int>(native_video_stats[7]),
-             vtpvSt, pub, opens, msgs, ref, sess, fin, fout, vdir, vcpy);
+             vtpvSt, pub, opens, msgs, ref, sess, fin, fout, vdir, vcpy,
+             errs, estg, static_cast<int>(eval), drop);
+}
+
+extern "C" void nuwa_video_diag_dump(char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    buf[0] = '\0';
+    size_t pos = 0;
+    auto append = [&](const char *s) {
+        if (!s || pos + 1 >= cap) return;
+        int n = snprintf(buf + pos, cap - pos, "%s", s);
+        if (n > 0) {
+            size_t adv = static_cast<size_t>(n);
+            pos += (adv < cap - pos) ? adv : (cap - pos - 1);
+        }
+    };
+    char row[224] = {};
+    nuwa_video_status_row(row, sizeof(row));
+    append(row);
+    append("\r\n");
+
+    const uint32_t iOpen = (&iris_media_stats != nullptr) ? iris_media_stats[0] : 0u;
+    const uint32_t iCls = (&iris_media_stats != nullptr) ? iris_media_stats[1] : 0u;
+    const uint32_t iSc = (&iris_media_stats != nullptr) ? iris_media_stats[2] : 0u;
+    const uint32_t iUnsup = (&iris_media_stats != nullptr) ? iris_media_stats[3] : 0u;
+    const uint32_t iFail = (&iris_media_stats != nullptr) ? iris_media_stats[4] : 0u;
+    const uint32_t iLastErr = (&iris_media_stats != nullptr) ? iris_media_stats[5] : 0u;
+    const uint32_t iBit = (&iris_media_stats != nullptr) ? iris_media_stats[7] : 0u;
+    const uint32_t iDim = (&iris_media_stats != nullptr) ? iris_media_stats[8] : 0u;
+    const uint32_t iOut = (&iris_media_stats != nullptr) ? iris_media_stats[11] : 0u;
+    const uint32_t iFerr = (&iris_media_stats != nullptr) ? iris_media_stats[12] : 0u;
+    const uint32_t pCls = (&vt_paravirt_closes != nullptr) ? vt_paravirt_closes : 0u;
+    const uint32_t pBf = (&vt_paravirt_buffer_fail != nullptr) ? vt_paravirt_buffer_fail : 0u;
+    const uint32_t unk = (&vt_host_unknown != nullptr) ? vt_host_unknown : 0u;
+    const uint32_t lUnk = (&vt_host_last_unknown != nullptr) ? vt_host_last_unknown : 0u;
+    const uint32_t skp = (&vt_host_frames_skipped != nullptr) ? vt_host_frames_skipped : 0u;
+    char line[256];
+    snprintf(line, sizeof(line),
+             "IRIS open=%u cls=%u sc=%u unsup=%u fail=%u(0x%x) out=%u ferr=%u dim=%ux%u b=%u | VTPV cls=%u bf=%u unk=%u(0x%x) skp=%u\r\n",
+             iOpen, iCls, iSc, iUnsup, iFail, iLastErr, iOut, iFerr,
+             (iDim >> 16) & 0xffffu, iDim & 0xffffu, iBit,
+             pCls, pBf, unk, lUnk, skp);
+    append(line);
+
+    if (&vt_host_trace != nullptr) {
+        for (unsigned i = 0; i < 8u; ++i) {
+            if (vt_host_trace[i][0]) {
+                snprintf(line, sizeof(line), "VT_TR[%u]: %.111s\r\n", i, vt_host_trace[i]);
+                append(line);
+            }
+        }
+    }
+    const uint32_t fwErrs = native_video_fw_errors < 6u ? native_video_fw_errors : 6u;
+    for (uint32_t i = 0; i < fwErrs; ++i) {
+        if (native_video_fw_error[i][0]) {
+            snprintf(line, sizeof(line), "FW_ERR[%u]: %.199s\r\n", i, native_video_fw_error[i]);
+            append(line);
+        }
+    }
 }

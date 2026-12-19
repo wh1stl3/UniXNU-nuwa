@@ -51,3 +51,14 @@
     - **`VTPV st=2/1 op=2 msg=598 ref=0 sess=6 in=142 out=142`**（零 SMMU fault、零恢复计数）
     - 系统温控与负载：`THERM cpu=41.2C gpu=41.2C ddr=41.4C`、`LOAD user=13% sys=5% idle=81%`、`crashes=0`；
   - 全栈零回归：`DATA st=2 gib=210 er=0`、`PANEL mode=121 te=8322us`、`VB irq=916 sp=0 flt=0`、`ADSP st=5 mic=7/100/95328`、`SPK st=3`、`BT st=7`、`FTS` 正常、`HAPTICS st=3`、`FLASH st=2`、`APPS staged=5/0`、`crashes=0`。
+
+## 三、后续收口与遗留问题定位（`77defc7` + 本次提交）
+- **修复 `NuwaCpuFreq.cpp` 视频/刷新期误锁频（`77defc7`）**：新增 `nuwa_cpufreq_quiet_idle()`（`NuwaCpuFreqPolicy.h`），移除 `maxBigUtil < 120u` 导致抬手后在视频解码/页面刷新期间仍锁死 `d0:307 d1:499 d2:595 L3:307` 的问题；`tests/test_nuwa_cpufreq_policy.py` `6/6 PASS`。
+- **定位并修复 120 Hz `verify_swap failed` 画面卡死**：
+  - 实机 `COM3 dpu` 确认 `QuartzCore` 在线视频播放时提交双层叠加 swap（`r=2 sm=6 m=7/1/0`、`rej=3099..13784`），被 `NativeLegacyDisplay::validateSwap()` 单层校验拒绝；
+  - 在 `NuwaLegacyDisplay.cpp` 强制设置 `IOMFBNumLayers = 1`（`nl=4294967295->1`，支持 `nuwa-fb-layers` 覆盖），并在 `xpc/launchd.plist` 为 `backboardd` 注入 `EnvironmentVariables: {"CA_DISABLE_DETACHED": "1"}`（4 KiB 独立重签并入 `kernel.macho.trustcache`），实机播放哔哩哔哩期间 **`SWAP ok=1367..3480 rej=0`**，彻底消除拒帧卡死。
+- **补齐 `COM3` 视频与交换诊断**：`NuwaVideoProbe.cpp` 新增 `nuwa_video_diag_dump`（`COM3 vpu` 输出 `IRIS` 统计、`VT_TR[0..7]`、`FW_ERR` 与 `VtHost` `dir=<direct>/<copies>` / `e=` / `d=`）；`NuwaUsbDebug.cpp` + `apply_nuwa_dpu_scaler.py` 新增 `COM3 dpu` `SWAP` 拒帧字段遥测。
+- **已恢复 `NativeAdrenoMetal.bundle` 原始 YCbCr 路径（`c2451cad...`）并收口**：
+  - **遗留问题 1（在线视频/哔哩哔哩偏色）**：Adreno `FMT6_R8_G8B8_2PLANE_420_UNORM` 输出原始 YCbCr 而无硬件 YUV→RGB 矩阵（纯通道 swizzle 无法消除偏色，而对 `MTLPixelFormat 500..505` 返回 `nil` 会导致全黑），需后续在 `VtHost.cpp` 做 CPU NV12→BGRA 转换或在 `NativeMetal` 采样路径补 YCbCr→RGB 矩阵；
+  - **遗留问题 2（网页视频音频持续播放后卡住）**：即使 `SWAP rej=0`，哔哩哔哩网页播放多秒后音频仍会卡住，待后续独立排查 `mediaparserd` / `mediaserverd` 与 `VtHost` 同步/缓冲回收链路。
+  - 最终基线：`fe5ed56e slot b`、`BOOT_ARGS = 602 B < 608 B`、`crashes=0`、`VPU st=6 state=2 err=0`、`SWAP rej=0`、`DATA gib=210`、`WIFI st=12`。

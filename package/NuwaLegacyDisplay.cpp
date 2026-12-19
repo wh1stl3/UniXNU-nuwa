@@ -35,6 +35,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
 #include <console/video_console.h>
 #include <mach/kmod.h>
@@ -50,6 +51,7 @@ extern kmod_info_t g_kernel_kmod_info;
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void nuwa_legacy_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 IOService *native_legacy_display_allocate(void); // Supplied by the component.
+extern volatile uint32_t nuwa_dsp_num_layers[2];
 // Kernel side (out/nuwa-r34-20261119/BootProgress.c:983, r35 :1025):
 //   int boot_progress_prepare_scanout(void)
 // 1 = the diagnostic page yielded the panel (display_owned set, bound cleared,
@@ -245,6 +247,26 @@ void native_legacy_display_late_probe(void) {
     }
   }
 #endif
+  {
+    uint32_t origLayers = 0xffffffffu;
+    if (OSObject *nlObj = displayObject->copyProperty("IOMFBNumLayers")) {
+      if (OSNumber *nlNum = OSDynamicCast(OSNumber, nlObj)) {
+        origLayers = nlNum->unsigned32BitValue();
+      }
+      nlObj->release();
+    }
+    unsigned layers = 1u;
+    (void)PE_parse_boot_argn("nuwa-fb-layers", &layers, sizeof(layers));
+    __atomic_store_n(&nuwa_dsp_num_layers[0], origLayers, __ATOMIC_RELAXED);
+    if (layers >= 1u && layers <= 8u) {
+      displayObject->setProperty("IOMFBNumLayers", static_cast<unsigned long long>(layers), 32u);
+      __atomic_store_n(&nuwa_dsp_num_layers[1], layers, __ATOMIC_RELAXED);
+    } else {
+      __atomic_store_n(&nuwa_dsp_num_layers[1], origLayers, __ATOMIC_RELAXED);
+    }
+    IOLog("NuwaLegacyDisplay: IOMFBNumLayers %u -> %u\n", origLayers,
+          __atomic_load_n(&nuwa_dsp_num_layers[1], __ATOMIC_RELAXED));
+  }
   displayObject->registerService();
   stage = 4;
 #if defined(NUWA_DISPLAY_BRINGUP_DIAG)
@@ -331,6 +353,10 @@ void native_legacy_gpu_fallback_observed(int) {}
 #endif
 volatile uint32_t nuwa_dsp_reg, nuwa_dsp_cli, nuwa_dsp_vo, nuwa_dsp_vb, nuwa_dsp_ret;
 volatile uint32_t nuwa_dsp_co, nuwa_dsp_cb, nuwa_dsp_vy;
+volatile uint32_t nuwa_dsp_rej_reason;
+volatile uint32_t nuwa_dsp_rej_req[16];
+volatile uint64_t nuwa_dsp_rej_surf[7];
+volatile uint32_t nuwa_dsp_num_layers[2];
 #if defined(NUWA_DISPLAY_HOST_NO_SOFTWARE_VSYNC)
 volatile uint32_t nuwa_dsp_ve = 0;
 #endif
@@ -391,10 +417,22 @@ void native_legacy_client_observed(IOReturn result, IOUserClient *) {
 void native_legacy_pm_observed(unsigned, IOReturn, unsigned long) {}
 void native_legacy_frame_observed(unsigned, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {}
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
-void native_legacy_swap_validation_observed(bool accepted, unsigned, const void *, const void *) {
+void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *, const void *) {
   __atomic_fetch_add(accepted ? &nuwa_dsp_vo : &nuwa_dsp_vb, 1u, __ATOMIC_RELAXED);
+  if (!accepted) {
+    __atomic_store_n(&nuwa_dsp_rej_reason, static_cast<uint32_t>(reason), __ATOMIC_RELAXED);
+  }
 }
-void native_legacy_surface_rejected(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t) {}
+void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32_t planes,
+                                    uint64_t stride, uint64_t alloc, uint64_t bytes) {
+  __atomic_store_n(&nuwa_dsp_rej_surf[0], w, __ATOMIC_RELAXED);
+  __atomic_store_n(&nuwa_dsp_rej_surf[1], h, __ATOMIC_RELAXED);
+  __atomic_store_n(&nuwa_dsp_rej_surf[2], fmt, __ATOMIC_RELAXED);
+  __atomic_store_n(&nuwa_dsp_rej_surf[3], planes, __ATOMIC_RELAXED);
+  __atomic_store_n(&nuwa_dsp_rej_surf[4], stride, __ATOMIC_RELAXED);
+  __atomic_store_n(&nuwa_dsp_rej_surf[5], alloc, __ATOMIC_RELAXED);
+  __atomic_store_n(&nuwa_dsp_rej_surf[6], bytes, __ATOMIC_RELAXED);
+}
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t) {
   __atomic_fetch_add(status == kIOReturnSuccess ? &nuwa_dsp_co : &nuwa_dsp_cb,
                      1u, __ATOMIC_RELAXED);
