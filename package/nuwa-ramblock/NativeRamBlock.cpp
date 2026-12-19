@@ -17,10 +17,12 @@
 #include <vm/vm_kern.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <libkern/zlib.h>
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
 #include "DirectDisk.h"
 #include "PersistOpenReason.h"
+#include "NuwaDataDelta.h"
 #include "../nuwa-data-write/DualBankLogOverlay.h"
 #if defined(NUWA_V1_NODUR)
 #include "../nuwa-data-write/V1ResetMarker.h"
@@ -50,6 +52,7 @@ uint8_t native_ram_block_seed_sha256[32];
 // without the provider keeps the volatile disk.
 unsigned native_ufs_store_mode(void) __attribute__((weak_import));
 int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak_import));
+int native_ufs_store_avail_blocks(uint64_t *, uint64_t *) __attribute__((weak_import));
 int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
 int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 int native_ufs_store_sync(void) __attribute__((weak_import));
@@ -74,6 +77,10 @@ volatile int32_t nuwa_ram_block_reject = 0;
 volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
                   native_data_persist_present = 0;
+volatile uint32_t native_data_tier_gib = 0;
+volatile uint32_t native_data_bitmap_us = 0;
+extern const uint8_t nuwa_data_deltas_blob[] __attribute__((weak_import));
+extern const uint32_t nuwa_data_deltas_size __attribute__((weak_import));
 // Upstream RamBlock@847e720 data disk I/O telemetry counters (mach_absolute_time ticks).
 volatile uint64_t native_data_io_reads = 0, native_data_io_read_bytes = 0, native_data_io_read_ticks = 0,
                   native_data_io_writes = 0, native_data_io_write_bytes = 0, native_data_io_write_ticks = 0,
@@ -398,8 +405,13 @@ public:
 #if defined(NUWA_V1_NODUR)
         if (resetting) ops.resetHeader = stage;
 #endif
+        const uint64_t bmT0 = mach_absolute_time();
         persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, resetting)
                                                           : persist::Open::Failed;
+        const uint64_t bmT1 = mach_absolute_time();
+        uint64_t bmNs = 0;
+        absolutetime_to_nanoseconds(bmT1 - bmT0, &bmNs);
+        native_data_bitmap_us = static_cast<uint32_t>(bmNs / 1000ULL);
         if (!resetting && mode == 2 && result == persist::Open::Kept && overlayBits && stage) {
           resetting = true;
 #if defined(NUWA_V1_NODUR)
@@ -561,6 +573,66 @@ OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
 // native_ram_block_start_service below); the IOResources persona may still fire later, and a
 // second disk over the same boot memory would duplicate the seed and make the volume UUID
 // ambiguous.  Whoever claims this first owns the disk; the loser reports 14 and releases.
+static voidpf nuwaDeltaZalloc(voidpf, uInt items, uInt size) {
+  const size_t bytes = size_t(items) * size + 16;
+  uint8_t *block = static_cast<uint8_t *>(IOMallocZero(bytes));
+  if (!block) return Z_NULL;
+  memcpy(block, &bytes, sizeof(bytes));
+  return block + 16;
+}
+static void nuwaDeltaZfree(voidpf, voidpf address) {
+  if (!address) return;
+  uint8_t *block = static_cast<uint8_t *>(address) - 16;
+  size_t bytes = 0;
+  memcpy(&bytes, block, sizeof(bytes));
+  IOFree(block, bytes);
+}
+static bool nuwaDeltaInflate(const uint8_t *packed, uint32_t packedSize, uint8_t *out, uint32_t outSize) {
+  z_stream s{};
+  s.zalloc = nuwaDeltaZalloc;
+  s.zfree = nuwaDeltaZfree;
+  s.next_in = const_cast<Bytef *>(packed);
+  s.avail_in = packedSize;
+  s.next_out = out;
+  s.avail_out = outSize;
+  if (inflateInit(&s) != Z_OK) return false;
+  const int rc = inflate(&s, Z_FINISH);
+  inflateEnd(&s);
+  return rc == Z_STREAM_END && s.total_out == outSize && s.avail_in == 0;
+}
+static bool nuwaBaseSeedIdentity(const uint8_t *packed, uint64_t bytes, uint64_t logical, uint8_t out[32]) {
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  if (logical > 0x80000000ULL) {
+    uint8_t head[17] = {'S','H','N','G','S','E','E','D','2'};
+    for (unsigned i = 0; i < 8; ++i) head[9 + i] = uint8_t(logical >> (8 * i));
+    SHA256_Update(&ctx, head, 17);
+    nuwa_delta::BaseCursor bc{};
+    uint64_t dummy = 0;
+    if (!bc.init(packed, bytes, &dummy)) return false;
+    while (bc.next()) {
+      uint8_t idx[8];
+      for (unsigned i = 0; i < 8; ++i) idx[i] = uint8_t(bc.idx >> (8 * i));
+      SHA256_Update(&ctx, idx, 8);
+      SHA256_Update(&ctx, bc.page, 4096);
+    }
+  } else {
+    nuwa_delta::BaseCursor bc{};
+    uint64_t dummy = 0;
+    if (!bc.init(packed, bytes, &dummy)) return false;
+    static const uint8_t zero[4096] = {};
+    uint64_t next = 0;
+    while (bc.next()) {
+      for (; next < bc.idx; ++next) SHA256_Update(&ctx, zero, 4096);
+      SHA256_Update(&ctx, bc.page, 4096);
+      ++next;
+    }
+    for (; next < logical / 4096ULL; ++next) SHA256_Update(&ctx, zero, 4096);
+  }
+  SHA256_Final(out, &ctx);
+  return true;
+}
+
 static volatile int s_start_claimed = 0;
 
 bool NativeRamBlock::start(IOService *provider)
@@ -611,8 +683,87 @@ bool NativeRamBlock::start(IOService *provider)
     return false;
   }
   uint64_t logical=bytes;
+  bool deltaApplied = false;
   if(packedInput){
     if(!ramPackedLayout(memory,bytes,&logical)){nuwa_ram_block_reject = 6; IOLog("NativeRamBlock: start reject 6: packed layout bytes=%#llx\n",bytes);return false;}
+    if(&nuwa_data_deltas_blob && &nuwa_data_deltas_size && nuwa_data_deltas_size > 0 && &native_ufs_store_avail_blocks) {
+      nuwa_delta::BundleHeader hdr{};
+      nuwa_delta::TierEntry tiers[nuwa_delta::kMaxTiers]{};
+      uint8_t baseHash[32]{};
+      if (!nuwa_delta::parseBundle(nuwa_data_deltas_blob, nuwa_data_deltas_size, hdr, tiers, nuwa_delta::kMaxTiers) ||
+          !nuwaBaseSeedIdentity(memory, bytes, logical, baseHash) ||
+          memcmp(baseHash, hdr.baseSeedSha256, 32) != 0) {
+        nuwa_ram_block_reject = 17;
+        IOLog("NativeRamBlock: start reject 17: delta bundle or base seed mismatch\n");
+        return false;
+      }
+      uint64_t availBlocks = 0, userdataBlocks = 0;
+      if (!native_ufs_store_avail_blocks(&availBlocks, &userdataBlocks)) {
+        nuwa_ram_block_reject = 16;
+        IOLog("NativeRamBlock: start reject 16: native_ufs_store_avail_blocks failed\n");
+        return false;
+      }
+      uint32_t overrideGib = 0;
+      (void)PE_parse_boot_argn("nuwa-data-gib", &overrideGib, sizeof(overrideGib));
+      const nuwa_delta::TierEntry *tier = nuwa_delta::selectTier(availBlocks, tiers, hdr.tierCount, overrideGib);
+      if (!tier) {
+        nuwa_ram_block_reject = 16;
+        IOLog("NativeRamBlock: start reject 16: no tier fits avail=%llu override=%u\n", availBlocks, overrideGib);
+        return false;
+      }
+      const uint8_t *rawDelta = nuwa_data_deltas_blob + tier->payloadOffset;
+      uint32_t rawSize = tier->payloadCompressedSize;
+      uint8_t *inflated = nullptr;
+      if (tier->flags & nuwa_delta::kFlagZlib) {
+        if (!tier->payloadRawSize || tier->payloadRawSize > (16u << 20)) {
+          nuwa_ram_block_reject = 17;
+          IOLog("NativeRamBlock: start reject 17: bad delta raw size %u\n", tier->payloadRawSize);
+          return false;
+        }
+        inflated = static_cast<uint8_t *>(IOMallocZero(tier->payloadRawSize));
+        if (!inflated || !nuwaDeltaInflate(rawDelta, tier->payloadCompressedSize, inflated, tier->payloadRawSize)) {
+          if (inflated) IOFree(inflated, tier->payloadRawSize);
+          nuwa_ram_block_reject = 17;
+          IOLog("NativeRamBlock: start reject 17: delta inflate failed\n");
+          return false;
+        }
+        rawDelta = inflated;
+        rawSize = tier->payloadRawSize;
+      }
+      struct DeltaOps {
+        uint64_t *allocIndex(uint64_t n) { return static_cast<uint64_t *>(IOMallocZero(n * sizeof(uint64_t))); }
+        uint8_t **allocPagePtrs(uint64_t n) { return static_cast<uint8_t **>(IOMallocZero(n * sizeof(uint8_t *))); }
+        uint8_t *allocate() { return static_cast<uint8_t *>(IOMallocZero(4096)); }
+        void freePage(uint8_t *p) { IOFree(p, 4096); }
+        void freePagePtrs(uint8_t **p, uint64_t n) { IOFree(p, n * sizeof(uint8_t *)); }
+        void freeIndex(uint64_t *p, uint64_t n) { IOFree(p, n * sizeof(uint64_t)); }
+      } dops;
+      const bool merged = nuwa_delta::mergeSeedWithDelta(
+          memory, bytes, rawDelta, rawSize, tier->pageCount, tier->logicalBytes, big, dops);
+      if (inflated) IOFree(inflated, tier->payloadRawSize);
+      if (!merged) {
+        nuwa_ram_block_reject = 17;
+        IOLog("NativeRamBlock: start reject 17: delta merge failed\n");
+        return false;
+      }
+      isBig = true;
+      logical = tier->logicalBytes;
+      sparse.bytes = logical;
+      SHA256_CTX dctx;
+      seedIdentity(big, dctx, [](SHA256_CTX &c){SHA256_Init(&c);},
+                   [](SHA256_CTX &c, const void *p, size_t n){SHA256_Update(&c, p, n);},
+                   [](SHA256_CTX &c, uint8_t *out){SHA256_Final(out, &c);}, seedHash);
+      if (memcmp(seedHash, tier->targetSeedSha256, 32) != 0) {
+        nuwa_ram_block_reject = 17;
+        IOLog("NativeRamBlock: start reject 17: target seed digest mismatch\n");
+        return false;
+      }
+      native_data_tier_gib = tier->gib;
+      deltaApplied = true;
+      IOLog("NativeRamBlock: auto-tier gib=%u avail=%llu userdata=%llu logical=%llu nonzero=%llu\n",
+            tier->gib, availBlocks, userdataBlocks, logical, big.count);
+    }
+    if (!deltaApplied) {
     struct ImportOps {uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}} ops;
     if(logical>0x80000000ULL){
       uint64_t nonzero=0;
@@ -627,11 +778,14 @@ bool NativeRamBlock::start(IOService *provider)
       sparse.pages=static_cast<uint8_t **>(IOMallocZero((logical/4096)*sizeof(uint8_t *)));
       if(!ramSparseImport(sparse,memory,bytes,ops)){nuwa_ram_block_reject = 9; IOLog("NativeRamBlock: start reject 9: sparse import\n");return false;}
     }
+    }
   }
   capacity = logical / 512;
   SHA256_CTX context;
   SHA256_Init(&context);
-  if(isBig){
+  if(deltaApplied){
+    memory=nullptr;
+  }else if(isBig){
     seedIdentity(big,context,[](SHA256_CTX &c){SHA256_Init(&c);},[](SHA256_CTX &c,const void *p,size_t n){SHA256_Update(&c,p,n);},
                  [](SHA256_CTX &c,uint8_t *out){SHA256_Final(out,&c);},seedHash);
     memory=nullptr;
@@ -922,10 +1076,12 @@ void NativeRamBlock::free()
   for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], kStagePages * persist::kBlock); stagePool[k] = nullptr; }
   stageCount = 0;
   if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
-  if (isBig) {
-    for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);
+  if (isBig || big.page || big.index) {
+    if (big.page) {
+      for (uint64_t k = 0; k < big.count; ++k) if (big.page[k]) IOFree(big.page[k], 4096);
+      IOFree(big.page, (big.capacity ? big.capacity : 1) * sizeof(uint8_t *));
+    }
     if (big.index) IOFree(big.index, (big.capacity ? big.capacity : 1) * sizeof(uint64_t));
-    if (big.page) IOFree(big.page, (big.capacity ? big.capacity : 1) * sizeof(uint8_t *));
     big = {}; isBig = false;
   }
   if (gate) { IOLockFree(gate); gate = nullptr; }

@@ -15,6 +15,7 @@ namespace {
 using namespace NuwaData;
 static Window persistWindow{};
 static unsigned persistGptStatus;
+static bool persistIdentityDiscovered = false;
 static void persistWriteFailure(unsigned code, unsigned status = 0, unsigned sense = 0) {
   uint64_t expected = 0;
   const uint64_t value = (uint64_t(code) << 32) | (uint64_t(status & 0xff) << 24) |
@@ -39,6 +40,24 @@ static bool persistReadLocked(uint64_t lba, unsigned n, void *dst) {
 static bool persistClearLegacyAnchorLocked(uint64_t lba, const uint8_t *zeroBlock);
 static bool persistWriteLocked(uint64_t lba, unsigned n, const uint8_t *src);
 
+static bool persistEnsureIdentityLocked(uint8_t (&ph)[Block], uint8_t (&pe)[Block]) {
+  if (persistIdentityDiscovered) return true;
+  const uint64_t cap = combined_state.blocks;
+  if (!retainedReadyLocked() || cap < 64 ||
+      !RootReadSession::media(combined_state, 0) ||
+      !persistReadLocked(1, 1, ph) || !persistReadLocked(2, 1, pe)) {
+    return false;
+  }
+  GptIdentity liveId{};
+  if (!discoverIdentity(cap, ph, pe, liveId)) {
+    __atomic_store_n(&persistGptStatus, unsigned(LiveGpt::Bad), __ATOMIC_RELAXED);
+    return false;
+  }
+  nuwaDataIdentity = liveId;
+  persistIdentityDiscovered = true;
+  return true;
+}
+
 static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool &reset,
                                     bool &autoReset, GptBuffers &g, unsigned &cleared, const char **why) {
   const uint64_t cap = combined_state.blocks;
@@ -46,13 +65,13 @@ static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool &reset
       !RootReadSession::media(combined_state, 0) ||
       !persistReadLocked(1, 1, g.ph) || !persistReadLocked(2, 1, g.pe) ||
       !persistReadLocked(cap - 1, 1, g.bh)) return false;
-  // Dynamically discover LUN0 GPT identity so 128G / 256G / 512G / 1T nuwa units all work.
   GptIdentity liveId{};
   if (!discoverIdentity(cap, g.ph, g.pe, liveId)) {
     __atomic_store_n(&persistGptStatus, unsigned(LiveGpt::Bad), __ATOMIC_RELAXED);
     return false;
   }
   nuwaDataIdentity = liveId;
+  persistIdentityDiscovered = true;
   const auto &id = nuwaDataIdentity;
   const auto backup = le64(g.bh + 72);
   const bool valid = backup > id.lastUsable && backup < cap - 1 &&
@@ -97,10 +116,9 @@ static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool &reset
       }
     }
     if (disposable[0]) {
-      // The cleanup is a separate target, not an enlargement of the v1 window.
-      // Require the exact v1 size and independently qualify the entire old
-      // disposable window against the same root-image guard and reserve.
-      if (!reset || window.blocks != v1Blocks ||
+      // Independently qualify the entire old disposable window against the same
+      // root-image guard and reserve before clearing its anchor.
+      if (!reset ||
           !placement(id, gStoreGeometry.imageBytes, reserve, legacy) ||
           !retainedSlot.dataAllowed(retainedReadyLocked()) || !retainedOwnershipLocked()) {
         *why = "legacy-reset-guard";
@@ -108,38 +126,35 @@ static bool persistCheckMediaLocked(Window window, uint64_t reserve, bool &reset
       }
     }
   }
-  if (reset && window.blocks != v1Blocks) { *why = "legacy-reset-guard"; return false; }
-  if (window.blocks == v1Blocks) {
-    // Read both legacy anchors and the v1 header before the first reset write.
-    if (!persistReadLocked(window.first, 1, g.bh)) {
-      if (reset) *why = "legacy-reset-read";
+  // Read the v1 header before the first reset write.
+  if (!persistReadLocked(window.first, 1, g.bh)) {
+    if (reset) *why = "legacy-reset-read";
+    return false;
+  }
+  if (!reset && (V1ResetMarker::present(g.bh) || memcmp(g.bh, "SHNGDATA", 8) != 0)) {
+    reset = true;
+    autoReset = true;
+  }
+  if (reset) {
+    if (!retainedSlot.dataAllowed(retainedReadyLocked()) || !retainedOwnershipLocked()) {
+      *why = "legacy-reset-guard";
       return false;
     }
-    if (!reset && (V1ResetMarker::present(g.bh) || memcmp(g.bh, "SHNGDATA", 8) != 0)) {
-      reset = true;
-      autoReset = true;
+    nuwa_data_persist_open_why = "- rst=ready";
+    V1ResetMarker::set(g.bh);
+    if (!persistWriteLocked(window.first, 1, g.bh)) {
+      *why = "legacy-reset-marker-write";
+      return false;
     }
-    if (reset) {
-      if (!retainedSlot.dataAllowed(retainedReadyLocked()) || !retainedOwnershipLocked()) {
-        *why = "legacy-reset-guard";
+    nuwa_data_persist_open_why = "- rst=progress";
+    memset(g.ph, 0, Block);
+    if (disposable[0]) {
+      if (!persistClearLegacyAnchorLocked(legacy.first, g.ph)) {
+        *why = "legacy-reset-write-1";
         return false;
       }
-      nuwa_data_persist_open_why = "- rst=ready";
-      V1ResetMarker::set(g.bh);
-      if (!persistWriteLocked(window.first, 1, g.bh)) {
-        *why = "legacy-reset-marker-write";
-        return false;
-      }
-      nuwa_data_persist_open_why = "- rst=progress";
-      memset(g.ph, 0, Block);
-      if (disposable[0]) {
-        if (!persistClearLegacyAnchorLocked(legacy.first, g.ph)) {
-          *why = "legacy-reset-write-1";
-          return false;
-        }
-        cleared = 1;
-        nuwa_data_persist_open_why = "- rst=clean1";
-      }
+      cleared = 1;
+      nuwa_data_persist_open_why = "- rst=clean1";
     }
   }
   return retainedSlot.dataAllowed(retainedReadyLocked());
@@ -184,6 +199,43 @@ extern "C" unsigned native_ufs_store_mode (void)
          !PE_parse_boot_argn("sheng-log", &conflict, sizeof conflict) ? 2 : 0;
 }
 
+extern "C" int native_ufs_store_avail_blocks (uint64_t *availBlocks, uint64_t *userdataBlocks)
+{
+  if (!availBlocks || !gHost.lock) return 0;
+  *availBlocks = 0;
+  if (userdataBlocks) *userdataBlocks = 0;
+  auto *g = static_cast<GptBuffers *>(IOMallocZero(sizeof(GptBuffers)));
+  if (!g) return 0;
+  uint32_t mib = kDefaultReserveMiB;
+  if (!PE_parse_boot_argn("sheng-log-reserve", &mib, sizeof mib) || mib > 16384)
+    mib = kDefaultReserveMiB;
+  const uint64_t reserve = uint64_t(mib) * 256;
+  bool ok = false;
+  {
+    PersistHostLock lock;
+    if (persistEnsureIdentityLocked(g->ph, g->pe) && gStoreGeometry.valid) {
+      const auto &id = nuwaDataIdentity;
+      const uint64_t end = id.userdataLast + 1;
+      const uint64_t partition = end - id.userdataFirst;
+      const uint64_t image = gStoreGeometry.imageBytes / Block +
+                             (gStoreGeometry.imageBytes % Block != 0);
+      if (gStoreGeometry.first == id.userdataFirst &&
+          gStoreGeometry.last == id.userdataLast &&
+          gStoreGeometry.imageBytes &&
+          reserve >= kLogReserveBlocks + kExportBlocks &&
+          reserve < partition &&
+          image <= partition - reserve &&
+          Guard < (partition - reserve) - image) {
+        *availBlocks = (partition - reserve) - image - Guard;
+        if (userdataBlocks) *userdataBlocks = partition;
+        ok = true;
+      }
+    }
+  }
+  IOFree(g, sizeof(GptBuffers));
+  return ok ? 1 : 0;
+}
+
 extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const char **why)
 {
   if (why) *why = "retained persistence window refused";
@@ -192,29 +244,33 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   if (!PE_parse_boot_argn("sheng-log-reserve", &mib, sizeof mib) || mib > 16384)
     mib = kDefaultReserveMiB;
   const uint64_t reserve = uint64_t(mib) * 256;
-  const auto &id = nuwaDataIdentity;
-  const auto end = id.userdataLast + 1;
-  const auto partition = end - id.userdataFirst;
-  if (reserve < kLogReserveBlocks + kExportBlocks || reserve >= partition ||
-      !blocks || blocks > partition - reserve) return 0;
-  const Window window{end - reserve - blocks, blocks};
   uint32_t resetValue = 0;
   bool reset = PE_parse_boot_argn("sheng-data-reset", &resetValue, sizeof resetValue) &&
                (resetValue == 1 || resetValue == 2);
   bool autoReset = false;
   auto *g = static_cast<GptBuffers *>(IOMallocZero(sizeof(GptBuffers)));
   if (!g) return 0;
-  bool ok;
+  bool ok = false;
   unsigned cleared = 0;
+  Window window{};
   const char *failure = "retained persistence window refused";
   {
     PersistHostLock lock;
-    ok = !persistWindow.blocks && gStoreGeometry.valid &&
-         gStoreGeometry.first == id.userdataFirst && gStoreGeometry.last == id.userdataLast &&
-         Disposable::seedMatches(native_ram_block_seed_sha256) &&
-         placement(id, gStoreGeometry.imageBytes, reserve, window) &&
-         persistCheckMediaLocked(window, reserve, reset, autoReset, *g, cleared, &failure);
-    if (ok) persistWindow = window;
+    if (persistEnsureIdentityLocked(g->ph, g->pe)) {
+      const auto &id = nuwaDataIdentity;
+      const auto end = id.userdataLast + 1;
+      const auto partition = end - id.userdataFirst;
+      if (reserve >= kLogReserveBlocks + kExportBlocks && reserve < partition &&
+          blocks && blocks <= partition - reserve) {
+        window = Window{end - reserve - blocks, blocks};
+        ok = !persistWindow.blocks && gStoreGeometry.valid &&
+             gStoreGeometry.first == id.userdataFirst && gStoreGeometry.last == id.userdataLast &&
+             !zero(native_ram_block_seed_sha256, 32) &&
+             placement(id, gStoreGeometry.imageBytes, reserve, window) &&
+             persistCheckMediaLocked(window, reserve, reset, autoReset, *g, cleared, &failure);
+        if (ok) persistWindow = window;
+      }
+    }
   }
   IOFree(g, sizeof(GptBuffers));
   if (!ok) { if (why) *why = failure; return 0; }

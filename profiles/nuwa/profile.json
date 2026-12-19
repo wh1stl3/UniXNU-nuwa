@@ -552,6 +552,17 @@
         {
           "path": "../uefi-nuwa/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h",
           "kind": "source"
+        },
+        {
+          "path": "out/nuwa-data-deltas/data-deltas.bin",
+          "sha256": "4441ac8bd302aecf80e3272a51fede4148a2b8293ad3733cb3b945a59dcd0fcf",
+          "kind": "external",
+          "origin": "external-input",
+          "provenance": {
+            "source": "NUWADLT1 multi-tier APFS Data volume deltas (92/206/210/450 GiB)",
+            "generation": "Generated on macos-vm via UniXNU-upstream/scripts/seed-data-grow.py + scripts/build_nuwa_data_deltas.py from scratch-data-skip-setup-20h392.img",
+            "irreproducible": "Derived from macOS diskutil apfs resizeContainer on the external skip-setup seed."
+          }
         }
       ],
       "outputs": [

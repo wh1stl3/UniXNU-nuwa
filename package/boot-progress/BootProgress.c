@@ -843,14 +843,18 @@ extern volatile uint64_t native_data_persist_syncs __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_errors __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_first_lba __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_present __attribute__((weak_import));
+extern volatile uint32_t native_data_tier_gib __attribute__((weak_import));
+extern volatile uint32_t native_data_bitmap_us __attribute__((weak_import));
 static void ext_data_rows(void) {
   if(!&native_data_persist_state || !native_data_persist_state)return;
-  char a[48],b[48];
-  snprintf(a,sizeof a,"DATA st=%u hdr=%u gpt=%x/%x lba=%llx",native_data_persist_state,native_data_persist_header,
-    native_data_persist_gpt,native_data_persist_gpt_after,(unsigned long long)native_data_persist_first_lba);
-  snprintf(b,sizeof b,"pres=%llu ld=%llu wr=%llu sy=%llu er=%llu",(unsigned long long)native_data_persist_present,
+  char a[48] = {}, b[48] = {};
+  unsigned gib=(&native_data_tier_gib)?native_data_tier_gib:0u;
+  unsigned bmus=(&native_data_bitmap_us)?native_data_bitmap_us:0u;
+  snprintf(a,sizeof a,"DATA st=%u hdr=%u gpt=%x/%x gib=%u lba=%llx",native_data_persist_state,native_data_persist_header,
+    native_data_persist_gpt,native_data_persist_gpt_after,gib,(unsigned long long)native_data_persist_first_lba);
+  snprintf(b,sizeof b,"pres=%llu ld=%llu wr=%llu er=%llu bm=%uus",(unsigned long long)native_data_persist_present,
     (unsigned long long)native_data_persist_loaded,(unsigned long long)native_data_persist_writes,
-    (unsigned long long)native_data_persist_syncs,(unsigned long long)native_data_persist_errors);
+    (unsigned long long)native_data_persist_errors,bmus);
   for(unsigned i=0;i<47;++i){boot_progress_ext[2][i]=a[i]?a[i]:' ';boot_progress_ext[3][i]=b[i]?b[i]:' ';}
   boot_progress_ext[2][47]=boot_progress_ext[3][47]=0;
 }

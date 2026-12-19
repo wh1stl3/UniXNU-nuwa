@@ -156,6 +156,20 @@ extern volatile uint32_t native_aes_registered __attribute__((weak_import));
 extern volatile uint32_t native_aes_completed __attribute__((weak_import));
 extern volatile int nuwa_cryptex_os_stage __attribute__((weak_import));
 extern volatile int nuwa_cryptex_os_status __attribute__((weak_import));
+extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
+extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
+extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
+extern volatile uint32_t native_data_persist_gpt_after __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_pages __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_loaded __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_writes __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_errors __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_first_lba __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_present __attribute__((weak_import));
+extern volatile uint32_t native_data_tier_gib __attribute__((weak_import));
+extern volatile uint32_t native_data_bitmap_us __attribute__((weak_import));
+extern volatile int32_t nuwa_ram_block_reject __attribute__((weak_import));
+extern const char *volatile nuwa_data_persist_open_why __attribute__((weak_import));
 extern void bsd_log_lock_safe(void);
 extern void bsd_log_unlock(void);
 extern vnode_t rootvnode;
@@ -1439,6 +1453,29 @@ static void dumpStatusToUsb() {
 		uint32_t asc = (&nuwa_appsync_loaded_count != nullptr) ? nuwa_appsync_loaded_count : 0u;
 		snprintf(arow, sizeof(arow), "APPS staged=%d/%d appsync=%u\r\n", stg, sts, asc);
 		logRingPush(arow, strlen(arow));
+	}
+	{
+		char drow[220];
+		uint32_t st = (&native_data_persist_state != nullptr) ? native_data_persist_state : 0u;
+		uint32_t hdr = (&native_data_persist_header != nullptr) ? native_data_persist_header : 9u;
+		uint32_t g0 = (&native_data_persist_gpt != nullptr) ? native_data_persist_gpt : 0xffu;
+		uint32_t g1 = (&native_data_persist_gpt_after != nullptr) ? native_data_persist_gpt_after : 0xffu;
+		uint32_t gib = (&native_data_tier_gib != nullptr) ? native_data_tier_gib : 0u;
+		uint32_t bmus = (&native_data_bitmap_us != nullptr) ? native_data_bitmap_us : 0u;
+		int32_t rej = (&nuwa_ram_block_reject != nullptr) ? nuwa_ram_block_reject : 0;
+		uint64_t lba = (&native_data_persist_first_lba != nullptr) ? native_data_persist_first_lba : 0ULL;
+		uint64_t pgs = (&native_data_persist_pages != nullptr) ? native_data_persist_pages : 0ULL;
+		uint64_t pres = (&native_data_persist_present != nullptr) ? native_data_persist_present : 0ULL;
+		uint64_t ld = (&native_data_persist_loaded != nullptr) ? native_data_persist_loaded : 0ULL;
+		uint64_t wr = (&native_data_persist_writes != nullptr) ? native_data_persist_writes : 0ULL;
+		uint64_t er = (&native_data_persist_errors != nullptr) ? native_data_persist_errors : 0ULL;
+		const char *why = (&nuwa_data_persist_open_why != nullptr && nuwa_data_persist_open_why) ? nuwa_data_persist_open_why : "-";
+		snprintf(drow, sizeof(drow),
+		         "DATA st=%u hdr=%u gpt=%x/%x gib=%u lba=%llx pgs=%llu pres=%llu ld=%llu wr=%llu er=%llu bm=%uus rej=%d why=%s\r\n",
+		         st, hdr, g0, g1, gib, (unsigned long long)lba, (unsigned long long)pgs,
+		         (unsigned long long)pres, (unsigned long long)ld, (unsigned long long)wr,
+		         (unsigned long long)er, bmus, rej, why);
+		logRingPush(drow, strlen(drow));
 	}
 	const char *ftr = "=== END STATUS ===\r\n";
 	logRingPush(ftr, strlen(ftr));
