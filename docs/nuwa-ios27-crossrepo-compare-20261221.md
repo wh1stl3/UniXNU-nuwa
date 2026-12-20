@@ -65,6 +65,6 @@ pubglite55 `scripts/fileset-22G100-d64ap-symbols.json`（98 functions / 14 data 
 
 ## 建议下一步（未执行）
 
-1. 在 nuwa `board.toml` kernel_args 加 `wdt=-1`（546→554 B，仍 <608 B），或改 kernel 默认把两项 hygiene mode 置 OFF（如 fuxi 补丁）；重编 payload 后上机验证 slot 27/28/29 是否出现。若仍停在 50/51，再加 `PE_lockdown_iokit` 内部细分探针（需重新授权）区分 `StartIOKitMatching`/`ArmCpu::start`/`ml_wait_max_cpus`。
+1. 在 nuwa `board.toml` kernel_args 加 `wdt=-1`（546→554 B，仍 <608 B），或改 kernel 默认把两项 hygiene mode 置 OFF（如 fuxi 补丁）；重编 payload 后上机验证 slot 27/28/29 是否出现。若仍停在 50/51，再加 `PE_lockdown_iokit` 内部细分探针（需重新授权）区分 `StartIOKitMatching`/`ArmCpu::start`/`ml_wait_max_cpus`。（2026-12-21 已按 `wdt=-1` 执行 lto4，slot 27–29 仍未出现，见 `docs/nuwa-ios27-lto4-observation-20261221.md`。）
 2. 持久化阶段前在 `[payload.adt]` 加 `persistent_data = true`，消除 `/chosen/ephemeral-storage=1`。
 3. 如后续需要 AppleImage4 完整启动，可评估引入 `SoftwareAES` 并在 arm64e 下启用 `CONFIG_XNU_NATIVE_AES=y` + prelinked crypto bootstrap（当前 nuwa 用 `source`，直接开会触发 `NativeAES currently requires the qualified original AES/crypto prelink closure`）。

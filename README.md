@@ -1,6 +1,6 @@
 # UniXNU-nuwa
 
-**2026-12-21 iOS 27.0.1（24A446 / D94AP）：`vendor_boot_lto3.img`（78 个新 reviewed 绑定，4 Image4/TXM stub，kernel sha256 `6958e377…`）已刷入 `vendor_boot_b`；照片判读到达 slot 51（`PE_lockdown_iokit` 返回）、停在 slot 27（`bsd_init` 进入）之前，即 `vm_set_restrictions`/`kperf_init_early`；row 4 的 slots 45–49 与 row 5 的 slot 50 已变为完整固定色/白色，卡点从 slot 44→45 推进。详见 [docs/nuwa-ios27-lto3-observation-20261221.md](docs/nuwa-ios27-lto3-observation-20261221.md) 与 [docs/nuwa-ios27-prelink-78-bindings-20261221.md](docs/nuwa-ios27-prelink-78-bindings-20261221.md)。以下为 iOS 16 历史记录归档。**
+**2026-12-21 iOS 27.0.1（24A446 / D94AP）：`vendor_boot_lto4.img`（`kernel_args` 加 `wdt=-1`，BOOT_ARGS 553 B，4 Image4/TXM stub，kernel sha256 `6958e377…`）已刷入 `vendor_boot_b`；照片判读与 lto3 完全相同（到达 slot 51/26，row 2 的 slots 27–29 仍黑），说明 DEVELOPMENT 调度卫生检查 panic 不是 slot 50→27 的停因。slot 51 青色与 prng 写入同色，不能单独证明 `PE_lockdown_iokit()` 返回；停点仍在 `PE_lockdown_iokit`/`vm_set_restrictions`/`kperf_init_early` 之间。详见 [docs/nuwa-ios27-lto4-observation-20261221.md](docs/nuwa-ios27-lto4-observation-20261221.md)。以下为 iOS 16 历史记录归档。**
 
 **2026-12-16 Phase D-2：SM8550 ADSP 全链路（UFS LUN 4 `modem_a` 只读 FAT16 加载 `adsp_dtb`/`adsp` + TZ PAS `SubsysID=36/1` + SMEM 48B `$TOC` + GLINK-SMEM `PMIC_RTR_ADSP_APPS` + `qcom_battmgr` 实时电池/充电/USB 遥测）实机验收通过（`fe5ed56e` 实机 `50D672DB…C107`：`ADSP st=5 bat=6% 3345mV 880mA bst=1 usb=1/4944mV/356mA(max500) n=62`，iOS 状态栏同步显示真实电量 `6%` 与充电状态；同步验证 `flips=248 dir=248 cpy=0` 零拷贝与 `mobileactivationd` 零崩溃；方案 B 审查 PASS，未经 `deep_reviewer`）。**
 
