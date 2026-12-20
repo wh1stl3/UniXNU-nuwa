@@ -1,6 +1,6 @@
 # UniXNU-nuwa
 
-**2026-12-21 iOS 27.0.1（24A446 / D94AP）：`board.toml` 已扁平化为 iOS27-only，LTO 参考 + 移植 iPad17,3 fixture + vtable/数据绑定后 prelink 为 0 unresolved / 217 stubbed（corecrypto 0/0），新 `vendor_boot_lto2.img` 待刷；当前实机停在旧探针色块屏，卡点在 `STARTUP_SUB_SYSCTL` 之后、`machine_lockdown` 之前。详见 [docs/nuwa-ios27-prelink-fixture-port-20261221.md](docs/nuwa-ios27-prelink-fixture-port-20261221.md)。以下为 iOS 16 历史记录归档。**
+**2026-12-21 iOS 27.0.1（24A446 / D94AP）：`vendor_boot_lto2.img`（0 unresolved / 217 stubbed，kernel sha256 `3ef45f1d…`）已刷入 `vendor_boot_b` 并重启；照片判读到达 slot 44（`vm_commpage_init` 返回）、停在 slot 45（`mac_policy_initmach`/`vnguard_policy_init` 返回）之前，与 lto1 照片逐行一致。详见 [docs/nuwa-ios27-lto2-observation-20261221.md](docs/nuwa-ios27-lto2-observation-20261221.md)。以下为 iOS 16 历史记录归档。**
 
 **2026-12-16 Phase D-2：SM8550 ADSP 全链路（UFS LUN 4 `modem_a` 只读 FAT16 加载 `adsp_dtb`/`adsp` + TZ PAS `SubsysID=36/1` + SMEM 48B `$TOC` + GLINK-SMEM `PMIC_RTR_ADSP_APPS` + `qcom_battmgr` 实时电池/充电/USB 遥测）实机验收通过（`fe5ed56e` 实机 `50D672DB…C107`：`ADSP st=5 bat=6% 3345mV 880mA bst=1 usb=1/4944mV/356mA(max500) n=62`，iOS 状态栏同步显示真实电量 `6%` 与充电状态；同步验证 `flips=248 dir=248 cpy=0` 零拷贝与 `mobileactivationd` 零崩溃；方案 B 审查 PASS，未经 `deep_reviewer`）。**
 
