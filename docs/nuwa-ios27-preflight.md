@@ -93,20 +93,24 @@
 
 ## 7. `nuwa` 现有功能迁移矩阵（iOS 16 `20H392` → iOS 27 `24A446 arm64e`）
 
+> **Feature 不退化硬红线（见工作区 `docs/decisions.md` D11）**：`feat/ios-27.0.1-24a446` 从 iOS 16 迁过来的 Feature **必须与 iOS 16 已达成的全部功能保持一致——只能比 iOS 16 多，不能比 iOS 16 少**（精细调优可留到后期，但核心功能不可缺席；`NuwaUnportedDrivers27.cpp` 占位接口须随 Stage 2 逐组迁移直至清空）。
+
 | 模块 | 策略 | 迁移说明 |
 | --- | --- | --- |
-| **Display / QSEED3Lite** | **复用 + 重建 ABI** | QSEED3Lite 硬件缩放算法复用；`OriginalLegacyFramebufferABI`、`27` 系列桥接（`build-nuwa-legacy-display-27.py`）按 `24A446` `IOMobileFramebufferLegacy`（379 slots）重建，同步对接上游 UBWC 4.0 |
-| **120 Hz LTPO** | **复用** | `NuwaPanelCore.h`、`INTF_1_TE` `VSYNC_COUNT` 减半、`GIC_SPI 83` 硬件 VBlank IRQ 与亮度/唤醒恢复逻辑与 OS 版本无关，直接复用 |
-| **NativeMetal (零 Vulkan)** | **按 arm64e 重建** | 基于 `UniXNU-upstream/drivers/NativeMetal@82c2454f` 与 `scripts/build-adreno-metal-plugin.py` 为 `24A446 arm64e` 重新构建并 4K 签名；检查 QuartzCore/RenderBox 兼容补丁 |
-| **FTS 触控 + 按键** | **复用 + 重建 HID ABI** | `FtsTouchCore`、SMMU bypass `0xa3` 与 `IOLock` 串行化复用；`IOHIDDevice`（207 slots）与 `gen-hid27-abi.py` 按 `24A446` 重建 |
-| **Wi-Fi (`Ath12kWifi`)** | **复用 + 重建用户态** | 内核 `Ath12kWifi` 复用并吸收 `UniXNU-sheng` MHI M3 唤醒等待修复；`wpa_supplicant` 等用户态按 `24A446` 构建/复用 `build-boot-runtime.py` |
-| **蓝牙 (`QcaBluetooth`)** | **复用 + 核对 `bluetoothd`** | `QcaBluetooth` 主线已声明支持 `24A446`；原 `20H392 bluetoothd` 二进制补丁需按 `24A446` 核对或采用 `pubglite55` `ipados27-bluetooth-native` 方案 |
-| **音频 (`WCD938x` / `NativeIOA2Audio`)** | **升级/重建** | 评估直接采用 `UniXNU-upstream/drivers/NativeIOA2Audio@b96ef3d6` + `Sm8550AudioReach`，保留 `AMIC1/ADC1`、`bobb1` `AUTO` 与 60 ms `lead_frames` 经验 |
-| **VPU30 (`QcomIris`)** | **按 24A446 重建** | `QcomIris@99942ebc` 已支持 `24A446`，需替换 `20H392` 专有的 `VtHost` `0xa68` 偏移与沙盒白名单 |
-| **息屏休眠 + CpuFreq** | **复用** | `NuwaSleep`、`NuwaCpuFreqPolicy.h` 与 `USB` 防误睡抑制可直接复用 |
-| **AppSync / `IPAInstaller`** | **按 24A446 重建** | 复用 `UniXNU-upstream/scripts/appsync/` 的 `24A446` 4K AppSync + `arm64e` PAC 适配，替换 `20H392` 构建产物 |
-| **D10 稀疏 Data 自动扩容** | **复用** | `NuwaDataDelta.h` / 批量位图 I/O / 动态 GPT 门禁逻辑完全复用，**仅需基于 iOS 27 `skip-setup` 基础种子重新生成 4 档差量包** |
-| **`NuwaBootPrefs` / `text-fixups`** | **按 24A446 重建/退役** | **`20H392` dyld cache 专有偏移（`ls_fixup`/`madgate_fixup`/`sb_fixup`/`UIDictationController`/`WBSHistoryServiceStore`）全部退役**；按 `24A446` `owner-compat-inject` 与上游 `build-boot-runtime.py` 重建 |
+| **多档配置兼容（8G/12G + 128/256/512G）** | **必须保持一包通刷** | RAM（`8G / 12G`）由内核窗外内存采纳运行时动态适配；ROM 基于 `24A446` `skip-setup` 稀疏 `DBRDISK1` 种子重新生成 **`NUWADLT1` 多档差量包**（`92 / 206 / 210 / 450 GiB` 开机自动匹配，fail-closed 护盘，不新增 `BOOT_ARGS`） |
+| **Display / QSEED3Lite + UBWC 4.0** | **复用 + 重建 ABI** | QSEED3Lite 硬件缩放复用并默认对齐 **`1320×2934 @3x`**（满屏 0% 拉伸无黑边）；`OriginalLegacyFramebufferABI` 按 `24A446` 重建，同步协同验证上游 `UBWC 4.0` 压缩直扫 |
+| **120 Hz LTPO** | **复用** | `NuwaPanelCore.h`、`INTF_1_TE` `VSYNC_COUNT` 减半、`GIC_SPI 83` 硬件 VBlank IRQ 与 `DBV=328` / 唤醒恢复逻辑直接复用 |
+| **NativeMetal (零 Vulkan)** | **按 arm64e 重建** | 基于 `UniXNU-upstream/drivers/NativeMetal@82c2454f` 与 `Adreno740` 为 `24A446 arm64e` 构建并 4K 签名；Stage 2 评估合入 `UniXNU-sheng` GPU IFPC |
+| **FTS 触控 + 按键 + 曲面防误触** | **复用 + 后期升级** | `FtsTouchCore`、SMMU bypass、1-based ID、`IOLock` 串行化、`NuwaEdgeFilter.h` 与中断物理按键直接复用，`24A446` HID ABI 重建；Stage 3 升级为 OEM 级分区/抬手补发/slot 独立防误触 |
+| **Wi-Fi (`Ath12kWifi`) + 跨重启自动重连** | **复用 + 重建用户态** | 内核 `Ath12kWifi` 复用并吸收 `UniXNU-sheng` MHI M3 唤醒等待修复；`wpa_supplicant`、`MNT_UNION` 只读根穿透与 Keychain/SC 持久化完整迁移 |
+| **蓝牙 (`QcaBluetooth`)** | **复用 + 核对 `bluetoothd`** | `QcaBluetooth` 全栈（搜索/配对/A2DP）完整迁回，核对 `24A446 bluetoothd` 4K 重签与 `0x2005` 补丁 |
+| **音频 (`WCD938x` / `NativeIOA2Audio`)** | **升级/重建** | 保留外放 + `AMIC1/ADC1` 录音闭环（`bobb1` `AUTO` + `60 ms lead_frames`），评估对接 `NativeIOA2Audio@b96ef3d6` + `Sm8550AudioReach` |
+| **VPU30 (`QcomIris`)** | **按 24A446 重建** | `QcomIris@99942ebc` 已支持 `24A446`，按 `24A446` `IOSurface`/沙盒白名单重建 `VtHost`/`VtParavirt` |
+| **息屏休眠 + CpuFreq + 温控** | **复用 + 调度增强** | `NuwaSleep`、`NuwaCpuFreqPolicy.h`（200 ms 触摸 Boost/视频防误锁频/空闲降 OPP）、PSCI 核掉电完整复用；Stage 2 评估补入 `sheng-edge-prime-cpu` |
+| **电池 / 快充 / USB VBUS 防抖 / UCSI PD** | **复用 + 补齐 PD** | 锁屏首帧充电、`ShengChargeAuth`、USB VBUS 3 拍防抖完整复用；Stage 2 补齐 **`owner=32779` UCSI PD 握手**突破 QC3.0 12W 上限 |
+| **马达 / 手电筒 / RTC / `last-hang`** | **全量迁回** | PM8550B 线性马达（`/product/haptics` + `Actuator`）、双 LED 手电筒（`NuwaFlash`）、PMK8550 只读 RTC 墙钟差值持久化、无锁 `last-hang` 诊断全量迁回 |
+| **应用生态（AppSync → 原生 App Store）** | **升级主线** | 保留 `24A446` 4K AppSync + `IPAInstaller` 脱机侧载，Stage 3 按 `nx789j` 路线 1 落地原生 Apple ID / iCloud / 独立 APNs / 原生 App Store |
+| **`NuwaBootPrefs` / `text-fixups`** | **按 24A446 重建/退役** | `20H392` dyld cache 专有偏移全部退役；保留 `/Applications` 固定 `fsid_t` + `.csstore` 清理，按 `24A446` 重建 |
 
 ---
 
@@ -163,6 +167,16 @@
    - 实机稳定进入 iOS 27.0.1 桌面、真实手指触控解锁与滑动流畅；
    - `NativeMetal` 渲染正常、120 Hz VBlank 稳定、`1320×2934 @3x` 满屏无黑边；
    - 重启持久化与 `BOOT_ARGS < 608 B` 门禁通过。
+
+### Stage 2：全量 iOS 16 Feature 对齐 + 多档配置兼容 + 性能/快充补齐
+- **目标**：100% 迁回 iOS 16 已具备的所有外设与系统能力（只多不少），清空 `NuwaUnportedDrivers27.cpp` 占位：
+  1. 迁回 **Wi-Fi 跨重启自动重连** + **WCN7850 蓝牙（搜索/配对/A2DP）** + **WCD938x 扬声器/AMIC1 录音** + **PM8550B 线性马达** + **双 LED 手电筒** + **PMK8550 RTC 持久化** + **真息屏休眠/秒唤醒** + **QcomIris VPU30 硬解** + **USB VBUS 防抖 / `last-hang`**；
+  2. 基于 `24A446` `skip-setup` 稀疏种子重建 **`NUWADLT1` 多档差量包（`92 / 206 / 210 / 450 GiB`）**，并验证 **`8G / 12G RAM` + 全系存储配置一包通刷**；
+  3. 补齐 **`owner=32779` UCSI PD 握手**（联合 `ShengChargeAuth` 突破 QC3.0 12W 上限），协同验证 **UBWC 4.0 + QSEED3Lite** 与 `UniXNU-sheng` **GPU IFPC / `edge-prime-cpu`** 调度调优。
+
+### Stage 3：原生生态闭环 + iOS 27 增量新特性
+- 参照 `nx789j-hakios-ios26` 路线 1 落地 **原生 Apple ID + iCloud + 独立 APNs + 原生 App Store**（保留脱机 `IPAInstaller`）；
+- 推进 **OEM 级曲面防误触**（分区 + 抬手补发点击 + 按 slot 独立过滤）、**SLPI/SSC 自动旋屏与光感**、以及 **摄像头拍照**。
 
 ---
 
