@@ -1620,6 +1620,552 @@
       "original_sha256": "0fbf5793921c9535ba060e5d361af4cc64c01a423f783e572633e5b560df0b9d",
       "native_symbol": "__ZN17IOSharedDataQueue4peekEv",
       "evidence": "Paired vtable slot identity: original 0xfffffff00b3697a8 and native __ZN17IOSharedDataQueue4peekEv occupy the same virtual slot in 1 paired vtables whose class layouts and PAC slots agree (fileset vtable-layout pairs)."
+    },
+    {
+      "original": "0xfffffff00abdeb5c",
+      "original_size": 12,
+      "original_sha256": "7a6e19c0a1c733f7f867d31e962d8f3f2e21ef8a9e9e005fb467c251d1eb12fd",
+      "native_symbol": "_lck_mtx_gate_open",
+      "evidence": "3-instruction wrapper calling _gate_open; reference _lck_mtx_gate_open is identical."
+    },
+    {
+      "original": "0xfffffff00abdeb78",
+      "original_size": 12,
+      "original_sha256": "58da13a6911110ea740bff1c5aba0abdd70ee92c705568c03685d35cbacf8c18",
+      "native_symbol": "_lck_mtx_gate_steal",
+      "evidence": "3-instruction wrapper calling _gate_steal; reference _lck_mtx_gate_steal is identical."
+    },
+    {
+      "original": "0xfffffff00abdeb84",
+      "original_size": 712,
+      "original_sha256": "5090907b66c476e49c8f73d4cfe15de1b9056fa056e72ccb5295ead4d685603e",
+      "native_symbol": "_lck_mtx_gate_wait",
+      "evidence": "178-instruction gate wait referencing __NSConcreteStackBlock and calling _gate_wait; reference _lck_mtx_gate_wait has the same length and references."
+    },
+    {
+      "original": "0xfffffff00abe5c30",
+      "original_size": 824,
+      "original_sha256": "43041e64d3ca37abff6a7fb0ce6a3079dd3cb6aefd350c6c642563164cbe63b2",
+      "native_symbol": "_processor_info",
+      "evidence": "206-instruction function called by host_processor_info and __Xprocessor_info, calling _cpu_info and checking the com.apple.private.kernel.cpu-counters-info entitlement; reference _processor_info occupies the same gap; native symbol _processor_info."
+    },
+    {
+      "original": "0xfffffff00abff7fc",
+      "original_size": 748,
+      "original_sha256": "eb5736547143044e94793c95a3300f7da1c728f153d22bd45793c8b4894bb207",
+      "native_symbol": "_sched_enable_acc_rail",
+      "evidence": "187-instruction function calling _pulled_thread_queue_flush and _sched_update_powered_cores_drops_lock and machine_routines_common.c strings; reference _sched_enable_acc_rail (167 insns) has the same calls and no THREAD_NULL string; sits before _sched_disable_acc_rail with a constant +20 insn delta."
+    },
+    {
+      "original": "0xfffffff00abffae8",
+      "original_size": 856,
+      "original_sha256": "e0c3e9d9159c423c90b8ac5bb716871673052223f06a40dd22886f14d8d71940",
+      "native_symbol": "_sched_disable_acc_rail",
+      "evidence": "214-instruction function with the THREAD_NULL panic string, _panic and the sched_prim.c wakeup path; reference _sched_disable_acc_rail (194 insns) has the same strings/calls; follows _sched_enable_acc_rail."
+    },
+    {
+      "original": "0xfffffff00acf59dc",
+      "original_size": 32,
+      "original_sha256": "d08fe312ad2fd55cf7f478d70ab0ae1e1fad8ee136aaf049c2ae16ea39167c00",
+      "native_symbol": "_mach_vm_region",
+      "evidence": "Instruction-for-instruction identical to reference _mach_vm_region (bti/cbz x0/mov w8,#9/cmp w3,#0xa/csel/b/ret); native _mach_vm_region has the same body with a tail branch to _vm_map_region."
+    },
+    {
+      "original": "0xfffffff00ad3d814",
+      "original_size": 16,
+      "original_sha256": "d2270f6d035f4193bfbf3470d3d5d6ac58af5ce52256fbc168adf60dc8941e69",
+      "native_symbol": "_ml_get_wake_timebase",
+      "evidence": "4-instruction getter loading the wake timebase global (_wake_abstime) and returning it; identical to reference _ml_get_wake_timebase (4 insns); sits after _cpu_number before _ml_wait_for_cpu_signal_to_enable."
+    },
+    {
+      "original": "0xfffffff00ad449d0",
+      "original_size": 72,
+      "original_sha256": "70c01cf568a210d3abd5353036159dfac4da5df7290c552ff007139d1bec104c",
+      "native_symbol": "_ml_stack_remaining",
+      "evidence": "18-instruction stack-bound check and SP-minus-stack-base return; matches native _ml_stack_remaining (17 insns) between _ml_at_interrupt_context and _ml_get_abstime_offset."
+    },
+    {
+      "original": "0xfffffff00ad44a38",
+      "original_size": 16,
+      "original_sha256": "e98ef24d119e34f4385be20c52202f32494d7f5e574a328216639fcd0fbebac7",
+      "native_symbol": "_ml_set_reset_time",
+      "evidence": "Stores x0 into the wake_conttime global (same address referenced by _ml_arm_sleep and IOPMrootDomain::powerChangeDone); Apple build HAS_CONTINUOUS_HWCLOCK=1, native build emits a no-op ret."
+    },
+    {
+      "original": "0xfffffff00ad52ec0",
+      "original_size": 16,
+      "original_sha256": "094bed0478ff1779a15e35e2d70111212ba82096897f577d326d61d50b4f09ab",
+      "native_symbol": "__get_commpage_priv_address",
+      "evidence": "4-instruction getter immediately followed by commpage_is_in_pfz64 (mov w0,#0; ret), matching the reference order _commpage_populate -> __get_commpage_priv_address -> _commpage_is_in_pfz64."
+    },
+    {
+      "original": "0xfffffff00ad7157c",
+      "original_size": 72,
+      "original_sha256": "672d0c941eb4fa50f415f1b3c3d5a27553c031a40ab3c02037a1fb1e1a79de3c",
+      "native_symbol": "_memchr",
+      "evidence": "18-instruction byte search loop (ldrsb/cmp/write index/pointer-auth return or NULL) matching reference _memchr between _strsep and _url_decode."
+    },
+    {
+      "original": "0xfffffff00adcf224",
+      "original_size": 68,
+      "original_sha256": "de371781b2bacce03f801c680369e666a1da09bac25b2eca609125e9e9ca095a",
+      "native_symbol": "_vnode_setasnamedstream",
+      "evidence": "17-instruction wrapper calling _vnode_setasnamedstream_internal; native _vnode_setasnamedstream (21 insns) is the same wrapper; reference gap order matches."
+    },
+    {
+      "original": "0xfffffff00add2fa8",
+      "original_size": 112,
+      "original_sha256": "a7a3165f32ab7fe300fa60a67af598296e10ebef933cb50169761be21b69cbdf",
+      "native_symbol": "_vfs_context_create",
+      "evidence": "28-instruction function calling current_thread_ro, kalloc_type_impl_internal, kauth_cred_ref (plus thread_reference in 24A446) between _vfs_context_cwd and _vfs_context_create_with_proc; reference _vfs_context_create (27 insns) occupies the same gap; native symbol unique."
+    },
+    {
+      "original": "0xfffffff00ade2bc4",
+      "original_size": 420,
+      "original_sha256": "12feea8414360c7fd27b3200a6f8b2bb758b8860d388828713d260d500078739",
+      "native_symbol": "_fifo_select",
+      "evidence": "105-instruction fifo_select calling _soo_select with _fifoops; reference _fifo_select (129 insns) calls _soo_select; sits before _fifo_ioctl."
+    },
+    {
+      "original": "0xfffffff00ade2d68",
+      "original_size": 456,
+      "original_sha256": "9bb9a0fb2bd1f10407977f192486f49fb999a542832898886266060c7f875950",
+      "native_symbol": "_fifo_ioctl",
+      "evidence": "114-instruction fifo_ioctl calling _soo_ioctl with _fifoops; reference _fifo_ioctl (136 insns) calls _soo_ioctl; sits after _fifo_select."
+    },
+    {
+      "original": "0xfffffff00b0a3c60",
+      "original_size": 84,
+      "original_sha256": "5044ae89b8d45bd1af205c4c6c397e9491ee437bda1fbf97561d166f35a35522",
+      "native_symbol": "_csfg_get_csblob",
+      "evidence": "21-instruction wrapper calling _ubc_cs_blob_get; reference _csfg_get_csblob (32 insns) calls _ubc_cs_blob_get and sits between _csfg_get_teamid and _csfg_get_prod_signed."
+    },
+    {
+      "original": "0xfffffff00b0a7534",
+      "original_size": 68,
+      "original_sha256": "a3da2d5d99d9ad804d9107ad5eea2fa5d3afdfd258b0eb48f526e792b9344122",
+      "native_symbol": "_fg_get_vnode",
+      "evidence": "Checks fg_type==1 and returns fg_data.fg_vnode at +0x38; sits after _dupfdopen and before _fp_getfvp exactly like reference/native _fg_get_vnode."
+    },
+    {
+      "original": "0xfffffff00b0de85c",
+      "original_size": 56,
+      "original_sha256": "d9fd6a03beca0a63ec1e981e25d9253b8aff0a7b090982d9e308b2893797c8dc",
+      "native_symbol": "_proc_isinitproc",
+      "evidence": "Loads _initproc, authenticates the pointer and returns p == _initproc; reference _proc_isinitproc sits between _proc_is64bit_data and _proc_setpidversion."
+    },
+    {
+      "original": "0xfffffff00b0e51a8",
+      "original_size": 160,
+      "original_sha256": "5f005f9c0a6282e57cc8b3a476a86bf53d2b50d148d7da82b71a94c67128cb81",
+      "native_symbol": "_proc_set_syscall_filter_index",
+      "evidence": "40-instruction function hashing w1 over _mig_buckets/_mig_table_max_displ and writing w2 to bucket+4; reference _proc_set_syscall_filter_index (35 insns) references the same two globals; native symbol unique."
+    },
+    {
+      "original": "0xfffffff00b13e824",
+      "original_size": 140,
+      "original_sha256": "d5fb4232b80801ca4412e4a777e48db7304882233f7d36defa3ff922888bb56e",
+      "native_symbol": "_ubc_upl_commit_range",
+      "evidence": "35-instruction function calling _upl_commit_range and deallocating the empty UPL; reference _ubc_upl_commit_range (39 insns) sits between _ubc_upl_commit and _ubc_upl_abort."
+    },
+    {
+      "original": "0xfffffff00b24a32c",
+      "original_size": 228,
+      "original_sha256": "8ddf87674a3bfa2b0fcf4bc2bd6520626211f3a43012ea2d811f9e4ca36b8086",
+      "native_symbol": "_bdevsw_isfree",
+      "evidence": "57-instruction memcmp loop over _bdevsw entries; reference _bdevsw_isfree (47 insns) calls _memcmp and references _bdevsw/_nobdev; native _bdevsw_isfree (58 insns) same."
+    },
+    {
+      "original": "0xfffffff00b24b220",
+      "original_size": 96,
+      "original_sha256": "282d9e7d424e8748ba2d0c5ec5431efd2f7a5f01988b4631983b035632602b92",
+      "native_symbol": "_OSTestAndSet",
+      "evidence": "24-instruction atomic bit test-and-set loop using ldrb/casb on (base, index) returning whether the bit was already set; matches reference _OSTestAndSet order."
+    },
+    {
+      "original": "0xfffffff00b24b280",
+      "original_size": 100,
+      "original_sha256": "d1205be21f738d46b8c48262d1705eba0a111861fb42c4c294d90cfb2fccef85",
+      "native_symbol": "_OSTestAndClear",
+      "evidence": "25-instruction atomic bit test-and-clear loop using casb with inverted mask; matches reference _OSTestAndClear order after _OSTestAndSet."
+    },
+    {
+      "original": "0xfffffff00b250e6c",
+      "original_size": 180,
+      "original_sha256": "7b6cc13446c62561c25cabc850ed5e402c7804476c608a5d95906750adf2b6b8",
+      "native_symbol": "__ZN7OSArray11withObjectsEPPK8OSObjectjj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b250e6c (45 insns) sits between paired __ZN7OSArray12withCapacityEj and __ZN7OSArray9withArrayEPKS_j; reference __ZN7OSArray11withObjectsEPPK8OSObjectjj at 0xfffffff0077ca59c (51 insns); native __ZN7OSArray11withObjectsEPPK8OSObjectjj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b250f20",
+      "original_size": 172,
+      "original_sha256": "7b64c2f8f97eef59eb2b9db5bc45387ddf0fef01308b67bb5ce5ee2808f5676f",
+      "native_symbol": "__ZN7OSArray9withArrayEPKS_j",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b250f20 (43 insns) sits between paired __ZN7OSArray11withObjectsEPPK8OSObjectjj and __ZN7OSArray9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE; reference __ZN7OSArray9withArrayEPKS_j at 0xfffffff0077ca668 (49 insns); native __ZN7OSArray9withArrayEPKS_j is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b254da4",
+      "original_size": 156,
+      "original_sha256": "dc6c5e12ccff649185c12c5743ae8fc3d573bfde1b401fee8d487d46e9d9ae11",
+      "native_symbol": "__ZN6OSData12withCapacityEj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b254da4 (39 insns) sits between paired __ZN6OSDataC2Ev and __ZN6OSData9withBytesEPKvj; reference __ZN6OSData12withCapacityEj at 0xfffffff0077ce9fc (45 insns); native __ZN6OSData12withCapacityEj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b254f98",
+      "original_size": 156,
+      "original_sha256": "b1324e1dde2ca9212b56d6916cb760d99d6dd12999bac1df294a86cd0642fe94",
+      "native_symbol": "__ZN6OSData8withDataEPKS_",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b254f98 (39 insns) sits between paired __ZN6OSData15withBytesNoCopyEPvj and __ZN6OSData8withDataEPKS_jj; reference __ZN6OSData8withDataEPKS_ at 0xfffffff0077cec38 (45 insns); native __ZN6OSData8withDataEPKS_ is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b255034",
+      "original_size": 180,
+      "original_sha256": "ba5990b79839eb5b742e2012633dceeb0974eaa6f0846aea58bd7ba75cf50349",
+      "native_symbol": "__ZN6OSData8withDataEPKS_jj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b255034 (45 insns) sits between paired __ZN6OSData8withDataEPKS_ and __ZN6OSData14clipForCopyoutEv; reference __ZN6OSData8withDataEPKS_jj at 0xfffffff0077cecec (51 insns); native __ZN6OSData8withDataEPKS_jj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b257cb4",
+      "original_size": 156,
+      "original_sha256": "133fd4bf17440028fa850f07255f12208defc64239acea89ed58710901695c8a",
+      "native_symbol": "__ZN12OSDictionary12withCapacityEj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b257cb4 (39 insns) sits between paired __ZN12OSDictionaryC2Ev and __ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSSymboljj; reference __ZN12OSDictionary12withCapacityEj at 0xfffffff0077d1eb4 (45 insns); native __ZN12OSDictionary12withCapacityEj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b257d50",
+      "original_size": 196,
+      "original_sha256": "ddd70ffb8b0c383780311fbe796d926a5e47839e9e20746f708b93a7086a5b47",
+      "native_symbol": "__ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSSymboljj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b257d50 (49 insns) sits between paired __ZN12OSDictionary12withCapacityEj and __ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSStringjj; reference __ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSSymboljj at 0xfffffff0077d1f68 (55 insns); native __ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSSymboljj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b257e14",
+      "original_size": 196,
+      "original_sha256": "58f8f68eee3d45877a1dcbee7fae9415b0135354195d72105bbc1e54c731f0a6",
+      "native_symbol": "__ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSStringjj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b257e14 (49 insns) sits between paired __ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSSymboljj and __ZN12OSDictionary14withDictionaryEPKS_j; reference __ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSStringjj at 0xfffffff0077d2044 (55 insns); native __ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSStringjj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b257ed8",
+      "original_size": 172,
+      "original_sha256": "a9b23983c0c2b7204bd9f6a29f8ccd2ef44f652a39fbb4ca789ba1f3b9854f48",
+      "native_symbol": "__ZN12OSDictionary14withDictionaryEPKS_j",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b257ed8 (43 insns) sits between paired __ZN12OSDictionary11withObjectsEPPK8OSObjectPPK8OSStringjj and __ZN12OSDictionary9setObjectERK11OSSharedPtrIK8OSSymbolERKS0_IK15OSMetaClassBaseE; reference __ZN12OSDictionary14withDictionaryEPKS_j at 0xfffffff0077d2120 (49 insns); native __ZN12OSDictionary14withDictionaryEPKS_j is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b281b58",
+      "original_size": 80,
+      "original_sha256": "a62a6a6b254335aef786c6ca6114f463eaf4c4f2822bd3fad59b342cbe173eaf",
+      "native_symbol": "__ZN8OSNumber10withDoubleEd",
+      "evidence": "Stores numberOfBits=63 at +12 and the double at +16 after OSNumber::gMetaClass alloc; reference withDouble (22 insns) sits between withNumber and withFloat; native withDouble is the same factory."
+    },
+    {
+      "original": "0xfffffff00b283264",
+      "original_size": 180,
+      "original_sha256": "1cb05e72c8cf3e1ced250be16ff0ee93272b1daf49eb5846f7859940de3961b1",
+      "native_symbol": "__ZN12OSOrderedSet12withCapacityEjPFiPK15OSMetaClassBaseS2_PvES3_",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b283264 (45 insns) sits between paired __ZN12OSOrderedSetC2Ev and None; reference __ZN12OSOrderedSet12withCapacityEjPFiPK15OSMetaClassBaseS2_PvES3_ at 0xfffffff007802584 (51 insns); native __ZN12OSOrderedSet12withCapacityEjPFiPK15OSMetaClassBaseS2_PvES3_ is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b285abc",
+      "original_size": 156,
+      "original_sha256": "db3606d5cdf8be6d6f2ea791506ebc8157abd934b9063e5cc1d50c15c0119905",
+      "native_symbol": "__ZN11OSSerialize12withCapacityEj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b285abc (39 insns) sits between paired __ZN11OSSerializeC2Ev and __ZN12OSSerializer9MetaClassC1Ev; reference __ZN11OSSerialize12withCapacityEj at 0xfffffff00780511c (45 insns); native __ZN11OSSerialize12withCapacityEj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b285dc4",
+      "original_size": 176,
+      "original_sha256": "947904974f2a81878aca38fe476fb25fcd871ae161a49f28a1072c8280c27657",
+      "native_symbol": "__ZN12OSSerializer9forTargetEPvPFbS0_S0_P11OSSerializeES0_",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b285dc4 (44 insns) sits between paired __ZN12OSSerializerC2Ev and None; reference __ZN12OSSerializer9forTargetEPvPFbS0_S0_P11OSSerializeES0_ at 0xfffffff00780543c (50 insns); native __ZN12OSSerializer9forTargetEPvPFbS0_S0_P11OSSerializeES0_ is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b287970",
+      "original_size": 172,
+      "original_sha256": "d1ea43b579dbbdd218d98e26a71a8f130a765167e4e8780099afb3607fc734ef",
+      "native_symbol": "__ZN5OSSet9withArrayEPK7OSArrayj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b287970 (43 insns) sits between paired None and __ZN5OSSet7withSetEPKS_j; reference __ZN5OSSet9withArrayEPK7OSArrayj at 0xfffffff007807284 (49 insns); native __ZN5OSSet9withArrayEPK7OSArrayj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b287a1c",
+      "original_size": 172,
+      "original_sha256": "45c46b9832a77b7c3c6927b35d481c76236ccb42d914094a1a0e6f5c96841083",
+      "native_symbol": "__ZN5OSSet7withSetEPKS_j",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b287a1c (43 insns) sits between paired __ZN5OSSet9withArrayEPK7OSArrayj and __ZN5OSSet9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE; reference __ZN5OSSet7withSetEPKS_j at 0xfffffff007807348 (49 insns); native __ZN5OSSet7withSetEPKS_j is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b288d40",
+      "original_size": 156,
+      "original_sha256": "bc063de073ca62afcd1909c0dc1a1f416baa3716fa5e788546eb8c1fac80a309",
+      "native_symbol": "__ZN8OSString10withStringEPKS_",
+      "evidence": "39-instruction factory between initWithStringOfLength and withCString; reference withString(const OSString*) (45 insns) occupies the same gap."
+    },
+    {
+      "original": "0xfffffff00b288e78",
+      "original_size": 156,
+      "original_sha256": "9236f3a5c7a234e4e5a0e81f9d8f9bbb6b82ee54e93ceeb768977d65a9ffe8bf",
+      "native_symbol": "__ZN8OSString17withCStringNoCopyEPKc",
+      "evidence": "39-instruction factory between withCString and withCString(len); reference withCStringNoCopy(const char*) (45 insns) occupies the same gap."
+    },
+    {
+      "original": "0xfffffff00b2a2b48",
+      "original_size": 312,
+      "original_sha256": "b3bf046d54c938e2852e4f883497fade62495e55d9252118565cedf851faedf2",
+      "native_symbol": "_SHA1Init",
+      "evidence": "Calls __bzero, __stack_chk_fail and memcpy; sits between _SHA512_Final and _SHA1Final like reference _SHA1Init (69 insns); native _SHA1Init (65 insns) has the same call set."
+    },
+    {
+      "original": "0xfffffff00b2a2c80",
+      "original_size": 476,
+      "original_sha256": "4ebb36536d0587d7ea0952c0b28459560d46e060df8077570a863bbf113b358c",
+      "native_symbol": "_SHA1Update",
+      "evidence": "Calls __bzero, __stack_chk_fail and memcpy; sits between _SHA512_Final and _SHA1Final like reference _SHA1Update (105 insns); native _SHA1Update (101 insns) has the same call set."
+    },
+    {
+      "original": "0xfffffff00b2ab224",
+      "original_size": 480,
+      "original_sha256": "3f21607e62db53e169f450e71e5709d99c453f12a5b7660017fe5b0217d36d94",
+      "native_symbol": "__ZN9IOService14SearchPropertyEPKcS1_yPP8OSObjectPFiP15OSMetaClassBase5IORPCE",
+      "evidence": "120-instruction SearchProperty matching native SearchProperty (117 insns) in structure: builds the IORPC, calls the callback or OSMetaClassBase::Invoke, checks reply scalar counts, casts reply to OSDictionary and returns 0xe00002bf/0xe00002c2."
+    },
+    {
+      "original": "0xfffffff00b2be7d0",
+      "original_size": 140,
+      "original_sha256": "6a685953a6ab8fbe4aaf68fbf45853f960265a50aa96666080c0bf8c87cda651",
+      "native_symbol": "__Z20IODTMatchNubWithKeysP15IORegistryEntryPKc",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b2be7d0 (35 insns) sits between paired __Z18IODTCompareNubNamePK15IORegistryEntryP8OSStringR11OSSharedPtrIS2_E and __Z23IODTFindMatchingEntriesP15IORegistryEntryjPKc; reference __Z20IODTMatchNubWithKeysP15IORegistryEntryPKc at 0xfffffff00783ea5c (39 insns); native __Z20IODTMatchNubWithKeysP15IORegistryEntryPKc is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b2c8fa0",
+      "original_size": 192,
+      "original_sha256": "120da452f81eb5de6d918c9ab7f4697dd91d2699448e47f97b2a0dd7aba12922",
+      "native_symbol": "__ZN15IORegistryEntry16propertyHasValueEPKcPK8OSObject",
+      "evidence": "48-instruction overload second in the gap after propertyHasValue(OSString*, OSObject*); reference has propertyHasValue(const char*, OSObject*) second; native symbol unique."
+    },
+    {
+      "original": "0xfffffff00b2e5f8c",
+      "original_size": 16,
+      "original_sha256": "ecb0408972721ef9ee1df992c8548c4311d7c3ec7ae3a65a5f389d667b95bc8c",
+      "native_symbol": "__ZN9IOService18getResourceServiceEv",
+      "evidence": "4-instruction getter between getPMRootDomain and setPlatform; native getResourceService is the same 3-instruction getter; APFS (the stub owner) calls it; reference gap has getResourceService here."
+    },
+    {
+      "original": "0xfffffff00b2e9c6c",
+      "original_size": 260,
+      "original_sha256": "08ca51272dc2d937677ed84c36450b58d67886b076772d6d6ccebac8db137148",
+      "native_symbol": "__ZN9IOService12nameMatchingEPKcP12OSDictionary",
+      "evidence": "65-instruction nameMatching calling OSSymbol::withCString and referencing _gIONameMatchKey/OSDictionary::gMetaClass; reference nameMatching(const char*, OSDictionary*) (75 insns) is 4th in the gap; native symbol unique."
+    },
+    {
+      "original": "0xfffffff00b2ea5cc",
+      "original_size": 344,
+      "original_sha256": "0cae8d1c42f33872931b54e1bc3d29a14307efea30545f23fa58e58106d17f8f",
+      "native_symbol": "__ZN9IOService23registryEntryIDMatchingEyP12OSDictionary",
+      "evidence": "86-instruction function referencing OSDictionary::gMetaClass and OSNumber::gMetaClass; reference registryEntryIDMatching(uint64, OSDictionary*) (100 insns) has the same refs; sits second in the propertyMatching..passiveMatch gap."
+    },
+    {
+      "original": "0xfffffff00b304910",
+      "original_size": 32,
+      "original_sha256": "8664e99f954ac8cfac7f94a5149a5f0b8eb2dc0e594f16a9208e287047afbb42",
+      "native_symbol": "__ZN9IOService13getPowerStateEv",
+      "evidence": "8-instruction getter; reference getPowerState sits before getDesiredPowerState between getAggressiveness and askChangeDown."
+    },
+    {
+      "original": "0xfffffff00b315554",
+      "original_size": 196,
+      "original_sha256": "fed0349a4cf922d6b0d422710bbb693b995e65b77e038bdbacf6929fc57803d4",
+      "native_symbol": "__ZN22IOInterruptEventSource20interruptEventSourceEP8OSObjectPFvS1_PS_iEP9IOServicei",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b315554 (49 insns) sits between paired __ZN22IOInterruptEventSourceC2Ev and __ZN22IOInterruptEventSource20interruptEventSourceEP8OSObjectP9IOServiceiU13block_pointerFvPS_iE; reference __ZN22IOInterruptEventSource20interruptEventSourceEP8OSObjectPFvS1_PS_iEP9IOServicei at 0xfffffff00789bbb4 (55 insns); native __ZN22IOInterruptEventSource20interruptEventSourceEP8OSObjectPFvS1_PS_iEP9IOServicei is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b3169f0",
+      "original_size": 172,
+      "original_sha256": "87108ddba22f6602fe340eb975c24b26a1a593af40bf835d22cf8a1797afec29",
+      "native_symbol": "__ZN13IOCommandGate11commandGateEP8OSObjectPFiS1_PvS2_S2_S2_E",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b3169f0 (43 insns) sits between paired __ZN13IOCommandGateC2Ev and __ZN13IOCommandGate14runActionBlockEU13block_pointerFivE; reference __ZN13IOCommandGate11commandGateEP8OSObjectPFiS1_PvS2_S2_S2_E at 0xfffffff00789d218 (49 insns); native __ZN13IOCommandGate11commandGateEP8OSObjectPFiS1_PvS2_S2_S2_E is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b31811c",
+      "original_size": 156,
+      "original_sha256": "23ed719e18fcd1ca8242d10626147080b7f60c2e856c0c0a0ac7e3b7f216bc6c",
+      "native_symbol": "__ZN13IOCommandPool12withWorkLoopEP10IOWorkLoop",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b31811c (39 insns) sits between paired __ZN13IOCommandPoolC2Ev and None; reference __ZN13IOCommandPool12withWorkLoopEP10IOWorkLoop at 0xfffffff00789ea98 (45 insns); native __ZN13IOCommandPool12withWorkLoopEP10IOWorkLoop is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b3193ec",
+      "original_size": 212,
+      "original_sha256": "f8f6c437342ce6dfc0d7d645988a562b286dace20572f779ab1de524aac29749",
+      "native_symbol": "__ZN16IODMAEventSource14dmaEventSourceEP8OSObjectP9IOServicePFvS1_PS_P12IODMACommandiyyES8_j",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b3193ec (53 insns) sits between paired __ZN16IODMAEventSourceC2Ev and __ZNK28IOFilterInterruptEventSource15getFilterActionEv; reference __ZN16IODMAEventSource14dmaEventSourceEP8OSObjectP9IOServicePFvS1_PS_P12IODMACommandiyyES8_j at 0xfffffff00789fe1c (59 insns); native __ZN16IODMAEventSource14dmaEventSourceEP8OSObjectP9IOServicePFvS1_PS_P12IODMACommandiyyES8_j is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b31a0d8",
+      "original_size": 212,
+      "original_sha256": "c58ef19d68ece47ccd17ab8aa6d0a1fd8dba2c84b25268f59c07d9e9242db56e",
+      "native_symbol": "__ZN28IOFilterInterruptEventSource26filterInterruptEventSourceEP8OSObjectPFvS1_P22IOInterruptEventSourceiEPFbS1_PS_EP9IOServicei",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b31a0d8 (53 insns) sits between paired __ZN28IOFilterInterruptEventSource20interruptEventSourceEP8OSObjectPFvS1_P22IOInterruptEventSourceiEP9IOServicei and None; reference __ZN28IOFilterInterruptEventSource26filterInterruptEventSourceEP8OSObjectPFvS1_P22IOInterruptEventSourceiEPFbS1_PS_EP9IOServicei at 0xfffffff0078a0bc0 (59 insns); native __ZN28IOFilterInterruptEventSource26filterInterruptEventSourceEP8OSObjectPFvS1_P22IOInterruptEventSourceiEPFbS1_PS_EP9IOServicei is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b31cf44",
+      "original_size": 180,
+      "original_sha256": "f64cabbea9028c45ad6a31a41c32e8f90cf095aa8d6e5c36a27d8427e5a23ffa",
+      "native_symbol": "__ZN24IOBufferMemoryDescriptorD2Ev",
+      "evidence": "45-instruction IOBufferMemoryDescriptor destructor between C1 and operator delete; reference IOBufferMemoryDescriptorD2Ev (49 insns) sits in the same gap; native symbol is a 1-instruction thunk to IOGeneralMemoryDescriptorD2Ev."
+    },
+    {
+      "original": "0xfffffff00b31d27c",
+      "original_size": 208,
+      "original_sha256": "d9638b09699fbe354cc49e56782dc2509d56364dc58814ea98416ed3963f360f",
+      "native_symbol": "__ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmm",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b31d27c (52 insns) sits between paired None and __ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmmjj; reference __ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmm at 0xfffffff0078a40e4 (58 insns); native __ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmm is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b31d34c",
+      "original_size": 224,
+      "original_sha256": "ad6e7847c5317aee7d232307372344c37d95521ed0aca45ca424a85e497a2196",
+      "native_symbol": "__ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmmjj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b31d34c (56 insns) sits between paired __ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmm and None; reference __ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmmjj at 0xfffffff0078a41cc (62 insns); native __ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmmjj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b31d5e0",
+      "original_size": 200,
+      "original_sha256": "7f8ca93218c4accd5fd7570e318dfba1362b839c6fab46e658f6a772923232ca",
+      "native_symbol": "__ZN24IOBufferMemoryDescriptor11withOptionsEjmm",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b31d5e0 (50 insns) sits between paired None and __ZN24IOBufferMemoryDescriptor12withCapacityEmjb; reference __ZN24IOBufferMemoryDescriptor11withOptionsEjmm at 0xfffffff0078a44bc (56 insns); native __ZN24IOBufferMemoryDescriptor11withOptionsEjmm is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b31d6a8",
+      "original_size": 212,
+      "original_sha256": "91977cbcdca2c34f98d823f48548d43b8b4a85a707cd02ec1027d08ee68e8487",
+      "native_symbol": "__ZN24IOBufferMemoryDescriptor12withCapacityEmjb",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b31d6a8 (53 insns) sits between paired __ZN24IOBufferMemoryDescriptor11withOptionsEjmm and __ZN24IOBufferMemoryDescriptor9withBytesEPKvmjb; reference __ZN24IOBufferMemoryDescriptor12withCapacityEmjb at 0xfffffff0078a459c (59 insns); native __ZN24IOBufferMemoryDescriptor12withCapacityEmjb is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b3207c4",
+      "original_size": 152,
+      "original_sha256": "6fdc1dd6799265669c01b075550f2735e8d4df0dc357ec66bdee10a885386b22",
+      "native_symbol": "__ZN12IODMACommandD2Ev",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b3207c4 (38 insns) sits between paired __ZN12IODMACommandC1EPK11OSMetaClass and __ZN12IODMACommanddlEPvm; reference __ZN12IODMACommandD2Ev at 0xfffffff0078a7b34 (42 insns); native __ZN12IODMACommandD2Ev is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b320be0",
+      "original_size": 244,
+      "original_sha256": "9af0b89894c5b89c6b7cbf00a82cfc2fe75025916698fd76302edc9910348289",
+      "native_symbol": "__ZN12IODMACommand17withSpecificationEPFbPS_NS_9Segment64EPvjEhyNS_14MappingOptionsEyjP8IOMapperS2_",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b320be0 (61 insns) sits between paired None and __ZNK12IODMACommand21getIOMemoryDescriptorEv; reference __ZN12IODMACommand17withSpecificationEPFbPS_NS_9Segment64EPvjEhyNS_14MappingOptionsEyjP8IOMapperS2_ at 0xfffffff0078a7f9c (67 insns); native __ZN12IODMACommand17withSpecificationEPFbPS_NS_9Segment64EPvjEhyNS_14MappingOptionsEyjP8IOMapperS2_ is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b3318c4",
+      "original_size": 188,
+      "original_sha256": "591d647a03c922350bb54e8beba02bc6a152874a01478e3675f2aa294199cbd3",
+      "native_symbol": "__ZN18IOMemoryDescriptor19withPhysicalAddressEyyj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b3318c4 (47 insns) sits between paired __ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task and __ZN18IOMemoryDescriptor17withAddressRangesEP14IOVirtualRangejjP4task; reference __ZN18IOMemoryDescriptor19withPhysicalAddressEyyj at 0xfffffff0078b9484 (53 insns); native __ZN18IOMemoryDescriptor19withPhysicalAddressEyyj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b331b44",
+      "original_size": 220,
+      "original_sha256": "fd02b01cbc99cc329d7021e349401ee7d214389ffc8bb340243e0aa2b672a88d",
+      "native_symbol": "__ZN18IOMemoryDescriptor11withOptionsEPvjjP4taskjP8IOMapper",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b331b44 (55 insns) sits between paired __ZN18IOMemoryDescriptor9withVNodeEP5vnodeyyj and __ZN18IOMemoryDescriptor30withPersistentMemoryDescriptorEPS_; reference __ZN18IOMemoryDescriptor11withOptionsEPvjjP4taskjP8IOMapper at 0xfffffff0078b974c (61 insns); native __ZN18IOMemoryDescriptor11withOptionsEPvjjP4taskjP8IOMapper is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b331c20",
+      "original_size": 112,
+      "original_sha256": "7e4f5513efb28d34c23634acb2b984856819843920114154fd6f5a92a4b493cd",
+      "native_symbol": "__ZN18IOMemoryDescriptor30withPersistentMemoryDescriptorEPS_",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b331c20 (28 insns) sits between paired __ZN18IOMemoryDescriptor11withOptionsEPvjjP4taskjP8IOMapper and __ZN25IOGeneralMemoryDescriptor30withPersistentMemoryDescriptorEPS_; reference __ZN18IOMemoryDescriptor30withPersistentMemoryDescriptorEPS_ at 0xfffffff0078b9840 (33 insns); native __ZN18IOMemoryDescriptor30withPersistentMemoryDescriptorEPS_ is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b35e4c0",
+      "original_size": 96,
+      "original_sha256": "78cdd7bba32d481b8d1f921cf9ae42fcd0ec89b9ce96b263c352910f8b7cc6ab",
+      "native_symbol": "__ZN12IOUserClient27copyObjectForPortNameInTaskEP4taskjPP8OSObject",
+      "evidence": "24-instruction function calling _iokit_lookup_object_in_space_with_port_name; reference copyObjectForPortNameInTask(task, j, OSObject**) (30 insns) sits first in the gap."
+    },
+    {
+      "original": "0xfffffff00b35e520",
+      "original_size": 136,
+      "original_sha256": "471b71db8f8d28d9137e36a83137705112e2694f12e52376d3118907d9a93ddd",
+      "native_symbol": "__ZN12IOUserClient27copyObjectForPortNameInTaskEP4taskjR11OSSharedPtrI8OSObjectE",
+      "evidence": "34-instruction function calling _iokit_lookup_object_in_space_with_port_name; reference copyObjectForPortNameInTask(task, j, OSSharedPtr<OSObject>&) (42 insns) sits second in the gap."
+    },
+    {
+      "original": "0xfffffff00b36a438",
+      "original_size": 156,
+      "original_sha256": "9c97124562d34b80f538b10f4aab7d4fe58ff21186fb61503fac0bbdd53c21bb",
+      "native_symbol": "__ZN17IOSharedDataQueue12withCapacityEj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b36a438 (39 insns) sits between paired __ZN17IOSharedDataQueueC2Ev and __ZN17IOSharedDataQueue11withEntriesEjj; reference __ZN17IOSharedDataQueue12withCapacityEj at 0xfffffff0078f6ff0 (45 insns); native __ZN17IOSharedDataQueue12withCapacityEj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b36a4d4",
+      "original_size": 172,
+      "original_sha256": "6a10a64d3dffbf9fe5d8d0dd25f3a45894ebfca003164fa9dce07154469ade0f",
+      "native_symbol": "__ZN17IOSharedDataQueue11withEntriesEjj",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b36a4d4 (43 insns) sits between paired __ZN17IOSharedDataQueue12withCapacityEj and __ZN17IOSharedDataQueue12setQueueSizeEj; reference __ZN17IOSharedDataQueue11withEntriesEjj at 0xfffffff0078f70a4 (49 insns); native __ZN17IOSharedDataQueue11withEntriesEjj is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b36a980",
+      "original_size": 164,
+      "original_sha256": "45d574fcb3e4d1613247570d9d1bd5a5301984ecbab7f4674a50c99076dd81da",
+      "native_symbol": "_IOCircularDataQueueDestroy",
+      "evidence": "41-instruction destroy calling _kfree_ext; reference _IOCircularDataQueueDestroy calls _kfree_ext and sits between CreateWithEntries and CopyMemoryDescriptor."
+    },
+    {
+      "original": "0xfffffff00b36fe20",
+      "original_size": 180,
+      "original_sha256": "d4ac122e3b6c71467136ba8e4e5aafce8cbfd02677db206ed2612e855bbb9696",
+      "native_symbol": "__ZN16IOSimpleReporter4withEP9IOServicety",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b36fe20 (45 insns) sits between paired __ZN16IOSimpleReporterC2Ev and __ZN16IOSimpleReporter8setValueEyx; reference __ZN16IOSimpleReporter4withEP9IOServicety at 0xfffffff0078fc9e8 (51 insns); native __ZN16IOSimpleReporter4withEP9IOServicety is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b36ffc4",
+      "original_size": 248,
+      "original_sha256": "72035e4ab42edcb39a8b0c746f5a7e96d789cbc6f52a7ade03afe40b6ed6bafb",
+      "native_symbol": "__ZN16IOSimpleReporter14incrementValueEyx",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b36ffc4 (62 insns) sits between paired __ZN16IOSimpleReporter8setValueEyx and __ZN16IOSimpleReporter8getValueEy; reference __ZN16IOSimpleReporter14incrementValueEyx at 0xfffffff0078fcbc4 (70 insns); native __ZN16IOSimpleReporter14incrementValueEyx is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b371938",
+      "original_size": 212,
+      "original_sha256": "dd3517be51281ac34d1010aca6e9494923b5360b1e737d730317aa2f22893905",
+      "native_symbol": "__ZN15IOStateReporter4withEP9IOServicetiy",
+      "evidence": "Reference-order alignment and class context: original 0xfffffff00b371938 (53 insns) sits between paired __ZN15IOStateReporterC2Ev and __ZN15IOStateReporter16_getStateIndicesEyyPiS0_; reference __ZN15IOStateReporter4withEP9IOServicetiy at 0xfffffff0078fe64c (59 insns); native __ZN15IOStateReporter4withEP9IOServicetiy is unique and in the same class family."
+    },
+    {
+      "original": "0xfffffff00b37370c",
+      "original_size": 284,
+      "original_sha256": "31b93852fcd0155946d416e998456eb78b88f55f106b4f6ff3aca4290d2f3ab0",
+      "native_symbol": "__ZN19IOHistogramReporter4withEP9IOServicetyPKcyiP24IOHistogramSegmentConfig",
+      "evidence": "71-instruction factory calling OSSymbol::withCString; reference IOHistogramReporter::with (84 insns) sits between the constructor and overrideBucketValues."
+    },
+    {
+      "original": "0xfffffff00b374894",
+      "original_size": 300,
+      "original_sha256": "2f8badd8d9e91cdb41c18a5be5ef4152c977b31fbb6bde52faf6c841f73d27bd",
+      "native_symbol": "__ZN14IOReportLegend4withEP7OSArray",
+      "evidence": "75-instruction factory referencing OSArray::gMetaClass; reference IOReportLegend::with(OSArray*) (87 insns) sits before initWith(OSArray*)."
+    },
+    {
+      "original": "0xfffffff00b4182c8",
+      "original_size": 16,
+      "original_sha256": "270e3f8691f72932d5b54c15ba75782fa0a900b4afe6ad4133552961da730434",
+      "native_symbol": "_kernel_image4_storage_data",
+      "evidence": "4-instruction wrapper calling the txm_image4_storage_data panic stub at 0xb4182d8 (txm.c line 1649, \"unsupported AppleImage4 interface\"); native _kernel_image4_storage_data is the exported wrapper around xnu_image4_storage_data; owner AppleImage4 calls it."
+    },
+    {
+      "original": "0xfffffff00b4320d8",
+      "original_size": 28,
+      "original_sha256": "99d328cdaf8b683c27b4eac2814ba6b02b396a59ffed41126497dc9208473a3f",
+      "native_symbol": "_SecureDTGetProperty",
+      "evidence": "7-instruction wrapper calling the 106-instruction _SecureDTGetPropertyInternal at 0xb4320f4 and returning its result; native _SecureDTGetProperty is the 6-instruction wrapper around SecureDTGetPropertyInternal; reference has the same 7-instruction wrapper in device_tree.c."
+    },
+    {
+      "original": "0xfffffff00b432308",
+      "original_size": 664,
+      "original_sha256": "ff6019f657439cb0e360d109cec02357535b11cbf1fbd7cf8a4518f462d21a3d",
+      "native_symbol": "_SecureDTLookupEntry",
+      "evidence": "166-instruction device_tree.c function with the device-tree overflow/outside panic strings; calls the same GetPropertyInternal/find/skip helpers as native _SecureDTLookupEntry (143 insns); callers PE_consistent_debug_inherit, PE_create_console and PE_get_default match native callers."
     }
   ],
   "data": [
