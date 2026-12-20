@@ -69,6 +69,7 @@ dram_size = "0x200000000"
 kernel_args = [
   "-v",
   "debug=0x14e",
+  "wdt=-1",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
