@@ -49,10 +49,18 @@
 
 - `board.toml [payload] kernel_args` 增加 `boot-progress=1`；BOOT_ARGS 553 → 569 B（≤608 B 上限）。仅重打 payload/ramdisk/vendor_boot，内核/prelink 不变。
 - 产物：`kernel.macho` 仍 `5072adc4…`，payload kernel `80e773e2…`，payload `bc4c20bfba66bb165d3f5d6b57aa955f101c8bdac9aebe3f19d5bfe16950f18e`，payload.packed `969417dd007a5fa8173c75f7edd5d3de5cb762ba1775cb3c174c9993230d6f4b`，ADT `92ea8e173d74a5b1bf2712a2a23d91cca2e6ea8a4dd83ed3174f7c84d25cbd01`，`vendor_boot_lto13.img` `d5865cac841493df8682dc3bc3f5454d94370a5d24f936de26b58c63d3fb04ce`（100,663,296 B，`C:\Users\Public\vendor_boot_lto13.img`）。
-- `vendor_boot_lto13.img` 尚未刷入；设备写操作需当轮明确授权。授权后刷入 `vendor_boot_b` 验证 BootProgress 接管，再重启验证持久化。
+- 刷写前审查（2026-12-21，主控自查，未经 deep_reviewer）：lto13 相对 lto12 仅新增 `boot-progress=1` 到 kernel_args（569 B < 608 B）并重打 payload/ramdisk/vendor_boot，内核/prelink/补丁与存储逻辑未变；结论：可刷入 `vendor_boot_b` 验证 BootProgress 接管。
+- `vendor_boot_lto13.img` 已刷入 `vendor_boot_b`（Sending/Writing OKAY，exit 0）并 `fastboot reboot`；COM3 在约 35 s 上线，`status` 显示 `launchd`、`SpringBoard`、`backboardd`、`DATA st=2` 持久 store Resumed，证明 lto13 仍能进入用户态。用户确认 **BootProgress 已接管屏幕**，但字体比 iOS16 小很多（`BootProgress.c` 原始 `display.scale=w>=2160 && h>=1400?3:1`，nuwa 1320/1440 宽竖屏选中 scale=1，故 6x14 字符只有 1x）。
+- lto13 实机后续 panic：用户照片显示 BootProgress 页面（顶部红条 `STOP: 120s OBSERVATION LIMIT - activity does not prove forward progress`）上叠加 panic screen：`DebuggerXCallEnter>Debugger synch pending on cpu 5`、`model_dep.c:1251`、`frames fffffff00adae4fc ...`、`pages=0x00000000001f202d`、`free=0x000000000000d61cb`。panic 后 COM3 无法打开、fastboot 未枚举；因 `patches/xnu/` 的 `8796-nuwa-panic-fastboot.patch` 未挂到 iOS27 系列，设备需手动重启回 fastboot。panic 根因（CPU5 未响应 debugger sync）后续结合 `kern.unixnu_prev_log`/BootLog 排查。
+
+## lto14 候选（字体缩放修复）
+
+- 参照同仓 iOS16 `package/boot-progress-r12/BootProgress.c` 的 nuwa r12 缩放逻辑，在 `package/BootProgress.c` 的 `boot_progress_bind()` 中把 scale 选择改为：默认 `display.scale=3`，允许 `boot-progress-scale=1..3` 覆盖，并按 `display.width/(6*scale) >= 40` 自动下调；nuwa 1320/1440 宽竖屏得到 scale 3（与 iOS16 时代一致的 18x42 字符）。
+- 仅重编 BootProgress/kernel/prelink/payload；prelink `kernel.macho` sha256 `2833a499b81f76e09f0897561dc4f672710d6204297aa7a600a3336cf9ea74fa`；payload kernel `1c2cb988741e8a746c305873bfff91785fc00334384f014d06901a742ae4058a`；payload `4ce0e0bb06d0872a7c80724951bc815ae05f204cb4aae9195130ce23c1d2e5aa`；payload.packed `e46116fa283e9d3e1529681c43ae9cb39e07355590cb4a62765a80e39aef8e1c`；ADT `84ae2adea9ae47eb93932eb7c2103a5bf969b9fb6f7da3c19f1e2bbe797d5aae`；`vendor_boot_lto14.img` `8ba614cfb46c3cc0f50fc59fcc62fc14d3d01a1b6cca26bd28fbef9e4ceca847`（100,663,296 B，`C:\Users\Public\vendor_boot_lto14.img`）。
+- lto14 尚未刷入；当前设备在 lto13 panic screen，需手动重启回 fastboot 后刷入 lto14 验证字体缩放。
 
 ## 验证状态
 
-- 已验证（主机）：BootProgress archive 构建、Legacy display 重建、内核链接/prelink、payload/vendor_boot 打包、panic screen 符号解析与 4 个 Image4 stub 保持。
-- 已验证（设备）：lto12 刷入并启动到 iOS 27 用户态（COM3 日志：launchd/SpringBoard/backboardd、APFS disk2s1 读写、`DATA st=2` 持久 store Resumed）；BootProgress 因缺少 `boot-progress=1` 未启用。
-- 尚未验证（设备）：lto13 刷入与 BootProgress 屏幕接管、`boot-progress=1` 下的显示交接、重启后持久化验证。
+- 已验证（主机）：lto14 BootProgress 缩放修改、`libBootProgress.a`/kernel/prelink/payload/vendor_boot 构建；lto12 的 panic screen 符号解析与 4 个 Image4 stub 保持。
+- 已验证（设备）：lto12 启动到 iOS 27 用户态（COM3）；lto13 同样进入用户态且 BootProgress 接管屏幕（字体过小，scale=1），随后在 >120 s panic `DebuggerXCallEnter>Debugger synch pending on cpu 5`。
+- 尚未验证（设备）：lto14 刷入与 scale=3 字体、panic 根因与持久化重启。
