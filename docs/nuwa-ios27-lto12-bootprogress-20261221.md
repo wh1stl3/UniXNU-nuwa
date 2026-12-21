@@ -61,7 +61,9 @@
 - 刷写前审查（2026-12-21，主控自查，未经 deep_reviewer）：lto14 仅改 `package/BootProgress.c` 的 scale 选择（默认 3、boot arg 覆盖、宽度下限回退），其余同 lto13；结论：可刷入 `vendor_boot_b` 验证字体缩放。
 - 2026-12-21 用户手动回 fastboot 后已刷入 lto14：`fastboot -s fe5ed56e flash vendor_boot_b C:\Users\Public\vendor_boot_lto14.img`（Sending/Writing OKAY，exit 0）、`fastboot reboot` OKAY。COM3 正常上线，`status` 显示 `launchd`、`SpringBoard`、`backboardd` 运行、`DATA st=2`（Resumed），`DISP flips=0` 仍保持 BootProgress 页。
 - 通过 COM3 `snap preview` 抓取屏幕帧（`NUWABIN1` type=1，360x800 预览 = 1440x3200 每 4 像素采样，payload 864,000 B CRC32 `0xdeccb543` 校验通过），保存为 `C:\Users\Public\nuwa_snap_lto14.png`。像素行距分析显示文字行 pitch 预览 10–11 px = 原帧 40–44 px，符合 `14*3=42 px`（scale=3，旧 lto13 为 14 px），文字列宽也按 3x 展开；确认 lto14 字体缩放已恢复 iOS16 时代比例。
-- 尚未验证：lto14 的长时稳定性/panic 复现、display handoff (`DISP flips`)、最终断电重启持久化；当前保持 lto14 运行供观察。
+- lto14 后续同样 panic（照片 `bb5f949e6fbadefce8431835b8bd292f.jpg`）：BootProgress 页已以 scale=3 可读显示，顶部红条 `120s OBSERVATION LIMIT`，行含 `time=120s idle=3s IRQ=680210 monitor=1 ost=24308 root=1 procs=242 free=9299`、`UFS requests=403158 verified4K=1811520 failures=0 integrity=0 published=2`、`stage: target pid=397 ReportCrashService exec process signature accepted`；随后仍是 `DebuggerXCallEnter>Debugger synch pending on cpu 5` + `model_dep.c:1251` + 同一组 stackshot frames（`stack_snapshot_with_config`…`DebuggerXCallEnter`）。说明该 panic 在 lto14 复现，由用户态 stackshot（进程崩溃触发的 ReportCrashService 等）进入 debugger 时 CPU5 未响应 SIGPdebug；COM3 随即卡死需手动重启。
+- 未持续抓 log 的教训：此前只在需要时发 `status`/`klog`/`snap`，没有保持 COM3 打开连续读；已编写主机端自动重连持续日志脚本 `C:\Users\Public\nuwa_live_log.ps1`（按 `FE5ED56E` 定位 COM3，DTR/RTS、逐块 flush 到 `C:\Users\Public\nuwa_live.log`，跨重启/掉线自动重连），下次启动前先挂后台运行。
+- 尚未验证：lto14 修复 stackshot panic 后的稳定性、display handoff (`DISP flips`)、最终断电重启持久化。
 
 ## 验证状态
 
