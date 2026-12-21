@@ -1,0 +1,943 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -215,6 +215,8 @@
+ #define dyldLogFunc(msg, ...)
+ #include <mach/dyld_kernel_fixups.h>
+ 
++void nuwa_probe_fb(uintptr_t base, unsigned slot, uint32_t color, int flush);
++
+ extern uint32_t __thread_starts_sect_start[] __asm("section$start$__TEXT$__thread_starts");
+ extern uint32_t __thread_starts_sect_end[]   __asm("section$end$__TEXT$__thread_starts");
+ #if defined(HAS_APPLE_PAC)
+@@ -261,10 +263,13 @@
+ 		 * segment's VA started *before* the text segment
+ 		 * (as the HIB segment does on x86).
+ 		 */
++		nuwa_probe_fb(0xFFFFFFD000000000UL, 2, 0xFF0000FFu, 1);
+ 		const void *collection_base_pointers[KCNumKinds] = {[0] = kc_mh, };
+ 		kernel_collection_slide((struct mach_header_64 *)kc_mh, collection_base_pointers);
++		nuwa_probe_fb(0xFFFFFFD000000000UL, 3, 0xFFFFFF00u, 1);
+ 
+ 		PE_set_kc_header(KCKindPrimary, kc_mh, slide);
++		nuwa_probe_fb(0xFFFFFFD000000000UL, 4, 0xFFFF8000u, 1);
+ 
+ 		/*
+ 		 * iBoot doesn't slide load command vmaddrs in an MH_FILESET kernel
+@@ -275,8 +280,10 @@
+ 		    (uintptr_t *)&segLOWESTKC, (uintptr_t *)&segHIGHESTKC,
+ 		    (uintptr_t *)&segLOWESTROKC, (uintptr_t *)&segHIGHESTROKC,
+ 		    NULL, NULL, NULL);
++		nuwa_probe_fb(0xFFFFFFD000000000UL, 5, 0xFFFF00FFu, 1);
+ #if defined(HAS_APPLE_PAC)
+ 		OSRuntimeSignStructorsInFileset(kc_mh);
++		nuwa_probe_fb(0xFFFFFFD000000000UL, 6, 0xFFFF0000u, 1);
+ #endif /* defined(HAS_APPLE_PAC) */
+ 	} else {
+ 		/*
+@@ -345,6 +352,43 @@
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+  */
+ 
++void
++nuwa_probe_fb(
++	uintptr_t base,
++	unsigned  slot,
++	uint32_t  color,
++	int       flush)
++{
++	volatile uint32_t *fb = (volatile uint32_t *)(base + (uintptr_t)(220u + 80u * (slot / 10u)) * 5760u + (uintptr_t)(slot % 10u) * 80u * 4u);
++	for (unsigned y = 0; y < 64; y++) {
++		for (unsigned x = 0; x < 64; x++) {
++			fb[y * 1440u + x] = color;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	if (flush) {
++		for (unsigned y = 0; y < 64; y++) {
++			uintptr_t row = (uintptr_t)&fb[y * 1440u];
++			uintptr_t p = row & ~(uintptr_t)63u;
++			uintptr_t end = row + 256u;
++			for (; p < end; p += 64u) {
++				__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++			}
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++}
++
++volatile vm_offset_t nuwa_probe_fb_va = 0;
++
++void
++nuwa_probe_slot(unsigned slot, uint32_t color)
++{
++	if (nuwa_probe_fb_va != 0) {
++		nuwa_probe_fb((uintptr_t)nuwa_probe_fb_va, slot, color, 0);
++	}
++}
++
+ __startup_func
+ void
+ arm_init(
+@@ -355,15 +399,19 @@
+ 	uint64_t        xmaxmem;
+ 	thread_t        thread;
+ 	DTEntry chosen = NULL;
+-	unsigned int dt_entry_size = 0;
++	unsigned int    dt_entry_size = 0;
++	vm_offset_t     probe_fb = 0;
+ 
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 0, 0xFFFFFFFFu, 1);
+ #if T0SZ_USER != T0SZ_BOOT
+ 	/* Final TTBR0 size before the first pointer is signed (see TCR_EL1_KVA_ENTRY). */
+ 	set_tcr(TCR_EL1_KVA_ENTRY);
+ 	flush_core_tlb();
+ #endif /* T0SZ_USER != T0SZ_BOOT */
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 1, 0xFF00FFFFu, 1);
+ 
+ 	arm_slide_rebase_and_sign_image();
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 7, 0xFF00FF00u, 1);
+ 
+ 	arm_static_if_init(args);
+ 
+@@ -383,6 +431,7 @@
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 8, 0xFF8000FFu, 1);
+ 	boot_progress_init();
+ 
+ #if __arm64__
+@@ -520,8 +569,10 @@
+ 	timer_call_init();
+ 
+ 	cpu_init();
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 9, 0xFF808080u, 1);
+ 
+ 	processor_bootstrap();
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 10, 0xFF00FFFFu, 1);
+ 
+ 	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
+ 		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
+@@ -530,6 +581,7 @@
+ 	} else {
+ 		xmaxmem = 0;
+ 	}
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 11, 0xFFFFFF00u, 1);
+ 
+ #if SCHED_HYGIENE_DEBUG
+ 	{
+@@ -586,10 +638,14 @@
+ 	gDramBase = *dram_base;
+ 	gDramSize = *dram_size;
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 12, 0xFF0000FFu, 1);
+ 
+ 	boot_progress_stage("arm_vm_init enter");
+ 	arm_vm_init(xmaxmem, args);
+ 	boot_progress_stage("arm_vm_init returned");
++	probe_fb = ml_io_map(0xB8000000UL, 0x2B00000UL);
++	nuwa_probe_fb_va = probe_fb;
++	nuwa_probe_fb((uintptr_t)probe_fb, 17, 0xFFFF0000u, 0);
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+@@ -604,6 +660,7 @@
+ 	/* Setup debugging output. */
+ 	const unsigned int serial_exists = serial_init();
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
++	nuwa_probe_slot(18, 0xFFFFFF00u);
+ 	kprintf("kprintf initialized\n");
+ 
+ 	serialmode = 0;
+@@ -645,9 +702,11 @@
+ 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
+ 	}
+ 	PE_create_console();
++	nuwa_probe_slot(19, 0xFF0000FFu);
+ 
+ 	/* setup console output */
+ 	PE_init_printf(FALSE);
++	nuwa_probe_slot(20, 0xFFFF8000u);
+ 
+ #if __arm64__
+ #if DEBUG
+@@ -658,6 +717,7 @@
+ 	cpu_machine_idle_init(TRUE);
+ 
+ 	PE_init_platform(TRUE, &BootCpuData);
++	nuwa_probe_slot(21, 0xFFFF00FFu);
+ 
+ 	/* Initialize the debug infrastructure system-wide and on the local core. */
+ 	pe_arm_debug_init_early(&BootCpuData);
+@@ -707,6 +767,7 @@
+ 	 * against string vulnerabilities
+ 	 */
+ 	__stack_chk_guard &= ~(0xFFULL << 8);
++	nuwa_probe_slot(22, 0xFF00FFFFu);
+ 	machine_startup(args);
+ }
+ 
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1366,9 +1366,12 @@
+ 	return ml_get_max_cpu_number();
+ }
+ 
++extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++
+ void
+ ml_set_max_cpus(unsigned int max_cpus __unused)
+ {
++	nuwa_probe_slot(62, 0xFF0000FFu);
+ 	lck_mtx_lock(&max_cpus_lock);
+ 	if (max_cpus_initialized != MAX_CPUS_SET) {
+ 		if (max_cpus_initialized == MAX_CPUS_WAIT) {
+@@ -1377,11 +1380,13 @@
+ 		max_cpus_initialized = MAX_CPUS_SET;
+ 	}
+ 	lck_mtx_unlock(&max_cpus_lock);
++	nuwa_probe_slot(63, 0xFFFFFF00u);
+ }
+ 
+ unsigned int
+ ml_wait_max_cpus(void)
+ {
++	nuwa_probe_slot(65, 0xFFFF00FFu);
+ 	assert(lockdown_done);
+ 	lck_mtx_lock(&max_cpus_lock);
+ 	while (max_cpus_initialized != MAX_CPUS_SET) {
+@@ -1389,6 +1394,7 @@
+ 		lck_mtx_sleep(&max_cpus_lock, LCK_SLEEP_DEFAULT, &max_cpus_initialized, THREAD_UNINT);
+ 	}
+ 	lck_mtx_unlock(&max_cpus_lock);
++	nuwa_probe_slot(66, 0xFFFF0000u);
+ 	return machine_info.max_cpus;
+ }
+ 
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -51,6 +51,8 @@
+ 
+ #include <san/kasan.h>
+ 
++extern void nuwa_probe_fb(uintptr_t base, unsigned slot, uint32_t color, int flush);
++
+ #if __ARM_KERNEL_PROTECT__
+ /*
+  * If we want to support __ARM_KERNEL_PROTECT__, we need a sufficient amount of
+@@ -1833,6 +1835,7 @@
+ 	vm_offset_t      ptpage_vaddr;
+ 	vm_map_address_t dynamic_memory_begin;
+ 
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 13, 0xFF00FFFFu, 1);
+ 	/*
+ 	 * Get the virtual and physical kernel-managed memory base from boot_args.
+ 	 */
+@@ -1939,6 +1942,7 @@
+ 		panic("BOOTSTRAP_TABLE_SIZE too small for memory config");
+ 	}
+ #endif
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 14, 0xFFFFFF00u, 1);
+ 
+ 	/*
+ 	 *  TTBR0 L1, TTBR0 L2 - 1:1 bootstrap mapping.
+@@ -2135,6 +2139,7 @@
+ 	vm_prelink_edata = segPRELINKDATAB + segSizePRELINKDATA;
+ 
+ 	arm_vm_prot_init(args);
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 15, 0xFFFF8000u, 1);
+ 
+ 	/*
+ 	 * Initialize the page tables for the low globals:
+@@ -2174,6 +2179,7 @@
+ 	kasan_init();
+ #endif /* KASAN */
+ 
++	nuwa_probe_fb(0xFFFFFFD000000000UL, 16, 0xFFFF00FFu, 1);
+ 	arm_vm_physmap_init(args);
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+ 
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -511,9 +511,12 @@
+ #endif
+ }
+ 
++extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++
+ void
+ machine_startup(__unused boot_args * args)
+ {
++	nuwa_probe_slot(23, 0xFF00FF00u);
+ #if defined(HAS_IPI) && (DEVELOPMENT || DEBUG)
+ 	if (!PE_parse_boot_argn("fastipi", &gFastIPI, sizeof(gFastIPI))) {
+ 		gFastIPI = 1;
+@@ -522,6 +525,7 @@
+ 
+ 
+ 	machine_conf();
++	nuwa_probe_slot(24, 0xFFFF0000u);
+ 
+ 
+ 	/*
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -473,6 +473,62 @@
+ 2:
+ .endmacro
+ 
++
++.macro NUWA_PROBE_FB_NOFLUSH base, color
++	MOV64 x9, \base
++	MOV64 x10, \color
++	MOV64 x14, 5760
++	mov x15, #64
++1:
++	mov x11, #64
++	mov x12, x9
++2:
++	str w10, [x12], #4
++	subs x11, x11, #1
++	b.ne 2b
++	add x9, x9, x14
++	subs x15, x15, #1
++	b.ne 1b
++	dsb sy
++.endm
++
++.macro NUWA_PROBE_FB_FLUSH base, color
++	MOV64 x13, \base
++	MOV64 x10, \color
++	MOV64 x14, 5760
++	mov x9, x13
++	mov x15, #64
++1:
++	mov x11, #64
++	mov x12, x9
++2:
++	str w10, [x12], #4
++	subs x11, x11, #1
++	b.ne 2b
++	add x9, x9, x14
++	subs x15, x15, #1
++	b.ne 1b
++	dsb sy
++	mrs x16, ctr_el0
++	ubfx x16, x16, #16, #4
++	mov x17, #4
++	lsl x16, x17, x16
++	sub x17, x16, #1
++	mov x15, #64
++3:
++	bic x11, x13, x17
++	add x12, x13, #256
++4:
++	dc civac, x11
++	add x11, x11, x16
++	cmp x11, x12
++	b.lo 4b
++	add x13, x13, x14
++	subs x15, x15, #1
++	b.ne 3b
++	dsb sy
++.endm
++
+ /*
+  * _start_first_cpu
+  * Cold boot init routine.  Called from __start
+@@ -489,6 +545,9 @@
+ 	mov		x20, x0
+ 	mov		x21, #0
+ 
++	// PROBE: magenta block at (0,100) while still MMU-off, proves entry.
++	NUWA_PROBE_FB_NOFLUSH 0xB808CA00, 0xFFFF00FF
++
+ 	// Set low reset vector before attempting any loads
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+@@ -641,6 +700,18 @@
+ 	// the early debugger rather than corrupting memory or forging a map.
+ 	b Lbootstrap_tables_exhausted
+ Lbootstrap_tables_ready:
++	/* PROBE: map framebuffer at VA=PA 0xB8000000 in the V=P table */
++	mov		x0, #0xB8000000
++	mov		x1, x0
++	mov		x3, #22
++	mov		x9, x25
++	create_bootstrap_mapping x0, x1, x3, x9, x2, x6, x10, x11, x12, x13
++	/* PROBE: also map framebuffer at fixed KVA 0xFFFFFFD000000000 in the KVA table */
++	MOV64	x0, 0xFFFFFFD000000000
++	MOV64	x1, 0xB8000000
++	mov		x3, #22
++	add		x9, x25, PGBYTES
++	create_bootstrap_mapping x0, x1, x3, x9, x2, x6, x10, x11, x12, x13
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -768,6 +839,8 @@
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++	// PROBE: yellow block at (80,100) just before enabling the MMU.
++	NUWA_PROBE_FB_NOFLUSH 0xB808CB40, 0xFFFFFF00
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+@@ -791,6 +864,9 @@
+ 	msr		CPACR_EL1, x0
+ #endif
+ 
++	// PROBE: white block at (160,100) after MMU/caches are on.
++	NUWA_PROBE_FB_FLUSH 0xB808CC80, 0xFFFFFFFF
++
+ 	// Clear thread pointer
+ 	msr		TPIDR_EL1, xzr						// Set thread register
+ 
+diff --git a/osfmk/kern/bootprofile.c b/osfmk/kern/bootprofile.c
+--- a/osfmk/kern/bootprofile.c
++++ b/osfmk/kern/bootprofile.c
+@@ -96,6 +96,8 @@
+ static void
+ _bootprofile_init(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	nuwa_probe_tag(0xFFFFFFFFu);
+ 	if (bootprofile_buffer_size > BOOTPROFILE_MAX_BUFFER_SIZE) {
+ 		bootprofile_buffer_size = BOOTPROFILE_MAX_BUFFER_SIZE;
+ 	}
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1252,6 +1252,8 @@
+     uint64_t panic_options_mask, void *panic_data_ptr, unsigned long panic_caller, const char *panic_initiator)
+ {
+ #pragma clang diagnostic pop
++	extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++	nuwa_probe_slot(79, 0xFFFF0000u);
+ 	extern void boot_log_panic_record(const char *, va_list *, unsigned long) __attribute__((weak_import));
+ 	if (&boot_log_panic_record) boot_log_panic_record(panic_format_str, panic_args, panic_caller);
+ 
+diff --git a/osfmk/kperf/kperf.c b/osfmk/kperf/kperf.c
+--- a/osfmk/kperf/kperf.c
++++ b/osfmk/kperf/kperf.c
+@@ -81,6 +81,8 @@
+ 	 * accounted for.
+ 	 */
+ 	ml_wait_max_cpus();
++	extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++	nuwa_probe_slot(67, 0xFF00FF00u);
+ 
+ 	boolean_t found_kperf = FALSE;
+ 	char kperf_config_str[64];
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -522,6 +522,15 @@
+ }
+ #endif /* __BUILDING_XNU_LIB_UNITTEST__ */
+ 
++extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++unsigned nuwa_probe_seq = 0;
++void
++nuwa_probe_tag(uint32_t color)
++{
++	nuwa_probe_slot(40 + nuwa_probe_seq, color);
++	nuwa_probe_seq++;
++}
++
+ void
+ kernel_bootstrap(void)
+ {
+@@ -531,6 +540,7 @@
+ 
+ 	code_signing_config_t cs_config;
+ 
++	nuwa_probe_slot(25, 0xFF808080u);
+ 	printf("%s\n", version); /* log kernel version */
+ 
+ #if HAS_UPSI_FAILURE_INJECTION
+@@ -709,6 +719,7 @@
+ kernel_bootstrap_thread(void)
+ {
+ 	processor_t processor = current_processor();
++	nuwa_probe_slot(26, 0xFFFFFFFFu);
+ 
+ #if HAS_UPSI_FAILURE_INJECTION
+ 	check_for_failure_injection(XNU_STAGE_SCHEDULER_START);
+@@ -719,6 +730,7 @@
+ 	 * Create the idle processor thread for the boot processor.
+ 	 */
+ 	idle_thread_create(processor, idle_thread);
++	nuwa_probe_slot(30, 0xFFFFFFFFu);
+ 
+ 	/*
+ 	 * N.B. Do not stick anything else
+@@ -728,17 +740,20 @@
+ 	 */
+ 	kernel_bootstrap_thread_log("sched_startup");
+ 	sched_startup();
++	nuwa_probe_slot(31, 0xFF00FFFFu);
+ 
+ 	/*
+ 	 * Thread lifecycle maintenance (teardown, stack allocation)
+ 	 */
+ 	kernel_bootstrap_thread_log("thread_daemon_init");
+ 	thread_daemon_init();
++	nuwa_probe_slot(32, 0xFF0000FFu);
+ 
+ 	/*
+ 	 * Thread callout service.
+ 	 */
+ 	kernel_startup_initialize_upto(STARTUP_SUB_THREAD_CALL);
++	nuwa_probe_slot(33, 0xFFFFFF00u);
+ 
+ 	/*
+ 	 * Remain on current processor as
+@@ -747,12 +762,14 @@
+ 	kernel_bootstrap_thread_log("thread_bind");
+ 	suspend_cluster_powerdown();
+ 	thread_bind(processor);
++	nuwa_probe_slot(34, 0xFFFF8000u);
+ 
+ 	/*
+ 	 * Kick off memory mapping adjustments.
+ 	 */
+ 	kernel_bootstrap_thread_log("mapping_adjust");
+ 	mapping_adjust();
++	nuwa_probe_slot(35, 0xFFFF00FFu);
+ 
+ 	/*
+ 	 *	Create the clock service.
+@@ -760,6 +777,7 @@
+ 	kernel_bootstrap_thread_log("clock_service_create");
+ 	clock_service_create();
+ 	boot_progress_start();
++	nuwa_probe_slot(36, 0xFFFF0000u);
+ 
+ 	/*
+ 	 *	Create the device service.
+@@ -767,6 +785,7 @@
+ 	device_service_create();
+ 
+ 	phys_carveout_init();
++	nuwa_probe_slot(37, 0xFF00FF00u);
+ 
+ 	/* Now that carveouts are allocated, start tracing (primary CPU). */
+ #if __arm64__ && (DEVELOPMENT || DEBUG)
+@@ -788,7 +807,9 @@
+ 	hv_support_init();
+ #endif
+ 
++	nuwa_probe_slot(38, 0xFF8000FFu);
+ 	kernel_startup_initialize_upto(STARTUP_SUB_SYSCTL);
++	nuwa_probe_slot(39, 0xFF808080u);
+ 
+ 	/*
+ 	 * Initialize the globals used for permuting kernel
+@@ -806,6 +827,7 @@
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
++	nuwa_probe_slot(40, 0xFFFFFFFFu);
+ #endif
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+@@ -815,23 +837,27 @@
+ 	 * interrupts or preemption enabled may begin enforcement.
+ 	 */
+ 	kernel_startup_initialize_upto(STARTUP_SUB_EARLY_BOOT);
++	nuwa_probe_slot(41, 0xFF00FFFFu);
+ 
+ #if SCHED_HYGIENE_DEBUG
+ 	// Reset interrupts masked timeout before we enable interrupts
+ 	ml_spin_debug_clear_self();
+ #endif
+ 	(void) spllo();         /* Allow interruptions */
++	nuwa_probe_slot(42, 0xFF0000FFu);
+ 
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+ 	 */
+ 	initialize_screen(NULL, kPEAcquireScreen);
++	nuwa_probe_slot(43, 0xFFFFFF00u);
+ 
+ 	/*
+ 	 *	Initialize the shared region module.
+ 	 */
+ 	vm_commpage_init();
+ 	vm_commpage_text_init();
++	nuwa_probe_slot(44, 0xFFFF8000u);
+ 
+ #if CONFIG_MACF
+ 	kernel_bootstrap_log("mac_policy_initmach");
+@@ -841,6 +867,7 @@
+ 	vnguard_policy_init();
+ #endif
+ #endif
++	nuwa_probe_slot(45, 0xFFFF00FFu);
+ 
+ #if CONFIG_DTRACE
+ 	kernel_bootstrap_log("dtrace_early_init");
+@@ -871,11 +898,14 @@
+ 
+ 	/* Initialize the runtime for the trust cache interface */
+ 	trust_cache_runtime_init();
++	nuwa_probe_slot(46, 0xFFFF0000u);
+ 
+ 	/* Load the static and engineering trust caches */
+ 	load_static_trust_cache();
++	nuwa_probe_slot(47, 0xFF00FF00u);
+ 
+ 	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
++	nuwa_probe_slot(48, 0xFF8000FFu);
+ 
+ 	/*
+ 	 * Get rid of segments used to bootstrap kext loading. This removes
+@@ -885,6 +915,7 @@
+ 	 */
+ 	kernel_bootstrap_log("OSKextRemoveKextBootstrap");
+ 	OSKextRemoveKextBootstrap();
++	nuwa_probe_slot(49, 0xFF808080u);
+ 
+ #if SOCKETS
+ 	/*
+@@ -896,6 +927,7 @@
+ 	/* No changes to kernel text and rodata beyond this point. */
+ 	kernel_bootstrap_log("machine_lockdown");
+ 	machine_lockdown();
++	nuwa_probe_slot(50, 0xFFFFFFFFu);
+ 
+ #ifdef CONFIG_XNUPOST
+ 	kern_return_t result = kernel_list_tests();
+@@ -909,23 +941,27 @@
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_lockdown_iokit");
+ 	PE_lockdown_iokit();
++	nuwa_probe_slot(51, 0xFFFF00FFu);
+ #endif
+ 	/*
+ 	 * max_cpus must be nailed down by the time PE_lockdown_iokit() finishes,
+ 	 * at the latest
+ 	 */
+ 	vm_set_restrictions(machine_info.max_cpus);
++	nuwa_probe_slot(69, 0xFF808080u);
+ 
+ 
+ #if KPERF
+ 	kperf_init_early();
+ #endif
++	nuwa_probe_slot(68, 0xFF8000FFu);
+ 
+ 	/*
+ 	 *	Start the user bootstrap.
+ 	 */
+ #ifdef  MACH_BSD
+ 	startup_checkpoint("bootstrap: bsd_init enter");
++	nuwa_probe_slot(27, 0xFF00FFFFu);
+ 	bsd_init();
+ 	startup_checkpoint("bootstrap: bsd_init returned");
+ #endif
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -594,6 +594,9 @@
+ static void
+ source_corecrypto14_bootstrap(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++	nuwa_probe_tag(0xFF808080u);
+ 	static kmod_info_t info = {
+ 		.info_version = KMOD_INFO_VERSION,
+ 		.name = "source-corecrypto14-evaluation",
+@@ -605,8 +608,10 @@
+ 		panic("source corecrypto verification requires complete default POST");
+ 	}
+ 	kmod_info_t *original = source_corecrypto14_original();
++	nuwa_probe_slot(50, 0xFFFF8000u);
+ 	if (original != NULL) {
+ 		source_corecrypto14_status = source_corecrypto14_start_once(original, NULL);
++		nuwa_probe_slot(51, 0xFF00FFFFu);
+ 		if (source_corecrypto14_status != KERN_SUCCESS) {
+ 			panic("original corecrypto initialization failed: %d", source_corecrypto14_status);
+ 		}
+diff --git a/bsd/crypto/entropy/entropy_sysctl.c b/bsd/crypto/entropy/entropy_sysctl.c
+--- a/bsd/crypto/entropy/entropy_sysctl.c
++++ b/bsd/crypto/entropy/entropy_sysctl.c
+@@ -130,6 +130,8 @@
+ static void
+ entropy_analysis_sysctl_startup(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	nuwa_probe_tag(0xFF00FF00u);
+ 	uint32_t sample_count = 0;
+ 	if (__improbable(PE_parse_boot_argn(ENTROPY_ANALYSIS_BOOTARG, &sample_count, sizeof(sample_count)))) {
+ 		sysctl_register_oid_early(&sysctl__kern_entropy_analysis_max_sample_count);
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -230,6 +230,8 @@
+ static void
+ sysctl_load_brand_string(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	nuwa_probe_tag(0xFF00FFFFu);
+ 	DTEntry node;
+ 	void const *value = NULL;
+ 	unsigned int size = 0;
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -568,10 +568,13 @@
+ }
+ #endif
+ 
++extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++
+ void
+ bsd_init(void)
+ {
+ 	boot_progress_stage("bsd_init enter");
++	nuwa_probe_slot(28, 0xFF8000FFu);
+ 	struct uthread *ut;
+ 	vnode_t init_rootvnode = NULLVP;
+ 	struct proc_ro_data kernproc_ro_data = {
+@@ -596,6 +599,7 @@
+ #endif
+ 
+ 	throttle_init();
++	nuwa_probe_slot(29, 0xFF808080u);
+ 
+ 	printf(copyright);
+ 
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -183,6 +183,8 @@
+ static void
+ hvg_sysctl_init(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	nuwa_probe_tag(0xFFFF0000u);
+ 	struct {
+ 		hvg_hcall_code_t hcall;
+ 		struct sysctl_oid *oid;
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -721,6 +721,8 @@
+ static void
+ sysctl_load_devicetree_entries(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	nuwa_probe_tag(0xFFFFFF00u);
+ 	DTEntry chosen;
+ 	void const *value;
+ 	unsigned int size;
+@@ -1383,6 +1385,8 @@
+ static void
+ sysctl_mib_startup(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	nuwa_probe_tag(0xFFFF8000u);
+ 	cputhreadtype = cpu_threadtype();
+ 
+ 	/*
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -303,6 +303,9 @@
+ void
+ sysctl_register_oid_early(struct sysctl_oid *oidp)
+ {
++	extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++	nuwa_probe_slot(60, 0xFF00FFFFu);
++	nuwa_probe_slot(61, 0xFF000000u);
+ 	assert((oidp->oid_kind & CTLFLAG_OID2) &&
+ 	    (oidp->oid_kind & CTLFLAG_PERMANENT) &&
+ 	    oidp->oid_version == SYSCTL_OID_VERSION);
+@@ -314,10 +317,12 @@
+ 	 */
+ 	if (oidp->oid_kind & CTLFLAG_NOAUTO) {
+ 		oidp->oid_kind &= ~CTLFLAG_NOAUTO;
++		nuwa_probe_slot(61, 0xFF00FF00u);
+ 		return;
+ 	}
+ 
+ 	sysctl_register_oid_locked(oidp, oidp);
++	nuwa_probe_slot(61, 0xFF00FF00u);
+ }
+ 
+ void
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -7137,6 +7137,8 @@
+ static void
+ extended_research_mode_config_sysctl_startup(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	nuwa_probe_tag(0xFFFF00FFu);
+ 	if (__improbable(extended_research_mode_state())) {
+ 		// Register the sysctl handler
+ 		sysctl_register_oid_early(&sysctl__user_extended_research_mode_config);
+diff --git a/bsd/kern/stackshot.c b/bsd/kern/stackshot.c
+--- a/bsd/kern/stackshot.c
++++ b/bsd/kern/stackshot.c
+@@ -402,6 +402,8 @@
+ static void
+ atboot_stackshot_entitlement(void)
+ {
++	extern void nuwa_probe_tag(uint32_t color);
++	nuwa_probe_tag(0xFF0000FFu);
+ 	uint32_t boot_arg;
+ 	if (PE_parse_boot_argn(SSHOT_ENTITLEMENT_BOOTARG_REPORT, &boot_arg, sizeof(boot_arg))) {
+ 		/* clamp to valid values */
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -414,6 +414,8 @@
+ 	ConfigureIOKit();
+ }
+ 
++extern void nuwa_probe_slot(unsigned slot, uint32_t color);
++
+ void
+ PE_lockdown_iokit(void)
+ {
+@@ -430,6 +432,7 @@
+ 	 * hardware protections.
+ 	 */
+ 	zalloc_iokit_lockdown();
++	nuwa_probe_slot(52, 0xFF0000FFu);
+ 	StartIOKitMatching();
+ }
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -1498,10 +1498,13 @@
+  * SecureDTLookupEntry() is only guaranteed to work before PE_init_iokit(),
+  * so we load the jetsam_properties_product_type string (if available) in a startup handler.
+  */
++extern "C" void nuwa_probe_tag(uint32_t color);
++
+ __startup_func
+ static void
+ sysctl_load_jetsam_properties_product_type(void)
+ {
++	nuwa_probe_tag(0xFF8000FFu);
+ 	DTEntry node;
+ 	void const *value = NULL;
+ 	unsigned int size = 0;
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -174,15 +174,19 @@
+ 	gRootNub->configureDefaults();
+ }
+ 
++extern "C" void nuwa_probe_slot(unsigned slot, uint32_t color);
++
+ void
+ StartIOKitMatching(void)
+ {
+ 	SOCD_TRACE_XNU(START_IOKIT, SOCD_TRACE_MODE_NONE);
+ 	assert(gRootNub != NULL);
++	nuwa_probe_slot(53, 0xFFFFFF00u);
+ 	bool ok = gRootNub->startIOServiceMatching();
+ 	if (__improbable(!ok)) {
+ 		panic("Failed to start IOService matching");
+ 	}
++	nuwa_probe_slot(56, 0xFFFF0000u);
+ 
+ #if !NO_KEXTD
+ 	if (OSKext::iokitDaemonAvailable()) {
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1729,9 +1729,12 @@
+ 	return ok;
+ }
+ 
++extern "C" void nuwa_probe_slot(unsigned slot, uint32_t color);
++
+ void
+ IODTPlatformExpert::processTopLevel( IORegistryEntry * rootEntry )
+ {
++	nuwa_probe_slot(57, 0xFF00FF00u);
+ 	OSIterator *        kids;
+ 	IORegistryEntry *   next;
+ 	IORegistryEntry *   cpus;
+@@ -1746,6 +1749,7 @@
+ 	}
+ 
+ 	publishNVRAM();
++	nuwa_probe_slot(70, 0xFFFFFFFFu);
+ 	assert(gIOOptionsEntry != NULL); // subclasses that do their own NVRAM initialization shouldn't be calling this
+ 	dtNVRAM = gIOOptionsEntry;
+ 
+@@ -1755,9 +1759,11 @@
+ 		createNubs( this, IODTFindMatchingEntries( cpus, kIODTExclusive, NULL));
+ 		cpus->release();
+ 	}
++	nuwa_probe_slot(71, 0xFF00FFFFu);
+ 
+ 	// publish top level, minus excludeList
+ 	createNubs( this, IODTFindMatchingEntries( rootEntry, kIODTExclusive, excludeList()));
++	nuwa_probe_slot(72, 0xFF0000FFu);
+ }
+ 
+ IOReturn
+@@ -2117,8 +2123,10 @@
+ 	if (!workLoop) {
+ 		return false;
+ 	}
++	nuwa_probe_slot(54, 0xFFFF8000u);
+ 
+ 	registerService();
++	nuwa_probe_slot(55, 0xFFFF00FFu);
+ 
+ 	return true;
+ }
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -381,12 +381,15 @@
+ }
+ #endif /* !USE_APPLEARMSMP */
+ 
++extern "C" void nuwa_probe_slot(unsigned slot, uint32_t color);
++
+ bool
+ IOCPU::start(IOService *provider)
+ {
+ 	if (is_IOCPU_disabled()) {
+ 		return false;
+ 	}
++	nuwa_probe_slot(58, 0xFF8000FFu);
+ 
+ 	if (!super::start(provider)) {
+ 		return false;
+@@ -606,6 +609,8 @@
+ {
+ 	int cnt;
+ 
++	nuwa_probe_slot(59, 0xFF808080u);
++
+ 	if (!super::init()) {
+ 		return kIOReturnInvalid;
+ 	}
+@@ -630,6 +635,7 @@
+ 	}
+ 
+ 	ml_set_max_cpus(numSources);
++	nuwa_probe_slot(64, 0xFFFF8000u);
+ 	return kIOReturnSuccess;
+ }
+ 

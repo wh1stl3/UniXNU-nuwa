@@ -23,6 +23,7 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "apply-nuwa-shengufs-patch.py",
   "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0.1-24A446",
   "component:RamBlock",
   "component:Adreno740",
@@ -60,7 +61,7 @@ volume = "NUWAESP"
 loader = "firmware"
 title = "UniXNU"
 size_mib = 185
-panic_screen = false
+panic_screen = true
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []
 # iOS 27 交接窗口与 fuxi / pubglite55-UniXNU-nuwa 一致：12 GiB 高 DRAM bank 0x8c0000000..0xb00000000 中
