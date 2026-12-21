@@ -590,7 +590,13 @@ void boot_progress_bind(uintptr_t base,unsigned w,unsigned h,unsigned rb,unsigne
   if (base >= 0xffff000000000000ULL && depth == 32 && w >= 720 && w <= 4096 &&
       h >= 560 && h <= 4096 && rb >= w*4 && rb <= 65536 &&
       base <= UINTPTR_MAX-(uint64_t)h*rb) {
-    display.frame=base;display.width=w;display.height=h;display.stride=rb;display.scale=w>=2160 && h>=1400?3:1;
+    display.frame=base;display.width=w;display.height=h;display.stride=rb;
+    { unsigned scale_arg=0;
+      display.scale=3;
+      if (PE_parse_boot_argn("boot-progress-scale",&scale_arg,sizeof(scale_arg)) &&
+          scale_arg>=1 && scale_arg<=3) display.scale=scale_arg;
+      while (display.scale>1 && display.width/(6*display.scale)<40) display.scale--;
+    }
     memset(display.previous,0xff,sizeof(display.previous));
     // Terminate the sentinels before strcmp.
     for(unsigned i=0;i<48;++i) display.previous[i][BP_COLS-1]=0;
