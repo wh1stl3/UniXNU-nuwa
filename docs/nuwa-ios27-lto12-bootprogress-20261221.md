@@ -83,7 +83,8 @@
 - 跨仓核对：`UniXNU-sheng/board.toml` 正常启动使用 `boot-progress=2`（continuous 模式：`bp_poll` 只保留 `reason`，不置 `frozen`，`boot_progress_start` 也打印 `monitor continuous: deadlines warn only; OS remains running`），因此不会停核；nuwa 之前误用 `boot-progress=1`。`lto12` 无 `boot-progress` 运行 >480 s 无此 panic、lto13/14/15 启用 `boot-progress=1` 均在 120 s 后复现，均吻合。
 - 修复：`board.toml [payload] kernel_args` 将 `boot-progress=1` 改为 `boot-progress=2`（BOOT_ARGS 仍 569 B）；lto17 仅重打 payload/vendor_boot，内核/prelink 不变，并保留 lto16 的 panic 后 SYSTEM_RESET 兜底。
 - lto17 产物：payload kernel `9909414bbfeb60142269dba0f5cde875e83b080babb2b150634a1791082fa69d`，payload `6419b1bda08e7f9a29e0e997f357d9491a045b4bd31856a0e87988abaa0f3ad0`，payload.packed `382bb8c9582446785f3bbea8309b26d101ac62c79a0805408ee80514e198e135`，ADT `925c66f8e540de49c6ceeff9ed3c7063f98168a721eab79abd149a3cbaac05ad`，`vendor_boot_lto17.img` `7583c6181cbf616b5ad16b06d92f84e3ea1a70fd0ee4629748dd59bb38ca4965`（`C:\Users\Public\vendor_boot_lto17.img`）。
-- lto17 尚未刷入；设备当前在 lto15 panic screen，需要手动重启回 fastboot 后刷入 lto17 验证 120 s 后不再停核/panic。
+- 刷写前审查（2026-12-21，主控自查，未经 deep_reviewer）：lto17 仅将 `boot-progress` 从 1 改为 2 并重打 payload/vendor_boot；内核/prelink 与 lto16 相同，无存储/显示代码变化；结论：可刷入 `vendor_boot_b` 验证。
+- 2026-12-21 lto17 实机验证：设备从 fastboot 刷入 `vendor_boot_b`（Sending/Writing OKAY，exit 0）、`fastboot reboot` OKAY；启动前启动的持续 logger 打开 COM3 并记录 `C:\Users\Public\nuwa_live_lto17.log`。到 187 s uptime 时 COM3 仍可轮询、`fastboot devices` 为空、进程/APFS/`locationd` PAC 循环/`ReportCrashService` 正常出现且没有 `DebuggerXCallEnter>Debugger synch pending on cpu 5` panic，越过 120 s 冻结点后系统持续运行；证明 `boot-progress=2` 根因修复有效。logger 继续 soak 到 600 s。
 
 ## 验证状态
 
