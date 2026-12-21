@@ -1,0 +1,33 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -270,10 +270,26 @@
+         } else if (result == persist::Open::Blank) {
+           native_data_persist_state = 1;
+         } else if (result == persist::Open::Kept) {
+-          native_data_persist_state = 7;
+-          overlay.active = false;
+-          IOLog("NativeRamBlock: the persistent store holds no Data of this seed (header %d); kept, Data runs from the seed: "
+-                "use Install and boot to start it over\n", overlay.header);
++          if (mode == 2 && overlayBits && stage) {
++            // nuwa: first-boot auto-initialisation of an empty or foreign store in write mode.
++            result = overlay.open(ops, pages, seedHash, false, overlayBits, true);
++            native_data_persist_header = static_cast<uint32_t>(overlay.header);
++            if (result == persist::Open::Fresh) {
++              native_data_persist_state = 3;
++              direct = true;
++              IOLog("NativeRamBlock: persistent store initialised for this seed (generation %llu)\n",
++                    static_cast<unsigned long long>(overlay.generation));
++            } else {
++              native_data_persist_state = 4;
++              overlay.active = false;
++              IOLog("NativeRamBlock: persistent store initialisation failed (header %d)\n", overlay.header);
++            }
++          } else {
++            native_data_persist_state = 7;
++            overlay.active = false;
++            IOLog("NativeRamBlock: the persistent store holds no Data of this seed (header %d); kept, Data runs from the seed: "
++                  "use Install and boot to start it over\n", overlay.header);
++          }
+         } else if (result == persist::Open::Fresh) {
+           native_data_persist_state = 3;
+           direct = mode == 2;
