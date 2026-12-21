@@ -25,6 +25,8 @@ archives = [
   "build-libpthread-kernel.py",
   "apply-nuwa-shengufs-patch.py",
   "apply-nuwa-ramblock-patch.py",
+  "apply-nuwa-bootprogress-build-patch.py",
+  "apply-nuwa-prelink-layout-patch.py",
   "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0.1-24A446",
   "component:RamBlock",
   "component:Adreno740",

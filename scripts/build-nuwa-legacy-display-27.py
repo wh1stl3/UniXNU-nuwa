@@ -402,8 +402,9 @@ if not HAS_ALLOCATION_BINDING:
 }
 ''')
 support_parts.append(
-    f"extern \"C\" const unsigned native_legacy_request_layout[6]={{{R['rect0']},{R['rect1']},{R['masks']},{R['options']},{R['dims']},{R['surfaces']}}};\n"
-    '''extern "C" {char boot_progress_ext[8][48];}
+    f"extern \"C\" const unsigned native_legacy_request_layout[6]={{{R['rect0']},{R['rect1']},{R['masks']},{R['options']},{R['dims']},{R['surfaces']}}};\n")
+if os.environ.get('XNU_BOOT_PROGRESS') != '1':
+    support_parts.append('''extern "C" {char boot_progress_ext[8][48];}
 extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
@@ -581,7 +582,8 @@ if BUILD == '22G100':
     compile_cpp(KITS / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o',
                 ('-I', str(KITS), '-I', str(qca / 'include'), '-I', str(soc)))
     hw_objects.append(OUT / 'BluetoothProbe.o')
-    stub_flags = ('-DNUWA_QCA_BLUETOOTH=1', '-DNUWA_VIDEO=1')
+    stub_flags = ('-DNUWA_QCA_BLUETOOTH=1', '-DNUWA_VIDEO=1',
+                  *([] if os.environ.get('XNU_BOOT_PROGRESS') != '1' else ['-DXNU_BOOT_PROGRESS=1']))
     bt_sources = [builder, qca / 'tools/source-lock.json', qca / 'tools/prepare-linux.py',
                   KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.h', KITS / 'BluetoothHciTrace.h',
                   KITS / 'SmmuBypass.h',

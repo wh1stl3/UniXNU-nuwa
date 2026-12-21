@@ -56,8 +56,10 @@ void sheng_video_probe(void) {}
 char vt_host_trace[1][112] = {{0}};
 volatile uint32_t vt_host_trace_count = 0;
 #endif
+#ifndef XNU_BOOT_PROGRESS
 char boot_progress_banner_text[1][120] = {{0}};
 volatile unsigned boot_progress_banner_rows = 0;
+#endif
 #ifndef NUWA_VIDEO
 char native_video_fw_error[1][200] = {{0}};
 volatile uint32_t native_video_fw_errors = 0;
