@@ -269,6 +269,12 @@ def assemble_c(source, va, workdir, symbols):
         if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
             raise SystemExit('Invalid _boot_progress_panic_text')
         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
+    reboot = symbols.get('_nuwa_panic_reboot_fastboot')
+    if reboot is not None:
+        if not any(base <= reboot < base + min(vmsize, filesize)
+                   for base, vmsize, _, filesize in SEGMENTS):
+            raise SystemExit('Invalid _nuwa_panic_reboot_fastboot')
+        definitions.append(f'-DPANIC_REBOOT={reboot:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
