@@ -28,5 +28,4 @@ aston-iouserserver-compact-dispatch.patch
 nuwa-jetsam-min-memlimit.patch
 nuwa-llvm-ptrauth-auth-null.patch
 nuwa-arm64e-cas-atomics.patch
-nuwa-boot-probes.patch
 nuwa-iig-member-function-pac.patch

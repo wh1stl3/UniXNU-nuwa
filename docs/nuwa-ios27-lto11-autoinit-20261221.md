@@ -4,7 +4,8 @@
 
 - 已给 iOS27 使用的 upstream `drivers/RamBlock/NativeRamBlock.cpp` 增加 Data store 自动初始化：`data-persist=2` 且 store 为空白/外来（`persist::Open::Kept`）时，在 `attachStore()` 内以 `reset=true` 重试 `Overlay::open()`，成功返回 `Fresh` 后置 `direct=true`、state=3，并打印 `NativeRamBlock: persistent store initialised for this seed (generation N)`；`data-persist=1` 只读模式仍保持 `Kept`。
 - 这样普通 `Boot` 在全新/空白 userdata 上即可自动建立 `SHNGDATA`，不再必须先选 `Install and boot`；`[payload.install]` 保留作为手动清空 Data / 显示 Hello 的入口。代价与 iOS16 fork 相同：mode 2 下损坏或外来 seed 的 store 会在普通启动时被自动重建（不再停在 Kept）。
-- lto11 候选已构建：prelink `kernel.macho` sha256 `e505097f…`，payload 内核 `aa3af94b…`，payload `b4479a16…`，`vendor_boot_lto11.img` sha256 `45d50fa2…`；设备仍在 fastboot，`vendor_boot_b` 仍是 lto10，lto11 尚未刷入，首启尚未验证。
+- lto11 候选已构建：prelink `kernel.macho` sha256 `c39d5a7a…`，payload 内核 `23f4d949…`，payload `04a4dfc6…`，`vendor_boot_lto11.img` sha256 `7c028b79…`；设备仍在 fastboot，`vendor_boot_b` 仍是 lto10，lto11 尚未刷入，首启尚未验证。
+- 已移除 `patches/xnu-12377/nuwa-boot-probes.patch`（slot 色块探针与 start.s 白块）并从 `patches/xnu-12377/series` 删除；lto11 内核中不再含 `nuwa_probe` 字符串，`panic_screen` 仍由 payload 的 `patch-xnu-entry-probe.py --panic-screen` 提供（`panic screen (0xa16 bytes at 0xfffffff00ada35c8; common funnel at 0xfffffff00ab6ab84)`）。
 
 ## 补丁与来源
 
@@ -14,13 +15,13 @@
 
 ## lto11 构建与产物
 
-- 构建：应用补丁后重跑 `build-sheng-source-storage.py`（`NativeRamBlock.o` 含 `persistent store initialised for this seed` 字符串），强制重链内核（`mach.development.bcm2837` 14:46:10）并 prelink（`kernel.macho` 14:46:33，`missing {}`、4 个 Image4 stub、`mapping_complete=true`），再执行 payload + vendor_boot。
+- 构建：应用补丁后重跑 `build-sheng-source-storage.py`（`NativeRamBlock.o` 含 `persistent store initialised for this seed` 字符串），移除 `nuwa-boot-probes.patch` 后重新准备 XNU、强制重链内核并 prelink（`kernel.macho` 无 `nuwa_probe` 字符串，`missing {}`、4 个 Image4 stub、`mapping_complete=true`），再执行 payload + vendor_boot。
 - 产物：
-  - prelink `kernel.macho` sha256 `e505097f628e56254e8a38ec4ef95b0034d2b5ae4fd7bc897603ef1dee887d8c`
-  - payload 内核 sha256 `aa3af94bd01d4a4a791268d499f42e5253b45c08fca5106807d7dc671891de20`（含自动初始化字符串）
-  - payload sha256 `b4479a16d7c0e95fecffa5d78975bc651b4fd07a9ea9b52e4b199e575106748b`，193,986,560 B
-  - ADT sha256 `b553305a125293628b6d241fa3796b35091a79062eeb067947bce025451631b2`，14,868 B（无 `ephemeral-storage`，有 `root-matching`/`RootPolicies`）
-  - `vendor_boot_lto11.img` sha256 `45d50fa2a7f542b8c519c39c74b06687cae12e063e3766bc549688484c1d08c2`，100,663,296 B，位于 `C:\Users\Public\vendor_boot_lto11.img`
+  - prelink `kernel.macho` sha256 `c39d5a7a85c1018bb257b0f719fe858b8ac87ba320a51877d6f8e74c08e46194`
+  - payload 内核 sha256 `23f4d949fa87936310b1c79fefbaa617f00b7f066630c9eca41f1227e446735f`（含自动初始化字符串，无 `nuwa_probe`）
+  - payload sha256 `04a4dfc6e1829eeb9e52dedeb8697ac374912fffd60830580af72d88a725d833`，193,986,560 B
+  - ADT sha256 `2f848e9a93c573e49cfe27d3b9336e8d1a69f177ba24d2ff2fb0432618714dd5`，14,868 B（无 `ephemeral-storage`，有 `root-matching`/`RootPolicies`）
+  - `vendor_boot_lto11.img` sha256 `7c028b799b64c4d789df7cd71a893bbe7c9264ee69df00c15edc2337fc479d65`，100,663,296 B，位于 `C:\Users\Public\vendor_boot_lto11.img`
 
 ## 设备状态与下一步
 
@@ -29,5 +30,5 @@
 
 ## 验证状态
 
-- 已验证（主机）：补丁应用、archive 重建、内核重链/prelink、payload/vendor_boot 构建与哈希、payload 内核含自动初始化字符串。
+- 已验证（主机）：补丁应用、archive 重建、移除色块探针后内核重链/prelink、payload/vendor_boot 构建与哈希、payload 内核含自动初始化字符串且无 `nuwa_probe`、panic screen 补丁日志正常。
 - 尚未验证（设备）：lto11 刷入、普通 Boot 自动初始化、Data 挂载、持久化与交互目标。
