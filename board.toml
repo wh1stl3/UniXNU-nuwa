@@ -102,6 +102,7 @@ kernel_args = [
   "fb-logical-w=1320",
   "fb-logical-h=2934",
   "dpu-scanout=2",
+  "boot-progress=1",
 ]
 # Boot-menu Tools entry (id = "tools", action = "tools") for reading the firmware's exported log.
 tools = true
