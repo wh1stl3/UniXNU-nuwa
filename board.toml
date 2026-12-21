@@ -104,6 +104,13 @@ kernel_args = [
 tools = true
 entry_probe_reset_delay = 0
 
+[payload.install]
+# 首启选择 Install and boot：data-reset=1 初始化 userdata 末尾的 SHNGDATA 持久 Data store。
+title = "Install and boot"
+confirm = "ERASE all iOS user data and install again?"
+confirm_titles = ["Erase Data, skip Hello, boot"]
+confirm_args = ["data-reset=1"]
+
 [payload.runtime]
 tool = "scripts/build-boot-runtime.py"
 target = "ios27"
@@ -139,6 +146,7 @@ psci_method = "smc"
 # nuwa 目标为 iOS（iPhone donor），不做 iPad 身份化。
 ipad_identity = false
 packed_data_ramdisk = true
+persistent_data = true
 
 [adt.defaults.u32]
 # SM8550 无 Apple PMGR/SEP：声明虚拟平台（AMFI 走 AVP 分支，跳过等待 ApplePMGRNub 的 PMGRAON latch），
