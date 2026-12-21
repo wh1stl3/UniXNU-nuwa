@@ -77,6 +77,14 @@
 - lto16（仅重打 payload/vendor_boot）：在 `scripts/xnu-panic-screen.c` 中给 `PANIC_REBOOT` 返回后加 PSCI SYSTEM_RESET（0x84000009）兜底；panic screen 0xa2e 字节。产物：payload kernel `9909414bbfeb60142269dba0f5cde875e83b080babb2b150634a1791082fa69d`，payload `d7bee37200023951d045826dcb3e6a2393143f89f4fb480acea31c04dec0639b`，payload.packed `dc944eefa3f3e1768e8de7a9eba0deb478019c008884acb1525ea3c663662f8b`，ADT `74d1add3f08ecd1c8c6d95bc8d315a443e098aae88b2489fc0d83485907fb3d1`，`vendor_boot_lto16.img` `bb00fe2702c0b956f87fd059907b5df98e12063ad8d3ec0caf0e062ba64840e3`。
 - 持续 logger 修复：出错/panic 后先等待 COM3 消失（设备重启）再重开，避免在已 panic 的 COM3 上 `SerialPort.Open()` 卡死；下次 lto16 刷入前在 fastboot 先启动。
 
+## lto17：panic 根因与修复
+
+- 根因（跨仓对比 + 源码）：nuwa 用 `boot-progress=1`，BootProgress 诊断模式在 `limit=120s` 时由 `BootProgressCore.h:bp_poll` 置 `state.frozen=1`；`package/BootProgress.c` 的 `boot_progress_poll()` 在 `state.frozen` 分支执行 `msr daifset,#15` 后无限 `wfe` 停住当前 CPU。`boot_progress_poll()` 由 `boot_progress_irq()` 在每次 IRQ 入口调用（`osfmk/arm64/sleh.c:3032`），因此 120 s 后最先命中的 CPU（临场为 CPU5）被永久停住且关中断；随后 `locationd` PAC 崩溃触发 `ReportCrashService` 的 stackshot (`stack_snapshot_with_config` -> `stackshot_trap` -> `DebuggerTrapWithState` -> `handle_debugger_trap` -> `DebuggerXCallEnter`)，debugger 向各 CPU 发 SIGPdebug 时 CPU5 永不响应，超时后 `panic("DebuggerXCallEnter>Debugger synch pending on cpu 5")`。
+- 跨仓核对：`UniXNU-sheng/board.toml` 正常启动使用 `boot-progress=2`（continuous 模式：`bp_poll` 只保留 `reason`，不置 `frozen`，`boot_progress_start` 也打印 `monitor continuous: deadlines warn only; OS remains running`），因此不会停核；nuwa 之前误用 `boot-progress=1`。`lto12` 无 `boot-progress` 运行 >480 s 无此 panic、lto13/14/15 启用 `boot-progress=1` 均在 120 s 后复现，均吻合。
+- 修复：`board.toml [payload] kernel_args` 将 `boot-progress=1` 改为 `boot-progress=2`（BOOT_ARGS 仍 569 B）；lto17 仅重打 payload/vendor_boot，内核/prelink 不变，并保留 lto16 的 panic 后 SYSTEM_RESET 兜底。
+- lto17 产物：payload kernel `9909414bbfeb60142269dba0f5cde875e83b080babb2b150634a1791082fa69d`，payload `6419b1bda08e7f9a29e0e997f357d9491a045b4bd31856a0e87988abaa0f3ad0`，payload.packed `382bb8c9582446785f3bbea8309b26d101ac62c79a0805408ee80514e198e135`，ADT `925c66f8e540de49c6ceeff9ed3c7063f98168a721eab79abd149a3cbaac05ad`，`vendor_boot_lto17.img` `7583c6181cbf616b5ad16b06d92f84e3ea1a70fd0ee4629748dd59bb38ca4965`（`C:\Users\Public\vendor_boot_lto17.img`）。
+- lto17 尚未刷入；设备当前在 lto15 panic screen，需要手动重启回 fastboot 后刷入 lto17 验证 120 s 后不再停核/panic。
+
 ## 验证状态
 
 - 已验证（主机）：lto14 BootProgress 缩放修改、`libBootProgress.a`/kernel/prelink/payload/vendor_boot 构建；lto12 的 panic screen 符号解析与 4 个 Image4 stub 保持。
