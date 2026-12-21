@@ -25,11 +25,11 @@
 
 ## 设备状态与下一步
 
-- 设备 `fe5ed56e` 仍在 fastboot，`vendor_boot_b` 仍为 lto10（`18d94beb…`），`userdata` 为已刷入的 iOS27 SHNGROOT v2 根镜像（`61f1af11…`）。
-- lto11 尚未刷入；刷入 `vendor_boot_b` 属于设备写操作，需当轮明确授权。刷入后可在空白 store 上直接选普通 `Boot` 验证自动初始化，再重启验证 `SHNGDATA` 持久化；也可继续用 `Install and boot` 做显式重置。
+- 设备 `fe5ed56e` 现处于 fastboot，`vendor_boot_b` 已刷入 lto11（`7c028b79…`），`userdata` 为已刷入的 iOS27 SHNGROOT v2 根镜像（`61f1af11…`）。
+- lto11 已授权刷入并首启：`fastboot -s fe5ed56e flash vendor_boot_b C:\Users\Public\vendor_boot_lto11.img` OKAY、`fastboot reboot` 后屏幕上仅见 DarwinBoot 文本与右下角绿/蓝/品红色块（DarwinBoot handoff / stage 1 / stage 2），停留数小时后用户手动按键回 fastboot，无 panic screen 文本；尚不能区分 panic 发生在 framebuffer/vinfo 就绪前还是无 panic 停点，后续由 lto12 的 BootProgress 继续定位（见 `docs/nuwa-ios27-lto12-bootprogress-20261221.md`）。
 - 刷写前最终 diff 审查（2026-12-21，主控自查，未经 deep_reviewer）：本提交只包含 `RamBlock-nuwa-auto-init.patch`（mode 2 `Kept` 自动重建 store）、移除 `nuwa-boot-probes.patch` 色块探针、`board.toml`/defconfig/记录更新；未改动 root policy、显示、panic screen、SMMU 与存储验证逻辑。结论：可刷入 `vendor_boot_b` 验证首启，失败可按 lto10/旧镜像回退。
 
 ## 验证状态
 
 - 已验证（主机）：补丁应用、archive 重建、移除色块探针后内核重链/prelink、payload/vendor_boot 构建与哈希、payload 内核含自动初始化字符串且无 `nuwa_probe`、panic screen 补丁日志正常。
-- 尚未验证（设备）：lto11 刷入、普通 Boot 自动初始化、Data 挂载、持久化与交互目标。
+- 已验证（设备）：lto11 刷入 `vendor_boot_b` 并首启到内核入口 stage 2（右下角绿/蓝/品红块），停留数小时无 panic screen/用户态；尚未验证普通 Boot 自动初始化、Data 挂载、持久化与交互目标。
