@@ -38,11 +38,21 @@
   - `vendor_boot_lto12.img` sha256 `38487f186305743d0d7fa953e518ed0753c924682948f56f3697767c5dc967e0`，100,663,296 B，位于 `C:\Users\Public\vendor_boot_lto12.img`
 - 刷写前审查（2026-12-21，主控自查，未经 deep_reviewer）：改动限于 BootProgress 构建链、显示桩去重、source-storage 门禁、XnuPrelink 空洞利用与兼容符号；未改 root policy、panic screen 代码、存储/SMMU 逻辑或 BOOT_ARGS。XnuPrelink 只移动已清空的 root `__DATA` 前缀并保持保留 kext 段地址；若实机异常可按 lto11/lto10 镜像回退。
 
-## 设备状态与下一步
+## lto12 实机结果（COM3，2026-12-21）
 
-- `vendor_boot_lto12.img` 尚未刷入；设备写操作需当轮明确授权。授权后刷入 `vendor_boot_b`，正常 `Boot`，根据 BootProgress 屏幕阶段/panic 文本继续定位；若到根卷挂载再重启一次验证 `SHNGDATA` 持久化。
+- 已授权刷入 `vendor_boot_b`（`fastboot -s fe5ed56e flash vendor_boot_b C:\Users\Public\vendor_boot_lto12.img`，Sending/Writing OKAY，exit 0）并 `fastboot reboot`（OKAY）。45 s 时 fastboot/adb 无枚举，随后出现 COM3（Windows `USB 串口设备 (COM3)`，`USB\VID_1209&PID_316D\FE5ED56E`）。
+- COM3 `klog`/`procs` 显示内核已进入 iOS 27 用户态：APFS `disk2s1`（24A446）挂载并有 `tx_flush` 写入；`launchd` PID 1、`SpringBoard` PID 30、`backboardd` PID 65、`PosterBoard` PID 327 等数百进程运行。`status` 的 `DATA st=2 hdr=0 gpt=0/0 ...` 对应 `NativeRamBlock` 的 Resumed 读写持久 store（mode 2 `direct=true`），说明 lto12 已在真实 UFS 持久根卷/Data 上启动到用户态。
+- `boot-progress=1` 缺失导致 BootProgress 未接管：`package/BootProgress.c:573` 的 `boot_progress_init()` 只在 boot arg `boot-progress=1` 或 `2` 时设置 `enabled`；lto12 `BOOT_ARGS` 没有该参数，因此 `boot_progress_bind()`/`boot_progress_putc()`/`boot_progress_prepare_scanout()` 全部按 disabled 早退/直通，屏幕没有 BootProgress 诊断（`DISP flips=0`、`PANEL mode=0 rc=-19`、`dpu=80000003`）。
+- 用户态日志同时显示 `locationd` 反复 PAC 异常退出：`pac_exception_triage: process locationd[N] hit a pac violation`，`FATAL exception: type=0x1 reason=0x1c code=0x105 subcode=0xdac11a30`；`liveactivitiesd` 也有 `sheng-exc`（type=0x6/0xa, esr=0xf2000001）。此为后续待查项。
+
+## lto13 候选（仅 boot args 修复）
+
+- `board.toml [payload] kernel_args` 增加 `boot-progress=1`；BOOT_ARGS 553 → 569 B（≤608 B 上限）。仅重打 payload/ramdisk/vendor_boot，内核/prelink 不变。
+- 产物：`kernel.macho` 仍 `5072adc4…`，payload kernel `80e773e2…`，payload `bc4c20bfba66bb165d3f5d6b57aa955f101c8bdac9aebe3f19d5bfe16950f18e`，payload.packed `969417dd007a5fa8173c75f7edd5d3de5cb762ba1775cb3c174c9993230d6f4b`，ADT `92ea8e173d74a5b1bf2712a2a23d91cca2e6ea8a4dd83ed3174f7c84d25cbd01`，`vendor_boot_lto13.img` `d5865cac841493df8682dc3bc3f5454d94370a5d24f936de26b58c63d3fb04ce`（100,663,296 B，`C:\Users\Public\vendor_boot_lto13.img`）。
+- `vendor_boot_lto13.img` 尚未刷入；设备写操作需当轮明确授权。授权后刷入 `vendor_boot_b` 验证 BootProgress 接管，再重启验证持久化。
 
 ## 验证状态
 
 - 已验证（主机）：BootProgress archive 构建、Legacy display 重建、内核链接/prelink、payload/vendor_boot 打包、panic screen 符号解析与 4 个 Image4 stub 保持。
-- 尚未验证（设备）：lto12 刷入与首启、BootProgress 屏幕输出、Data 自动初始化/挂载与持久化。
+- 已验证（设备）：lto12 刷入并启动到 iOS 27 用户态（COM3 日志：launchd/SpringBoard/backboardd、APFS disk2s1 读写、`DATA st=2` 持久 store Resumed）；BootProgress 因缺少 `boot-progress=1` 未启用。
+- 尚未验证（设备）：lto13 刷入与 BootProgress 屏幕接管、`boot-progress=1` 下的显示交接、重启后持久化验证。
