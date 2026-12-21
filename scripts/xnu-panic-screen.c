@@ -50,6 +50,15 @@ __attribute__((noreturn)) static void park (void)
   }
 }
 
+static void reset_system (void)
+{
+  register u64 x0 __asm__("x0") = 0x84000009UL;
+  register u64 x1 __asm__("x1") = 0, x2 = 0, x3 = 0;
+  __asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) ::
+                    "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+                    "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+}
+
 static void put (struct ctx *g, u8 c)
 {
   const u32 cell = 6 * SCALE, line = 14 * SCALE;
@@ -281,6 +290,7 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   __asm__ volatile ("dsb sy");
   if (PANIC_REBOOT) {
     ((void (*)(void))PANIC_REBOOT)();
+    reset_system ();
   }
   park ();
 }
