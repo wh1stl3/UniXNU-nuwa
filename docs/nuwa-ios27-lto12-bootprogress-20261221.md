@@ -58,10 +58,14 @@
 
 - 参照同仓 iOS16 `package/boot-progress-r12/BootProgress.c` 的 nuwa r12 缩放逻辑，在 `package/BootProgress.c` 的 `boot_progress_bind()` 中把 scale 选择改为：默认 `display.scale=3`，允许 `boot-progress-scale=1..3` 覆盖，并按 `display.width/(6*scale) >= 40` 自动下调；nuwa 1320/1440 宽竖屏得到 scale 3（与 iOS16 时代一致的 18x42 字符）。
 - 仅重编 BootProgress/kernel/prelink/payload；prelink `kernel.macho` sha256 `2833a499b81f76e09f0897561dc4f672710d6204297aa7a600a3336cf9ea74fa`；payload kernel `1c2cb988741e8a746c305873bfff91785fc00334384f014d06901a742ae4058a`；payload `4ce0e0bb06d0872a7c80724951bc815ae05f204cb4aae9195130ce23c1d2e5aa`；payload.packed `e46116fa283e9d3e1529681c43ae9cb39e07355590cb4a62765a80e39aef8e1c`；ADT `84ae2adea9ae47eb93932eb7c2103a5bf969b9fb6f7da3c19f1e2bbe797d5aae`；`vendor_boot_lto14.img` `8ba614cfb46c3cc0f50fc59fcc62fc14d3d01a1b6cca26bd28fbef9e4ceca847`（100,663,296 B，`C:\Users\Public\vendor_boot_lto14.img`）。
-- lto14 尚未刷入；当前设备在 lto13 panic screen，需手动重启回 fastboot 后刷入 lto14 验证字体缩放。
+- 刷写前审查（2026-12-21，主控自查，未经 deep_reviewer）：lto14 仅改 `package/BootProgress.c` 的 scale 选择（默认 3、boot arg 覆盖、宽度下限回退），其余同 lto13；结论：可刷入 `vendor_boot_b` 验证字体缩放。
+- 2026-12-21 用户手动回 fastboot 后已刷入 lto14：`fastboot -s fe5ed56e flash vendor_boot_b C:\Users\Public\vendor_boot_lto14.img`（Sending/Writing OKAY，exit 0）、`fastboot reboot` OKAY。COM3 正常上线，`status` 显示 `launchd`、`SpringBoard`、`backboardd` 运行、`DATA st=2`（Resumed），`DISP flips=0` 仍保持 BootProgress 页。
+- 通过 COM3 `snap preview` 抓取屏幕帧（`NUWABIN1` type=1，360x800 预览 = 1440x3200 每 4 像素采样，payload 864,000 B CRC32 `0xdeccb543` 校验通过），保存为 `C:\Users\Public\nuwa_snap_lto14.png`。像素行距分析显示文字行 pitch 预览 10–11 px = 原帧 40–44 px，符合 `14*3=42 px`（scale=3，旧 lto13 为 14 px），文字列宽也按 3x 展开；确认 lto14 字体缩放已恢复 iOS16 时代比例。
+- 尚未验证：lto14 的长时稳定性/panic 复现、display handoff (`DISP flips`)、最终断电重启持久化；当前保持 lto14 运行供观察。
 
 ## 验证状态
 
 - 已验证（主机）：lto14 BootProgress 缩放修改、`libBootProgress.a`/kernel/prelink/payload/vendor_boot 构建；lto12 的 panic screen 符号解析与 4 个 Image4 stub 保持。
 - 已验证（设备）：lto12 启动到 iOS 27 用户态（COM3）；lto13 同样进入用户态且 BootProgress 接管屏幕（字体过小，scale=1），随后在 >120 s panic `DebuggerXCallEnter>Debugger synch pending on cpu 5`。
-- 尚未验证（设备）：lto14 刷入与 scale=3 字体、panic 根因与持久化重启。
+- 已验证（设备）：lto14 刷入并启动到用户态，COM3 `snap preview` 帧与像素行距确认 BootProgress scale=3（40–44 px 行距）。
+- 尚未验证（设备）：lto14 长时稳定性/panic、原生 display handoff 与最终持久化重启。
