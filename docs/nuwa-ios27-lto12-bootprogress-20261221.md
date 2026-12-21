@@ -65,6 +65,14 @@
 - 未持续抓 log 的教训：此前只在需要时发 `status`/`klog`/`snap`，没有保持 COM3 打开连续读；已编写主机端自动重连持续日志脚本 `C:\Users\Public\nuwa_live_log.ps1`（按 `FE5ED56E` 定位 COM3，DTR/RTS、逐块 flush 到 `C:\Users\Public\nuwa_live.log`，跨重启/掉线自动重连），下次启动前先挂后台运行。
 - 尚未验证：lto14 修复 stackshot panic 后的稳定性、display handoff (`DISP flips`)、最终断电重启持久化。
 
+## lto15 候选：panic 自动回 fastboot + 持续 COM3 日志
+
+- 为避免 panic screen 停死导致无值守循环中断，在 `scripts/xnu-panic-screen.c` 增加可选 `PANIC_REBOOT` 调用（panic 文本绘制并写首 panic 标记后调用 `_nuwa_panic_reboot_fastboot`，该符号由内核 `NuwaUsbDebug.cpp` 的 `nuwa_panic_reboot_fastboot()` 提供：3 s 等待 + PMIC SDAM 0x7148=bootloader + PSCI SYSTEM_RESET2）；`scripts/patch-xnu-entry-probe.py` 从 kernel 符号解析 `_nuwa_panic_reboot_fastboot` 并通过 `-DPANIC_REBOOT` 注入绝对地址，未解析到时保持旧 park 行为。
+- 仅重打 payload/ramdisk/vendor_boot，内核/prelink 仍为 lto14（`2833a499…`）。panic screen 大小由 `0xa06` 变为 `0xa16`，仍能放入 padding；日志：`patched kernel.macho: ... panic screen (0xa16 bytes at 0xfffffff00ada35c8; common funnel at 0xfffffff00ab6ab84)`。
+- 产物：payload kernel `c1f65133566cecf13de9ae9e73cc50a33be312edde935453ba22f145acf3638e`，payload `680bd83ed2a06019e0ba6b84409703167421f72af1474a77a8e9253d85924c3d`，payload.packed `80c447d69752a4234b52673e563188e608d8a4f8ca7238b11e201fd4cd82864c`，ADT `37aeb9f0c71a6dcf59458b6353f31b7d248052843cdb7837a350a2ed2dbcdb4d`，`vendor_boot_lto15.img` `9735ba8587614665e11de4c23a1a5680b254a9bc9e15a2270dc2e142a7eaf121`（`C:\Users\Public\vendor_boot_lto15.img`）。
+- 持续日志：此前 logger 启动时设备已进入 panic（COM3 打开卡死）导致未抓到现场，且初版 Find-Port 通过嵌套 PowerShell 有引号/阻塞问题。已改为进程内 `Get-CimInstance` 查 `FE5ED56E`，在 fastboot（无 COM3）时先启动，boot 后自动打开 COM3 并每 ~0.6 s 发送 `klog 32768`、按块 flush 到 `C:\Users\Public\nuwa_live_lto15.log`；掉线/重启后自动重连。下次刷入 lto15 前先启动该脚本。
+- lto15 尚未刷入；设备目前在 lto14 panic screen，需要手动重启回 fastboot。刷入后若再 panic，预期 panic screen 显示 3 s 后自动回 fastboot，同时持续日志保留现场。
+
 ## 验证状态
 
 - 已验证（主机）：lto14 BootProgress 缩放修改、`libBootProgress.a`/kernel/prelink/payload/vendor_boot 构建；lto12 的 panic screen 符号解析与 4 个 Image4 stub 保持。
