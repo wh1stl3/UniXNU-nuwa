@@ -27,6 +27,7 @@
 
 - 设备 `fe5ed56e` 仍在 fastboot，`vendor_boot_b` 仍为 lto10（`18d94beb…`），`userdata` 为已刷入的 iOS27 SHNGROOT v2 根镜像（`61f1af11…`）。
 - lto11 尚未刷入；刷入 `vendor_boot_b` 属于设备写操作，需当轮明确授权。刷入后可在空白 store 上直接选普通 `Boot` 验证自动初始化，再重启验证 `SHNGDATA` 持久化；也可继续用 `Install and boot` 做显式重置。
+- 刷写前最终 diff 审查（2026-12-21，主控自查，未经 deep_reviewer）：本提交只包含 `RamBlock-nuwa-auto-init.patch`（mode 2 `Kept` 自动重建 store）、移除 `nuwa-boot-probes.patch` 色块探针、`board.toml`/defconfig/记录更新；未改动 root policy、显示、panic screen、SMMU 与存储验证逻辑。结论：可刷入 `vendor_boot_b` 验证首启，失败可按 lto10/旧镜像回退。
 
 ## 验证状态
 
