@@ -113,3 +113,23 @@
   - 越过 120 s 跑至 **154 s+**，**0 内核 panic**、**`hit a pac: 0`**、**`locationd: 0`**、**`Debugger synch: 0`**。
   - COM3 `status`：`DATA st=2 ... wr=77894 er=0`、`MEM max=8192MB tier=12G bo_cap=256MB`、`COH H d64/64 a1 r1024/0 w1024/1024 s0 k6 -> on`、`FENCE b=1,0,0,0,0,0,0,0 cp_ap=1/0/0/2`、`HAPTICS st=3`、`FLASH st=2`、`THERM cpu=37.3C gpu=36.9C ddr=37.0C`、`nuwa-panel: mode=122 st=3 sent=29 te_before=16515us te_after=8228us`。
   - **新定位的进桌面卡点**：`Sandbox: backboardd(63) deny(1) iokit-open-user-client AGXDeviceUserClient`（24 次），导致 `DISP flips=0`；下一步直接排查 `zzw-native-adreno-sandbox-grant.patch` / `backboardd` 授权与 GPU 用户态连接路径。
+
+## bk17–bk24：Stage 1 桌面、触控、实体按键与重启持久化验收（2026-12-22）
+
+- **全屏显示与背光（`bk17`–`bk19b`）**：
+  - 接入 DPU 9.0 FP16 `'RGhA'` + QSEED3Lite `1320×2934 @3x → 1440×3200` 零拷贝缩放（`scripts/apply_nuwa_dpu_fp16.py`、`scripts/build-nuwa-legacy-display-27.py`、`package/LegacyDisplayProbe.cpp`、`package/IomfbUcSlots27.h`），`board.toml` `[adt.buttons.*]` 增加 `home-button-type = 2`（手势条）与 `button-names`。
+  - `package/AppleARMBacklight.cpp` 在 `gPanel` 启动阶段保留 UEFI 亮度直通，交由 OS 接管。
+  - `package/NuwaPanelProbe.cpp` 导出真实 `nuwa_panel_get_stats()` / `nuwa_panel_measure_te_us()`，移除 `package/NuwaUnportedDrivers27.cpp` 对应 `-19` 遥测桩。
+  - `bk19b`（`vendor_boot_bk19b.img` `6223b964…`）实机锁屏运行 321 s+：`flips=12183 cpy=0`、`map=3/0`、`sys=8%`、`poison=0/0/0`。
+- **修复 `offline-hid-input=1` 崩溃与 UFS 中毒假象（`bk20`–`bk23`）**：
+  - `bk20` 开启 `offline-hid-input=1 offline-hid-home=1` 后复现 `disk2: I/O error` 与 `Text page corruption`。
+  - `bk21`（`patches/components/ShengUfs-nuwa-poison-diag.patch`，加 `ml_get_interrupts_enabled()` 保护）捕获首现场 `P:clear-busy ... db=80000000`（`slot 31`），证明 UFS HC 正常、是内核先 `panic()` 触发 `boot_log_panic_flush()` 撞上并发 `hostRead4k()`。
+  - `bk22`（临时 5 s `PANIC_TEXT` 驻留 + `NuwaUsbDebug.cpp` 弱导入 `boot_progress_panic_text`）抓获真凶：`__Block_copy+0x30`（由 `OSAction::SetAbortedHandler+0x1c` 调用）解引用 Apple `24A446` arm64e kext（`IOHIDFamily`）带 `0xC0BB` `ptrauth_key_asda` 签名的 `Block_layout::descriptor`（`x8=0x4281bef0082afbc8`）。
+  - `bk23` 新增 `patches/xnu-12377/nuwa-block-descriptor-pac.patch`（`patches/xnu-12377/series` #36，Linux LLVM 24 无 `ptrauth_signed_block_descriptors` 时在 `_Block_get_descriptor` / `_Block_copy` 验签并重签 `< 0xffffff8000000000ULL` 的外部描述符）；`com.apple.AppleUserHIDDrivers` 稳定存活，**0 panic / 0 poison**。
+- **`bk24` 启用真实触控与实体按键并通过 Stage 1 实机验收**：
+  - `package/BootWatchdogPolicy.c` `PE_builtin_boot_args` 启用 `log=1 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1`（`board.toml` `BOOT_ARGS` 保持 569 B 与 `boot-progress=2`）。
+  - `package/HidInputProbe.cpp` 修复 `touchHid==1` 时即启动 `digitizerPairGuard`；提取 `patches/components/ShengHidInput-nuwa-edge.patch` 将 `kEdgeX/kEdgeY` 对齐至 `1440×3200`（`profiles/nuwa-ios27/unixnu-stage.py` 私有拷贝打补丁，`drivers/ShengHidInput` 子模块保持干净）；恢复 `scripts/xnu-panic-screen.c` 移除临时 5 s 驻留。
+  - **实机产物**：`C:\Users\Public\vendor_boot_bk24.img`（sha256 `c91e95a1a545545742b25a041a9cb11566b06f8fb7861edb115b29834414842a`），刷入 `fe5ed56e` `vendor_boot_b`。
+  - **交互与遥测验收（`t=219s`，用户实机确认“触控有效”“都正常”）**：手势条上滑解锁进桌面、桌面滑动/点击/控制中心、实体按键与显示全部正常；`BTN st=3 irq=57 rep=52 mask=0x0 err=0`、`DISP flips=3602 dir=3602 cpy=0 map=5/0 dpu=80000003 bl=1535/0 hz120=3`、`PANEL mode=122 peak=120Hz te=16505->8249us rc=3`、`DATA st=2 pres=1222037 ld=76842 wr=156531 er=0`、`poison=0/0/0`、`LOG st=2 r=108 err=0`、`crashes=1`（仅 `spotlightknowledged` SIGTRAP）。
+  - **重启持久化验收（`COM3 reboot-fastboot` → `set_active b` → `reboot`，`C:\Users\Public\nuwa_bk24_persist.log` `3,882,602 B`）**：`t=93s` 回到同一持久 `SHNGROOT v2` 根卷 `DATA st=2 hdr=0 gpt=0/0 gib=0 lba=21bc0da pgs=26214400 pres=1234916 ld=72446 wr=89358 er=0`、`poison=0/0/0`、`0 panic`、`NativeHidInput:0x10000019b start`、`NuwaFtm5Touch: active id=36:40 hwfw=17:00 fw=0017 cfg=0020 super=1 thp-off=1 flip=0/0`、`flips=897 dir=897 cpy=0 map=3/0`、`MEM max=8192MB tier=12G`。
+- **遗留非阻断项（转入 Stage 2）**：`cameracaptured` 触及 150 MB 上限重启循环与 `file-write-unlink .nm_probe` 拒绝（导致启动阶段 `THERM cpu=70–90°C`）、`spotlightknowledged` `SIGTRAP`、挖孔与灵动岛垂直偏移（用户延后）、`NuwaUsbDebug` `FTS n/a`/`HID st=0` 仍读旧遥测桩。

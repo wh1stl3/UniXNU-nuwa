@@ -71,18 +71,18 @@ void nuwa_camera_probe(void) {}
 // Stage 1 strong definitions for deferred arm64e weak_import hooks.
 void *arm64_platform_idle_enter_hook = nullptr;
 void *arm64_platform_idle_resume_hook = nullptr;
-void native_aks_call_detail(void) {}
-void native_aks_per_user_not_found(void) {}
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
+int native_aks_per_user_not_found(void) { return 0; }
 int native_aks_soft_screen_lock(void) { return 0; }
 int native_dpu_retain_ubwc_companion(void) { return 0; }
 int native_dpu_set_scanout_slot(void) { return 0; }
-int native_dpu_ubwc_companion_matches(void) { return 0; }
+bool native_dpu_ubwc_companion_matches(uint64_t, const void *, bool cur_active) { return !cur_active; }
 int native_dpu_ubwc_ready(void) { return 0; }
 void sheng_display_standby_notify(void) {}
 void sheng_display_standby_wait_awake(void) {}
 void sheng_dpu_vblank_arm(void) {}
 uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
-int sheng_dpu_vblank_register(void) { return 0; }
+int sheng_dpu_vblank_register(void) { return -1; }
 void sheng_gpu_note_display_wait(void) {}
 int sheng_sched_has_active_gpu_render(void) { return 0; }
 void sheng_sched_note_gpu_client_thread(void) {}

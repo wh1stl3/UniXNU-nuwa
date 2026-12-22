@@ -1411,6 +1411,8 @@ void publishMetal() {
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+    accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
+    accelerator->setProperty("IOGLESDefaultUseMetal", kOSBooleanTrue);
     gMetalStage = 4; native_gpu_metal_stage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
@@ -1499,8 +1501,8 @@ int execObserver(void *, void *, unsigned action, uintptr_t vnode, uintptr_t, ui
 // iomfb_fdr_loader plists (did launchd read them), b: accesses to the plugin binary NativeAdrenoMetal / the original AGXMetalA10 binary, with the
 // name of the last process that touched the plugin binary.
 extern "C" int proc_selfname(char *buf, int size);
-volatile uint32_t gVnE, gVnAny, gVnPlist[3], gVnPlugin, gVnOriginal, gVnBundle;
-char gVnPluginProc[17], gVnPlistProc[17];
+volatile uint32_t gVnE, gVnAny, gVnPlist[3], gVnPlugin, gVnOriginal, gVnBundle, gVnPublish, gVnBundleAct, gVnPluginAct;
+char gVnPluginProc[17], gVnPlistProc[17], gVnBundleProc[17];
 volatile void *gVnodeListener;
 int vnodeObserver(void *, void *, unsigned action, uintptr_t, uintptr_t vnode, uintptr_t, uintptr_t) {
     if (!vnode) return 3;
@@ -1514,7 +1516,7 @@ int vnodeObserver(void *, void *, unsigned action, uintptr_t, uintptr_t vnode, u
         } else if (!strcmp(name, "AGXMetalA10")) gVnOriginal = gVnOriginal + 1;
         break;
     case 'A':
-        if (!strcmp(name, "AGXMetalA10")) gVnOriginal = gVnOriginal + 1;
+        if (!strcmp(name, "AGXMetalA10") || !strcmp(name, "AGXMetalG17P")) gVnOriginal = gVnOriginal + 1;
         break;
     case 'o':
         if (!strcmp(name, "org.blu-sharky.adrenoprobed.plist")) {gVnPlist[0] = gVnPlist[0] + 1; proc_selfname(gVnPlistProc, sizeof gVnPlistProc - 1);}
@@ -1526,8 +1528,15 @@ int vnodeObserver(void *, void *, unsigned action, uintptr_t, uintptr_t vnode, u
     case 'N':
         if (!strcmp(name, "NativeAdrenoMetal")) {
             gVnPlugin = gVnPlugin + 1;
+            gVnPluginAct = action;
             proc_selfname(gVnPluginProc, sizeof gVnPluginProc - 1);
-        } else if (!strcmp(name, "NativeAdrenoMetal.bundle")) gVnBundle = gVnBundle + 1;
+        } else if (!strcmp(name, "NativeAdrenoMetal.bundle")) {
+            gVnBundle = gVnBundle + 1;
+            gVnBundleAct = action;
+            proc_selfname(gVnBundleProc, sizeof gVnBundleProc - 1);
+        } else if (!strcmp(name, "NativeAdrenoMetal.publish")) {
+            gVnPublish = gVnPublish + 1;
+        }
         break;
     default:
         break;
@@ -2404,6 +2413,19 @@ void probeThread(void *, wait_result_t) {
 }
 }
 
+extern "C" void nuwa_gpu_vn_stats(uint32_t out[6], char bundleProc[17], char pluginProc[17]) {
+    if (out) {
+        out[0] = gVnBundle;
+        out[1] = gVnBundleAct;
+        out[2] = gVnPlugin;
+        out[3] = gVnPluginAct;
+        out[4] = gVnPublish;
+        out[5] = gVnOriginal;
+    }
+    if (bundleProc) { memcpy(bundleProc, gVnBundleProc, 16); bundleProc[16] = 0; }
+    if (pluginProc) { memcpy(pluginProc, gVnPluginProc, 16); pluginProc[16] = 0; }
+}
+
 extern "C" void nuwa_gpu_display_power(bool on) {
     __atomic_store_n(&gGpuDisplayPowered, on, __ATOMIC_RELEASE);
     if (on) {
@@ -2422,7 +2444,11 @@ extern "C" void nuwa_gpu_dcvs_wake(void) {
 
 extern "C" void sheng_gpu_power_probe(void) {
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("gpu-power", &mode, sizeof mode) || !mode || native_gpu_power_stage) return;
+    if (!PE_parse_boot_argn("gpu-power", &mode, sizeof mode) || !mode) {
+        native_gpu_probe_done = 1;
+        return;
+    }
+    if (native_gpu_power_stage) return;
     native_gpu_power_stage = 1;
     thread_t thread = nullptr;
     if (kernel_thread_start(probeThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

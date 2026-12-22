@@ -73,6 +73,29 @@ extern volatile uint32_t nuwa_adsp_ipcc_id;
 extern volatile uint32_t nuwa_adsp_qmp_st;
 extern volatile uint32_t native_adreno_fence_wait[8];
 extern char native_gpu_coherence_row[120];
+extern char boot_progress_ext[8][48] __attribute__((weak_import));
+extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_stage __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_validation_calls __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_validation_result __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_validation_reason __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_accepted_count __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_rejected_count __attribute__((weak_import));
+extern volatile uint32_t native_legacy_rej_reason __attribute__((weak_import));
+extern volatile uint32_t native_gpu_metal_stage __attribute__((weak_import));
+extern volatile uint32_t native_gpu_probe_done __attribute__((weak_import));
+extern volatile int native_gpu_addon_files __attribute__((weak_import));
+extern volatile int native_gpu_addon_written __attribute__((weak_import));
+extern volatile int native_gpu_addon_same __attribute__((weak_import));
+extern volatile int native_gpu_addon_failed __attribute__((weak_import));
+extern volatile int native_gpu_addon_error __attribute__((weak_import));
+extern volatile int native_gpu_addon_stage __attribute__((weak_import));
+extern volatile int native_gpu_addon_status __attribute__((weak_import));
+extern volatile int native_gpu_addon2_stage __attribute__((weak_import));
+extern volatile int native_gpu_addon2_status __attribute__((weak_import));
+extern volatile int native_gpu_addon3_stage __attribute__((weak_import));
+extern volatile int native_gpu_addon3_status __attribute__((weak_import));
+extern void nuwa_gpu_vn_stats(uint32_t out[6], char bundleProc[17], char pluginProc[17]) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_cp_aperture[4];
 extern volatile uint32_t nuwa_rtc_raw;
 extern volatile int32_t nuwa_rtc_status;
@@ -134,6 +157,16 @@ extern volatile uint32_t nuwa_hid_stage;
 extern void native_legacy_direct_snapshot_sync(void);
 extern void nuwa_boot_progress_copy_crashes(char *out, size_t cap);
 extern void nuwa_aes_install(void);
+extern void boot_log_panic_flush(void) __attribute__((weak_import));
+extern volatile uint32_t boot_log_state __attribute__((weak_import));
+extern volatile uint32_t boot_log_rounds __attribute__((weak_import));
+extern volatile uint32_t boot_log_errors __attribute__((weak_import));
+extern const char *volatile boot_log_open_refusal __attribute__((weak_import));
+extern uint8_t *volatile boot_log_prev __attribute__((weak_import));
+extern volatile uint32_t boot_log_prev_bytes __attribute__((weak_import));
+extern char boot_progress_panic_text[2048] __attribute__((weak_import));
+extern void native_ufs_stats_text(char *out, size_t size) __attribute__((weak_import));
+extern unsigned native_legacy_clients_dump(char *out, unsigned cap) __attribute__((weak_import));
 struct NativeAdrenoOpenRecord { char name[20]; uint32_t type, macf, res, attach, foreign; };
 struct NativeAdrenoClientRecord { char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal; };
 struct NativeAdrenoClientText { char name[20]; char text[64]; };
@@ -1175,6 +1208,69 @@ static void dumpStatusToUsb() {
 			logRingPush(crow, strlen(crow));
 		}
 		{
+			char swp2[160];
+			snprintf(swp2, sizeof(swp2),
+			         "SWP2 stage=%u calls=%u ok=%u rej=%u last=%u/%u rej_rsn=%u gm=%u/%u\r\n",
+			         (&native_legacy_stage != nullptr ? static_cast<unsigned>(native_legacy_stage) : 0u),
+			         (&native_legacy_swap_validation_calls != nullptr ? static_cast<unsigned>(native_legacy_swap_validation_calls) : 0u),
+			         (&native_legacy_swap_accepted_count != nullptr ? static_cast<unsigned>(native_legacy_swap_accepted_count) : 0u),
+			         (&native_legacy_swap_rejected_count != nullptr ? static_cast<unsigned>(native_legacy_swap_rejected_count) : 0u),
+			         (&native_legacy_swap_validation_result != nullptr ? static_cast<unsigned>(native_legacy_swap_validation_result) : 0u),
+			         (&native_legacy_swap_validation_reason != nullptr ? static_cast<unsigned>(native_legacy_swap_validation_reason) : 0u),
+			         (&native_legacy_rej_reason != nullptr ? static_cast<unsigned>(native_legacy_rej_reason) : 0u),
+			         (&native_gpu_metal_stage != nullptr ? static_cast<unsigned>(native_gpu_metal_stage) : 0u),
+			         (&native_gpu_probe_done != nullptr ? static_cast<unsigned>(native_gpu_probe_done) : 0u));
+			logRingPush(swp2, strlen(swp2));
+		}
+		if (&boot_progress_ext[0][0] != nullptr) {
+			for (unsigned i = 0u; i < 8u; ++i) {
+				if (boot_progress_ext[i][0]) {
+					char grow[80];
+					snprintf(grow, sizeof(grow), "GPU%u %.47s\r\n", i, boot_progress_ext[i]);
+					logRingPush(grow, strlen(grow));
+				}
+			}
+		}
+		if (&boot_progress_ext_wide[0][0] != nullptr) {
+			for (unsigned i = 0u; i < 2u; ++i) {
+				if (boot_progress_ext_wide[i][0]) {
+					char wrow[144];
+					snprintf(wrow, sizeof(wrow), "GPUW%u %.110s\r\n", i, boot_progress_ext_wide[i]);
+					logRingPush(wrow, strlen(wrow));
+				}
+			}
+		}
+		{
+			char arow[192];
+			snprintf(arow, sizeof(arow),
+			         "ADDN files=%d wr=%d same=%d fail=%d err=%d a1=%d.%d a2=%d.%d a3=%d.%d\r\n",
+			         (&native_gpu_addon_files != nullptr ? static_cast<int>(native_gpu_addon_files) : -9),
+			         (&native_gpu_addon_written != nullptr ? static_cast<int>(native_gpu_addon_written) : -9),
+			         (&native_gpu_addon_same != nullptr ? static_cast<int>(native_gpu_addon_same) : -9),
+			         (&native_gpu_addon_failed != nullptr ? static_cast<int>(native_gpu_addon_failed) : -9),
+			         (&native_gpu_addon_error != nullptr ? static_cast<int>(native_gpu_addon_error) : -9),
+			         (&native_gpu_addon_stage != nullptr ? static_cast<int>(native_gpu_addon_stage) : -9),
+			         (&native_gpu_addon_status != nullptr ? static_cast<int>(native_gpu_addon_status) : -9),
+			         (&native_gpu_addon2_stage != nullptr ? static_cast<int>(native_gpu_addon2_stage) : -9),
+			         (&native_gpu_addon2_status != nullptr ? static_cast<int>(native_gpu_addon2_status) : -9),
+			         (&native_gpu_addon3_stage != nullptr ? static_cast<int>(native_gpu_addon3_stage) : -9),
+			         (&native_gpu_addon3_status != nullptr ? static_cast<int>(native_gpu_addon3_status) : -9));
+			logRingPush(arow, strlen(arow));
+		}
+		if (nuwa_gpu_vn_stats != nullptr) {
+			uint32_t vn[6] = {};
+			char bproc[17] = {};
+			char pproc[17] = {};
+			nuwa_gpu_vn_stats(vn, bproc, pproc);
+			char vline[128];
+			snprintf(vline, sizeof(vline),
+			         "GPUV B=%u(%.16s:%x) b=%u(%.16s:%x) pub=%u orig=%u\r\n",
+			         static_cast<unsigned>(vn[0]), bproc, static_cast<unsigned>(vn[1]),
+			         static_cast<unsigned>(vn[2]), pproc, static_cast<unsigned>(vn[3]),
+			         static_cast<unsigned>(vn[4]), static_cast<unsigned>(vn[5]));
+			logRingPush(vline, strlen(vline));
+		}
+		{
 			const uint64_t mm = max_mem;
 			const uint32_t outPages = (1) ? ml_outside_memory_pages : 0u;
 			const uint32_t refPages = (1) ? ml_outside_memory_refused : 0u;
@@ -1198,6 +1294,31 @@ static void dumpStatusToUsb() {
 				char pline[280];
 				snprintf(pline, sizeof(pline), "PSCI %s\r\n", prow);
 				logRingPush(pline, strlen(pline));
+			}
+		}
+		if (1) {
+			const uint32_t lSt = (&boot_log_state != nullptr) ? boot_log_state : 0u;
+			const uint32_t lRd = (&boot_log_rounds != nullptr) ? boot_log_rounds : 0u;
+			const uint32_t lEr = (&boot_log_errors != nullptr) ? boot_log_errors : 0u;
+			const uint32_t lPv = (&boot_log_prev_bytes != nullptr) ? boot_log_prev_bytes : 0u;
+			const char *lWhy = (&boot_log_open_refusal != nullptr && boot_log_open_refusal) ? boot_log_open_refusal : "";
+			char lrow[160];
+			snprintf(lrow, sizeof(lrow), "LOG  st=%u r=%u err=%u prev=%uB why=%.40s\r\n",
+			         lSt, lRd, lEr, lPv, lWhy);
+			logRingPush(lrow, strlen(lrow));
+			if (&boot_progress_panic_text != nullptr && boot_progress_panic_text[0]) {
+				char prow[1088];
+				snprintf(prow, sizeof(prow), "PANIC %.1024s\r\n", boot_progress_panic_text);
+				logRingPush(prow, strlen(prow));
+			}
+			if (&native_ufs_stats_text != nullptr) {
+				char ubuf[512];
+				ubuf[0] = '\0';
+				native_ufs_stats_text(ubuf, sizeof(ubuf));
+				if (ubuf[0]) {
+					logRingPush(ubuf, strlen(ubuf));
+					logRingPush("\r\n", 2u);
+				}
 			}
 		}
 		if (1) {
@@ -1488,7 +1609,7 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "pong nuwa-usb-debug\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "help") == 0) {
-		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|snap|ls|cat|klog|crash|last-hang|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
+		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
@@ -2031,6 +2152,79 @@ static void handleBulkCmd(const char *cmd) {
 		nuwa_lasthang_dump_to_usb(false);
 	} else if (strcmp(cmd, "last-hang klog") == 0) {
 		nuwa_lasthang_dump_to_usb(true);
+	} else if (strcmp(cmd, "fb-clients") == 0) {
+		if (&native_legacy_clients_dump == nullptr) {
+			const char *na = "FB_CLIENTS n/a\r\n";
+			logRingPush(na, strlen(na));
+		} else {
+			static char fbuf[4096];
+			fbuf[0] = '\0';
+			unsigned n = native_legacy_clients_dump(fbuf, sizeof(fbuf));
+			if (n > sizeof(fbuf) - 1u) n = sizeof(fbuf) - 1u;
+			const char *hdr = "=== FB CLIENTS ===\r\n";
+			logRingPush(hdr, strlen(hdr));
+			for (unsigned off = 0u; off < n; off += 512u) {
+				unsigned chunk = (n - off < 512u) ? (n - off) : 512u;
+				logRingPush(fbuf + off, chunk);
+			}
+			const char *end = "=== END FB CLIENTS ===\r\n";
+			logRingPush(end, strlen(end));
+		}
+	} else if (strcmp(cmd, "prev-log") == 0) {
+		const uint8_t *pv = (&boot_log_prev != nullptr)
+			? __atomic_load_n(&boot_log_prev, __ATOMIC_ACQUIRE) : nullptr;
+		const uint32_t pvLen = (&boot_log_prev_bytes != nullptr) ? boot_log_prev_bytes : 0u;
+		if (!pv || pvLen < 8192u) {
+			const char *none = "PREV_LOG none\r\n";
+			logRingPush(none, strlen(none));
+		} else {
+			/* Exact offsets from BootLog.c struct boot_log_header (after 4 KiB SHPREV01 prefix). */
+			const uint8_t *hdr = pv + 4096u;
+			uint32_t msgBytes = 0u, uptimeS = 0u, rounds = 0u, wErr = 0u, st = 0u, mode = 0u;
+			uint32_t headLo = 0u, headHi = 0u;
+			memcpy(&msgBytes, hdr + 44u, 4u);
+			memcpy(&uptimeS, hdr + 64u, 4u);
+			memcpy(&rounds, hdr + 68u, 4u);
+			memcpy(&wErr, hdr + 72u, 4u);
+			memcpy(&st, hdr + 84u, 4u);
+			memcpy(&mode, hdr + 148u, 4u);
+			memcpy(&headLo, hdr + 156u, 4u);
+			memcpy(&headHi, hdr + 160u, 4u);
+			const uint64_t head = (uint64_t)headLo | ((uint64_t)headHi << 32);
+			char lhdr[224];
+			snprintf(lhdr, sizeof(lhdr),
+			         "=== PREV_LOG magic=%.8s st=%u mode=%u up=%us r=%u err=%u msg=%uB head=%llu buf=%uB ===\r\n",
+			         reinterpret_cast<const char *>(hdr), st, mode, uptimeS, rounds, wErr, msgBytes,
+			         (unsigned long long)head, pvLen);
+			logRingPush(lhdr, strlen(lhdr));
+			const uint32_t avail = (pvLen - 8192u < 131072u) ? (pvLen - 8192u) : 131072u;
+			if (mode == 1u && avail > 0u) {
+				const uint64_t valid64 = (head < avail) ? head : (uint64_t)avail;
+				const uint32_t keep = (valid64 > 16384u) ? 16384u : (uint32_t)valid64;
+				const uint32_t start = (keep > 0u) ? (uint32_t)((head - keep) % avail) : 0u;
+				const uint8_t *ring = pv + 8192u;
+				uint32_t sent = 0u;
+				while (sent < keep) {
+					const uint32_t pos = (start + sent) % avail;
+					const uint32_t tillEnd = avail - pos;
+					uint32_t n = keep - sent;
+					if (n > tillEnd) n = tillEnd;
+					if (n > 512u) n = 512u;
+					logRingPush(reinterpret_cast<const char *>(ring + pos), n);
+					sent += n;
+				}
+			} else {
+				const uint32_t use = (msgBytes <= avail) ? msgBytes : avail;
+				const uint32_t keep = (use > 16384u) ? 16384u : use;
+				const uint8_t *msg = pv + 8192u + (use - keep);
+				for (uint32_t off = 0u; off < keep; off += 512u) {
+					const uint32_t n = (keep - off < 512u) ? (keep - off) : 512u;
+					logRingPush(reinterpret_cast<const char *>(msg + off), n);
+				}
+			}
+			const char *end = "\r\n=== END PREV_LOG ===\r\n";
+			logRingPush(end, strlen(end));
+		}
 	} else if (strcmp(cmd, "!!!FB") == 0) {
 		nuwa_lasthang_capture_lockless(NUWA_LH_REASON_OOB_FASTBOOT);
 		__atomic_store_n(&gRebootAction, 2u, __ATOMIC_RELEASE);
@@ -2705,6 +2899,9 @@ extern "C" void nuwa_panic_reboot_fastboot(void) {
 		return;
 	}
 	nuwa_lasthang_capture_lockless(NUWA_LH_REASON_PANIC);
+	if (&boot_log_panic_flush != nullptr) {
+		boot_log_panic_flush();
+	}
 	uint64_t freq = 0, t0 = 0, now = 0;
 	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
 	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));

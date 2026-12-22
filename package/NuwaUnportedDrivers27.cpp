@@ -61,29 +61,6 @@ void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, u
 	if (spurious) *spurious = 0u;
 	if (faulted) *faulted = 0u;
 }
-void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
-                          uint32_t *teBeforeUs, uint32_t *teAfterUs,
-                          uint32_t *vsyncBase, uint32_t *vsyncCur,
-                          uint32_t *lastDbv, int32_t *lastRc) {
-	if (mode) *mode = 0u;
-	if (peakHz) *peakHz = 0u;
-	if (switches) *switches = 0u;
-	if (teBeforeUs) *teBeforeUs = 0u;
-	if (teAfterUs) *teAfterUs = 0u;
-	if (vsyncBase) *vsyncBase = 0u;
-	if (vsyncCur) *vsyncCur = 0u;
-	if (lastDbv) *lastDbv = 0u;
-	if (lastRc) *lastRc = -19;
-}
-uint32_t nuwa_panel_measure_te_us(void) { return 0u; }
-
-// iOS 27 Stage 1: Backlight telemetry/force not ported; COM3 reports n/a.
-void nuwa_backlight_force(uint32_t) {}
-void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc) {
-	if (lastReq) *lastReq = 0u;
-	if (lastWr) *lastWr = 0u;
-	if (hz120Rc) *hz120Rc = -19;
-}
 
 // iOS 27 Stage 1: HID / Touch telemetry not ported; COM3 reports n/a.
 char nuwa_fts_row[120] = "FTS n/a";

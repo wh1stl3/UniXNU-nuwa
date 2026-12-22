@@ -199,6 +199,7 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
+print(run(['python3', ROOT / 'scripts/apply_nuwa_dpu_fp16.py', ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'], text=True), end='')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 
@@ -463,7 +464,10 @@ if not (mac_kernel_hdrs / 'HIDDriverKit/IOHIDDevice.h').exists():
         '#endif\n'
     )
 
-compile_cpp(DEVICE / 'drivers/ShengHidInput/NativeHidInput.cpp', OUT / 'NativeHidInput.o',
+hid_src = ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp'
+if not hid_src.is_file():
+    hid_src = DEVICE / 'drivers/ShengHidInput/NativeHidInput.cpp'
+compile_cpp(hid_src, OUT / 'NativeHidInput.o',
             extra=('-DNATIVE_HID_SOURCE_API=1',),
             includes=('-I', str(hid_inc), '-idirafter', str(mac_kernel_hdrs)))
 compile_cpp(KITS / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o')
@@ -918,7 +922,7 @@ sources = [
     KITS / 'KeyStoreProbe.cpp',
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     abi_fixture('hid-device'),
-    DEVICE / 'drivers/ShengHidInput/NativeHidInput.cpp',
+    hid_src,
     KITS / 'HidInputProbe.cpp',
     KITS / 'ButtonProbe.cpp',
     KITS / 'NuwaFtm5Touch.cpp',
