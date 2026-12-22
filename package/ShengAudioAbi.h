@@ -24,8 +24,9 @@
 enum {ShengAudioMemoryControl = 0, ShengAudioMemoryOutput = 1, ShengAudioMemoryInput = 2};
 enum {ShengAudioStartOutput = 0, ShengAudioStopOutput = 1, ShengAudioStartInput = 2, ShengAudioStopInput = 3};
 /* Selector 4 rewrites CoreAudio's 24 MHz host-clock constant if booted unscaled (timebase-hz=0).
- * Selector 5 triggers PM8550B haptics: (amp 0..127, duration_ms). */
-enum {ShengAudioSetHostClock = 4, ShengAudioSetHaptic = 5};
+ * Selector 5 triggers PM8550B haptics: (amp 0..127, duration_ms).
+ * Selector 9 sets PM8550 dual-LED torch brightness: (pct 0..100 -> 0..500 mA). */
+enum {ShengAudioSetHostClock = 4, ShengAudioSetHaptic = 5, ShengAudioSetTorch = 9};
 enum {ShengAudioOutputRunning = 1u << 0, ShengAudioInputRunning = 1u << 1, ShengAudioOutputReady = 1u << 2, ShengAudioInputReady = 1u << 3};
 
 typedef struct {

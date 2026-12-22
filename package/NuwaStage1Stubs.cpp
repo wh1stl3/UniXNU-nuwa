@@ -85,8 +85,6 @@ void sheng_gpu_note_display_wait(void) {}
 void sheng_usb_probe(void) {}
 // ArmCpu 13a27d4 weak_import: nuwa has no external display output.
 volatile uint32_t native_external_display_active = 0;
-// Stage 2B Wi-Fi MHI M3 hooks (remove when Stage 2B Wi-Fi MHI M3 provides real definitions).
-void nuwa_wifi_sleep_radio(int) {}
-volatile uint32_t nuwa_wifi_sleep_stats[4] = {};
+// Stage 2B Wi-Fi MHI M3 hooks moved to WifiNet.cpp.
 
 }

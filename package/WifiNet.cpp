@@ -57,6 +57,10 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+extern "C" volatile uint32_t native_wifi_stats[29];
+extern "C" volatile uint32_t native_wifi_mhi[16];
+extern "C" char native_wifi_note[128][112];
+extern "C" volatile uint32_t native_wifi_note_n;
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -1054,6 +1058,122 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
 
 // ---- registry entries (see the top of the file in the build: the classes are registered late) ----
 }  // namespace
+
+// Wi-Fi across platform sleep (ShengSleep.cpp):
+//   nuwa_wifi_sleep_stats: [0] sleep entries, [1] wakes, [2] currently sleeping, [3] last m3 state.
+extern "C" {
+volatile uint32_t nuwa_wifi_sleep_stats[4] = {};
+volatile uint32_t nuwa_wifi_aj_stats[6] = {};
+}
+static bool gSleepRadioOff;
+#ifdef NW_M3_BUSY
+static bool gSleepM3;
+#endif
+
+extern "C" void nuwa_wifi_sleep_radio(int sleeping) {
+  if (sleeping) {
+    if (gSleepRadioOff) return;
+    const uint32_t st = __atomic_load_n(&native_wifi_stats[0], __ATOMIC_RELAXED);
+    const uint32_t mhi = __atomic_load_n(&native_wifi_mhi[0], __ATOMIC_RELAXED);
+    if (!gIf || static_cast<int32_t>(st) < 17 || mhi != 21u || !gPower) return;
+    log(6, "wifi-net: radio off for sleep");
+    disconnect_user();
+    nw_wifi_power(0);
+    sheng_wifi_wake();
+    gSleepRadioOff = true;
+    nuwa_wifi_sleep_stats[0] = nuwa_wifi_sleep_stats[0] + 1;
+    nuwa_wifi_sleep_stats[2] = 1;
+#ifdef NW_M3_BUSY
+    gSleepM3 = false;
+    for (unsigned ms = 0; ms < 2000 && nw_wifi_teardown_pending() != 0; ms += 10) { sheng_wifi_wake(); IOSleep(10); }
+    nw_wifi_m3_request(1);
+    int state = NW_M3_BUSY;
+    for (unsigned ms = 0; ms < 8000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) { sheng_wifi_wake(); IOSleep(10); }
+    nuwa_wifi_sleep_stats[3] = static_cast<uint32_t>(state);
+    gSleepM3 = (state == NW_M3_SUSPENDED || state == NW_M3_BUSY);
+    log(6, "wifi-net: link for sleep: %s (m3 %d)", gSleepM3 ? "M3" : "on", state);
+#endif
+    return;
+  }
+  if (!gSleepRadioOff) return;
+  gSleepRadioOff = false;
+  nuwa_wifi_sleep_stats[2] = 0;
+#ifdef NW_M3_BUSY
+  if (gSleepM3) {
+    nw_wifi_m3_request(0);
+    int state = NW_M3_BUSY;
+    // Wait for M3 exit (m3_run(0) only returns AWAKE or < 0) before queueing power-on,
+    // so nw_mainline_run() cannot run nw_cfg80211_set_power(true) while still in M3.
+    for (unsigned ms = 0; ms < 8000 && ((state = nw_wifi_m3_state()) == NW_M3_BUSY || state == NW_M3_SUSPENDED); ms += 10) {
+      sheng_wifi_wake();
+      IOSleep(10);
+    }
+    nuwa_wifi_sleep_stats[3] = static_cast<uint32_t>(state);
+    log(6, "wifi-net: woke from M3 (m3 %d)", state);
+  }
+  gSleepM3 = false;
+#endif
+  if (!gPower) return;
+  log(6, "wifi-net: radio on after sleep");
+  nw_wifi_power(1);
+  sheng_wifi_wake();
+  nuwa_wifi_sleep_stats[1] = nuwa_wifi_sleep_stats[1] + 1;
+}
+
+extern "C" void nuwa_wifi_status_row(char *buf, size_t cap) {
+  if (!buf || cap == 0u) return;
+  const uint32_t st = __atomic_load_n(&native_wifi_stats[0], __ATOMIC_RELAXED);
+  const uint32_t mhi = __atomic_load_n(&native_wifi_mhi[0], __ATOMIC_RELAXED);
+  if (static_cast<int32_t>(st) < 17 || mhi != 21u) {
+    if (st == 0u) {
+      snprintf(buf, cap, "WIFI off (st=%u)", static_cast<unsigned>(st));
+    } else {
+      const uint32_t m3e = __atomic_load_n(&nuwa_wifi_sleep_stats[0], __ATOMIC_RELAXED);
+      const uint32_t m3w = __atomic_load_n(&nuwa_wifi_sleep_stats[1], __ATOMIC_RELAXED);
+      const uint32_t m3s = __atomic_load_n(&nuwa_wifi_sleep_stats[3], __ATOMIC_RELAXED);
+      snprintf(buf, cap, "WIFI st=%u mhi=%u pwr=%d sta=0 bss=-1 m3=%u/%u/%u",
+               static_cast<unsigned>(st), static_cast<unsigned>(mhi),
+               gPower ? 1 : 0,
+               static_cast<unsigned>(m3e), static_cast<unsigned>(m3w), static_cast<unsigned>(m3s));
+    }
+    return;
+  }
+  nw_wifi_status cur{};
+  nw_wifi_status_get(&cur);
+  const int bss = nw_wifi_bss_count();
+  const uint32_t m3e = __atomic_load_n(&nuwa_wifi_sleep_stats[0], __ATOMIC_RELAXED);
+  const uint32_t m3w = __atomic_load_n(&nuwa_wifi_sleep_stats[1], __ATOMIC_RELAXED);
+  const uint32_t m3s = __atomic_load_n(&nuwa_wifi_sleep_stats[3], __ATOMIC_RELAXED);
+  const uint32_t nn = __atomic_load_n(&native_wifi_note_n, __ATOMIC_RELAXED);
+  const char *lastNote = nn ? native_wifi_note[(nn - 1u) & 127u] : "";
+  snprintf(buf, cap, "WIFI st=%u mhi=%u pwr=%d sta=%u bss=%d sc=%u bcn=%u err=%d m3=%u/%u/%u | %.64s",
+           static_cast<unsigned>(st), static_cast<unsigned>(mhi),
+           gPower ? 1 : 0,
+           static_cast<unsigned>(cur.state), bss,
+           nw_wifi_stats.scans, nw_wifi_stats.beacons, nw_wifi_stats.last_err,
+           static_cast<unsigned>(m3e), static_cast<unsigned>(m3w), static_cast<unsigned>(m3s), lastNote);
+}
+
+extern "C" void nuwa_wifi_scan_now(char *buf, size_t cap) {
+  if (!buf || cap == 0u) return;
+  const uint32_t st = __atomic_load_n(&native_wifi_stats[0], __ATOMIC_RELAXED);
+  const uint32_t mhi = __atomic_load_n(&native_wifi_mhi[0], __ATOMIC_RELAXED);
+  if (static_cast<int32_t>(st) >= 17 && mhi == 21u && gIf) {
+    nw_wifi_status cur{};
+    nw_wifi_status_get(&cur);
+    if (cur.state == NW_STA_OFF) { nw_wifi_power(1); sheng_wifi_wake(); }
+    const int rc = nw_wifi_scan(nullptr, 0);
+    if (rc == 0) {
+      sheng_wifi_wake();
+      snprintf(buf, cap, "WIFI_SCAN queued (bss=%d)", nw_wifi_bss_count());
+    } else {
+      snprintf(buf, cap, "WIFI_SCAN err=%d (bss=%d)", rc, nw_wifi_bss_count());
+    }
+    return;
+  }
+  snprintf(buf, cap, "WIFI_SCAN unavailable (st=%u)", static_cast<unsigned>(st));
+}
+
 #if !SHENG_WIFI_ETHERNET
 
 class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Controller); };

@@ -4,7 +4,7 @@ schema_version = 1
 name = "nuwa"
 soc = "SM8550"
 os_profile = "ios-27.0.1-24A446"
-summary = "Xiaomi 13 Pro (SM8550 / nuwa), iOS 27.0.1 (24A446 / D94AP) Stage 2A COMPLETE on UniXNU-upstream (nuwa-ios27-base @ 1a0e8d8). Built via 9-node ext4 buildkit DAG (profiles/nuwa-ios27/), BOOT_ARGS 569 B (boot-progress=2). vendor_boot_bk30.img (784507f4...) verified on fe5ed56e: GLINK storm eliminated (0 msg/2s), UCSI owner=32779 ready (st=9 ver=0x0110 pd=5 err=0), CoreBrightness slider fixed via NuwaBacklightMode.dylib v2 + COM3 swipe closed-loop (bl=340->2@60Hz->3071@120Hz->2@60Hz, req=152->757), FP16 COM3 snap restored (864028 B), 3-round true screen-off sleep (entries=3 pwr_wakes=3 asleep_ms=25040 cpu=43.6C ma=-55mA PSCI pd=304), RTC restored=1, SWP2 ok=387 rej=0, DATA st=2 er=0, poison=0/0/0, crashes=1 (spotlightknowledged only), 0 panic."
+summary = "Xiaomi 13 Pro (SM8550 / nuwa), iOS 27.0.1 (24A446 / D94AP) Stage 2A + 2B COMPLETE on UniXNU-upstream (nuwa-ios27-base @ 1a0e8d8). Built via 9-node ext4 buildkit DAG (profiles/nuwa-ios27/), BOOT_ARGS 569 B (boot-progress=2). vendor_boot_bk34.img (a84295a8...) verified on fe5ed56e: Wi-Fi dual-band scan (bss=23 sc=1 err=0, MHI M3 sleep/wake 1/1/0 via unixnu-wpa_supplicant), QcaBluetooth + bluetoothd resident (BT st=2 rc=0 tx=248618 rx=22760, zero crash loop, unique-chip-id restored in ADT), NativeIOA2Audio dual CS35L41 + WCD938x AMIC1 (SPK amps=3 err=0, AUDIO st=60 mic=1 ioa2=1/0), PM8550B haptics (st=3) & PM8550 dual-LED flash (st=2, ShengAudioSetTorch=9), ADDN files=20 fail=0, crashes=0, SWP2 ok=353 rej=0, UCSI st=9, RTC restored=1, DATA st=2 er=0, 0 panic."
 
 [[area]]
 id = "configuration"
@@ -569,15 +569,20 @@ evidence = [
 id = "network"
 status = "planned"
 components = ["Ath12kWifi"]
-paths = ["drivers/Ath12kWifi", "package/*Wifi*", "package/MhiBoot*", "package/wifi/**", "package/bluetooth/**", "scripts/*wifi*", "scripts/*mhi*", "scripts/*bluetooth*", "scripts/*bt*", "scripts/*bluetool*", "tests/wifi_scan*"]
+paths = ["drivers/Ath12kWifi", "drivers/QcaBluetooth/**", "firmware/bluetooth/manifest.json", "package/*Wifi*", "package/MhiBoot*", "package/wifi/**", "package/bluetooth/**", "package/BluetoothProbe.cpp", "scripts/*wifi*", "scripts/*mhi*", "scripts/*bluetooth*", "scripts/*bt*", "scripts/*bluetool*", "scripts/stage_nuwa_2b_wireless_addon.py", "tests/wifi_scan*"]
 inputs = ["Identify the network hardware, resources and existing component interfaces for this board."]
 configuration = ["Record the board.toml fields, DTS properties and defconfig values used for network."]
 procedure = ["Follow the network stage in the porting guide and record the actual commands."]
-findings = ["Collect the first network observation, its cause when established, and the resulting implementation decision."]
+findings = [
+  "2026-12-23 bk32-bk34 Stage 2B Wi-Fi & QcaBluetooth complete (device verified): vendor_boot_bk34.img (a84295a8...) on fe5ed56e verified ADDN files=20 wr=4 same=16 fail=0 err=0, unixnu-wpa_supplicant (4K) + merged xpc/launchd.plist mounted stage 5 status 0, Wi-Fi dual-band scan (WIFI st=17 mhi=21 pwr=1 sta=1 bss=23 sc=1 err=0) and MHI M3 sleep/wake (m3=1/1/0, radio on applied). Ported drivers/QcaBluetooth from Kerfand-UniXNU-fuxi (SPDX intact, os_log->syslog for -Werror without -Wno-*), added scripts/build-qca-bluetooth.py, firmware/bluetooth/manifest.json, /bluetooth DTS node, and fixed unique-chip-id loading in profiles/nuwa-ios27/unixnu-payload.py (resolved bk33 BT rc=-2 and missing Wi-Fi MAC). Live bk34 verified BT st=2 rc=0 baud=3200000 pwr=0x3..0x5 tx=248618 rx=22760 with bluetoothd (PID 89) resident and crashes=0. Firmware binaries stay in .cache/firmware/ only. See docs/nuwa-ios27-lto12-bootprogress-20261221.md.",
+  "Collect the first network observation, its cause when established, and the resulting implementation decision."
+]
 completion = ["Scanning, association, address configuration and sustained receive/transmit traffic pass with the selected firmware."]
 limits = ["Hardware inputs and implementation are pending for nuwa."]
 next_action = ["Inventory the required network inputs before implementation."]
-evidence = []
+evidence = [
+  { kind = "device", reference = "docs/nuwa-ios27-lto12-bootprogress-20261221.md", revision = "67dfd3b8b3ac6db6a9c7dbc1c8261eaadd03be16", command = "fastboot -s fe5ed56e flash vendor_boot_b C:\\Users\\Public\\vendor_boot_bk34.img; fastboot -s fe5ed56e reboot; COM3 status/wifi/wifi-scan/key power 120 sleep-wake", result = "bk34 (a84295a8...) verified WIFI st=17 mhi=21 pwr=1 sta=1 bss=23 sc=1 err=0 m3=1/1/0, BT st=2 rc=0 tx=248618 rx=22760 (bluetoothd resident), crashes=0, SWP2 ok=353 rej=0, DATA st=2 er=0, UCSI st=9, RTC restored=1; asleep cpu=45.1C ma=-442mA, post-wake bl=69/69 cpu=50.3C." }
+]
 
 [[area]]
 id = "audio"
@@ -587,7 +592,11 @@ paths = ["package/*Adsp*", "package/*Audio*", "package/*Gpr*", "package/QcomGlin
 inputs = ["Identify the audio hardware, resources and existing component interfaces for this board."]
 configuration = ["Record the board.toml fields, DTS properties and defconfig values used for audio."]
 procedure = ["Follow the audio stage in the porting guide and record the actual commands."]
-findings = ["Collect the first audio observation, its cause when established, and the resulting implementation decision.", "2026-12-19 WCD938x full-duplex audio + Voice Memos playback/capture verified on device; web video audio stall isolated to mediaserverd/mediaparserd buffer exhaustion (persists after killing Safari, independent of WebKit/VtHost), documented in docs/nuwa-sleep-vpu30-20261219.md."]
+findings = [
+  "2026-12-23 bk31b-bk34 Stage 2B NativeIOA2Audio & Torch complete (device verified): ported SHENG_NATIVE_IOA2_AUDIO into package/AudioProbe.cpp (dual CS35L41 + WCD938x AMIC1), wired NativeIOA2Audio in build-nuwa-legacy-display-27.py/stage_board_display.py, moved nuwa_flash_pulse_safe to package/NuwaFlashProbe.cpp and added ShengAudioSetTorch=9 + SpringBoard sandbox grant. Live bk34 verified SPK amps=3 pll=0 err=0 a0=0x35a40/0xb2 a1=0x35a40/0xb2, AUDIO st=60 rc=0 map=0xb0e00f18 mic=1 ioa2=1/0, NativeIOA2 published (Speaker, HPMic) ring=4096 slew=1, HAPTICS st=3 err=0 flt=0, FLASH st=2 err=0. Manual audio playback/mic record listening pending. See docs/nuwa-ios27-lto12-bootprogress-20261221.md.",
+  "Collect the first audio observation, its cause when established, and the resulting implementation decision.",
+  "2026-12-19 WCD938x full-duplex audio + Voice Memos playback/capture verified on device; web video audio stall isolated to mediaserverd/mediaparserd buffer exhaustion (persists after killing Safari, independent of WebKit/VtHost), documented in docs/nuwa-sleep-vpu30-20261219.md."
+]
 completion = ["Each declared route carries the selected audio format through playback or capture and handles start/stop correctly."]
 limits = ["Hardware inputs and implementation are pending for nuwa."]
 next_action = ["Inventory the required audio inputs before implementation."]

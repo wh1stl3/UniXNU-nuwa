@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build QcaBluetooth and SM8550 transport operations for the selected native kernel."""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _derive_base_flags(rc, tree):
+    cmd, args, i = [], rc['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value in ('-MF', '-MT', '-MJ'):
+            i += 2
+            continue
+        if value == '-D' and i + 1 < len(args) and args[i + 1].startswith('XNU_BOOT_PROGRESS='):
+            i += 2
+            continue
+        if not value.startswith('-DXNU_BOOT_PROGRESS='):
+            cmd.append(value)
+        i += 1
+    cmd += ['-mgeneral-regs-only', '-I', str(tree / '.cache/xnu-work/osfmk')]
+    return cmd
+
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('component', type=Path)
+p.add_argument('output', type=Path)
+p.add_argument('--tree', type=Path, required=True)
+p.add_argument('--external-gcc', action='store_true',
+               help='Reuse the existing SM8550 clock and lock provider in the board archive')
+a = p.parse_args()
+component = a.component.resolve()
+tree = a.tree.resolve()
+out = a.output.resolve()
+out.mkdir(parents=True, exist_ok=True)
+(out / 'report.json').unlink(missing_ok=True)
+subprocess.run([sys.executable, component / 'tools/prepare-linux.py'], check=True)
+
+bsd = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json'
+record = tree / 'build/sheng-source-storage/BootDiagExport.command.json'
+if bsd.is_file():
+    rc = json.loads(bsd.read_text().strip().rstrip(','))
+    cwd = Path(rc['directory'])
+    base = _derive_base_flags(rc, tree)
+elif record.is_file():
+    base = json.loads(record.read_text())
+    cwd = tree
+else:
+    raise SystemExit(f'Missing compiler command record: {bsd} (and fallback {record})')
+
+soc = tree / 'kits/Sm8550Platform'
+# The front end the OS's bluetoothd uses: the UART.SK kernel control on iPadOS, the serial device /dev/cu.BLTH on macOS.
+front = 'src/qbt_tty.c' if os.environ.get('UNIXNU_XNU_TARGET') == 'macosx' else 'src/qbt_transport.c'
+sources = [component / f for f in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_geni.c', front, 'out/linux/btqca.c')]
+sources += [soc / 'Sm8550GeniUart.c', soc / 'Sm8550QupDma.c']
+if not a.external_gcc:
+    sources.append(soc / 'Sm8550Gcc.c')
+
+objects = []
+for source in sources:
+    obj = out / (source.stem + '.o')
+    cc = list(base)
+    cc[cc.index('-xc') + 1] = str(source)
+    cc[cc.index('-o') + 1] = str(obj)
+    if '-MF' in cc:
+        cc[cc.index('-MF') + 1] = str(obj.with_suffix('.d'))
+    cc += ['-I' + str(d) for d in (
+        component / 'include', component / 'src', component / 'shim',
+        component / 'out/linux', soc, tree / 'kits/ArmSmmu4K',
+    )]
+    (out / (source.stem + '.command.json')).write_text(json.dumps(cc, indent=2) + '\n')
+    result = subprocess.run(cc, cwd=cwd, text=True, capture_output=True)
+    (out / (source.stem + '.log')).write_text(result.stdout + result.stderr)
+    if result.returncode:
+        raise SystemExit(result.stdout + result.stderr)
+    objects.append(obj)
+
+(out / 'report.json').write_text(json.dumps(dict(
+    built=True,
+    hardware_verified=False,
+    source={str(s): hashlib.sha256(s.read_bytes()).hexdigest() for s in sources},
+    objects={o.name: hashlib.sha256(o.read_bytes()).hexdigest() for o in objects},
+), indent=2) + '\n')
+for obj in objects:
+    print('OBJ ' + str(obj))

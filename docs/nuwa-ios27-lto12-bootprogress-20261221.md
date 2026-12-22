@@ -170,3 +170,26 @@
     - **3 轮真息屏/唤醒（`key power 120` × 3）**：`SLEEP st=2 phase=1 entries=3 pwr_wakes=3 asleep_ms=25040 spur=0 rc=0`；息屏第 3 轮 `bl=0/0`、**`THERM cpu=43.6C gpu=43.6C ddr=43.0C`**、**`BAT ma=-55 mA`**、`PSCI pd=103 -> 304`（`pd_cpu=0/89/124/11/21/23/24/12`）；唤醒后 `bl=69/69 flips=1319` 零回归；
     - **ADSP / UCSI / 电池 / RTC**：`ADSP st=13 err=0`、`UCSI st=9 ver=0x0110 ready=1 conn=1 pd=5 err=0 vbus=1`、`BAT cyc=37 rsp=859 ntf=65 to=0 err=0 lim=3/0 mtbf=2/1/0 pct=77% mv=4171 t=3480`、`RTC restored=1`、`SWP2 ok=387 rej=0`、`DATA st=2 er=0`、`poison=0/0/0`、`crashes=1`（仅 `spotlightknowledged` SIGTRAP）、`0 panic`；
     - 因 USB 口仍净掉电（`-55 mA`），验收后已按要求 `COM3 fastboot` 重启回 fastboot 省电。
+
+## Stage 2B：无线全栈（Wi-Fi + BT）+ 音频/录音 + 马达/手电筒（2026-12-23，实机验收 PASS）
+
+- **构建产物**：`vendor_boot_bk34.img`（sha256 `a84295a805db400eb30d7b85bba7f552aac8f81429c8fcd7019a2659fdc2c508`，增量构建 29 s，7/9 节点复用缓存，`BOOT_ARGS` 保持 569 B / `boot-progress=2`）。
+- **关键修复与迁回**：
+  - **手电筒与马达**：将 `nuwa_flash_pulse_safe` 移回 `package/NuwaFlashProbe.cpp`（移除 `NuwaUnportedDrivers27.cpp` 桩），并在 `package/ShengAudioAbi.h`、`package/ShengAudioService.cpp` 增加 `ShengAudioSetTorch = 9` 与 `SpringBoard` 沙盒授权。
+  - **音频与麦克风**：在 `package/AudioProbe.cpp` 迁回 `#ifdef SHENG_NATIVE_IOA2_AUDIO`（导出 `nuwa_audio_*`、`nuwa_speaker_status_row`、`nuwa_adsp_mic_test`、`nuwa_adsp_xm_scan`，移除 `NuwaUnportedDrivers27.cpp` 桩），在 `scripts/build-nuwa-legacy-display-27.py` 与 `profiles/nuwa-ios27/stage_board_display.py` 接入 `NativeIOA2Audio`。
+  - **蓝牙（`QcaBluetooth`）**：从只读参考仓 `Kerfand-UniXNU-fuxi/drivers/QcaBluetooth` 引入 `drivers/QcaBluetooth/`（保留全部 SPDX/许可：`GPL-2.0` `btqca`、`APSL-2.0` `qbt_transport`、`BSD-2-Clause-Patent`/`BSD-3-Clause` 胶水；源码将 `userland/{BlueTool.c,Type0.c}` 的 `os_log` 改为 `syslog` 以过 `-Werror`，零 `-Wno-*`），新增 `scripts/build-qca-bluetooth.py` 与 `firmware/bluetooth/manifest.json`，`dts/nuwa.dts` 增补 `/bluetooth` 节点，`package/BluetoothProbe.cpp` 接入 `/bluetooth` fallback 与 `nuwa_bt_status_row`。
+  - **Wi-Fi（`Ath12kWifi`）**：`package/WifiNet.cpp` 补齐 `nuwa_wifi_sleep_stats`/`nuwa_wifi_sleep_radio`（M3 宏保护）、`nuwa_wifi_aj_stats`、`nuwa_wifi_status_row`、`nuwa_wifi_scan_now`；移除 `NuwaStage1Stubs.cpp` 与 `NuwaUnportedDrivers27.cpp` 中对应桩。
+  - **用户态 `gpuaddon.bin`（20 条目 / 14.10 MB，`7b7c180b…`）与 `owner-trust.bundle`（10 模块，`f8a25881…`）**：在 `macos-vm` 针对 `24A446` 构建 `BlueTool`、`bluetoothd`、`QcaBTType0.dylib`、`QcaBluetooth.runtime`、`unixnu-wpa_supplicant`（4K）、合并版 `xpc/launchd.plist{,.sig}`，并通过 `.cache/firmware/` 注入 6 个固件（`WCN7850/hw2.0/{amss.bin,m3.bin,board-2.bin}`、`qca/{hmtbtfw20.tlv,hmtnv20.bin}`、`qcom/sm8550/sheng/vpu30_4v.mbn`，二进制绝不入库）。辅助脚本为 `scripts/stage_nuwa_2b_wireless_addon.py`。
+  - **ADT `unique-chip-id` 修复**：`profiles/nuwa-ios27/unixnu-payload.py` 改为从 `UNIXNU_UNIQUE_CHIP_ID` 或 `unixnu.local.toml` 读取（修复 `bk33` 下 `BT st=3 rc=-2` 与 Wi-Fi `mac-address-wifi0` 缺失）。
+  - **`BootWatchdogPolicy.c`**：`PE_builtin_boot_args` 加入 `audio=5 wifi=5 bluetooth=1`，从 `lite_jobs[]` 移除 `com.apple.bluetoothd`。
+- **实机验收结果（`fe5ed56e` `slot b`，`COM3`，`bk34`）**：
+  - `ADDN files=20 wr=4 same=16 fail=0 err=0`；`[bluetooth-runtime] library=5/0 executables=5/0`；`wifi: launchd cache/service executable mount stage 5 status 0`。
+  - **Wi-Fi**：`unixnu-wpa_supplicant`（PID 43）在线；`COM3 wifi-scan` 首次即扫到 **23 个 BSS**（`WIFI st=17 mhi=21 pwr=1 sta=1 bss=23 sc=1 bcn=0 err=0`）。
+  - **蓝牙**：`bluetoothd`（PID 89）稳定驻留无重启循环；`BT st=2 rc=0 baud=3200000 pwr=0x3..0x5 tx=248618 rx=22760 inq=0 le=0`。
+  - **音频/功放/麦克风**：`SPK amps=3 pll=0 err=0 a0=0x35a40/0xb2 a1=0x35a40/0xb2`；`AUDIO st=60 rc=0 map=0xb0e00f18 mic=1 ioa2=1/0`；`NativeIOA2: published IOAudio2Device endpoints (Speaker, HPMic) ring=4096 slew=1`。
+  - **马达与手电筒**：`HAPTICS st=3 id=277/278 rev=404 err=0 flt=0`；`FLASH st=2 apid=591 own=0 id=11807 err=0`。
+  - **息屏/唤醒联动与温度**：1 轮 `key power 120` 息屏/唤醒 PASS（息屏 `SLEEP st=2 phase=2 entries=1 wifi_m3=1 bl=0/0 cpu=45.1C ma=-442mA PSCI pd=6198/6220`；唤醒 `SLEEP st=2 phase=1 entries=1 pwr_wakes=1 wifi_m3=1 asleep_ms=10908 bl=69/69 cpu=50.3C`，`WIFI sta=1 bss=23 m3=1/1/0 | wifi: radio on applied`）。
+  - **零回归**：`crashes=0 failed=7 total=255`、`SWP2 ok=353 rej=0`、`UCSI st=9 pd=5 err=0`、`RTC restored=1`、`DATA st=2 er=0`、`poison=0/0/0`。
+  - 因 USB 净掉电（`ma < 0`），验收后已按规则 `reboot-fastboot` 回 fastboot 省电（`product: nuwa`）。
+  - **待人工终验项**：蓝牙耳机实际听声、外放与人声麦克风录音回放。
+  - **遗留观察项**：`klog` 存在 `Sandbox: backboardd(64) deny(1) iokit-set-properties iokit-class:NativeLegacyDisplay property:IOMFBBrightnessLevel` 刷屏，以及启动峰值时 `THERM cpu=88.4C`（静置息屏回落至 `45.1C`）。
