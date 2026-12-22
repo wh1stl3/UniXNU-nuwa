@@ -34,3 +34,5 @@ nuwa-gpu-addon-g17p.patch
 nuwa-shared-region-size.patch
 nuwa-metal-cache-access.patch
 nuwa-block-descriptor-pac.patch
+sheng-psci-idle.patch
+sheng-edge-prime-cpu.patch

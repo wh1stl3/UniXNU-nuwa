@@ -37,6 +37,8 @@ volatile uint32_t native_cpufreq_count;
 extern volatile uint32_t native_adreno_method_stats[20][4];
 extern volatile uint32_t native_hid_input_events[8];
 extern volatile int32_t native_thermal_now[8];
+volatile uint32_t nuwa_therm_cpu_cap_pct = 100u;
+volatile uint32_t nuwa_therm_gpu_max_lvl = 8u;
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 extern volatile uint32_t armcpu_cpu_init_completed;
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
@@ -825,6 +827,25 @@ void governorThread(void *, wait_result_t) {
             heavyFraming ? 1 : 0, (uint32_t)busy[2],
             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
             capSnap ? capSnap->pressure_level : 0u, ns);
+        if (capSnap) {
+            uint32_t minCpuCapPct = 100u;
+            for (unsigned cd = 0; cd < 3; ++cd) {
+                const uint32_t cp = gThermalLegacy
+                    ? thermalCapPercent(capSnap->cpu_mc[cd], capSnap->over_any != 0)
+                    : sheng_thermal_domain_cap_pct(cd, capSnap->cpu_mc[cd], pHotMc,
+                        capSnap->pressure_level, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
+                if (cp > 0u && cp < minCpuCapPct) minCpuCapPct = cp;
+            }
+            const int32_t gmc = capSnap->gpu_mc;
+            uint32_t gpuLvl = 8u;
+            if (gmc != kThermalNone) {
+                if (gmc >= 80000 || capSnap->pressure_level >= 4u) gpuLvl = 4u;
+                else if (gmc >= 76000 || capSnap->pressure_level >= 3u) gpuLvl = 6u;
+                else if (gmc >= 72000 || (pHotMc != kThermalNone && pHotMc >= 80000)) gpuLvl = 7u;
+            }
+            __atomic_store_n(&nuwa_therm_cpu_cap_pct, minCpuCapPct, __ATOMIC_RELAXED);
+            __atomic_store_n(&nuwa_therm_gpu_max_lvl, gpuLvl, __ATOMIC_RELAXED);
+        }
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -866,7 +887,7 @@ void governorThread(void *, wait_result_t) {
                     fullState[d] += stateKHz / 1000;
                 }
             }
-            if (heavyFraming && (d > 0 || gThermalLegacy)) {
+            if (heavyFraming && (d > 0 || gThermalLegacy) && (pHotMc == kThermalNone || pHotMc < 75000)) {
                 const uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
@@ -962,9 +983,13 @@ void governorThread(void *, wait_result_t) {
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
-        const uint32_t wantTier = sheng_cpufreq_mem_tier(
+        uint32_t wantTier = sheng_cpufreq_mem_tier(
             displayOn ? 1 : 0, heavyFraming ? 1 : 0, boost ? 1 : 0,
             (uint32_t)busy[0], (uint32_t)busy[1], (uint32_t)busy[2], sumBusy);
+        if (pHotMc != kThermalNone) {
+            if (pHotMc >= 80000) wantTier = 0u;
+            else if (pHotMc >= 74000 && wantTier > 1u) wantTier = 1u;
+        }
         if (gL3.va && gMode >= 4) voteL3Tier(wantTier);
         else if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
         snapshotL3();
@@ -1126,7 +1151,7 @@ extern "C" void nuwa_cpufreq_wake(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 180, framePct = 50, primeFramePct = 100, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 180, framePct = 50, primeFramePct = 75, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 68, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));

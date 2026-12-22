@@ -20,6 +20,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <libkern/crypto/sha2.h>
 #include <sys/random.h>
@@ -60,7 +61,12 @@ namespace {
 // The keyboard thread only writes atomics. This service and its event source live for the platform lifetime.
 volatile int gKeyboardAttached = -1;
 IOInterruptEventSource *volatile gKeyboardInbox;
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+volatile uint32_t gChargeAuthEnabled = 0;
+volatile uint32_t gChargeAuthOnline = 0;
+volatile uint32_t gBattmgrMtbfSets = 0;
+volatile uint32_t gBattmgrMtbfTries = 0;
+volatile int32_t gBattmgrMtbfResult = 0;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kNotifyCooldownMs = 2000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void chargeRandom(void *bytes, uint32_t count) {read_random(bytes, count);}
 void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
@@ -93,6 +99,9 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t cableGeneration = 0;
     IOTimerEventSource *authTimer = nullptr;
     uint32_t sdpLimit = 0;
+    uint32_t mtbfTargetMa = 1500u;
+    uint64_t lastCycleMs = 0;
+    bool notifyDeferred = false;
     ShengAdspChannel *channel = nullptr;
     IOTimerEventSource *ucsiTimer = nullptr;
     uint8_t ucsiOut[kMessage];
@@ -155,7 +164,7 @@ class ShengBattery : public IOPMPowerSource {
 
     void pump() {
         if (!wasUp) return;
-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0) return;
+        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.mtbf_in_flight || bm.keyboard_in_flight >= 0) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
@@ -279,9 +288,16 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_auth_stats[13] = (int32_t)auth.diagnostic_valid;
         for (unsigned i = 0; i < ChargeDiagnosticCount; ++i)
             native_charger_auth_stats[14+i] = (auth.diagnostic_valid >> i) & 1 ? auth.diagnostic[i] : -1;
+        __atomic_store_n(&gChargeAuthEnabled, (uint32_t)auth.enabled, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChargeAuthOnline, (uint32_t)auth.online, __ATOMIC_RELAXED);
+        __atomic_store_n(&gBattmgrMtbfSets, bm.mtbf_sets, __ATOMIC_RELAXED);
+        __atomic_store_n(&gBattmgrMtbfTries, bm.mtbf_tries, __ATOMIC_RELAXED);
+        __atomic_store_n(&gBattmgrMtbfResult, bm.mtbf_result, __ATOMIC_RELAXED);
     }
     void handle(int result) {
         if (result == BmCycleDone) {
+            lastCycleMs = chargeNowMs();
+            notifyDeferred = false;
             publish();
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
@@ -304,10 +320,14 @@ class ShengBattery : public IOPMPowerSource {
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
                 self->request->cancelTimeout();
                 self->authTimer->cancelTimeout();
+                self->refresh->cancelTimeout();
+                self->lastCycleMs = 0;
+                self->notifyDeferred = false;
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
+                self->bm.mtbf_target_ma = self->mtbfTargetMa;
                 self->wasUp = false;
             }
             const bool before = self->wasUp;
@@ -326,7 +346,11 @@ class ShengBattery : public IOPMPowerSource {
             }
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
+                self->refresh->cancelTimeout();
+                self->lastCycleMs = 0;
+                self->notifyDeferred = false;
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                self->bm.mtbf_target_ma = self->mtbfTargetMa;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
             }
@@ -362,6 +386,23 @@ class ShengBattery : public IOPMPowerSource {
                 self->handle(BmAnswer);
                 continue;
             }
+            const bool isBattmgrNotify = length >= 12 &&
+                (data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) == SHENG_BATTMGR_OWNER &&
+                (data[8] | data[9] << 8 | data[10] << 16 | (uint32_t)data[11] << 24) == SHENG_BATTMGR_OP_NOTIFICATION;
+            if (isBattmgrNotify) {
+                const uint64_t now = chargeNowMs();
+                if (self->bm.cursor != 0xff || (self->lastCycleMs && now - self->lastCycleMs < kNotifyCooldownMs)) {
+                    self->bm.notifications++;
+                    if (!self->notifyDeferred) {
+                        self->notifyDeferred = true;
+                        const uint64_t elapsed = self->lastCycleMs && now >= self->lastCycleMs ? now - self->lastCycleMs : 0;
+                        const uint32_t waitMs = elapsed < kNotifyCooldownMs ? (uint32_t)(kNotifyCooldownMs - elapsed) : 250u;
+                        self->refresh->setTimeoutMS(waitMs < 200u ? 200u : waitMs);
+                    }
+                    self->counters();
+                    continue;
+                }
+            }
             const bool onlineReply = self->bm.in_flight && self->bm.cursor == BmUsbOnline;
             const int result = sheng_battmgr_receive(&self->bm, data, length);
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && (self->bm.valid >> BmUsbOnline) & 1) {
@@ -388,7 +429,12 @@ class ShengBattery : public IOPMPowerSource {
     static void refreshAction(OSObject *owner, IOTimerEventSource *sender) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self || !self->wasUp) return;
-        sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
+        if (self->notifyDeferred) {
+            self->notifyDeferred = false;
+            sheng_battmgr_refresh(&self->bm, 0);
+        } else {
+            sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
+        }
         self->handle(BmAnswer);
         sender->setTimeoutMS(kRefreshMs);
     }
@@ -404,9 +450,14 @@ public:
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
         chargeAuthEnabled = authentication != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
+        __atomic_store_n(&gChargeAuthEnabled, (uint32_t)auth.enabled, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChargeAuthOnline, 0u, __ATOMIC_RELAXED);
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
+        uint32_t mtbf = 1500u;
+        if (PE_parse_boot_argn("usb-mtbf", &mtbf, sizeof mtbf)) bm.mtbf_target_ma = mtbf > 3000u ? 3000u : mtbf;
+        mtbfTargetMa = bm.mtbf_target_ma;
         uint32_t delay = 0;
         if (PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay)) ucsiDelayMs = delay > 600 ? 600000u : delay * 1000u;
         loop = IOWorkLoop::workLoop();
@@ -454,4 +505,41 @@ extern "C" void sheng_battery_keyboard_attached(int attached) {
     __atomic_store_n(&gKeyboardAttached, attached ? 1 : 0, __ATOMIC_RELEASE);
     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+extern "C" void nuwa_charge_auth_status_row(char *buf, size_t cap) {
+    if (!buf || cap == 0u) return;
+    snprintf(buf, cap, "AUTH en=%u st=%u on=%u gv=%x av=%x rd=%u wr=%u err=%u to=%u res=%d",
+             (unsigned)__atomic_load_n(&gChargeAuthEnabled, __ATOMIC_RELAXED),
+             (unsigned)native_charger_auth_stats[0],
+             (unsigned)__atomic_load_n(&gChargeAuthOnline, __ATOMIC_RELAXED),
+             (unsigned)native_charger_auth_stats[4],
+             (unsigned)native_charger_auth_stats[5],
+             (unsigned)native_charger_auth_stats[7],
+             (unsigned)native_charger_auth_stats[8],
+             (unsigned)native_charger_auth_stats[9],
+             (unsigned)native_charger_auth_stats[10],
+             (int)native_charger_auth_stats[2]);
+}
+
+extern "C" void nuwa_battery_diag_row(char *buf, size_t cap) {
+    if (!buf || cap == 0u) return;
+    const uint32_t toErr = (uint32_t)native_battery_stats[8];
+    const uint32_t ign = ((uint32_t)native_battery_stats[14]) >> 16;
+    const uint32_t limSets = ((uint32_t)native_charger_stats[14]) & 0xffu;
+    snprintf(buf, cap,
+             "BAT cyc=%d rsp=%d ntf=%d to=%u err=%u ign=%u lim=%u/%d mtbf=%u/%u/%d usb=%d/%dmV",
+             (int)native_battery_stats[6],
+             (int)native_battery_stats[7],
+             (int)native_battery_stats[9],
+             (unsigned)(toErr & 0xffffu),
+             (unsigned)(toErr >> 16),
+             (unsigned)ign,
+             (unsigned)limSets,
+             (int)native_charger_stats[15],
+             (unsigned)__atomic_load_n(&gBattmgrMtbfSets, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&gBattmgrMtbfTries, __ATOMIC_RELAXED),
+             (int)__atomic_load_n(&gBattmgrMtbfResult, __ATOMIC_RELAXED),
+             (int)native_charger_stats[2],
+             (int)native_charger_stats[6]);
 }

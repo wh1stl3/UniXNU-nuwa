@@ -42,7 +42,12 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 // link bits << 8, [6] RSC DRV id, [7] adsp.mbn KiB, [8] ms from the start call to "ready", [9] GLINK messages in, [10] out, [11] channels
 // up (bit per client) | version agreed << 14 | link broken << 15, [12] channel opens nobody serves, [13] last SCM x0, [14] its x1,
 // [15] votes: lcx index | lmx index << 8 | RSC done interrupts << 16
-extern "C" {volatile int32_t native_adsp_stats[16]; char native_adsp_text[96];}
+extern "C" {
+volatile int32_t native_adsp_stats[16];
+char native_adsp_text[96];
+volatile uint32_t nuwa_adsp_ipcc_id = 0;
+volatile uint32_t nuwa_adsp_qmp_st = 0;
+}
 
 namespace {
 enum Stage {
@@ -214,6 +219,8 @@ void survey() {
     const uint32_t up = 0xffff;
     native_adsp_stats[5] = (rd(gAoss, 0) == 0x4d41494cu ? 1 : 0) << 12 | (rd(gAoss, 0xc) == up) << 8 | (rd(gAoss, 0x24) == up) << 9 |
                            (rd(gAoss, 0x14) == up) << 10 | (rd(gAoss, 0x2c) == up) << 11;
+    __atomic_store_n(&nuwa_adsp_qmp_st, static_cast<uint32_t>(native_adsp_stats[5]), __ATOMIC_RELAXED);
+    __atomic_store_n(&nuwa_adsp_ipcc_id, (rd(gIpcc, 0) & 0xFFFFu) | ((rd(gIpcc, 4) & 0xFFFFu) << 16), __ATOMIC_RELAXED);
     native_adsp_stats[6] = (int32_t)rd(gRsc, 0);
     readCrashReason();
 }
@@ -567,6 +574,7 @@ bool start() {
     for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase)
         waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
     native_adsp_stats[5] = (native_adsp_stats[5] & ~0xff) | (gQmp.state & 0xff);
+    __atomic_store_n(&nuwa_adsp_qmp_st, static_cast<uint32_t>(native_adsp_stats[5]), __ATOMIC_RELAXED);
     if (gQmp.state != QcomQmpOpen) {fail(StLoadState, gQmp.state); release(dtb); release(adsp); return false;}
     qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
     if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
@@ -695,6 +703,29 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     IOLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
+}
+
+extern "C" void nuwa_adsp_get_glink_ring(uint32_t out[4]) {
+    if (!out) return;
+    out[0] = static_cast<uint32_t>(__atomic_load_n(&native_adsp_stats[9], __ATOMIC_RELAXED));
+    out[1] = static_cast<uint32_t>(__atomic_load_n(&native_adsp_stats[10], __ATOMIC_RELAXED));
+    out[2] = static_cast<uint32_t>(__atomic_load_n(&native_adsp_stats[11], __ATOMIC_RELAXED));
+    out[3] = static_cast<uint32_t>(__atomic_load_n(&native_adsp_stats[12], __ATOMIC_RELAXED));
+}
+
+extern "C" void nuwa_adsp_status_row(char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    snprintf(buf, cap,
+             "ADSP st=%d err=%d smp=0x%x items=0x%x qmp=0x%x msg=%d/%d ch=0x%x %s",
+             static_cast<int>(__atomic_load_n(&native_adsp_stats[0], __ATOMIC_RELAXED)),
+             static_cast<int>(__atomic_load_n(&native_adsp_stats[1], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&native_adsp_stats[3], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&native_adsp_stats[4], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&native_adsp_stats[5], __ATOMIC_RELAXED)),
+             static_cast<int>(__atomic_load_n(&native_adsp_stats[9], __ATOMIC_RELAXED)),
+             static_cast<int>(__atomic_load_n(&native_adsp_stats[10], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&native_adsp_stats[11], __ATOMIC_RELAXED)),
+             native_adsp_text);
 }
 
 extern "C" void sheng_adsp_probe(void) {

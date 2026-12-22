@@ -23,6 +23,7 @@ extern "C" {
 #define SHENG_BATTMGR_OP_USB_SET 0x33u
 #define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_OP_BOARD_SET 0x51u
+#define SHENG_BATTMGR_XM_MTBF_CURRENT 0x5Du  /* 93: SM8550 Xiaomi XM_PROP_MTBF_CURRENT (mA) */
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
@@ -54,6 +55,12 @@ typedef struct {
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;
+    /* Xiaomi XM_PROP_MTBF_CURRENT (0x5D, mA): keepalive sent via BOARD_SET on SDP while VBUS >= 4600 mV (0 disables). */
+    uint32_t mtbf_target_ma;
+    int32_t mtbf_port;
+    uint32_t mtbf_due, mtbf_in_flight, mtbf_acked, mtbf_sets;
+    uint8_t mtbf_tries;
+    int32_t mtbf_result;
     int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;

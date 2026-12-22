@@ -94,37 +94,35 @@ static inline uint32_t sheng_thermal_domain_cap_pct(
     uint32_t pct = 100u;
     if (domain == 0u) {
         if (e_shed_enabled) {
-            /* A510 (d0) sits on separate VDD_APC0 rail: decouple from VDD_APC1 p_lmh_active and mild
-             * p_hot_mc (< 78 C) so spilled workers stay snappy when cool, then shed progressively on
-             * handheld soak (72/76/80 C d0 or 78/82/86 C p_hot). */
+            /* A510 (d0) sheds aggressively on handheld thermal soak (68/72/76 C domain or 72/76/80 C p_hot). */
             (void)p_lmh_active;
-            if ((domain_mc != THERMAL_NONE && domain_mc >= 80000) ||
-                (p_hot_mc != THERMAL_NONE && p_hot_mc >= 86000)) {
-                pct = 73u; /* >= 1459.2 MHz on 2016 MHz LUT */
-            } else if ((domain_mc != THERMAL_NONE && domain_mc >= 76000) ||
-                       (p_hot_mc != THERMAL_NONE && p_hot_mc >= 82000)) {
-                pct = 83u; /* >= 1670.4 MHz on 2016 MHz LUT */
+            if ((domain_mc != THERMAL_NONE && domain_mc >= 76000) ||
+                (p_hot_mc != THERMAL_NONE && p_hot_mc >= 80000)) {
+                pct = 50u;
             } else if ((domain_mc != THERMAL_NONE && domain_mc >= 72000) ||
-                       (p_hot_mc != THERMAL_NONE && p_hot_mc >= 78000)) {
-                pct = 89u; /* >= 1785.6 MHz on 2016 MHz LUT */
+                       (p_hot_mc != THERMAL_NONE && p_hot_mc >= 76000)) {
+                pct = 65u;
+            } else if ((domain_mc != THERMAL_NONE && domain_mc >= 68000) ||
+                       (p_hot_mc != THERMAL_NONE && p_hot_mc >= 72000)) {
+                pct = 80u;
             }
-        } else if (domain_mc != THERMAL_NONE && domain_mc >= 78000) {
-            if (domain_mc >= 88000) pct = 60u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 78000) * 40ull) / 10000ull);
+        } else if (domain_mc != THERMAL_NONE && domain_mc >= 68000) {
+            if (domain_mc >= 82000) pct = 50u;
+            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 68000) * 50ull) / 14000ull);
         }
         if (mem_thermal_active && pct > 66u) pct = 66u;
         return pct;
     }
 
     if (domain == 1u) {
-        if (domain_mc != THERMAL_NONE && domain_mc >= 78000) {
-            if (domain_mc >= 88000) pct = 60u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 78000) * 40ull) / 10000ull);
+        if (domain_mc != THERMAL_NONE && domain_mc >= 68000) {
+            if (domain_mc >= 82000) pct = 45u;
+            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 68000) * 55ull) / 14000ull);
         }
     } else {
-        if (domain_mc != THERMAL_NONE && domain_mc >= 80000) {
-            if (domain_mc >= 90000) pct = 60u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 80000) * 40ull) / 10000ull);
+        if (domain_mc != THERMAL_NONE && domain_mc >= 70000) {
+            if (domain_mc >= 84000) pct = 45u;
+            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 70000) * 55ull) / 14000ull);
         }
     }
 

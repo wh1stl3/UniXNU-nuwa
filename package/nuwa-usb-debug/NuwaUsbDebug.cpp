@@ -127,6 +127,9 @@ extern volatile uint32_t nuwa_hid_rpt_err;
 extern volatile uint32_t nuwa_hid_rpt_offline;
 extern volatile int32_t nuwa_hid_rpt_last_err;
 void nuwa_charge_auth_status_row(char *buf, size_t cap);
+void nuwa_battery_diag_row(char *buf, size_t cap);
+extern volatile int32_t native_qrtr_stats[16];
+void nuwa_ucsi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_sleep_status_row(char *buf, size_t cap);
 void nuwa_video_status_row(char *buf, size_t cap);
 void nuwa_video_diag_dump(char *buf, size_t cap);
@@ -150,6 +153,8 @@ void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char 
 extern volatile uint32_t nuwa_therm_cpu_cap_pct;
 extern volatile uint32_t nuwa_therm_gpu_max_lvl;
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
+extern volatile int32_t native_backlight_stats[16];
+extern volatile int32_t native_battery_stats[16];
 extern void nuwa_backlight_force(uint32_t level);
 extern IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y, uint8_t contact_id, uint8_t count);
 extern IOReturn nuwa_hid_send_buttons(uint8_t mask);
@@ -1134,7 +1139,7 @@ static void dumpStatusToUsb() {
 		const uint32_t low10 = __atomic_load_n(&gLow1FpsX10, __ATOMIC_RELAXED);
 		char disp[256];
 		snprintf(disp, sizeof(disp),
-		         "DISP fps=%u.%u dir_fps=%u.%u pk=%u.%u/%u.%u avg=%u.%u low1=%u.%u flips=%u lat=%u ret=%u dir=%u cpy=%u d2=%u d7=%u w8=%u vy=%u dpu=%08x bl=%u/%u hz120=%d\r\n",
+		         "DISP fps=%u.%u dir_fps=%u.%u pk=%u.%u/%u.%u avg=%u.%u low1=%u.%u flips=%u lat=%u ret=%u dir=%u cpy=%u d2=%u d7=%u w8=%u vy=%u dpu=%08x bl=%u/%u req=%d hz120=%d\r\n",
 		         fps10 / 10u, fps10 % 10u, dfps10 / 10u, dfps10 % 10u,
 		         pk10 / 10u, pk10 % 10u, dpk10 / 10u, dpk10 % 10u,
 		         avg10 / 10u, avg10 % 10u, low10 / 10u, low10 % 10u,
@@ -1142,7 +1147,7 @@ static void dumpStatusToUsb() {
 		         native_legacy_direct[0], native_legacy_swapstat[7],
 		         native_legacy_direct[2], native_legacy_direct[7], native_legacy_direct[13],
 		         __atomic_load_n(&nuwa_dsp_vy, __ATOMIC_RELAXED),
-		         native_ufs_dpu_state, blReq, blWr, hzRc);
+		         native_ufs_dpu_state, blReq, blWr, (int)native_backlight_stats[1], hzRc);
 		logRingPush(disp, strlen(disp));
 		if ((native_ufs_dpu_state >> 31) && !gMdpVa) {
 			if (IODeviceMemory *m = IODeviceMemory::withRange(0x0ae01000ULL, 0x8000ULL)) {
@@ -1461,6 +1466,36 @@ static void dumpStatusToUsb() {
 				logRingPush(arow, strlen(arow));
 				logRingPush("\r\n", 2);
 			}
+		}
+		if (&nuwa_ucsi_status_row) {
+			char urow[224];
+			urow[0] = '\0';
+			nuwa_ucsi_status_row(urow, sizeof(urow));
+			if (urow[0]) {
+				logRingPush(urow, strlen(urow));
+				logRingPush("\r\n", 2);
+			}
+		}
+		if (1) {
+			char brow[192];
+			brow[0] = '\0';
+			nuwa_battery_diag_row(brow, sizeof(brow));
+			if (brow[0]) {
+				const size_t blen = strlen(brow);
+				if (blen + 4u < sizeof(brow)) {
+					snprintf(brow + blen, sizeof(brow) - blen, " pct=%d%% mv=%d ma=%d t=%d",
+					         (int)native_battery_stats[1], (int)native_battery_stats[2],
+					         (int)native_battery_stats[3], (int)native_battery_stats[4]);
+				}
+				logRingPush(brow, strlen(brow));
+				logRingPush("\r\n", 2);
+			}
+			char qrow[128];
+			snprintf(qrow, sizeof(qrow), "QRTR st=%d rx=%d tx=%d lr=%d la=%d bad=%d un=%d\r\n",
+			         (int)native_qrtr_stats[0], (int)native_qrtr_stats[1], (int)native_qrtr_stats[4],
+			         (int)native_qrtr_stats[6], (int)native_qrtr_stats[7],
+			         (int)native_qrtr_stats[3], (int)native_qrtr_stats[12]);
+			logRingPush(qrow, strlen(qrow));
 		}
 		if (1) {
 			char srow[160];
