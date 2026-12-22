@@ -340,7 +340,9 @@ def compile_cpp(src, dst, extra=(), includes=()):
             i += 1
         elif value == '-Xclang' and args[i + 1].startswith('-W'):
             i += 1
-        elif not value.startswith('-W'):
+        elif value == '-D' and i + 1 < len(args) and args[i + 1].startswith('XNU_BOOT_PROGRESS='):
+            i += 1
+        elif not value.startswith(('-W', '-DXNU_BOOT_PROGRESS=')):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
@@ -499,7 +501,9 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
             i += 1
         elif value == '-Xclang' and args[i + 1].startswith('-W'):
             i += 1
-        elif not value.startswith('-W'):
+        elif value == '-D' and i + 1 < len(args) and args[i + 1].startswith('XNU_BOOT_PROGRESS='):
+            i += 1
+        elif not value.startswith(('-W', '-DXNU_BOOT_PROGRESS=')):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-mgeneral-regs-only',
@@ -562,7 +566,7 @@ hw_objects += wifi_objects
 bt_sources = []
 video_objects = []
 video_sources = []
-stub_flags = ()
+stub_flags = ('-DXNU_BOOT_PROGRESS=1',) if os.environ.get('XNU_BOOT_PROGRESS') == '1' else ()
 if BUILD == '22G100':
     qca = ROOT / 'drivers/QcaBluetooth'
     soc = ROOT / 'kits/Sm8550Platform'
@@ -582,8 +586,7 @@ if BUILD == '22G100':
     compile_cpp(KITS / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o',
                 ('-I', str(KITS), '-I', str(qca / 'include'), '-I', str(soc)))
     hw_objects.append(OUT / 'BluetoothProbe.o')
-    stub_flags = ('-DNUWA_QCA_BLUETOOTH=1', '-DNUWA_VIDEO=1',
-                  *([] if os.environ.get('XNU_BOOT_PROGRESS') != '1' else ['-DXNU_BOOT_PROGRESS=1']))
+    stub_flags = ('-DNUWA_QCA_BLUETOOTH=1', '-DNUWA_VIDEO=1', *stub_flags)
     bt_sources = [builder, qca / 'tools/source-lock.json', qca / 'tools/prepare-linux.py',
                   KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.h', KITS / 'BluetoothHciTrace.h',
                   KITS / 'SmmuBypass.h',

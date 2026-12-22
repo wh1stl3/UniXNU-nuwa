@@ -271,8 +271,9 @@ def assemble_c(source, va, workdir, symbols):
         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
     reboot = symbols.get('_nuwa_panic_reboot_fastboot')
     if reboot is not None:
-        if not any(base <= reboot < base + min(vmsize, filesize)
-                   for base, vmsize, _, filesize in SEGMENTS):
+        exec_segments = EXEC_SEGMENTS or SEGMENTS
+        if reboot % 4 or not any(base <= reboot < base + min(vmsize, filesize)
+                                 for base, vmsize, _, filesize in exec_segments):
             raise SystemExit('Invalid _nuwa_panic_reboot_fastboot')
         definitions.append(f'-DPANIC_REBOOT={reboot:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
@@ -326,6 +327,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 SEGMENTS = []   # (vmaddr, vmsize, fileoff, filesize) of the kernel being patched
+EXEC_SEGMENTS = []   # executable segments (initprot & VM_PROT_EXECUTE) of the kernel being patched
 
 
 def load_segments(data):
@@ -335,12 +337,16 @@ def load_segments(data):
         raise SystemExit('Not a 64-bit Mach-O')
     offset = 32
     SEGMENTS.clear()
+    EXEC_SEGMENTS.clear()
     for _ in range(ncmds):
         cmd, size = struct.unpack_from('<II', data, offset)
         if cmd == 0x19:
-            _, vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<16sQQQQ', data, offset + 8)
+            _, vmaddr, vmsize, fileoff, filesize, _maxprot, initprot = struct.unpack_from('<16sQQQQII', data, offset + 8)
             if filesize:
-                SEGMENTS.append((vmaddr, vmsize, fileoff, filesize))
+                entry = (vmaddr, vmsize, fileoff, filesize)
+                SEGMENTS.append(entry)
+                if initprot & 4:
+                    EXEC_SEGMENTS.append(entry)
         offset += size
 
 

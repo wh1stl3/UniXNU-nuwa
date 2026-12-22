@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // nuwa iOS 27: symbols referenced by BootProgress.c that this kernel has no
 // producer for. NativeVirtioBlock is not built (source-storage UFS only), and
 // there is no touch probe; the four counters are read directly by the renderer,

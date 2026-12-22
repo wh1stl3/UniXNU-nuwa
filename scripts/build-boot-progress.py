@@ -17,6 +17,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/boot-progress'
 OUT.mkdir(parents=True, exist_ok=True)
+if os.environ.get('NUWA_SKIP_BOOTPROGRESS_BUILD') == '1' and (OUT / 'libBootProgress.a').is_file():
+    print('SKIP: libBootProgress.a already staged')
+    raise SystemExit(0)
 record = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
 package = (ROOT / 'kits/sheng').resolve()
 source = package / 'BootProgress.c'

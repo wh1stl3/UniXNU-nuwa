@@ -9,7 +9,7 @@
 
 ## 跨仓差异核对（nuwa / sheng / pubglite55 / fuxi）
 
-- `package/BootProgress.c`（sha256 `870d818c…`）与 `UniXNU-sheng`、`pubglite55-UniXNU-nuwa` 同版，已含 `boot_progress_prepare_scanout`、`boot_progress_ext_wide`、`boot_progress_panic_text/vinfo`；`package/BootProgressDisplay.h`（`231f5807…`）配套。iOS16 的 `package/boot-progress/BootProgress.c` 与带 `BP_MARGIN_ROWS` 的旧 display 头不混用。
+- `package/BootProgress.c`（sha256 `870d818c…`）与 `package/BootProgressDisplay.h`（`231f5807…`）复自 `UniXNU-sheng`（commit `a68662c`，许可 `MIT`），已含 `boot_progress_prepare_scanout`、`boot_progress_ext_wide`、`boot_progress_panic_text/vinfo`。iOS16 的 `package/boot-progress/BootProgress.c` 与带 `BP_MARGIN_ROWS` 的旧 display 头不混用。
 - sheng 的调试开关来自 `BootWatchdogPolicy.c` 的 `PE_builtin_boot_args`（`sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040`）。检查 lto11 prelink `kernel.macho` 已含该字符串，source-storage 构建已编入 `BootWatchdogPolicy.o`，因此 nuwa 不需要改 553 字节的 `BOOT_ARGS`。
 - `build-xnu-4k-baseline.sh` 的 BootProgress 门禁原先要求 `XNU_NATIVE_UFS=1`；nuwa 走 `CONFIG_XNU_SOURCE_STORAGE=1`（`XNU_OWNER_ROOT_AUDIT=1` 与 `XNU_SOURCE_CORECRYPTO14=1` 已满足），由设备侧补丁放行 `XNU_SOURCE_STORAGE=1`。
 - `LegacyDisplaySupport27.o`、`NuwaStage1Stubs.o` 原有的 `boot_progress_*`/banner 桩会与真实 `BootProgress.o` 重复定义，`XNU_BOOT_PROGRESS=1` 时不再生成。
@@ -84,11 +84,32 @@
 - 修复：`board.toml [payload] kernel_args` 将 `boot-progress=1` 改为 `boot-progress=2`（BOOT_ARGS 仍 569 B）；lto17 仅重打 payload/vendor_boot，内核/prelink 不变，并保留 lto16 的 panic 后 SYSTEM_RESET 兜底。
 - lto17 产物：payload kernel `9909414bbfeb60142269dba0f5cde875e83b080babb2b150634a1791082fa69d`，payload `6419b1bda08e7f9a29e0e997f357d9491a045b4bd31856a0e87988abaa0f3ad0`，payload.packed `382bb8c9582446785f3bbea8309b26d101ac62c79a0805408ee80514e198e135`，ADT `925c66f8e540de49c6ceeff9ed3c7063f98168a721eab79abd149a3cbaac05ad`，`vendor_boot_lto17.img` `7583c6181cbf616b5ad16b06d92f84e3ea1a70fd0ee4629748dd59bb38ca4965`（`C:\Users\Public\vendor_boot_lto17.img`）。
 - 刷写前审查（2026-12-21，主控自查，未经 deep_reviewer）：lto17 仅将 `boot-progress` 从 1 改为 2 并重打 payload/vendor_boot；内核/prelink 与 lto16 相同，无存储/显示代码变化；结论：可刷入 `vendor_boot_b` 验证。
-- 2026-12-21 lto17 实机验证：设备从 fastboot 刷入 `vendor_boot_b`（Sending/Writing OKAY，exit 0）、`fastboot reboot` OKAY；启动前启动的持续 logger 打开 COM3 并记录 `C:\Users\Public\nuwa_live_lto17.log`。到 187 s uptime 时 COM3 仍可轮询、`fastboot devices` 为空、进程/APFS/`locationd` PAC 循环/`ReportCrashService` 正常出现且没有 `DebuggerXCallEnter>Debugger synch pending on cpu 5` panic，越过 120 s 冻结点后系统持续运行；证明 `boot-progress=2` 根因修复有效。logger 继续 soak 到 600 s。
+- 2026-12-21 lto17 实机验证：设备从 fastboot 刷入 `vendor_boot_b`（Sending/Writing OKAY，exit 0）、`fastboot reboot` OKAY；启动前启动的持续 logger 打开 COM3 并记录 `C:\Users\Public\nuwa_live_lto17.log`。持续运行至 352 s uptime 仍在线、`fastboot devices` 为空、进程/APFS/`locationd` PAC 循环/`ReportCrashService` 正常出现且没有 `DebuggerXCallEnter>Debugger synch pending on cpu 5` panic，越过 120 s 冻结点后系统持续稳定；证明 `boot-progress=2` 根因修复有效。
 
 ## 验证状态
 
 - 已验证（主机）：lto14 BootProgress 缩放修改、`libBootProgress.a`/kernel/prelink/payload/vendor_boot 构建；lto12 的 panic screen 符号解析与 4 个 Image4 stub 保持。
-- 已验证（设备）：lto12 启动到 iOS 27 用户态（COM3）；lto13 同样进入用户态且 BootProgress 接管屏幕（字体过小，scale=1），随后在 >120 s panic `DebuggerXCallEnter>Debugger synch pending on cpu 5`。
-- 已验证（设备）：lto14 刷入并启动到用户态，COM3 `snap preview` 帧与像素行距确认 BootProgress scale=3（40–44 px 行距）。
-- 尚未验证（设备）：lto14 长时稳定性/panic、原生 display handoff 与最终持久化重启。
+- 已验证（设备）：lto12 启动到 iOS 27 用户态（COM3）；lto13 同样进入用户态且 BootProgress 接管屏幕（scale=1），随后在 >120 s panic `DebuggerXCallEnter>Debugger synch pending on cpu 5`。
+- 已验证（设备）：lto14 刷入并启动到用户态，COM3 `snap preview` 确认 BootProgress scale=3（40–44 px 行距），随后在 >120 s 复现同一 CPU5 panic。
+- 已验证（设备）：lto15 刷入并抓到完整 COM3 日志至 137.1 s panic 现场；panic 自动回 fastboot 未生效（`nuwa_panic_reboot_fastboot` 仅发 PSCI RESET2 无兜底）。
+- 仅静态审查 / 尚未验证（设备）：lto16 panic screen PSCI `SYSTEM_RESET`（`0x84000009`）兜底尚未在实机触发验证。
+- 已验证（设备）：lto17（`boot-progress=2`）实机运行至 352 s uptime 无 CPU5 同步超时 panic。
+- 尚未验证（设备）：panic screen PSCI `SYSTEM_RESET`（`0x84000009`）兜底尚未在实机触发；原生 display handoff 与最终断电重启持久化待解决。
+
+## lto18 与阶段 1–3 基建升级（2026-12-22）
+
+- **lto12–17 Review 修复**：`scripts/xnu-panic-screen.c` `reset_system()` 拆为独立 `x1/x2/x3` 硬件寄存器绑定；`scripts/build-nuwa-legacy-display-27.py` 将 `-DXNU_BOOT_PROGRESS=1` 移出 `22G100` 分支并过滤编译记录旧宏定义；`patches/components/XnuPrelink-nuwa-data-prefix.patch` 增加 `moved < data_root['va'] || delta > data_root['filesize']` 保护；`scripts/apply-nuwa-prelink-layout-patch.py` 改为在 build tree 内解链复制后打补丁（禁止穿透 symlink 修改 `UniXNU-upstream`）；`scripts/patch-xnu-entry-probe.py` 增加 `reboot % 4 == 0` 与 `EXEC_SEGMENTS`（`initprot & 4`）校验；`package/BootProgressNuwaCompat.c` 补 SPDX MIT 头。
+- **阶段 1 上游同步**：`UniXNU-upstream` 备份 `backup/nuwa-ios27-base-pre-sync`（`1eac7b0`），`nuwa-ios27-base` 零冲突 rebase 到 `origin/main` `6281515` → **`1a0e8d8`**。关键子模块升级：`NativeMetal 82c2454→7b8620c`、`XnuPrelink 1e1e0f0→c9082c9`、`AppleKeyStoreState 4be1a2f→f08daaa`、`ArmCpu 1e2da72→13a27d4`（`NuwaStage1Stubs.cpp` 补 `native_external_display_active = 0`）、`GopFramebuffer 8bb92fc→53f49cd`、`Ath12kWifi a1f9737→aa9a1b0`；`UniXNU-sm8550-common` 无新提交（`507be68`）。上游 `2f32611`（`native-rodata-segment.patch`）已自动进入 `arm64e` series，但 `c9082c9` 未解决 `code_end > __DATA.va`，仍需 `XnuPrelink-nuwa-data-prefix.patch`。
+- **`PE_builtin_boot_args`（保持 `BOOT_ARGS` 569 B `< 608 B`，保留 `boot-progress=2`）**：默认启用 `lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 fb-gpu=1 backlight=2`（移除无内核消费方的 `fb-bgra=1`）。`lite=1` 绕过记录：现象=`locationd` 反复 `EXC_ARM_PAC_FAIL 0x105/0xdac11a30` 触发崩溃风暴；绕过=`BootWatchdogPolicy.c` 默认 `lite=1`（`lite=0` 可关）；代价=禁用 `locationd`/`CommCenter` 等非核心守护进程；解除条件=arm64e PAC 问题定位后逐项放回。
+- **阶段 2 `buildkit` 9 节点 DAG 与 3 步缓存自验**（`profiles/nuwa-ios27/`，ext4 `/root/nuwa-ios27-bk/`，零改动共享 `buildkit/` 与 `UniXNU/`）：
+  - `bk check inputs --profile profiles/nuwa-ios27/profile.json --deny-history`：`155 unique files, 0 failures, 0 historical dependencies` → `PASS inputs`。
+  - Run 1（冷启全量）：**793.71 s**（全节点 MISS）。
+  - Run 2（零改动重跑）：**4.76 s**（9 节点全部 HIT）。
+  - Run 3（`package/BootProgressNuwaCompat.c` 末尾加注释）：**119.95 s**（`xnu-objects`/`upstream-archives`/`board-storage`/`board-display` 全部 HIT，仅 `board-bootprogress` 与下游重编）。
+  - Run 4（还原后重跑）：**5.22 s**（全节点 HIT，与 Run 1 逐字节一致）。
+- **交付物（`self-checked`）**：`kernel.macho` `d907aa287a632bd884a53e4ce2aecdc77937a9c8e60be870ddb901d6ca0df627`（`mapping_complete=True`、`0 unresolved`、`4 Image4 stubs`）、`payload.img` `de8eadd04b84947be2cc048d70659b9fc337466c44e2cf57ccdb9b6f1dc965a7`（`mdir` 确认含 `kernel.macho.gpuaddon`）、`payload.packed.img` `1060cf166183053a26d65954d6eab04ef39a74042e5486fd801556b33c2f6039`、`kernel.macho.adt` `3a7a629e37bf353db0e6533ab118bfeeb5602f198ae28a93db34ad816dabd9f3`、`C:\Users\Public\vendor_boot_bk1.img` `9d7876666fbe898bb46e5bed6d693593bdb5a6fec69ec42307f14ce1b095b93d`。
+- **刷机前审查留痕**：`deep_reviewer`（`Gemini Neon (High)`）裁决 **PASS**（可安全刷入 `fe5ed56e` `vendor_boot_b` 冒烟；仅提示 `porting.toml` 需同步删掉 `fb-bgra=1` 文本，已修正；另有 3 项非阻断卫生项留待后续清理）。
+- **阶段 3 实机冒烟（`fe5ed56e` `vendor_boot_b`，`C:\Users\Public\nuwa_live_bk1.log`）**：
+  - 越过 120 s 跑至 **154 s+**，**0 内核 panic**、**`hit a pac: 0`**、**`locationd: 0`**、**`Debugger synch: 0`**。
+  - COM3 `status`：`DATA st=2 ... wr=77894 er=0`、`MEM max=8192MB tier=12G bo_cap=256MB`、`COH H d64/64 a1 r1024/0 w1024/1024 s0 k6 -> on`、`FENCE b=1,0,0,0,0,0,0,0 cp_ap=1/0/0/2`、`HAPTICS st=3`、`FLASH st=2`、`THERM cpu=37.3C gpu=36.9C ddr=37.0C`、`nuwa-panel: mode=122 st=3 sent=29 te_before=16515us te_after=8228us`。
+  - **新定位的进桌面卡点**：`Sandbox: backboardd(63) deny(1) iokit-open-user-client AGXDeviceUserClient`（24 次），导致 `DISP flips=0`；下一步直接排查 `zzw-native-adreno-sandbox-grant.patch` / `backboardd` 授权与 GPU 用户态连接路径。
