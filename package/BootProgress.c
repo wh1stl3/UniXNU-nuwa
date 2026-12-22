@@ -1315,3 +1315,23 @@ size_t boot_progress_profile_rows(char *out,size_t cap) {
 extern uint64_t boot_diag_scan(uint64_t);
 extern int boot_diag_stream(int (*)(const void *, uint32_t, void *), void *);
 __attribute__((used)) void *const boot_diag_export_anchor[] = {(void *)boot_diag_scan, (void *)boot_diag_stream};
+
+void nuwa_boot_progress_copy_crashes(char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  size_t at = 0;
+  unsigned total = exit_records.crashes;
+  if (total == 0) {
+    snprintf(out, cap, "crashes=0 failed=%u total=%u\n", exit_records.failed, exit_records.total);
+    return;
+  }
+  int n = snprintf(out + at, cap - at, "crashes=%u failed=%u total=%u\n",
+                   total, exit_records.failed, exit_records.total);
+  if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  unsigned show = total < 3u ? total : 3u;
+  for (unsigned i = 0; i < show && at + 1 < cap; ++i) {
+    unsigned idx = (total - 1u - i) % 3u;
+    n = snprintf(out + at, cap - at, "CRASH[%u] %.240s\n", i, exit_records.crash[idx]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+}

@@ -41,8 +41,8 @@ struct thermal_level_trip {int32_t mc, hysteresis_mc;};
 static const uint8_t thermal_level_input_group[THERMAL_LEVEL_INPUTS] SHENG_THERMAL_RO_CONST = {
     THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2, THERMAL_GROUP_GPU
 };
-static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{80000, 2000}, {86000, 2000}, {100000, 1000}};
-static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{76000, 1000}, {82000, 1000}, {100000, 1000}};
+static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{72000, 2000}, {80000, 2000}, {92000, 1000}};
+static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{66000, 1000}, {74000, 1000}, {90000, 1000}};
 static inline const struct thermal_level_trip *thermal_level_trips_of(unsigned input)
 {
     return thermal_level_input_group[input] == THERMAL_GROUP_GPU ? thermal_level_gpu_trips : thermal_level_cpu_trips;

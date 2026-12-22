@@ -521,7 +521,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
 # ShengChargeAuth the charger handshake. BatteryProbe starts the battery when the DSP runs (adsp=2).
 adsp_cpp = ('AdspProbe', 'BatteryProbe', 'ShengBattery')
 adsp_c = ('AdspFirmware', 'FatVolume', 'QcomMdt', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p',
-          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth')
+          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth', 'NuwaUcsi')
 for stem in adsp_cpp:
     compile_cpp(KITS / (stem + '.cpp'), OUT / (stem + '.o'))
 for stem in adsp_c:
@@ -540,11 +540,13 @@ hw_objects = []
 for stem, extra in (
     ('BacklightProbe', ('-I', str(KITS))),
     ('ShengSleep', ('-I', str(KITS))),
+    ('power/NuwaRtcPersist', ('-I', str(KITS), '-I', str(KITS / 'power'))),
     ('WifiProbe', ('-I', str(KITS), '-I', str(WIFI / 'include'))),
     ('AudioProbe', ('-I', str(KITS), '-DNUWA_AUDIO_CS35L41=1')),
 ):
-    compile_cpp(KITS / (stem + '.cpp'), OUT / (stem + '.o'), extra)
-    hw_objects.append(OUT / (stem + '.o'))
+    obj = OUT / (Path(stem).name + '.o')
+    compile_cpp(KITS / (stem + '.cpp'), obj, extra)
+    hw_objects.append(obj)
 for stem, extra in (
     ('AppleARMBacklight', ('-I', str(KITS))),
     ('ThermalLevel', ('-I', str(KITS))),
@@ -952,6 +954,8 @@ sources = [
     KITS / 'ShengBattmgr.h',
     KITS / 'ShengChargeAuth.c',
     KITS / 'ShengChargeAuth.h',
+    KITS / 'NuwaUcsi.c',
+    KITS / 'NuwaUcsiCore.h',
     KITS / 'FatVolume.c',
     KITS / 'QcomMdt.c',
     KITS / 'QcomQrtr.c',
@@ -964,6 +968,9 @@ sources = [
     KITS / 'BootResetCore.h',
     KITS / 'ShengSleep.cpp',
     KITS / 'ShengSleep.h',
+    KITS / 'power/NuwaSleepPolicy.h',
+    KITS / 'power/NuwaRtcOffsetCore.h',
+    KITS / 'power/NuwaRtcPersist.cpp',
     KITS / 'BacklightProbe.cpp',
     KITS / 'AppleARMBacklight.cpp',
     KITS / 'LidClamshell.h',

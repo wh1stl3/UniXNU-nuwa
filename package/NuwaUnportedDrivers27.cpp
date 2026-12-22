@@ -18,33 +18,9 @@ static void writeNa(char *buf, size_t cap, const char *label) {
 
 extern "C" {
 
-// SPMI bus lock (shared across COM3 PMIC/hotplug accessors).
-static IOLock *gNuwaSpmiLock = nullptr;
+// SPMI bus lock moved to ButtonProbe.cpp in Stage 2A.
 
-static IOLock *ensureSpmiLock(void) {
-	IOLock *l = __atomic_load_n(&gNuwaSpmiLock, __ATOMIC_ACQUIRE);
-	if (l) return l;
-	IOLock *fresh = IOLockAlloc();
-	if (!fresh) return nullptr;
-	IOLock *expected = nullptr;
-	if (__atomic_compare_exchange_n(&gNuwaSpmiLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOLockFree(fresh);
-	return expected;
-}
-
-void nuwa_spmi_lock(void) {
-	IOLock *l = ensureSpmiLock();
-	if (l) IOLockLock(l);
-}
-
-void nuwa_spmi_unlock(void) {
-	IOLock *l = __atomic_load_n(&gNuwaSpmiLock, __ATOMIC_ACQUIRE);
-	if (l) IOLockUnlock(l);
-}
-
-// iOS 27 Stage 1: Display / Panel / VBlank telemetry not ported; COM3 reports n/a.
+// iOS 27 Stage 2A: Display / Panel / VBlank telemetry (direct snapshot moved to LegacyDisplayProbe.cpp).
 volatile uint32_t nuwa_dsp_num_layers[2] = {0u, 0u};
 volatile uint32_t nuwa_dsp_offer_geom[3] = {0u, 0u, 0u};
 volatile uint32_t nuwa_dsp_rej_reason = 0u;
@@ -53,7 +29,6 @@ volatile uint64_t nuwa_dsp_rej_surf[7] = {};
 volatile uint32_t nuwa_dsp_vb = 0u;
 volatile uint32_t nuwa_dsp_vo = 0u;
 volatile uint32_t nuwa_dsp_vy = 0u;
-void native_legacy_direct_snapshot_sync(void) {}
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted) {
 	if (enabled) *enabled = 0u;
 	if (armed) *armed = 0u;
@@ -62,15 +37,7 @@ void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, u
 	if (faulted) *faulted = 0u;
 }
 
-// iOS 27 Stage 1: HID / Touch telemetry not ported; COM3 reports n/a.
-char nuwa_fts_row[120] = "FTS n/a";
-volatile uint32_t nuwa_hid_rpt_err = 0u;
-volatile int32_t nuwa_hid_rpt_last_err = 0;
-volatile uint32_t nuwa_hid_rpt_offline = 0u;
-volatile uint32_t nuwa_hid_rpt_ok = 0u;
-volatile uint32_t nuwa_hid_stage = 0u;
-IOReturn nuwa_hid_send_1finger(bool, uint16_t, uint16_t, uint8_t, uint8_t) { return kIOReturnUnsupported; }
-IOReturn nuwa_hid_send_buttons(uint8_t) { return kIOReturnUnsupported; }
+// iOS 27 Stage 2A: HID / Touch telemetry & injection moved to NuwaFtm5Touch.cpp / ButtonProbe.cpp.
 
 // iOS 27 Stage 1: GPU MMIO/diag telemetry not ported; COM3 reports n/a.
 volatile uint8_t *nuwa_gpu_mmio_base = nullptr;
@@ -81,12 +48,7 @@ void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char 
 	writeNa(r47, n47, "GPU_DIAG");
 }
 
-// iOS 27 Stage 1: ADSP / Audio / Speaker telemetry not ported; COM3 reports n/a.
-volatile uint32_t nuwa_adsp_ipcc_id = 0u;
-volatile uint32_t nuwa_adsp_qmp_st = 0u;
-void nuwa_adsp_get_glink_ring(uint32_t out[4]) {
-	if (out) { out[0] = 0u; out[1] = 0u; out[2] = 0u; out[3] = 0u; }
-}
+// iOS 27 Stage 1: Audio / Speaker telemetry not ported; ADSP telemetry moved to AdspProbe.cpp.
 int nuwa_adsp_mic_test(uint32_t, uint32_t *outFrames, uint32_t *outPeriods, uint32_t *outNonZero, int32_t *outPeak) {
 	if (outFrames) *outFrames = 0u;
 	if (outPeriods) *outPeriods = 0u;
@@ -94,7 +56,6 @@ int nuwa_adsp_mic_test(uint32_t, uint32_t *outFrames, uint32_t *outPeriods, uint
 	if (outPeak) *outPeak = 0;
 	return -19;
 }
-void nuwa_adsp_status_row(char *buf, size_t cap) { writeNa(buf, cap, "ADSP"); }
 int nuwa_adsp_xm_scan(char *buf, size_t cap) { writeNa(buf, cap, "ADSP_XM"); return -19; }
 volatile int nuwa_audio_stage = 0;
 volatile int nuwa_audio_status = 0;
@@ -135,24 +96,6 @@ volatile int32_t nuwa_aes_init_rc = -19;
 void nuwa_aes_install(void) {}
 void nuwa_aes_probe_row(char *buf, size_t cap) { writeNa(buf, cap, "AES"); }
 
-// iOS 27 Stage 1: Power / Sleep / Thermal / ChargeAuth / RTC telemetry not ported; COM3 reports n/a.
-void nuwa_charge_auth_status_row(char *buf, size_t cap) { writeNa(buf, cap, "CHGAUTH"); }
-void nuwa_sleep_status_row(char *buf, size_t cap) { writeNa(buf, cap, "SLEEP"); }
-volatile uint32_t nuwa_therm_cpu_cap_pct = 0u;
-volatile uint32_t nuwa_therm_gpu_max_lvl = 0u;
-volatile uint32_t nuwa_rtc_raw = 0u;
-volatile int32_t nuwa_rtc_status = 0;
-void nuwa_rtc_persist_stats(int64_t *outOff, uint32_t *outRestored, uint32_t *outSaves, uint32_t *outErrs) {
-	if (outOff) *outOff = 0;
-	if (outRestored) *outRestored = 0u;
-	if (outSaves) *outSaves = 0u;
-	if (outErrs) *outErrs = 0u;
-}
-
-// iOS 27 Stage 1: BootProgress / IOKit busy telemetry not ported; COM3 reports n/a.
-void nuwa_boot_progress_copy_crashes(char *out, size_t cap) {
-	if (out && cap > 0u) out[0] = '\0';
-}
-void nuwa_iokit_busy_row(char *buf, size_t cap) { writeNa(buf, cap, "IOKIT"); }
+// iOS 27 Stage 2A: Thermal cap telemetry moved to CpuFreqProbe.cpp; BootProgress/IOKit busy moved to BootProgress.c / LegacyDisplayProbe.cpp.
 
 }

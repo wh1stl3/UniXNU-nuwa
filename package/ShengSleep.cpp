@@ -9,12 +9,14 @@
 // the power manager for user activity, so that the system wakes fully (display on) rather than dark; it logs the wake and ArmCpu's
 // counters ("sheng sleep:").
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMessage.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -22,6 +24,7 @@
 extern "C" {
 #include "ShengSleep.h"
 #include "TouchBoard.h"
+#include "power/NuwaSleepPolicy.h"
 }
 
 // ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
@@ -46,6 +49,9 @@ extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *) __attrib
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
 extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));   // ButtonProbe.cpp
 extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));   // BootReset.c
+extern "C" int32_t nuwa_usb_vbus_state(void) __attribute__((weak_import));     // NuwaUsbDebug.cpp
+extern "C" void nuwa_wifi_sleep_radio(int sleeping) __attribute__((weak_import)); // WifiNet.cpp
+extern "C" volatile uint32_t nuwa_wifi_sleep_stats[4] __attribute__((weak_import));
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -65,6 +71,17 @@ volatile int gLidClosedAtSleep;
 volatile int gSource;   // sheng_wake_source of the last wake
 const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
 const uint32_t kWakeSpisPowerOnly[] = {SHENG_SLEEP_POWER_INTID};
+IOLock *volatile gSleepLock = nullptr;
+NuwaSleepState gPolicy = {};
+volatile uint32_t gWantedDisplayOn = 1u;
+volatile uint32_t gSleepWorkPending = 0u;
+int gSleepWaitToken = 0;
+
+inline uint64_t nowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
 
 // The wake sources a sleep can count on: the keyboard probe past its interrupt step (stage 5 and on) holds the TLMM summary, the
 // buttons armed (stage 3) hold the SPMI line.
@@ -196,11 +213,73 @@ void sleepThread(void *, wait_result_t) {
               sheng_buttons_sleep_check ? "" : ", power key check missing");
     }
 }
+
+void sleepPowerWorkerThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "nuwa-sleep-pwr");
+    IOLock *const lock = __atomic_load_n(&gSleepLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    for (;;) {
+        IOLockLock(lock);
+        while (__atomic_exchange_n(&gSleepWorkPending, 0u, __ATOMIC_ACQ_REL) == 0u) {
+            IOLockSleep(lock, &gSleepWaitToken, THREAD_UNINT);
+        }
+        const bool wantOn = (__atomic_load_n(&gWantedDisplayOn, __ATOMIC_ACQUIRE) != 0u);
+        const uint64_t t = nowNs();
+        if (!wantOn) {
+            const bool usbConnected = (&nuwa_usb_vbus_state != nullptr) && (nuwa_usb_vbus_state() > 0);
+            if (nuwa_sleep_policy_enter(&gPolicy, usbConnected, t)) {
+                IOLockUnlock(lock);
+                if (&nuwa_wifi_sleep_radio != nullptr) {
+                    nuwa_wifi_sleep_radio(1);
+                }
+                IOLockLock(lock);
+                if (&nuwa_wifi_sleep_stats != nullptr) {
+                    gPolicy.wifi_m3_entries = __atomic_load_n(&nuwa_wifi_sleep_stats[0], __ATOMIC_RELAXED);
+                }
+                IOLog("nuwa-sleep: screen-off sleep enter #%u usb=%d wifi_m3=%u\n",
+                      gPolicy.entries, usbConnected ? 1 : 0, gPolicy.wifi_m3_entries);
+                // If a wake arrived while Wi-Fi M3 was entering, wake Wi-Fi right back up.
+                if (__atomic_load_n(&gWantedDisplayOn, __ATOMIC_ACQUIRE) != 0u) {
+                    __atomic_store_n(&gSleepWorkPending, 1u, __ATOMIC_RELEASE);
+                }
+            }
+        } else {
+            if (nuwa_sleep_policy_wake(&gPolicy, true, t)) {
+                IOLockUnlock(lock);
+                if (&nuwa_wifi_sleep_radio != nullptr) {
+                    nuwa_wifi_sleep_radio(0);
+                }
+                IOLockLock(lock);
+                IOLog("nuwa-sleep: wake #%u total_asleep_ms=%llu\n",
+                      gPolicy.pwr_wakes, static_cast<unsigned long long>(gPolicy.total_asleep_ms));
+            }
+        }
+        IOLockUnlock(lock);
+    }
+}
 }  // namespace
+
+extern "C" void nuwa_sleep_on_display_power(bool on) {
+    __atomic_store_n(&gWantedDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+    if (IOLock *lock = __atomic_load_n(&gSleepLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        __atomic_store_n(&gSleepWorkPending, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(lock, &gSleepWaitToken, true);
+        IOLockUnlock(lock);
+    } else {
+        __atomic_store_n(&gSleepWorkPending, 1u, __ATOMIC_RELEASE);
+    }
+}
 
 extern "C" void sheng_sleep_probe(void) {
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("platform-sleep", &enabled, sizeof enabled) || enabled != 1 || sheng_sleep_stats[0]) return;
+    if (!PE_parse_boot_argn("platform-sleep", &enabled, sizeof enabled) || enabled != 1 || sheng_sleep_stats[0]) {
+        if (!sheng_sleep_stats[0]) nuwa_sleep_policy_init(&gPolicy, 0u);
+        return;
+    }
+    nuwa_sleep_policy_init(&gPolicy, 1u);
+    IOLock *lock = IOLockAlloc();
+    __atomic_store_n(&gSleepLock, lock, __ATOMIC_RELEASE);
     sheng_sleep_stats[0] = 1;
     if (!armcpu_sleep_register) {sheng_sleep_stats[0] = -1; return;}
     IODeviceMemory *memory = IODeviceMemory::withRange(TB_TLMM_BASE, static_cast<IOByteCount>(SHENG_SLEEP_GPIO_COUNT) * TB_GPIO_STRIDE);
@@ -211,4 +290,33 @@ extern "C" void sheng_sleep_probe(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(sleepThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else sheng_sleep_stats[0] = -5;
+    thread_t pth = nullptr;
+    if (lock && kernel_thread_start(sleepPowerWorkerThread, nullptr, &pth) == KERN_SUCCESS && pth) {
+        thread_deallocate(pth);
+    }
+}
+
+extern "C" void nuwa_sleep_status_row(char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    const uint32_t armEnt = (&armcpu_sleep_stats != nullptr) ? armcpu_sleep_stats.entries : 0u;
+    const uint32_t spur = (&armcpu_sleep_stats != nullptr) ? armcpu_sleep_stats.spurious : 0u;
+    const uint32_t entries = __atomic_load_n(&gPolicy.entries, __ATOMIC_RELAXED) + armEnt;
+    const uint32_t phase = __atomic_load_n(&gPolicy.phase, __ATOMIC_RELAXED);
+    const uint32_t wakes = __atomic_load_n(&gPolicy.pwr_wakes, __ATOMIC_RELAXED);
+    const uint32_t usbInh = __atomic_load_n(&gPolicy.usb_inhibited, __ATOMIC_RELAXED);
+    const uint64_t asleepMs = __atomic_load_n(&gPolicy.total_asleep_ms, __ATOMIC_RELAXED);
+    const uint32_t m3 = (&nuwa_wifi_sleep_stats != nullptr)
+                        ? __atomic_load_n(&nuwa_wifi_sleep_stats[0], __ATOMIC_RELAXED)
+                        : __atomic_load_n(&gPolicy.wifi_m3_entries, __ATOMIC_RELAXED);
+    snprintf(buf, cap,
+             "SLEEP st=%d phase=%u entries=%u pwr_wakes=%u wifi_m3=%u usb_inh=%u asleep_ms=%llu spur=%u rc=%d",
+             static_cast<int>(__atomic_load_n(&sheng_sleep_stats[0], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(phase),
+             static_cast<unsigned>(entries),
+             static_cast<unsigned>(wakes),
+             static_cast<unsigned>(m3),
+             static_cast<unsigned>(usbInh),
+             static_cast<unsigned long long>(asleepMs),
+             static_cast<unsigned>(spur),
+             static_cast<int>(__atomic_load_n(&sheng_sleep_stats[5], __ATOMIC_RELAXED)));
 }

@@ -9,6 +9,9 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOReturn.h>
+#include <libkern/libkern.h>
 #include <stdint.h>
 #include <string.h>
 #include "BootTime.h"
@@ -27,14 +30,35 @@ volatile uint32_t native_touch_stroke_count;
 volatile int32_t native_touch_extent[4] = {0x7fffffff, -1, 0x7fffffff, -1};
 volatile uint32_t native_touch_cost[9];
 volatile uint32_t native_touch_irq_stats[4];
+char nuwa_fts_row[120] = "FTS idle";
+volatile uint32_t nuwa_hid_rpt_ok = 0u;
+volatile uint32_t nuwa_hid_rpt_err = 0u;
+volatile uint32_t nuwa_hid_rpt_offline = 0u;
+volatile int32_t nuwa_hid_rpt_last_err = 0;
+volatile uint32_t nuwa_hid_stage = 0u;
 }
 
 static void (*volatile gTouchSink)(void *);
 static void *volatile gTouchSinkContext;
+static IOLock *gTouchPublishLock = nullptr;
+
+static IOLock *ensureTouchPublishLock(void) {
+    IOLock *l = __atomic_load_n(&gTouchPublishLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gTouchPublishLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
 
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
     gTouchSinkContext = context;
     __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);
+    __atomic_store_n(&nuwa_hid_stage, sink ? 5u : 0u, __ATOMIC_RELEASE);
 }
 
 namespace {
@@ -368,6 +392,8 @@ static struct {
 } gKeepalive;
 
 void publishContacts(unsigned count, const int *ids, const int *xs, const int *ys, bool dither = false) {
+    IOLock *lk = ensureTouchPublishLock();
+    if (lk) IOLockLock(lk);
     trackStrokes(count, ids, xs, ys);
     native_touch_contacts = count;
     if (count > 0u) {
@@ -388,6 +414,7 @@ void publishContacts(unsigned count, const int *ids, const int *xs, const int *y
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1u;
     gKeepalive.lastPublishAbs = mach_absolute_time();
+    if (lk) IOLockUnlock(lk);
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) {
         sink(gTouchSinkContext);
     }
@@ -482,6 +509,9 @@ void touchThread(void *, wait_result_t) {
     ftsDrain(pins, 16u);
     IOLog("NuwaFtm5Touch: active id=%02x:%02x hwfw=%02x:%02x fw=%04x cfg=%04x super=%u thp-off=%u flip=%u/%u\n",
           id[0], id[1], fw[0], fw[1], sysFw, sysCfg, superRes, thpOff, flipX, flipY);
+    snprintf(nuwa_fts_row, sizeof(nuwa_fts_row),
+             "FTS active id=%02x:%02x hwfw=%02x:%02x fw=%04x cfg=%04x",
+             id[0], id[1], fw[0], fw[1], sysFw, sysCfg);
     native_touch_stage_done = 4u;
     native_touch_step = 5u;
 
@@ -545,6 +575,25 @@ void touchThread(void *, wait_result_t) {
 }
 
 }  // namespace
+
+extern "C" IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y, uint8_t contact_id, uint8_t count) {
+    if (!__atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&nuwa_hid_rpt_err, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&nuwa_hid_rpt_last_err, kIOReturnNotReady, __ATOMIC_RELAXED);
+        return kIOReturnNotReady;
+    }
+    const uint32_t hx = x > 0x7fffu ? 0x7fffu : x;
+    const uint32_t hy = y > 0x7fffu ? 0x7fffu : y;
+    const int tx = static_cast<int>((hx * 30479u + 16383u) / 32767u);
+    const int ty = static_cast<int>((hy * 20319u + 16383u) / 32767u);
+    int ids[1] = {static_cast<int>(contact_id)};
+    int xs[1] = {tx};
+    int ys[1] = {ty};
+    publishContacts((tip && count) ? 1u : 0u, ids, xs, ys, false);
+    __atomic_fetch_add(&nuwa_hid_rpt_ok, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&nuwa_hid_rpt_last_err, kIOReturnSuccess, __ATOMIC_RELAXED);
+    return kIOReturnSuccess;
+}
 
 extern "C" void native_touch_probe(void) {
     unsigned stage = 0;

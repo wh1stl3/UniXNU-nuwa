@@ -60,7 +60,9 @@ void sheng_battmgr_init(ShengBattmgr *b)
     b->cursor = NO_CYCLE;
     b->last_timeout = -1;
     b->sdp_limit_ua = 900000;  /* a configured USB 3 port's 900 mA; the firmware's current limiting backs off if the port sags */
+    b->mtbf_target_ma = 1500u; /* Xiaomi SM8550 XM_PROP_MTBF_CURRENT keepalive on SDP while VBUS >= 4600 mV */
     b->limit_port = -1;
+    b->mtbf_port = -1;
     b->keyboard_wanted = b->keyboard_acked = b->keyboard_in_flight = -1;
 }
 
@@ -116,7 +118,7 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
-    if (b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0) return 0;
+    if (b->in_flight || b->limit_in_flight || b->mtbf_in_flight || b->keyboard_in_flight >= 0) return 0;
     if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
         header(out, SHENG_BATTMGR_OP_BOARD_SET);
         put32(out + 12, 0);
@@ -135,6 +137,16 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->limit_in_flight = b->limit_due;
         b->limit_due = 0;
         b->limit_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->mtbf_due) {
+        header(out, SHENG_BATTMGR_OP_BOARD_SET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_XM_MTBF_CURRENT);
+        put32(out + 20, b->mtbf_due);
+        b->mtbf_in_flight = b->mtbf_due;
+        b->mtbf_due = 0;
+        b->mtbf_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
@@ -164,6 +176,32 @@ static void check_limit(ShengBattmgr *b)
     b->limit_due = want;
 }
 
+/* After a cycle: on SDP while VBUS >= 4600 mV, send Xiaomi XM_PROP_MTBF_CURRENT keepalive once per port attach
+ * (default 1500 mA, 0 disables), at most three tries per port type so a firmware notification cannot loop. */
+static void check_mtbf(ShengBattmgr *b)
+{
+    if (!b->mtbf_target_ma) return;
+    if (!((b->valid >> BmUsbOnline) & 1u) || !b->value[BmUsbOnline]) {
+        b->mtbf_port = -1;
+        b->mtbf_acked = 0;
+        b->mtbf_tries = 0;
+        b->mtbf_due = 0;
+        return;
+    }
+    const int port = ((b->valid >> BmUsbAdapter) & 1u) ? b->value[BmUsbAdapter]
+                   : ((b->valid >> BmUsbType) & 1u) ? b->value[BmUsbType] : 0;
+    if (port != b->mtbf_port) {
+        b->mtbf_port = port;
+        b->mtbf_acked = 0;
+        b->mtbf_tries = 0;
+        b->mtbf_due = 0;
+    }
+    if (port != 1) {b->mtbf_due = 0; return;}
+    if (!((b->valid >> BmUsbVoltage) & 1u) || b->value[BmUsbVoltage] < 4600000) {b->mtbf_due = 0; return;}
+    if (b->mtbf_acked == b->mtbf_target_ma || b->mtbf_tries >= 3) return;
+    b->mtbf_due = b->mtbf_target_ma;
+}
+
 /* Ends the cycle when the cursor ran past the last field; starts the remembered one. Returns 1 when a cycle ended. */
 static int finish(ShengBattmgr *b)
 {
@@ -171,6 +209,7 @@ static int finish(ShengBattmgr *b)
     b->cursor = NO_CYCLE;
     b->cycles_done++;
     check_limit(b);
+    check_mtbf(b);
     if (b->refresh_wanted) {
         const int slow = b->refresh_wanted == 2;
         b->refresh_wanted = 0;
@@ -183,6 +222,7 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
 {
     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
+    if (b->mtbf_in_flight) {b->mtbf_in_flight = 0; b->mtbf_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
     b->last_timeout = b->cursor;
@@ -203,7 +243,16 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (type != SHENG_BATTMGR_TYPE_REQUEST) {b->ignored++; return BmIgnored;}
     if (opcode == SHENG_BATTMGR_OP_REQUEST_NOTIFICATION) {b->enabled = 1; return BmEnabled;}
     if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
-        if (b->keyboard_in_flight < 0 || length < 24 || le32(data + 12) != SHENG_BATTMGR_KEYBOARD_PLUGIN) {
+        if (length < 24) {b->ignored++; return BmIgnored;}
+        const uint32_t prop = le32(data + 12);
+        if (b->mtbf_in_flight && prop == SHENG_BATTMGR_XM_MTBF_CURRENT) {
+            b->mtbf_result = (int32_t)le32(data + 20);
+            if (!b->mtbf_result) {b->mtbf_acked = b->mtbf_in_flight; b->mtbf_sets++;}
+            else b->errors++;
+            b->mtbf_in_flight = 0;
+            return BmAnswer;
+        }
+        if (b->keyboard_in_flight < 0 || prop != SHENG_BATTMGR_KEYBOARD_PLUGIN) {
             b->ignored++; return BmIgnored;
         }
         b->keyboard_result = (int32_t)le32(data + 20);

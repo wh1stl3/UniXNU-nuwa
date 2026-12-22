@@ -778,6 +778,7 @@ extern void sheng_buttons_probe(void);
 extern void sheng_backlight_probe(void);
 extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
 extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));
+extern "C" void nuwa_rtc_persist_start(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
@@ -884,6 +885,7 @@ void native_legacy_display_late_probe(void) {
     sheng_backlight_probe();
     if (sheng_keyboard_probe) sheng_keyboard_probe();
     if (sheng_sleep_probe) sheng_sleep_probe();
+    if (nuwa_rtc_persist_start) nuwa_rtc_persist_start();
     sheng_dpu_probe();
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
@@ -1028,5 +1030,44 @@ void native_legacy_display_late_probe(void) {
     }
     native_legacy_stage=7;display->release();native_legacy_released=1;native_legacy_stage=8;
     native_legacy_display_checkpoint();
+}
+
+extern "C" void native_legacy_direct_snapshot(void);
+extern "C" void native_legacy_direct_snapshot_sync(void) {
+    native_legacy_direct_snapshot();
+}
+
+extern "C" void nuwa_iokit_busy_row(char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    IOService *root = IOService::getServiceRoot();
+    if (!root) { snprintf(buf, cap, "IOKIT busy=?\r\n"); return; }
+    const UInt32 busy = root->getBusyState();
+    if (!busy) { snprintf(buf, cap, "IOKIT busy=0 (quiet)\r\n"); return; }
+    int at = snprintf(buf, cap, "IOKIT busy=%u:", static_cast<unsigned>(busy));
+    unsigned shown = 0;
+    if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
+        while (OSObject *o = it->getNextObject()) {
+            IOService *svc = OSDynamicCast(IOService, o);
+            if (!svc || !svc->getBusyState()) continue;
+            bool busyChild = false;
+            if (OSIterator *ch = svc->getChildIterator(gIOServicePlane)) {
+                while (OSObject *c = ch->getNextObject()) {
+                    IOService *cs = OSDynamicCast(IOService, c);
+                    if (cs && cs->getBusyState()) { busyChild = true; break; }
+                }
+                ch->release();
+            }
+            if (busyChild) continue;
+            if (at > 0 && static_cast<size_t>(at) < cap - 4) {
+                at += snprintf(buf + at, cap - static_cast<size_t>(at), " %s(%s)",
+                               svc->getName(), svc->getMetaClass()->getClassName());
+            }
+            if (++shown >= 6) break;
+        }
+        it->release();
+    }
+    if (at > 0 && static_cast<size_t>(at) < cap - 2) {
+        snprintf(buf + at, cap - static_cast<size_t>(at), "\r\n");
+    }
 }
 }

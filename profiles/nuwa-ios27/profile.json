@@ -245,12 +245,17 @@
         { "path": "package/ShengBattmgr.h", "kind": "source" },
         { "path": "package/ShengChargeAuth.c", "kind": "source" },
         { "path": "package/ShengChargeAuth.h", "kind": "source" },
+        { "path": "package/NuwaUcsiCore.h", "kind": "source" },
+        { "path": "package/NuwaUcsi.c", "kind": "source" },
         { "path": "package/ShengCs35l43.h", "kind": "source" },
         { "path": "package/ShengGpr.c", "kind": "source" },
         { "path": "package/ShengGpr.h", "kind": "source" },
         { "path": "package/ShengQrtr.c", "kind": "source" },
         { "path": "package/ShengSleep.cpp", "kind": "source" },
         { "path": "package/ShengSleep.h", "kind": "source" },
+        { "path": "package/power/NuwaSleepPolicy.h", "kind": "source" },
+        { "path": "package/power/NuwaRtcOffsetCore.h", "kind": "source" },
+        { "path": "package/power/NuwaRtcPersist.cpp", "kind": "source" },
         { "path": "package/ThermalLevel.cpp", "kind": "source" },
         { "path": "package/ThermalLevel.h", "kind": "source" },
         { "path": "package/ThermalPolicy.h", "kind": "source" },
@@ -415,7 +420,7 @@
         {
           "path": "../../UniXNU-upstream/out/nuwa/ios-27.0.1-24A446/nuwa_ios27/runtime/gpuaddon.bin",
           "kind": "external",
-          "sha256": "28d88e67475bb946e087b032353d2202075838b98145613ed1d564da73538366",
+          "sha256": "146812f06f881bb6e608365023831959a71242981a1f02e29b8be59740f6d209",
           "origin": "external-input",
           "provenance": {
             "source": "macOS-VM iOS 27.0.1 (24A446) runtime addon bundle",
@@ -426,7 +431,7 @@
         {
           "path": "../../UniXNU-upstream/out/nuwa/ios-27.0.1-24A446/nuwa_ios27/runtime/owner-trust.bundle",
           "kind": "external",
-          "sha256": "b5db9494b7e44ff2c4571643610237905b2c063d0638935cae02de3be723d4ce",
+          "sha256": "251d6752462a4fa81040cab34df2341898db4edea26e853be622b34ffe178b4b",
           "origin": "external-input",
           "provenance": {
             "source": "Apple IPSW 24A446 trust caches + macOS-VM owner trust bundle",

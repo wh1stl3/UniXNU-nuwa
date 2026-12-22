@@ -69,8 +69,6 @@ void nuwa_camera_probe(void) {}
 #endif
 
 // Stage 1 strong definitions for deferred arm64e weak_import hooks.
-void *arm64_platform_idle_enter_hook = nullptr;
-void *arm64_platform_idle_resume_hook = nullptr;
 void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
 int native_aks_per_user_not_found(void) { return 0; }
 int native_aks_soft_screen_lock(void) { return 0; }
@@ -84,20 +82,11 @@ void sheng_dpu_vblank_arm(void) {}
 uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
 int sheng_dpu_vblank_register(void) { return -1; }
 void sheng_gpu_note_display_wait(void) {}
-int sheng_sched_has_active_gpu_render(void) { return 0; }
-void sheng_sched_note_gpu_client_thread(void) {}
 void sheng_usb_probe(void) {}
 // ArmCpu 13a27d4 weak_import: nuwa has no external display output.
 volatile uint32_t native_external_display_active = 0;
-
-// UCSI/VBUS are provided by QcomDwc3, deferred on iOS 27 Stage 1.
-uint32_t qcom_ucsi_start(uint8_t *) { return 0; }
-uint32_t qcom_ucsi_receive(const uint8_t *, uint32_t, uint8_t *) { return 0; }
-uint32_t qcom_ucsi_tick(uint8_t *) { return 0; }
-bool qcom_ucsi_polling(void) { return false; }
-uint32_t qcom_ucsi_request_data_host(uint8_t *) { return 0; }
-int qcom_ucsi_data_host(void) { return -95; }
-bool qcom_ucsi_connection(uint32_t *, uint32_t *) { return false; }
-void qcom_dwc3_vbus(int) {}
+// Stage 2B Wi-Fi MHI M3 hooks (remove when Stage 2B Wi-Fi MHI M3 provides real definitions).
+void nuwa_wifi_sleep_radio(int) {}
+volatile uint32_t nuwa_wifi_sleep_stats[4] = {};
 
 }

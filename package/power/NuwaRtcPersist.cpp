@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Asynchronous PMK8550 RTC wall-clock offset persistence for nuwa (/private/var/db/unixnu-rtc-offset).
  * PMK8550 SPMI hardware RTC remains strictly read-only; never writes PMIC hardware registers. */
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -14,15 +16,163 @@
 #include "NuwaRtcOffsetCore.h"
 
 extern "C" {
-extern volatile uint32_t nuwa_rtc_raw;
-extern volatile int32_t nuwa_rtc_status;
+volatile uint32_t nuwa_rtc_raw = 0;
+volatile int32_t nuwa_rtc_status = -1;
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
 void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
+void nuwa_spmi_lock(void) __attribute__((weak_import));
+void nuwa_spmi_unlock(void) __attribute__((weak_import));
 }
 
 namespace {
 
 constexpr const char *kRtcOffsetPath = "/private/var/db/unixnu-rtc-offset";
+
+// SM8550 SPMI PMIC Arbiter v7 (NuwaBattery.h) — strictly read-only PMK8550 RTC access.
+constexpr uint64_t kSpmiCoreBase = 0x0C400000ULL;
+constexpr uint64_t kSpmiCoreSize = 0x3000ULL;
+constexpr uint32_t kSpmiCoreApidMapBase = 0x2000U;
+constexpr uint64_t kSpmiObserverBase = 0x0C440000ULL;
+constexpr uint64_t kSpmiObserverSize = 0x80000ULL;
+constexpr uint32_t kSpmiEeApss = 0U;
+constexpr uint32_t kSpmiEeStride = 0x8000U;
+constexpr uint32_t kSpmiApidStride = 0x20U;
+constexpr uint32_t kSpmiMaxApids = 1024U;
+constexpr uint32_t kSpmiRegCmd = 0x00U;
+constexpr uint32_t kSpmiRegStatus = 0x08U;
+constexpr uint32_t kSpmiRegRdata0 = 0x18U;
+constexpr uint32_t kSpmiStatusDone = (1U << 0);
+constexpr uint32_t kSpmiStatusErrorMask = (1U << 1) | (1U << 2) | (1U << 3);
+constexpr uint8_t  kSpmiOpExtReadL = 1U;
+constexpr uint32_t kSpmiDefaultPollBudget = 256U;
+constexpr uint16_t kPmk8550RtcPpid = 0x061U;
+constexpr uint16_t kPmk8550RtcReadBase = 0x6148U;
+constexpr uint64_t kRtcEpochBase = 1797417488ULL;
+
+inline bool spanContains32(uint64_t span, uint32_t offset) {
+	return (offset & 3U) == 0U && static_cast<uint64_t>(offset) <= span - 4ULL;
+}
+
+inline uint32_t rawMmioRead32(volatile uint8_t *base, uint32_t offset) {
+	volatile uint32_t *reg = reinterpret_cast<volatile uint32_t *>(base + offset);
+	const uint32_t value = *reg;
+	__asm__ volatile("dmb ld" ::: "memory");
+	return value;
+}
+
+inline void rawMmioWrite32(volatile uint8_t *base, uint32_t offset, uint32_t value) {
+	volatile uint32_t *reg = reinterpret_cast<volatile uint32_t *>(base + offset);
+	__asm__ volatile("dmb st" ::: "memory");
+	*reg = value;
+}
+
+static void samplePmk8550Rtc(void) {
+	IODeviceMemory *coreMem = IODeviceMemory::withRange(kSpmiCoreBase, kSpmiCoreSize);
+	IODeviceMemory *obsMem = IODeviceMemory::withRange(kSpmiObserverBase, kSpmiObserverSize);
+	IOMemoryMap *coreMap = coreMem ? coreMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	IOMemoryMap *obsMap = obsMem ? obsMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (coreMem) coreMem->release();
+	if (obsMem) obsMem->release();
+	volatile uint8_t *coreVirt = (coreMap && coreMap->getLength() >= kSpmiCoreSize)
+	                             ? reinterpret_cast<volatile uint8_t *>(coreMap->getVirtualAddress())
+	                             : nullptr;
+	volatile uint8_t *obsVirt = (obsMap && obsMap->getLength() >= kSpmiObserverSize)
+	                            ? reinterpret_cast<volatile uint8_t *>(obsMap->getVirtualAddress())
+	                            : nullptr;
+	if (!coreVirt || !obsVirt) {
+		if (coreMap) coreMap->release();
+		if (obsMap) obsMap->release();
+		__atomic_store_n(&nuwa_rtc_status, -1, __ATOMIC_RELEASE);
+		return;
+	}
+
+	struct SpmiGuard {
+		SpmiGuard() { if (&nuwa_spmi_lock) nuwa_spmi_lock(); }
+		~SpmiGuard() { if (&nuwa_spmi_unlock) nuwa_spmi_unlock(); }
+	} spmiGuard;
+
+	uint16_t rtcApid = 0U;
+	bool foundRtc = false;
+	for (uint32_t apid = 0U; apid < kSpmiMaxApids; ++apid) {
+		const uint32_t off = kSpmiCoreApidMapBase + 4U * apid;
+		if (!spanContains32(kSpmiCoreSize, off)) break;
+		const uint32_t mapWord = rawMmioRead32(coreVirt, off);
+		const uint16_t ppid = static_cast<uint16_t>((mapWord >> 8) & 0xFFFU);
+		if (mapWord != 0U && ppid == kPmk8550RtcPpid) {
+			rtcApid = static_cast<uint16_t>(apid);
+			foundRtc = true;
+			break;
+		}
+	}
+
+	if (!foundRtc) {
+		coreMap->release();
+		obsMap->release();
+		__atomic_store_n(&nuwa_rtc_status, -2, __ATOMIC_RELEASE);
+		return;
+	}
+
+	auto readRtcByte = [&](uint16_t addr, uint8_t *outB) -> bool {
+		const uint64_t chOff64 = static_cast<uint64_t>(kSpmiEeApss) * kSpmiEeStride +
+		                         static_cast<uint64_t>(rtcApid) * kSpmiApidStride;
+		if (chOff64 + kSpmiRegRdata0 + 4ULL > kSpmiObserverSize) return false;
+		const uint32_t chOff = static_cast<uint32_t>(chOff64);
+		const uint32_t cmd = (static_cast<uint32_t>(kSpmiOpExtReadL & 0x1FU) << 27) |
+		                     (static_cast<uint32_t>(addr & 0xFFU) << 4);
+		if (!spanContains32(kSpmiObserverSize, chOff + kSpmiRegCmd)) return false;
+		rawMmioWrite32(obsVirt, chOff + kSpmiRegCmd, cmd);
+		for (uint32_t attempt = 0U; attempt < kSpmiDefaultPollBudget; ++attempt) {
+			const uint32_t st = rawMmioRead32(obsVirt, chOff + kSpmiRegStatus);
+			if (st & kSpmiStatusDone) {
+				if (st & kSpmiStatusErrorMask) return false;
+				const uint32_t rdata = rawMmioRead32(obsVirt, chOff + kSpmiRegRdata0);
+				*outB = static_cast<uint8_t>(rdata & 0xFFU);
+				return true;
+			}
+		}
+		return false;
+	};
+
+	auto readRtcSecs = [&](uint32_t *outSecs) -> bool {
+		uint8_t b[4] = {};
+		for (uint16_t i = 0U; i < 4U; ++i) {
+			if (!readRtcByte(static_cast<uint16_t>(kPmk8550RtcReadBase + i), &b[i])) return false;
+		}
+		*outSecs = static_cast<uint32_t>(b[0]) |
+		           (static_cast<uint32_t>(b[1]) << 8) |
+		           (static_cast<uint32_t>(b[2]) << 16) |
+		           (static_cast<uint32_t>(b[3]) << 24);
+		return true;
+	};
+
+	uint32_t s1 = 0U, s2 = 0U;
+	bool ok = false;
+	for (unsigned tries = 0U; tries < 4U; ++tries) {
+		if (readRtcSecs(&s1) && readRtcSecs(&s2) && s1 == s2) {
+			ok = true;
+			break;
+		}
+	}
+
+	coreMap->release();
+	obsMap->release();
+
+	if (!ok) {
+		__atomic_store_n(&nuwa_rtc_status, -3, __ATOMIC_RELEASE);
+		return;
+	}
+
+	__atomic_store_n(&nuwa_rtc_raw, s1, __ATOMIC_RELEASE);
+	if (s1 > 1577836800U) {
+		clock_set_calendar_microtime(static_cast<clock_sec_t>(s1), 0);
+		__atomic_store_n(&nuwa_rtc_status, 0, __ATOMIC_RELEASE);
+	} else if (s1 > 0U) {
+		clock_set_calendar_microtime(static_cast<clock_sec_t>(kRtcEpochBase + static_cast<uint64_t>(s1)), 0);
+		__atomic_store_n(&nuwa_rtc_status, 2, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&nuwa_rtc_status, 1, __ATOMIC_RELEASE);
+	}
+}
 
 volatile int64_t gRtcOffset = 0;
 volatile uint32_t gRtcHasOffset = 0;
@@ -69,6 +219,8 @@ static bool writeOffsetFile(const uint8_t in[NUWA_RTC_RECORD_BYTES]) {
 
 static void rtcPersistThread(void *, wait_result_t) {
 	thread_set_thread_name(current_thread(), "nuwa-rtc-persist");
+
+	samplePmk8550Rtc();
 
 	// Wait for Data volume mount and PMK8550 read-only RTC raw sample
 	for (unsigned i = 0; i < 120u; ++i) {

@@ -324,6 +324,40 @@ extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) {
     return true;
 }
 
+// Shared SPMI bus lock (consumed by NuwaUsbDebug PMIC/hotplug observers).
+static IOLock *gNuwaSpmiLock = nullptr;
+
+static IOLock *ensureSpmiLock(void) {
+    IOLock *l = __atomic_load_n(&gNuwaSpmiLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gNuwaSpmiLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+
+extern "C" void nuwa_spmi_lock(void) {
+    IOLock *l = ensureSpmiLock();
+    if (l) IOLockLock(l);
+}
+
+extern "C" void nuwa_spmi_unlock(void) {
+    IOLock *l = __atomic_load_n(&gNuwaSpmiLock, __ATOMIC_ACQUIRE);
+    if (l) IOLockUnlock(l);
+}
+
+extern "C" IOReturn nuwa_hid_send_buttons(uint8_t mask) {
+    void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
+    if (!sink) return kIOReturnNotReady;
+    sink(gSinkContext, static_cast<uint32_t>(mask & 0x0eu));
+    native_buttons_stats[2] = native_buttons_stats[2] + 1;
+    return kIOReturnSuccess;
+}
+
 extern "C" void sheng_buttons_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("buttons", &enabled, sizeof enabled) || enabled != 1 || native_buttons_stats[0]) return;

@@ -150,4 +150,23 @@
 - **后续体验问题登记（UX polish）**：
   - 键盘底部圆角与屏幕物理圆角未对齐（已抓 `COM3 snap` 截图留档）；
   - 挖孔摄像头与灵动岛垂直位置略偏上（用户之前已确认延后）；
-  - 音量键屏幕边缘动效在左侧（D94AP 默认），`nuwa` 物理音量键在右侧。
+  - 音量键屏幕边缘动效在左侧（D94AP 默认），`nuwa` 物理音量键在右侧；
+  - 进 Settings 后 APP 卡住滑不动（`bk27` 实机观察；`bk28` 消除 2,205 次/s GLINK 风暴后复测，若仍复现则单独抓 `COM3 procs`/`klog`/沙盒与 GPU 状态排查）。
+
+## bk27–bk30：Stage 2A 降功耗、温控、真息屏休眠、UCSI PD 与亮度条修复（2026-12-23）
+
+- **`bk28`（`vendor_boot_bk28.img` `c856a5f2…`）**：
+  - 修复 GLINK `PMIC_RTR_ADSP_APPS` 2,205 次/s 轮询风暴（`msg=731/699 -> 731/699`，2 s 零新增），接入 `UCSI owner=32779`（`package/NuwaUcsiCore.h`、`package/NuwaUcsi.c`）、`ShengChargeAuth`、`XM_PROP_MTBF_CURRENT` (`0x5D`) 上限保护、`armcpu-psci-idle=2` 真实核掉电、`RTC` 只读差值持久化。
+  - **实机验证**：`UCSI st=9 ver=0x0110 ready=1 conn=1 pd=5 err=0 vbus=1 rx=125 tx=108 ntf=17`、`BAT cyc=8 rsp=192 ntf=18 to=0 err=0 lim=3/0 mtbf=2/1/0`、`QRTR st=3 rx=19 tx=10 lr=7 la=7 bad=0 un=0`、`PSCI att=4862 pd=4836 inl=25 err=0`、`RTC restored=1`。主机单测 `TEST_NUWA_UCSI PASS`、`TEST_MTBF_CAP PASS`（`-O2 -Wall -Wextra -Werror`）。
+- **`bk29`（`vendor_boot_bk29.img` `2b5cc409…`）**：
+  - 迁回 `NuwaUnportedDrivers27.cpp` 中的 `SPMI`/`HID`/`COM3 snap`/`BootProgress crash`/`IOKit busy`/`THERM cap` 遥测（142 行缩至 100 行）：`FTS active id=36:40 hwfw=17:00 fw=0017 cfg=0020`、`HID st=5`、`CRASH crashes=0`、`IOKIT busy=1`、`THERM cap=87%/L8`。
+- **`bk30`（`vendor_boot_bk30.img` `784507f4939facf327caf33b54d9316f47ce0e262986095fde5fc7dbe648328e`）**：
+  - **iOS 27 `CoreBrightness` 亮度条修复**：升级 `package/userspace/NuwaBacklightMode.m` 至 v2（衍生自 `Kerfand-UniXNU-fuxi/scripts/nativemetal/fx-backlight.inc` MIT，BSD-2-Clause-Patent），保留 `initBLControl:` `3->1` swizzle，新增 `nuwa-slider` / `nuwa-display-power` / `nuwa-dim-factor` 属性桥接、禁用 `DisplaySyncBrightnessTransactions` 与 `CBAODState`/`CBAODModule`；修复 `-Werror`（以 `NSLog` + `nuwaSendBacklightDiag` 替代 `os_log_error`），重新签名 `gpuaddon.bin`（`146812f0…`）与 `owner-trust.bundle`（`251d6752…`）。`package/AppleARMBacklight.cpp` 同步接入 `onDisplayPower`、`native_legacy_panel_off` 与 `nuwa-slider`/`nuwa-display-power`（清理重复 `native_legacy_panel_off` 声明）。
+  - **FP16 `COM3 snap` 修复**：`scripts/apply_nuwa_dpu_fp16.py` 移除 `|| d->shownFp16` 跳过条件，新增 FP16 `'RGhA'` -> BGRA32 + `1320×2934 -> 1440×3200` 缩放，实机恢复 `864028 B` 清晰截屏。
+  - **温控收紧与后台止血**：收紧 `ThermalPolicy.h`/`ThermalLevel.h`/`CpuFreqProbe.cpp` 温控阈值与 `primeFramePct=75`；`BootWatchdogPolicy.c` 修正 24A446 精确 launchd label（`com.apple.filesystems.fskitd`、`com.apple.WorkflowKit.BackgroundShortcutRunner`）。
+  - **实机全栈验收（`fe5ed56e` `slot b`，`C:\Users\Public\nuwa_bk30_cap.log`）**：
+    - `bk check inputs --deny-history`：**`173 unique files, 0 failures, 0 historical dependencies`（PASS）**；
+    - **亮度条 `COM3 swipe` 闭环**：基线 `bl=340/340 req=152 peak=120Hz sw=0` → 下拖 `bl=2/2 req=345 peak=60Hz sw=3`（`nuwa_snap_bk30_low.png` 滑块到底）→ 上拖 `bl=3071/3071 req=554 peak=120Hz sw=6`（`nuwa_snap_bk30_high.png` 滑块到顶）→ **拉回最低亮度省电 `bl=2/2 req=757 peak=60Hz sw=7`**（`THERM cpu=49.1C`、`BAT ma=-115 mA`）；
+    - **3 轮真息屏/唤醒（`key power 120` × 3）**：`SLEEP st=2 phase=1 entries=3 pwr_wakes=3 asleep_ms=25040 spur=0 rc=0`；息屏第 3 轮 `bl=0/0`、**`THERM cpu=43.6C gpu=43.6C ddr=43.0C`**、**`BAT ma=-55 mA`**、`PSCI pd=103 -> 304`（`pd_cpu=0/89/124/11/21/23/24/12`）；唤醒后 `bl=69/69 flips=1319` 零回归；
+    - **ADSP / UCSI / 电池 / RTC**：`ADSP st=13 err=0`、`UCSI st=9 ver=0x0110 ready=1 conn=1 pd=5 err=0 vbus=1`、`BAT cyc=37 rsp=859 ntf=65 to=0 err=0 lim=3/0 mtbf=2/1/0 pct=77% mv=4171 t=3480`、`RTC restored=1`、`SWP2 ok=387 rej=0`、`DATA st=2 er=0`、`poison=0/0/0`、`crashes=1`（仅 `spotlightknowledged` SIGTRAP）、`0 panic`；
+    - 因 USB 口仍净掉电（`-55 mA`），验收后已按要求 `COM3 fastboot` 重启回 fastboot 省电。
