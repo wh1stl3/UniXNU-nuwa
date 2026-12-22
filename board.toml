@@ -166,6 +166,16 @@ persistent_data = true
 [adt.product.u32]
 artwork-device-subtype = 2778
 
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+"button-names" = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+"home-button-type" = 2
+
 [firmware]
 config = "nuwa"
 dsc = "Platforms/Xiaomi/nuwaPkg/nuwa.dsc"

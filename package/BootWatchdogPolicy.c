@@ -41,7 +41,11 @@ static const char lite_jobs[]=
  // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
+ "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd,"
+ // Align with fuxi r675 (keep siriactionsd for iOS 27 Control Center WidgetKit) and disable noisy/crashing daemons.
+ "com.apple.coresymbolicationd,com.apple.aonsensed,"
+ "com.apple.fskitd,com.apple.fskit.fskitd,com.apple.FSKit.fskitd,com.apple.pfd,com.apple.mobile.backupd,com.apple.backupd,"
+ "com.apple.momentsd,com.apple.adprivacyd,com.apple.fitnesscoachingd,com.apple.metrickitd,com.apple.symptomsd-diag,com.apple.ASPCarryLog,"
  // Spam/crash storms observed on 22G100 (7f6cdd8 SHLOG001 & live syslog, a5bf52e SHLOG001): voicemaild (vmd) burned 70% CPU and spammed
  // ~200 syslog lines/sec, nearbyd and mobileassetd crash-loop every 10s, and lskdd/airplayd crashed 153 times in 2 minutes flooding msgbuf.
  "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.mobileassetd,com.apple.lskdd,com.apple.airplayd";
@@ -65,7 +69,7 @@ static const char lite_jobs[]=
 // scaled timebase itself, signatures are authenticated per block at first use, the cover touchpad takes a lone contact, the
 // scheduler's two-cluster matrix, the boot payload's memory returned, the thermal probe (sampled every 100 ms) and the level macOS
 // reads from it, and the board clock. The Metal plugin reads its own switches from kern.bootargs, so they stay on the command line.
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 nuwa-panel-hz=122 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=128 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 fb-gpu=1 backlight=2"
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 nuwa-panel-hz=122 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=128 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 fb-gpu=1 backlight=2 log=1 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1"
 #if XNU_TARGET_OS_OSX
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0"
 #endif

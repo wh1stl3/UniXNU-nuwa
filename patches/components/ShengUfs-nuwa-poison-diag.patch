@@ -1,0 +1,101 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1012,6 +1012,7 @@ UfsHost gHost = { OSSharedPtr<IOMemoryMap> (), OSSharedPtr<IOMemoryMap> (), 0, n
+ extern "C" volatile uint32_t native_ufs_slots = 0;
+ 
+ static volatile uint32_t gPoisonLatched = 0;
++static char gPoisonSnapshot[256] = {};
+ static IOReturn recordTransport (IOReturn result, uint32_t ocs)
+ {
+   // Latch the first poisoning fault's hardware snapshot so follow-on refused commands cannot overwrite root cause.
+@@ -1041,6 +1042,20 @@ static IOReturn recordTransport (IOReturn result, uint32_t ocs)
+       gRootDiagnostic.far = uint64_t (read32 (gHost.cb, 0x60)) |
+                             (uint64_t (read32 (gHost.cb, 0x64)) << 32);
+     }
++    if (gHost.poisoned) {
++      snprintf (gPoisonSnapshot, sizeof (gPoisonSnapshot),
++                "P:%s r=%x op=%x/%x/%x ocs=%x pr=%u hcs=%x db=%x is=%x rs=%x u=%x/%x/%x/%x/%x gf=%x/%x fs=%x/%x far=%llx p=%u ds=%x/%x",
++                gRootDiagnostic.stage ? gRootDiagnostic.stage : "?",
++                gRootDiagnostic.result, gRootDiagnostic.opcode, gRootDiagnostic.type, gRootDiagnostic.lun,
++                gRootDiagnostic.ocs, gRootDiagnostic.protocol,
++                gRootDiagnostic.hcs, gRootDiagnostic.doorbell, gRootDiagnostic.interrupt,
++                gRootDiagnostic.runStop,
++                gRootDiagnostic.uic[0], gRootDiagnostic.uic[1], gRootDiagnostic.uic[2], gRootDiagnostic.uic[3], gRootDiagnostic.uic[4],
++                gRootDiagnostic.gfsr, gRootDiagnostic.gsyn, gRootDiagnostic.fsr, gRootDiagnostic.fsyn,
++                (unsigned long long)gRootDiagnostic.far,
++                gRootDiagnostic.polls, gRootDiagnostic.dbSeen, gRootDiagnostic.isSeen);
++      if (ml_get_interrupts_enabled ()) IOLog ("NativeUfs: %s\n", gPoisonSnapshot);
++    }
+   }
+   return result;
+ }
+@@ -3151,6 +3166,10 @@ static void native_ufs_stats_fill (char *out, size_t size)
+             __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
+             __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
+             __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED));
++  if (gHost.poisoned && gPoisonSnapshot[0]) {
++    size_t len = strlen (out);
++    if (len + 1 < size) snprintf (out + len, size - len, " %s", gPoisonSnapshot);
++  }
+ }
+ 
+ void NativeUfsBlock::free ()
+diff --git a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -110,13 +110,15 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
+   if (gHost.poisoned) return kIOReturnNotReady;
+   if (read32 (gHost.hc, 0x58) & slot.bit) {
+     if (quarantine) {
++      gRootDiagnostic.stage = "issue-busy";
+       gHost.poisoned = true;
+       gHost.ready = false;
+     }
+     return recordTransport (kIOReturnBusy, *ocs);
+   }
+   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
+     if (quarantine) {
++      gRootDiagnostic.stage = "issue-fatal";
+       gHost.poisoned = true;
+       gHost.ready = false;
+     }
+@@ -201,6 +203,7 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
+     // No cancel/reset/retry: the controller may still own the buffer, even
+     // with DB=0. Keep it allocated and prohibit all subsequent CPU writes.
+     if (quarantine) {
++      gRootDiagnostic.stage = end == UfsTransferEnd::Timeout ? "await-timeout" : "await-fatal";
+       gHost.poisoned = true;
+       gHost.ready = false;
+     }
+@@ -233,14 +236,16 @@ static bool hostClearUcd (const UfsSlot &slot, bool quarantine = true)
+   // Check before touching the command/response area, not just before ringing.
+   if (read32 (gHost.hc, 0x58) & slot.bit) {
+     if (quarantine) {
++      gRootDiagnostic.stage = "clear-busy";
+       gHost.poisoned = true;
+       gHost.ready = false;
+     }
+     recordTransport (kIOReturnBusy, 15);
+     return false;
+   }
+   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
+     if (quarantine) {
++      gRootDiagnostic.stage = "clear-fatal";
+       gHost.poisoned = true;
+       gHost.ready = false;
+     }
+@@ -258,5 +263,6 @@ static IOReturn hostProtocolError (uint32_t reason)
+ {
+   gRootDiagnostic.protocol = reason;
++  gRootDiagnostic.stage = "proto-error";
+   gHost.ready = false;
+   gHost.poisoned = true;
+   return recordTransport (kIOReturnIOError, gRootDiagnostic.ocs);
+@@ -794,5 +800,6 @@ static bool hostRestartQueue (const char **why, SetUp setUp)
+   gHost.ready = true;
+   if (hostNop () != kIOReturnSuccess) {
++    gRootDiagnostic.stage = "restart-nop";
+     gHost.ready = false;
+     gHost.poisoned = true;
+     *why = "NOP OUT after a queue restart";

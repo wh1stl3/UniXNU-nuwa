@@ -176,13 +176,13 @@ def assemble_tree(ctx):
     modules = feeds.resolve(ctx)
     ctx.modules = modules
     # Remove any previously isolated private directories before ux_tree.assemble recreates symlinks.
-    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'kits/XnuPrelink'):
+    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
         p = ctx.tree / rel
         if p.exists() and not p.is_symlink() and p.is_dir():
             shutil.rmtree(p)
     ux_tree.assemble(ctx, modules)
     # Never let any board patch penetrate symlinks back into UniXNU-upstream or feeds.
-    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'kits/XnuPrelink'):
+    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
         _isolate_private_copy(ctx.tree / rel)
     # Pre-populate pure open-source download mirrors (Libc, llvm-project, adreno-source, linux-dts, sources)
     # when available on ext4 so offline builds never flake on GitHub TLS handshakes.
@@ -273,6 +273,18 @@ def stage_xnu_objects(args):
     ctx = make_ctx()
     modules = assemble_tree(ctx)
     env = build_env(ctx, modules)
+    # Harden the staged copy of prepare-xnu-source.py against transient proxy RemoteDisconnected drops.
+    prep = ctx.tree / 'scripts/prepare-xnu-source.py'
+    if prep.is_file() and not prep.is_symlink():
+        ptxt = prep.read_text()
+        ptxt2 = (ptxt
+                 .replace('except (OSError, EOFError, http.client.IncompleteRead) as error:',
+                          'except (OSError, EOFError, http.client.HTTPException) as error:')
+                 .replace('for attempt in range(3):', 'for attempt in range(6):')
+                 .replace('if attempt == 2:', 'if attempt == 5:')
+                 .replace('max_workers=4', 'max_workers=1'))
+        if ptxt2 != ptxt:
+            prep.write_text(ptxt2)
     env['UNIXNU_PATCH_LIST'] = str(ux_patches.prepare(ctx, modules, env=env))
     # Apply nuwa BootProgress source-storage gate patch to the tree's copy of build-xnu-4k-baseline.sh.
     run_cmd(['python3', ctx.tree / 'scripts/apply-nuwa-bootprogress-build-patch.py'],
@@ -384,6 +396,12 @@ def stage_board_storage(args):
         'SmmuTakeover.h',
         'p.adopt',
     )
+    _apply_patch_in_private_dir(
+        ctx.tree / 'drivers/ShengUfs',
+        BOARD_ROOT / 'patches/components/ShengUfs-nuwa-poison-diag.patch',
+        'NativeUfs.cpp',
+        'P:%s r=',
+    )
     _sync_private_copy(UPSTREAM_ROOT / 'drivers/RamBlock', ctx.tree / 'drivers/RamBlock')
     _apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',
@@ -424,6 +442,14 @@ def stage_board_display(args):
     ctx = make_ctx()
     modules = assemble_tree(ctx)
     env = build_env(ctx, modules)
+    _sync_private_copy(UPSTREAM_ROOT / 'drivers/GopFramebuffer', ctx.tree / 'drivers/GopFramebuffer')
+    _sync_private_copy(BOARD_ROOT / 'drivers/ShengHidInput', ctx.tree / 'drivers/ShengHidInput')
+    _apply_patch_in_private_dir(
+        ctx.tree / 'drivers/ShengHidInput',
+        BOARD_ROOT / 'patches/components/ShengHidInput-nuwa-edge.patch',
+        'NativeHidInput.cpp',
+        'kEdgeX=48*65536/1440,kEdgeY=48*65536/3200',
+    )
     run_cmd(['python3', ctx.tree / 'scripts/build-nuwa-legacy-display-27.py'],
             cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-board-display.log')
     src_a = ctx.tree / 'build/native-legacy-display/libNativeLegacyDisplay.late.a'
@@ -459,20 +485,32 @@ def stage_kernel_link(args):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
 
-    # Re-apply BootProgress source-storage gate in case tree scripts were refreshed.
+    # Re-apply BootProgress source-storage gate and DPU FP16 patch in case tree scripts/sources were refreshed.
     run_cmd(['python3', ctx.tree / 'scripts/apply-nuwa-bootprogress-build-patch.py'],
             cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-link-bootprogress-patch.log')
-
-    run_cmd(['bash', ctx.tree / 'scripts/build-xnu-4k-baseline.sh'],
-            cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-kernel-link.log')
+    _sync_private_copy(UPSTREAM_ROOT / 'drivers/GopFramebuffer', ctx.tree / 'drivers/GopFramebuffer')
+    run_cmd(['python3', ctx.tree / 'scripts/apply_nuwa_dpu_fp16.py',
+             str(ctx.tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp')],
+            cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-link-dpu-fp16-patch.log')
 
     obj_dir = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     noctf = obj_dir / 'mach.development.bcm2837.unstripped.noctf'
     unstripped = obj_dir / 'mach.development.bcm2837.unstripped'
+    # Remove stale linked kernels so newly staged archives always produce a fresh link.
+    for stale in (unstripped, noctf, obj_dir / 'mach.development.bcm2837'):
+        stale.unlink(missing_ok=True)
+
+    run_cmd(['bash', ctx.tree / 'scripts/build-xnu-4k-baseline.sh'],
+            cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-kernel-link.log')
+
+    if not unstripped.is_file():
+        raise RuntimeError(f'Missing linked native kernel: {unstripped}')
     if not noctf.is_file():
-        raise RuntimeError(f'Missing linked native kernel: {noctf}')
-    # Ensure .noctf carries the sealed HMAC identical to .unstripped.
-    if unstripped.is_file() and sha256_file(noctf) != sha256_file(unstripped):
+        shutil.copy2(unstripped, noctf)
+        run_cmd(['python3', ctx.tree / 'scripts/seal-source-crypto-kernel.py', str(noctf)],
+                cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-kernel-seal-noctf.log')
+    elif sha256_file(noctf) != sha256_file(unstripped):
+        shutil.copy2(unstripped, noctf)
         run_cmd(['python3', ctx.tree / 'scripts/seal-source-crypto-kernel.py', str(noctf)],
                 cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-kernel-seal-noctf.log')
 

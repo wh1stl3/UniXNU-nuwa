@@ -29,3 +29,8 @@ nuwa-jetsam-min-memlimit.patch
 nuwa-llvm-ptrauth-auth-null.patch
 nuwa-arm64e-cas-atomics.patch
 nuwa-iig-member-function-pac.patch
+nuwa-adreno-self-vm-grant.patch
+nuwa-gpu-addon-g17p.patch
+nuwa-shared-region-size.patch
+nuwa-metal-cache-access.patch
+nuwa-block-descriptor-pac.patch

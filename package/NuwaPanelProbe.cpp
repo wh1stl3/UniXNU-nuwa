@@ -343,3 +343,28 @@ extern "C" void sheng_dpu_probe(void) {
 
     intfMap->release();
 }
+
+extern "C" void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
+                                     uint32_t *teBeforeUs, uint32_t *teAfterUs,
+                                     uint32_t *vsyncBase, uint32_t *vsyncCur,
+                                     uint32_t *lastDbv, int32_t *lastRc) {
+    if (mode)       *mode       = nuwa_panel_stats[1];
+    if (peakHz)     *peakHz     = nuwa_panel_stats[24];
+    if (switches)   *switches   = nuwa_panel_stats[25];
+    if (teBeforeUs) *teBeforeUs = nuwa_panel_stats[11];
+    if (teAfterUs)  *teAfterUs  = nuwa_panel_stats[12];
+    if (vsyncBase)  *vsyncBase  = nuwa_panel_stats[15];
+    if (vsyncCur)   *vsyncCur   = nuwa_panel_stats[21];
+    if (lastDbv)    *lastDbv    = nuwa_panel_stats[26];
+    if (lastRc)     *lastRc     = (int32_t)nuwa_panel_stats[0];
+}
+
+extern "C" uint32_t nuwa_panel_measure_te_us(void) {
+    IOMemoryMap *intfMap = mapMmio(nuwa_panel::kIntf1Base, nuwa_panel::kIntf1Bytes);
+    if (!intfMap) return 0u;
+    volatile uint32_t *intf = reinterpret_cast<volatile uint32_t *>(intfMap->getVirtualAddress());
+    const uint32_t us = intf ? measureTePeriodUs(intf) : 0u;
+    if (us != 0u) nuwa_panel_stats[12] = us;
+    intfMap->release();
+    return us;
+}
