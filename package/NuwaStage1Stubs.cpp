@@ -87,6 +87,8 @@ void sheng_gpu_note_display_wait(void) {}
 int sheng_sched_has_active_gpu_render(void) { return 0; }
 void sheng_sched_note_gpu_client_thread(void) {}
 void sheng_usb_probe(void) {}
+// ArmCpu 13a27d4 weak_import: nuwa has no external display output.
+volatile uint32_t native_external_display_active = 0;
 
 // UCSI/VBUS are provided by QcomDwc3, deferred on iOS 27 Stage 1.
 uint32_t qcom_ucsi_start(uint8_t *) { return 0; }

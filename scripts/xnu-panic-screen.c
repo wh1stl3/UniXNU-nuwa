@@ -53,7 +53,9 @@ __attribute__((noreturn)) static void park (void)
 static void reset_system (void)
 {
   register u64 x0 __asm__("x0") = 0x84000009UL;
-  register u64 x1 __asm__("x1") = 0, x2 = 0, x3 = 0;
+  register u64 x1 __asm__("x1") = 0;
+  register u64 x2 __asm__("x2") = 0;
+  register u64 x3 __asm__("x3") = 0;
   __asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) ::
                     "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
                     "x11", "x12", "x13", "x14", "x15", "x16", "x17");

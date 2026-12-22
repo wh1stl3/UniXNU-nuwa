@@ -2,7 +2,7 @@ diff --git a/fileset_layout.py b/fileset_layout.py
 index 0187dd6..53ab4f9 100644
 --- a/fileset_layout.py
 +++ b/fileset_layout.py
-@@ -139,12 +139,25 @@ class Layout:
+@@ -139,12 +139,31 @@ class Layout:
          code_end = self.end('__KLD')
          # The old kernel boot segment and prelink XML are replaceable, provided
          # no retained kext uses them. Move XML into its own mapping below.
@@ -27,6 +27,12 @@ index 0187dd6..53ab4f9 100644
 +                    f'(excess={code_end - data_root["va"]:#x})'
 +                )
 +            delta = moved - data_root['va']
++            if moved < data_root['va'] or delta > data_root['filesize']:
++                raise ValueError(
++                    f'Cannot shift __DATA root past native code: '
++                    f'moved={moved:#x}, data_va={data_root["va"]:#x}, '
++                    f'delta={delta:#x}, filesize={data_root["filesize"]:#x}'
++                )
 +            data_root['va'] += delta
 +            data_root['fileoff'] += delta
 +            data_root['size'] -= delta
