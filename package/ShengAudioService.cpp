@@ -15,6 +15,7 @@ extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type);   // ret
 extern "C" int sheng_audio_request(uint32_t selector, uint32_t *active);  // 0 accepted
 extern "C" void sheng_audio_release_client(uint32_t *active);
 extern "C" int nuwa_haptics_set(uint32_t amp, uint32_t duration_ms);      // 0 accepted
+extern "C" int nuwa_flash_torch_set(uint32_t current_ma);                 // 0 accepted
 // [0] service state (1 published; negative: the step that failed), [1] opens, [2] closes, [3] requests, [4] refused requests,
 // [5] memory maps
 extern "C" {volatile int32_t native_audio_service[8]; volatile int32_t native_ahs_notifier_state;}
@@ -91,7 +92,7 @@ public:
         // (com.apple.audio.Core-Audio-Driver-Service.helper, compared by its first 16 characters).
         setProperty("NativeSandboxGrantProcess", "coreaudiod,com.apple.audio.Core-Audio-Driver-Service.helper");
 #else
-        setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd");
+        setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd,SpringBoard");
 #endif
         setProperty("IOUserClientClass", "ShengAudioUserClient");
         registerService();
@@ -135,6 +136,11 @@ public:
             return setHostClock(owner, args->scalarInput[0]);
         if (selector == ShengAudioSetHaptic && args->scalarInputCount == 2 && !args->structureInputSize)
             return nuwa_haptics_set((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1]) ? kIOReturnNotReady : kIOReturnSuccess;
+        if (selector == ShengAudioSetTorch && args->scalarInputCount == 1 && !args->structureInputSize) {
+            uint64_t pct = args->scalarInput[0];
+            if (pct > 100u) pct = 100u;
+            return nuwa_flash_torch_set(static_cast<uint32_t>(pct * 5u)) ? kIOReturnNotReady : kIOReturnSuccess;
+        }
         if (selector > ShengAudioStopInput || args->scalarInputCount || args->structureInputSize) return kIOReturnBadArgument;
         native_audio_service[3] = native_audio_service[3] + 1;
         if (sheng_audio_request(selector, &activeDirections)) {native_audio_service[4] = native_audio_service[4] + 1; return kIOReturnNotReady;}

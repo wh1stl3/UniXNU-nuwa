@@ -187,9 +187,16 @@
         { "path": "scripts/usb-xdci-24A446.json", "kind": "source" },
         { "path": "scripts/usb-xhci-24A446.json", "kind": "source" },
         { "path": "drivers/ShengHidInput", "kind": "source" },
+        { "path": "drivers/QcaBluetooth", "kind": "source" },
+        { "path": "scripts/build-qca-bluetooth.py", "kind": "source" },
+        { "path": "package/BluetoothProbe.cpp", "kind": "source" },
+        { "path": "package/BluetoothFirmware.h", "kind": "source" },
+        { "path": "package/BluetoothHciTrace.h", "kind": "source" },
+        { "path": "package/SmmuBypass.h", "kind": "source" },
         { "path": "patches/components/ShengHidInput-nuwa-edge.patch", "kind": "patched-source" },
         { "path": "patches/components/ShengHidInput-nuwa-nokbd.patch", "kind": "patched-source" },
         { "path": "../../UniXNU-upstream/drivers/GopFramebuffer", "kind": "source" },
+        { "path": "../../UniXNU-upstream/drivers/NativeIOA2Audio", "kind": "source" },
         { "path": "../../UniXNU-upstream/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp", "kind": "source" },
         { "path": "package/AdspFirmware.c", "kind": "source" },
         { "path": "package/AdspProbe.cpp", "kind": "source" },
@@ -420,7 +427,7 @@
         {
           "path": "../../UniXNU-upstream/out/nuwa/ios-27.0.1-24A446/nuwa_ios27/runtime/gpuaddon.bin",
           "kind": "external",
-          "sha256": "146812f06f881bb6e608365023831959a71242981a1f02e29b8be59740f6d209",
+          "sha256": "7b7c180b5d963de431dd053f32956124b7db1069e95f09fa4cf9772c69887622",
           "origin": "external-input",
           "provenance": {
             "source": "macOS-VM iOS 27.0.1 (24A446) runtime addon bundle",
@@ -431,7 +438,7 @@
         {
           "path": "../../UniXNU-upstream/out/nuwa/ios-27.0.1-24A446/nuwa_ios27/runtime/owner-trust.bundle",
           "kind": "external",
-          "sha256": "251d6752462a4fa81040cab34df2341898db4edea26e853be622b34ffe178b4b",
+          "sha256": "f8a25881683b16662485f32f682f786411ff0543b3ac814aecd6591b9b24d617",
           "origin": "external-input",
           "provenance": {
             "source": "Apple IPSW 24A446 trust caches + macOS-VM owner trust bundle",

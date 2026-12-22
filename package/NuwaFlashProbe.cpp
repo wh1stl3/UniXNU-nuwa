@@ -198,6 +198,22 @@ extern "C" int nuwa_flash_torch_set(uint32_t current_ma) {
     return setTorch(current_ma);
 }
 
+extern "C" int nuwa_flash_pulse_safe(uint32_t ma, uint32_t ms) {
+    if (ma == 0u || ma > 100u) ma = 60u;
+    if (ms == 0u || ms > 200u) ms = 120u;
+    int rc = setTorch(ma);
+    if (rc == 0) {
+        IOSleep(ms);
+        int rcOff = setTorch(0u);
+        if (rcOff != 0) rc = rcOff;
+    } else {
+        (void)setTorch(0u);
+    }
+    native_flash_stats[9] = native_flash_stats[9] + 1;
+    native_flash_stats[10] = rc;
+    return rc;
+}
+
 extern "C" int nuwa_flash_torch_off(void) {
     return setTorch(0);
 }

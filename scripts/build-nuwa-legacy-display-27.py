@@ -537,12 +537,39 @@ adsp_objects[adsp_cpp.index('ShengBattery')] = battery_late
 WIFI = Path(os.environ.get('ATH12K_WIFI_DIR') or DEVICE / 'drivers/Ath12kWifi')
 require((WIFI / 'include/nw_abi.h').exists(), 'Ath12kWifi module directory')
 hw_objects = []
+def compile_cpp_asm(src, dst, extra=()):
+    """Compile a kernel C++ source to assembly (-S) for post-processing."""
+    cmd, args, i = [], r['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == r['file']:
+            cmd.append(str(src))
+        elif value == '-c':
+            cmd.append('-S')
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    run(cmd, cwd=r['directory'])
+
+
+IOA2 = ROOT / 'drivers/NativeIOA2Audio'
+USE_NATIVE_IOA2_AUDIO = (BUILD == '24A446') and (IOA2 / 'include/NativeIOA2Audio.h').is_file()
+audio_extra = ('-I', str(KITS), '-DNUWA_AUDIO_CS35L41=1') + (('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ())
 for stem, extra in (
     ('BacklightProbe', ('-I', str(KITS))),
     ('ShengSleep', ('-I', str(KITS))),
     ('power/NuwaRtcPersist', ('-I', str(KITS), '-I', str(KITS / 'power'))),
     ('WifiProbe', ('-I', str(KITS), '-I', str(WIFI / 'include'))),
-    ('AudioProbe', ('-I', str(KITS), '-DNUWA_AUDIO_CS35L41=1')),
+    ('AudioProbe', audio_extra),
 ):
     obj = OUT / (Path(stem).name + '.o')
     compile_cpp(KITS / (stem + '.cpp'), obj, extra)
@@ -560,6 +587,25 @@ for stem, extra in (
 for stem in ('GeniI2c', 'MhiBoot', 'ShengGpr', 'ShengAudioReach', 'NuwaCs35l41'):
     compile_c(KITS / (stem + '.c'), OUT / (stem + '.o'))
     hw_objects.append(OUT / (stem + '.o'))
+ioa2_sources = []
+if USE_NATIVE_IOA2_AUDIO:
+    IOA2_OUT = OUT / 'native-ioa2-audio'
+    IOA2_OUT.mkdir(parents=True, exist_ok=True)
+    compile_c(IOA2 / 'src/NativeIOA2Core.c', IOA2_OUT / 'NativeIOA2Core.o', extra=('-Oz', '-I', str(IOA2 / 'include')))
+    compile_cpp_asm(IOA2 / 'src/NativeIOA2Audio.cpp', IOA2_OUT / 'NativeIOA2Audio.raw.s', ('-Oz', '-I', str(IOA2 / 'include')))
+    patch_cmd = ['python3', IOA2 / 'scripts/patch_ioa2_asm.py',
+                 '--in', IOA2_OUT / 'NativeIOA2Audio.raw.s', '--out', IOA2_OUT / 'NativeIOA2Audio.s']
+    kc_env = os.environ.get('UNIXNU_KERNELCACHE_DECOMPRESSED')
+    if kc_env and Path(kc_env).is_file():
+        patch_cmd += ['--kernelcache', Path(kc_env)]
+    run(patch_cmd)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2_OUT / 'NativeIOA2Audio.s', '-o', IOA2_OUT / 'NativeIOA2Audio.late.o'])
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S', '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
+    hw_objects += [IOA2_OUT / 'NativeIOA2Core.o', IOA2_OUT / 'NativeIOA2Audio.late.o', IOA2_OUT / 'IOAudio2Bindings.o']
+    ioa2_sources = [IOA2 / 'include/NativeIOA2Audio.h', IOA2 / 'src/NativeIOA2Core.c',
+                    IOA2 / 'src/NativeIOA2Audio.cpp', IOA2 / 'scripts/patch_ioa2_asm.py',
+                    IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S']
+    print('Audio: pure-kernel NativeIOA2Audio bound for iOS 27 (24A446)')
 wifi_objects = [
     Path(line.split(' ', 1)[1])
     for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, OUT / 'ath12k-wifi'], text=True).splitlines()
@@ -573,7 +619,8 @@ bt_sources = []
 video_objects = []
 video_sources = []
 stub_flags = ('-DXNU_BOOT_PROGRESS=1',) if os.environ.get('XNU_BOOT_PROGRESS') == '1' else ()
-if BUILD == '22G100':
+ENABLE_QCA_BT = BUILD in ('22G100', '24A446') and (ROOT / 'drivers/QcaBluetooth/include/qbt.h').is_file()
+if ENABLE_QCA_BT:
     qca = ROOT / 'drivers/QcaBluetooth'
     soc = ROOT / 'kits/Sm8550Platform'
     bt_out = OUT / 'qca-bluetooth'
@@ -592,7 +639,7 @@ if BUILD == '22G100':
     compile_cpp(KITS / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o',
                 ('-I', str(KITS), '-I', str(qca / 'include'), '-I', str(soc)))
     hw_objects.append(OUT / 'BluetoothProbe.o')
-    stub_flags = ('-DNUWA_QCA_BLUETOOTH=1', '-DNUWA_VIDEO=1', *stub_flags)
+    stub_flags = ('-DNUWA_QCA_BLUETOOTH=1', *stub_flags)
     bt_sources = [builder, qca / 'tools/source-lock.json', qca / 'tools/prepare-linux.py',
                   KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.h', KITS / 'BluetoothHciTrace.h',
                   KITS / 'SmmuBypass.h',
@@ -601,6 +648,8 @@ if BUILD == '22G100':
     for directory in ('include', 'src', 'shim', 'out/linux'):
         bt_sources += sorted((qca / directory).rglob('*.h'))
 
+if BUILD == '22G100':
+    stub_flags = ('-DNUWA_VIDEO=1', *stub_flags)
     # Video: SM8550 iris VPU (QcomIris), its clock/SMMU helpers, and VideoToolbox paravirtualized codecs.
     # Firmware vpu30_4v.mbn comes from the Data addon (firmware_tools = scripts/stage-video-firmware.py).
     iris = DEVICE / 'drivers/QcomIris'
@@ -898,18 +947,24 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
      OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaUnportedDrivers27.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *usb_objects])
 
-if BUILD == '22G100':
+if ENABLE_QCA_BT:
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
     for symbol in ('_sheng_bluetooth_probe', '_qbt_boot', '_qbt_transport_init', '_qbt_geni_prepare',
                    '_sm8550_geni_uart14_source', '_sm8550_gcc_update32', '_sm8550_qup_dma_attach',
-                   '_sheng_video_probe', '_qcom_iris_video_publish', '_vt_paravirt_attach',
-                   '_nuwa_camera_probe', '_nuwa_camera_service_start', '_nuwa_flash_probe'):
+                   '_nuwa_flash_probe'):
         require(sum(line.split()[-2:] == ['T', symbol] for line in symbols) == 1,
                 f'missing or duplicate Bluetooth archive definition: {symbol}')
+if BUILD == '22G100':
+    symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
+    for symbol in ('_sheng_video_probe', '_qcom_iris_video_publish', '_vt_paravirt_attach',
+                   '_nuwa_camera_probe', '_nuwa_camera_service_start'):
+        require(sum(line.split()[-2:] == ['T', symbol] for line in symbols) == 1,
+                f'missing or duplicate Video/Camera archive definition: {symbol}')
 
 sources = [
     *bt_sources,
     *video_sources,
+    *ioa2_sources,
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
     ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
     ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp',

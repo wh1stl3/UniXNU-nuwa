@@ -147,8 +147,21 @@ def stage_payload(args):
         shutil.copyfile(data_in, payloads / 'scratch-data.img')
 
         dtb = compile_hardware(ctx)
+        unique_chip_id = os.environ.get('UNIXNU_UNIQUE_CHIP_ID')
+        if not unique_chip_id:
+            local_toml = UPSTREAM_ROOT / 'unixnu.local.toml'
+            if local_toml.is_file():
+                import tomllib
+                local_cfg = tomllib.loads(local_toml.read_text(encoding='utf-8'))
+                unique_chip_id = (
+                    local_cfg.get('unique_chip_id')
+                    or local_cfg.get('build', {}).get('unique_chip_id')
+                    or local_cfg.get('payload', {}).get('adt', {}).get('unique_chip_id')
+                )
+        if not unique_chip_id:
+            raise RuntimeError('Missing unique_chip_id (set UNIXNU_UNIQUE_CHIP_ID or UniXNU-upstream/unixnu.local.toml)')
         adt_bytes = generate_adt(
-            dtb, ctx.board, unique_chip_id=None,
+            dtb, ctx.board, unique_chip_id=unique_chip_id,
             data=True, trust=True, addon=True, root_policies=True,
         )
         (payloads / 'kernel.macho.adt').write_bytes(adt_bytes)

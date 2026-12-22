@@ -48,32 +48,15 @@ void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char 
 	writeNa(r47, n47, "GPU_DIAG");
 }
 
-// iOS 27 Stage 1: Audio / Speaker telemetry not ported; ADSP telemetry moved to AdspProbe.cpp.
-int nuwa_adsp_mic_test(uint32_t, uint32_t *outFrames, uint32_t *outPeriods, uint32_t *outNonZero, int32_t *outPeak) {
-	if (outFrames) *outFrames = 0u;
-	if (outPeriods) *outPeriods = 0u;
-	if (outNonZero) *outNonZero = 0u;
-	if (outPeak) *outPeak = 0;
-	return -19;
-}
-int nuwa_adsp_xm_scan(char *buf, size_t cap) { writeNa(buf, cap, "ADSP_XM"); return -19; }
-volatile int nuwa_audio_stage = 0;
-volatile int nuwa_audio_status = 0;
-void nuwa_audio_status_row(char *buf, size_t cap) { writeNa(buf, cap, "AUDIO"); }
-void nuwa_speaker_status_row(char *buf, size_t cap) { writeNa(buf, cap, "SPK"); }
-
-// iOS 27 Stage 1: Wi-Fi / Bluetooth / Baseband telemetry not ported; COM3 reports n/a.
-volatile uint32_t nuwa_wifi_aj_stats[6] = {};
-void nuwa_wifi_scan_now(char *buf, size_t cap) { writeNa(buf, cap, "WIFI_SCAN"); }
-void nuwa_wifi_status_row(char *buf, size_t cap) { writeNa(buf, cap, "WIFI"); }
-void nuwa_bt_status_row(char *buf, size_t cap) { writeNa(buf, cap, "BT"); }
+// iOS 27 Stage 2B: Audio / Speaker / Mic / ADSP telemetry moved to AudioProbe.cpp (NativeIOA2Audio);
+// Wi-Fi status / scan / MHI M3 telemetry moved to WifiNet.cpp; Bluetooth status moved to BluetoothProbe.cpp.
+// Remaining Stage 3 stub: Baseband.
 void nuwa_baseband_status_row(char *buf, size_t cap) { writeNa(buf, cap, "BB"); }
 
-// iOS 27 Stage 1: Camera / Video / Flash telemetry not ported; COM3 reports n/a.
+// iOS 27 Stage 1: Camera / Video telemetry not ported (nuwa_flash_pulse_safe moved to NuwaFlashProbe.cpp); COM3 reports n/a.
 void nuwa_camera_status_row(char *buf, size_t cap) { writeNa(buf, cap, "CAM"); }
 void nuwa_video_diag_dump(char *buf, size_t cap) { writeNa(buf, cap, "VPU_DIAG"); }
 void nuwa_video_status_row(char *buf, size_t cap) { writeNa(buf, cap, "VPU"); }
-int nuwa_flash_pulse_safe(uint32_t, uint32_t) { return -19; }
 
 // iOS 27 Stage 1: Storage / Data / Root / AKS / AppSync / Wallpaper telemetry not ported; COM3 reports n/a.
 volatile uint32_t native_data_bitmap_us = 0u;

@@ -261,11 +261,14 @@ bool address() {
         for(unsigned i=0;i<6;i++)bt.address[i]=(uint8_t)(hash>>(i*8));
         bt.address[0]=(bt.address[0]&0xfe)|2;
         IORegistryEntry *node=IORegistryEntry::fromPath("/arm-io/bluetooth",gIODTPlane);
+        if(!node)node=IORegistryEntry::fromPath("/bluetooth",gIODTPlane);
         OSData *encoding=node?OSDynamicCast(OSData,node->getProperty("transport-encoding")):nullptr;
         OSData *speed=node?OSDynamicCast(OSData,node->getProperty("transport-speed")):nullptr;
         uint32_t wire=0,baud=0;
         if(encoding && encoding->getLength()==4)memcpy(&wire,encoding->getBytesNoCopy(),4);
         if(speed && speed->getLength()==4)memcpy(&baud,speed->getBytesNoCopy(),4);
+        if(!node)printf("[bluetooth] DT node /arm-io/bluetooth and /bluetooth missing\n");
+        else if(wire!=1 || baud!=3200000)printf("[bluetooth] DT props mismatch wire=%u baud=%u\n",wire,baud);
         if(node && wire==1 && baud==3200000) {
             published=chosen->setProperty("mac-address-bluetooth0",bt.address,6) &&
                 node->setProperty("local-mac-address",bt.address,6);
@@ -574,6 +577,23 @@ void processWatch(void *,wait_result_t) {
         IOSleep(2000);
     }
 }
+extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    const uint64_t st = __atomic_load_n(&native_bluetooth_stats[0], __ATOMIC_RELAXED);
+    const int64_t rc = static_cast<int64_t>(__atomic_load_n(&native_bluetooth_stats[1], __ATOMIC_RELAXED));
+    const uint64_t baud = __atomic_load_n(&native_bluetooth_stats[2], __ATOMIC_RELAXED);
+    const uint64_t tx = __atomic_load_n(&native_bluetooth_stats[3], __ATOMIC_RELAXED);
+    const uint64_t rx = __atomic_load_n(&native_bluetooth_stats[4], __ATOMIC_RELAXED);
+    const uint64_t pwr = __atomic_load_n(&native_bluetooth_stats[20], __ATOMIC_RELAXED);
+    const uint32_t inq = __atomic_load_n(&native_bluetooth_discovery[15], __ATOMIC_RELAXED);
+    const uint32_t le = __atomic_load_n(&native_bluetooth_discovery[16], __ATOMIC_RELAXED);
+    if (!st) snprintf(buf, cap, "BT off (st=0)");
+    else snprintf(buf, cap, "BT st=%llu rc=%lld baud=%llu pwr=%#llx tx=%llu rx=%llu inq=%u le=%u",
+                  static_cast<unsigned long long>(st), static_cast<long long>(rc),
+                  static_cast<unsigned long long>(baud), static_cast<unsigned long long>(pwr),
+                  static_cast<unsigned long long>(tx), static_cast<unsigned long long>(rx), inq, le);
+}
+
 extern "C" void sheng_bluetooth_probe(void) {
     unsigned enabled=0;
     // Mode 2 uses the native UART.SK transport without a userspace overlay.

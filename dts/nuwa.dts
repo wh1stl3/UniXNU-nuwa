@@ -21,6 +21,15 @@
 		status = "okay";
 	};
 
+	bluetooth {
+		device_type = "bluetooth";
+		compatible = "qcom,wcn7850-bt";
+		unixnu,adt-name = "bluetooth";
+		transport-encoding = <1>;
+		transport-speed = <3200000>;
+		status = "okay";
+	};
+
 	/*
 	 * 单一连续 DRAM 范围是硬要求（UniXNU scripts/unixnu/devicetree.py 的 ADT 交接只接受一个
 	 * 连续 /memory 区间）。采用 fuxi / pubglite55-UniXNU-nuwa iOS 27 已验证的 8 GiB 交接窗口：
