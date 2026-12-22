@@ -133,3 +133,21 @@
   - **交互与遥测验收（`t=219s`，用户实机确认“触控有效”“都正常”）**：手势条上滑解锁进桌面、桌面滑动/点击/控制中心、实体按键与显示全部正常；`BTN st=3 irq=57 rep=52 mask=0x0 err=0`、`DISP flips=3602 dir=3602 cpy=0 map=5/0 dpu=80000003 bl=1535/0 hz120=3`、`PANEL mode=122 peak=120Hz te=16505->8249us rc=3`、`DATA st=2 pres=1222037 ld=76842 wr=156531 er=0`、`poison=0/0/0`、`LOG st=2 r=108 err=0`、`crashes=1`（仅 `spotlightknowledged` SIGTRAP）。
   - **重启持久化验收（`COM3 reboot-fastboot` → `set_active b` → `reboot`，`C:\Users\Public\nuwa_bk24_persist.log` `3,882,602 B`）**：`t=93s` 回到同一持久 `SHNGROOT v2` 根卷 `DATA st=2 hdr=0 gpt=0/0 gib=0 lba=21bc0da pgs=26214400 pres=1234916 ld=72446 wr=89358 er=0`、`poison=0/0/0`、`0 panic`、`NativeHidInput:0x10000019b start`、`NuwaFtm5Touch: active id=36:40 hwfw=17:00 fw=0017 cfg=0020 super=1 thp-off=1 flip=0/0`、`flips=897 dir=897 cpy=0 map=3/0`、`MEM max=8192MB tier=12G`。
 - **遗留非阻断项（转入 Stage 2）**：`cameracaptured` 触及 150 MB 上限重启循环与 `file-write-unlink .nm_probe` 拒绝（导致启动阶段 `THERM cpu=70–90°C`）、`spotlightknowledged` `SIGTRAP`、挖孔与灵动岛垂直偏移（用户延后）、`NuwaUsbDebug` `FTS n/a`/`HID st=0` 仍读旧遥测桩。
+
+## bk25–bk26：软键盘修复、关闭底部 banner 与 buildkit 入口拆分（2026-12-22）
+
+- **`bk25`（`vendor_boot_bk25.img` `c96010a8…`，`10m37s` 全 9 节点）**：
+  - `package/BootWatchdogPolicy.c` `PE_builtin_boot_args` 增加 `banner=0`（保留 `boot-progress=2` 监控与 panic 捕获），实机确认底部诊断 banner 消失。
+  - 新增 `patches/components/ShengHidInput-nuwa-nokbd.patch`（配合 `ShengHidInput-nuwa-edge.patch`），移除 Report ID 1 假外接键盘集合，将 Report ID 2 改为独立 Consumer Control 集合（保留 Home/Power/Vol+/Vol- 与 Report ID 3 触控）；实机确认 `ReportDescriptor` 以 `0x05 0x0c 0x09 0x01` 开头、`BTN st=3 irq=15 rep=14 err=0` 无回归、`NuwaFtm5Touch active id=36:40 fw=0017`、`DATA st=2 er=0`、`poison=0/0/0`。
+  - 实机现象：软键盘弹一次后消失，`nuwa_bk25_kbd_crash.txt` 捕获 `Spotlight [306]` 突破 400 MB 内存水位（`EXC_RESOURCE` / `ActiveSoft 400 MB`，`cpu=89.9°C`）。
+- **`bk26`（`vendor_boot_bk26.img` `77ead86e…`，仅重打 `payload`+`vendor_boot` 17 s）**：
+  - 在 `board.toml [payload]` 加入 3 条 `24A446` `UIKitCore` 听写循环 `text_fixups`（复自 `Kerfand-UniXNU-fuxi` / `Mrioosts/UniXNU-fuxi` `549ed16`、`f11809b`，由内核已编入的 `native-text-fixup.patch` 逐字校验原指令后应用）：`4c8e65c`（`isDictationLanguageEnabled:`）、`4702038`（`UIDictationController init`）、`4c191dc`（`postNotificationName:userInfo:`）。
+  - **实机验收（`fe5ed56e` `vendor_boot_b`，`C:\Users\Public\nuwa_bk26_cap.log` 4.79 MB）**：用户确认 **“键盘没问题”**、`flips=735 dir=735 cpy=0 map=3/0`、`DATA st=2 pres=1337761 er=0`、`poison=0/0/0`、`0 panic`。
+- **buildkit 入口拆分（修复单文件误伤 `xnu-objects` 缓存）**：
+  - 删除单体 `profiles/nuwa-ios27/unixnu-stage.py`（及冗余 `stage_payload`/`stage_vendor_boot`），拆为 `stage_common.py`、`stage_hid_patch.py`（仅 `board-display`/`kernel-link`）与 7 个独立节点入口 `stage_{xnu_objects,upstream_archives,board_storage,board_bootprogress,board_display,kernel_link,prelink}.py`，同步更新 `profiles/nuwa-ios27/profile.json`。
+  - `bk check inputs --deny-history`：**`168 unique files, 0 failures, 0 historical dependencies`（PASS）**。
+- **音量键动画位置**：iOS 27 `SpringBoard` 按 `iPhone 16 Pro Max (D94AP)` 写死在左侧，`[adt.buttons]` 无左右边字段；如需移至右侧须后续专项 patch 用户态 `SBHardwareButtonBezelEffectsCoordinator` / `SBElasticVolumeViewController`。
+- **后续体验问题登记（UX polish）**：
+  - 键盘底部圆角与屏幕物理圆角未对齐（已抓 `COM3 snap` 截图留档）；
+  - 挖孔摄像头与灵动岛垂直位置略偏上（用户之前已确认延后）；
+  - 音量键屏幕边缘动效在左侧（D94AP 默认），`nuwa` 物理音量键在右侧。

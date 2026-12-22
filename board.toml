@@ -65,6 +65,14 @@ loader = "firmware"
 title = "UniXNU"
 size_mib = 185
 panic_screen = true
+text_fixups = [
+  # Adapted from Kerfand-UniXNU-fuxi (24A446, originally Mrioosts/UniXNU-fuxi 549ed16/f11809b):
+  # fix UIKitCore keyboard dictation availability notification loop (100% CPU / >400 MB Spotlight spike).
+  # Byte-checked against original 24A446 instruction words by native-text-fixup.patch.
+  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
+  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
+]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []
 # iOS 27 交接窗口与 fuxi / pubglite55-UniXNU-nuwa 一致：12 GiB 高 DRAM bank 0x8c0000000..0xb00000000 中
