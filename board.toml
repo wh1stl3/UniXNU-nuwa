@@ -111,6 +111,10 @@ kernel_args = [
   "fb-logical-h=2934",
   "dpu-scanout=2",
   "boot-progress=2",
+  # NativeAdrenoMetalV2.mm (userspace) reads these two via sysctlbyname("kern.bootargs"),
+  # so they must stay on the command line. Total BOOT_ARGS = 605 B (< 608 B limit).
+  "ca-triple-buffer=1",
+  "ca-free-wakeup=1",
 ]
 # Boot-menu Tools entry (id = "tools", action = "tools") for reading the firmware's exported log.
 tools = true

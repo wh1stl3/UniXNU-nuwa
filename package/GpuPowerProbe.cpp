@@ -2325,6 +2325,7 @@ void gmuPrerequisites(const gpb_result &r) {
         if (ShengGmuCommandDbInputs && ShengGmuBuildStartup) {
             gVoteInputs = {};
             gVoteInputs.chip_id = 0x43050a01;   // a6xx_catalog.c A740 chip_ids, the ID ShengGmuVotes is pinned to
+            gVoteInputs.enable_acd = 1;         // SM8550 A740 OPPs carry qcom,opp-acd-level; unlocks 475 MHz+ safely (fuxi r309)
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
             if (parse == ShengGmuDbSuccess) build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
         } else parse = 8;

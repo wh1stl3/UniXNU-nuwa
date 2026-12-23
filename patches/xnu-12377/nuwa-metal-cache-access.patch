@@ -1,7 +1,7 @@
 diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 --- a/bsd/vfs/vfs_cache.c
 +++ b/bsd/vfs/vfs_cache.c
-@@ -3666,4 +3666,42 @@
+@@ -3666,4 +3666,45 @@
  	}
  	lck_rw_done(&strtable_rw_lock);
  }
@@ -36,8 +36,11 @@ diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 +				if (parent && parent->v_name &&
 +				    (strcmp(parent->v_name, "Caches") == 0 || strcmp(parent->v_name, "tmp") == 0)) {
 +					matched = true;
++					break;
 +				}
-+				break;
++				if (strcmp(name, org_name) == 0) {
++					break;
++				}
 +			}
 +		}
 +	}

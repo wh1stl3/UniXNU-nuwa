@@ -193,6 +193,13 @@ int main() {
     assert(mock.mdss[kMdssUbwcStaticReg] == 0x103eu);
     assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
     assert(mock.mdss[kMdssUbwcPredModeReg] == 1u);
+
+    // 7. Regression guard for bk36 flicker: pendingFlushMask==0 must NOT fake immediate latch when CTL_FLUSH!=0.
+    gDpu9.pendingFlushMask = 0u;
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0x3u;
+    assert(!ops->pollLatched(ops->context, &confirm));
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0x0u;
+    assert(ops->pollLatched(ops->context, &confirm));
     ops->stop(ops->context);
 
     std::printf("PASS: NuwaDpu9Backend host test (1-LM 1440x3200, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, multi-layer, fast-flip, NV12+QSEED4, cmd-mode no kCapVfpDcs)\n");

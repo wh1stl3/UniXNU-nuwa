@@ -219,3 +219,24 @@
   2. 蓝牙耳机配对与实际听声；
   3. 外放与人声麦克风录音回放；
   4. 视频硬解肉眼色彩复核（`NV12/P010 CSC10` 是否零偏色）与 `120 Hz` 肉眼观感。
+
+## bk50–bk54：亮度曲线/频闪修复、Wi-Fi 连通性、流畅度波次与 ARMv8 硬件 SHA-256（2026-12-23）
+
+- **构建产物（均未提交，待人工复核体验后统一提交）**：
+  - `bk50`（`8075d125…`）：`1320×2934` @ `390 MHz` 120 Hz + `NuwaBacklightMode` 缓存环境变量 + `jetsam-min-mb=256`（`pk=120.5 FPS`、`46.7°C`）；暴露出亮度频闪/1/3 黑屏/偏黄回暗、Wi-Fi 无网与 `backboardd` 缓存写入拒绝问题。
+  - `bk51`（`52a9dbad…`）：`AppleARMBacklight.cpp` 迁回 iOS 16 17 点 CIE 1976 L\* LUT（`200..2047`，上限 `0x7ff`，移除 `33 ms`/`±12` 死区），`NuwaPanelCore.h` 对齐 `kPanelMaxLevel=0x7ff`，`GpuPowerProbe.cpp` 开启 `enable_acd=1`，`WifiNet.cpp` 丢弃 ICMPv6 RA（type 134）并补齐 `WIFIT`/`COM3 wifi-log`。**实机用户确认 Wi-Fi 可正常上网**（`WIFIT ip=192.168.1.16 tx_ref=0`），中高亮度区间观感正常。
+  - `bk52`（`07caf51b…`）：对齐 LineageOS `m2-38-0c-0a` 跳过 `[326..331]` 禁区并在 `DBV=328` 切换 `16-pulse`/`3-pulse` EM 周期；`NativeAdrenoMetal` 合入 Liquid Glass `SYSMEM` 降级与 bit-63 constexpr sampler 修复（rev `air-to-nir-v121-nuwa-tpcap`）；预编译 `air-cache.nmpack`（312 个 `fc0` 着色器，1.10 MiB / 压缩 0.40 MiB）。实测抓取到 `klog` 关键拒绝：`Sandbox: backboardd(64) deny(1) file-write-create .../org.unixnu.metal/NativeAdrenoMetalV2-air-cache/...`。
+  - `bk53`（`c7ee3089…`）：修复 `patches/xnu-12377/nuwa-metal-cache-access.patch` 致命早退 bug（此前命中内层 `NativeAdrenoMetalV2-air-cache` 时因父目录非 `Caches`/`tmp` 直接 `break` 返回 `false`；修正为仅在 `org_name` 时 `break` 并同步 hunk 行数 `+3666,45`）；`NuwaBacklightMode.m` 增加 `SpringBoard` 120 Hz hook（将 `20..119` 抬升至 `120`）；`BootWatchdogPolicy.c` 增加 `gpu-dcvs-boost-ms=1000`。实测 **`org.unixnu.metal` `file-write-create` 拒绝清零**，缓存子目录由 `25` 增长至 `28`（开机）→ `65`（滑动后）。
+  - **`bk54`（`d67b4909db357af0f866cc45d769dedbcd2c713ef7c4cc702ec0545b24085368`，当前刷入 `fe5ed56e slot b`）**：在 `profiles/nuwa-ios27/stage_upstream_archives.py` 对齐 iOS 16 `1fa0f36` 启用 `corecrypto` ARMv8 硬件 SHA-256（`531` 个内核 C 源 0 错误，`"assembly_enabled": true`，`.a` 含 `_AccelerateCrypto_SHA256_compress{,_arm64neon}`）。
+- **`bk54` 实机验收与检查结果**：
+  - 主机检查：`bk check inputs --deny-history` **`189 unique files, 0 failures, 0 historical dependencies`（PASS）**；`package/tests/nuwa_dpu9_backend_host.cpp`（GCC `-Wno-attributes` 忽略 macOS `weak_import`）**PASS**。
+  - 实机启动与滑动基准（`fe5ed56e` `slot b`，`COM3`）：0 panic / 0 缓存拒绝；缓存子目录 `67`；`ADDN files=21 same=21 fail=0`；`AES rc=1 kat=1 reg=1 done=3`；`VPU st=6 rpmh=7`；自动 `mdp=390MHz`，`dbv=284/328`（16-pulse）下维持 `te=8246us` 120 Hz；冷启 `THERM cpu=66.8°C`（较 `bk53` `75.0°C` 下降），静置 **`cpu=43.6C gpu=42.8C ddr=43.4C`**，`PSCI pd=885/885`；滑动 + 控制中心 + 回桌面基准 **`DISP pk=90.3/91.2 avg=29.7 low1=5.2 flips=585 SWP2 ok=587 rej=0`**。
+  - **电池安全**：因测试结束时净放电（`BAT pct=46% mv=3852 ma=-479`），已按无人值守省电规则 `reboot-fastboot` 停在 `fastboot`（`product: nuwa`）。
+- **追加定位与评估**：
+  - **Wi-Fi 周期重关联（`assoc:3/0/1`）**：`COM3 wifi-log` 在 `t=241s` 抓到 `wifid` 主动下发 `kDisassociate`（`op 22 S`，`wlan0: deauthenticating ... Reason: 3=DEAUTH_LEAVING`），随后触发 `scan type 3` 与 `scan type 1` 重扫；当前未盲改，待接电源复测抓 `klog` 定位触发条件。
+  - **额外 `.metallib` 预编译评估（`macos-vm`）**：扫描 `CoreMaterial3D`、`ci_filters_stitchable`、`ci_uberwrapper`、`MercuryPosterExtension` 等 20 个额外文件；`CoreMaterial3D` 与 CI stitchable 均属 visible function（`skipped_vis=2723`），`MercuryPosterExtension/default.metallib` 超时；仅 4 个文件可新增 `49` 个 `fc0` 着色器（`DynamicBackgroundPosterExtension` 30、`WatchFacesWallpaperSupport` 10、`PhotosSwiftUICore` 8、`GradientBackgroundPosterExtension` 1，共 `0.06 MiB` IR3），收益有限，暂未重打 `bk55`。
+- **待人工复核清单**：
+  1. `bk53`+`bk54` 控制中心 / 多任务 / APP 打开退出肉眼流畅度（含 67 缓存目录、Liquid Glass `SYSMEM`、`SpringBoard` 120 Hz、`gpu-dcvs-boost-ms=1000`、`enable_acd=1`、ARMv8 硬件 SHA-256）；
+  2. `bk52` 低亮度约 1/4 处的跳变/切换观感；
+  3. 延后体验问题：进 Settings 后卡住、键盘圆角与屏幕圆角不齐、灵动岛挖孔略偏上；
+  4. 硬件人工项：ATK-C2 墙充 PD 报文、蓝牙耳机听声、外放/麦克风录音回放、视频色彩肉眼复核。

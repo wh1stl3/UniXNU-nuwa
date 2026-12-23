@@ -16,9 +16,15 @@
 // directly to AppleARMBacklight via dlopen(IOKit).
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach-o/loader.h>
 #include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -440,16 +446,228 @@ static void nuwaHookAod(void) {
     nuwaHookBoolGetter("CBAODModule", "aodEnabled", &gAodEnAsked, &gAodEnWas);
 }
 
+// Ported from Kerfand-UniXNU-fuxi/scripts/nativemetal/fx-bgra.inc:
+// Force 8-bit BGRA scanout framebuffer in backboardd (30.98 MB RGhA -> 15.49 MB BGRA)
+// so SM8550 DPU 9.0 QSEED3Lite finishes each frame well inside the 8.24 ms 120Hz TE window.
+static BOOL nuwaHasFourCC(const uint32_t *insns, size_t lo, size_t hi, uint32_t fourcc) {
+    const uint32_t lo16 = fourcc & 0xffffu, hi16 = (fourcc >> 16) & 0xffffu;
+    const uint32_t movzLo = 0x52800000u | (lo16 << 5), movkHi = 0x72a00000u | (hi16 << 5);
+    const uint32_t movzHi = 0x52a00000u | (hi16 << 5), movkLo = 0x72800000u | (lo16 << 5);
+    for (size_t i = lo; i + 1 < hi; ++i) {
+        const uint32_t a = insns[i], b = insns[i + 1];
+        const uint32_t rd = a & 31u;
+        if ((a & 0xffffffe0u) == movzLo && (b & 0xffffffe0u) == movkHi && (b & 31u) == rd) return YES;
+        if ((a & 0xffffffe0u) == movzHi && (b & 0xffffffe0u) == movkLo && (b & 31u) == rd) return YES;
+        if (i + 2 < hi) {
+            const uint32_t c = insns[i + 2];
+            if ((a & 0xffffffe0u) == movzLo && (c & 0xffffffe0u) == movkHi && (c & 31u) == rd) return YES;
+            if ((a & 0xffffffe0u) == movzHi && (c & 0xffffffe0u) == movkLo && (c & 31u) == rd) return YES;
+        }
+    }
+    return NO;
+}
+
+static unsigned nuwaScanFbBranch(const uint32_t *insns, size_t count, BOOL strict,
+                                 uintptr_t textStart, uintptr_t *outSite, uint32_t *outWord) {
+    uintptr_t foundSite = 0;
+    uint32_t foundWord = 0;
+    unsigned foundCount = 0;
+    for (size_t i = 8; i + 8 < count; ++i) {
+        const uint32_t w = insns[i];
+        if (strict) {
+            if (w != 0x37000608u) continue;
+        } else {
+            if ((w & 0xfff80000u) != 0x37000000u) continue;
+            const uint32_t imm14 = (w >> 5) & 0x3fffu;
+            if (imm14 == 0 || imm14 >= 0x100u) continue;
+        }
+        const uint32_t rt = w & 31u;
+        BOOL hasLdrb = NO;
+        for (size_t back = 1; back <= 6 && !hasLdrb; ++back) {
+            const uint32_t p = insns[i - back];
+            if ((p & 0xffc0001fu) == (0x39400000u | rt)) {
+                const uint32_t rn = (p >> 5) & 31u;
+                for (size_t b2 = back + 1; b2 <= back + 8 && b2 <= i; ++b2) {
+                    const uint32_t q = insns[i - b2];
+                    if ((q & 0x9f00001fu) == (0x90000000u | rn)) { hasLdrb = YES; break; }
+                }
+            }
+        }
+        if (!hasLdrb) continue;
+        const size_t lo = i > 256 ? i - 256 : 0;
+        const size_t hi = (i + 256 < count) ? i + 256 : count;
+        if (!nuwaHasFourCC(insns, lo, hi, 0x52476841u)) continue; // 'RGhA'
+        if (!nuwaHasFourCC(insns, lo, hi, 0x42475241u) && !nuwaHasFourCC(insns, lo, hi, 0x26424741u)) continue;
+        foundSite = textStart + i * 4;
+        foundWord = w;
+        ++foundCount;
+    }
+    *outSite = foundSite;
+    *outWord = foundWord;
+    return foundCount;
+}
+
+static unsigned nuwaPatchFbBranch(void *caStartSym) {
+    if (!caStartSym) return 0x6E40u;
+#if __has_feature(ptrauth_calls)
+    void *rawSym = ptrauth_strip(caStartSym, ptrauth_key_function_pointer);
+#else
+    void *rawSym = caStartSym;
+#endif
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (!dladdr(rawSym, &dli) || !dli.dli_fbase) return 0x6E40u;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)dli.dli_fbase;
+    if (mh->magic != MH_MAGIC_64) return 0x6E40u;
+    const uint8_t *cmdPtr = (const uint8_t *)(mh + 1);
+    intptr_t slide = 0;
+    uintptr_t textStart = 0;
+    size_t textSize = 0;
+    for (uint32_t c = 0; c < mh->ncmds; ++c) {
+        const struct load_command *lc = (const struct load_command *)cmdPtr;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (!strncmp(seg->segname, "__TEXT", 16)) {
+                slide = (intptr_t)mh - (intptr_t)seg->vmaddr;
+                const struct section_64 *secs = (const struct section_64 *)(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects; ++s) {
+                    if (!strncmp(secs[s].sectname, "__text", 16)) {
+                        textStart = (uintptr_t)((intptr_t)secs[s].addr + slide);
+                        textSize = (size_t)secs[s].size;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        cmdPtr += lc->cmdsize;
+    }
+    const uintptr_t symAddr = (uintptr_t)rawSym;
+    if (!textStart || textSize < 4096 || symAddr < textStart || symAddr >= textStart + textSize) return 0x6E40u;
+    const uint32_t *insns = (const uint32_t *)textStart;
+    const size_t count = textSize / 4;
+    uintptr_t foundSite = 0;
+    uint32_t foundWord = 0;
+    unsigned foundCount = nuwaScanFbBranch(insns, count, YES, textStart, &foundSite, &foundWord);
+    if (foundCount != 1) foundCount = nuwaScanFbBranch(insns, count, NO, textStart, &foundSite, &foundWord);
+    if (foundCount != 1) return 0x6E41u;
+    if (foundWord == 0xd503201fu) return 0x6E42u;
+    const vm_address_t page = foundSite & ~(uintptr_t)(vm_page_size - 1);
+    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return 0x6E51u;
+    const uint32_t nop = 0xd503201fu;
+    const BOOL wrote = vm_write(mach_task_self(), foundSite, (vm_offset_t)&nop, sizeof(nop)) == KERN_SUCCESS;
+    const BOOL restored = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS;
+    sys_icache_invalidate((void *)foundSite, sizeof(nop));
+    if (!wrote) return 0x6E52u;
+    if (!restored) return 0x6E53u;
+    return 0x6E42u;
+}
+
+static void nuwaFbBgraInit(void) {
+    setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+    setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+    setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+    setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+    const unsigned rc = nuwaPatchFbBranch(dlsym(RTLD_DEFAULT, "CARenderServerStart"));
+    nuwaSendBacklightDiag([NSString stringWithFormat:@"fb-bgra rc=0x%x", rc]);
+    NSLog(@"[nuwa-backlight] fb-bgra rc=0x%x", rc);
+}
+
 static BOOL (*gOrigInitBLControl)(id, SEL, long long);
 static BOOL nuwaInitBLControl(id self, SEL cmd, long long mode) {
     return gOrigInitBLControl(self, cmd, mode == 3 ? 1 : mode);
 }
 
+static void nuwaSetMetalCacheDir(void) {
+    const char *prog = getprogname();
+    if (!prog || getenv("NATIVE_METAL_CACHE_DIR")) return;
+    if (!strcmp(prog, "backboardd") || !strcmp(prog, "SpringBoard")) {
+        setenv("NATIVE_METAL_CACHE_DIR",
+               "/private/var/mobile/Library/Caches/org.unixnu.metal/NativeAdrenoMetalV2-air-cache", 0);
+        return;
+    }
+    NSString *home = NSHomeDirectory();
+    if (home && [home containsString:@"/Containers/Data/"]) {
+        NSString *dir = [home stringByAppendingPathComponent:
+                         @"Library/Caches/org.unixnu.metal/NativeAdrenoMetalV2-air-cache"];
+        setenv("NATIVE_METAL_CACHE_DIR", dir.fileSystemRepresentation, 0);
+    }
+}
+
+// Ported from Kerfand-UniXNU-fuxi/package/FuxiAppleID.mm:
+// Lift explicit active animation frame-rate caps (20..119 Hz) in SpringBoard to 120 Hz.
+// Never touch preferred == 0 (default/auto) or <= 15 Hz (idle clock / static animations).
+typedef struct {
+    float minimum;
+    float maximum;
+    float preferred;
+} NuwaFrameRateRange;
+
+static inline NuwaFrameRateRange nuwaLift120(NuwaFrameRateRange r) {
+    if (r.preferred >= 20.0f && r.preferred < 120.0f) {
+        r.minimum = 120.0f;
+        r.maximum = 120.0f;
+        r.preferred = 120.0f;
+    }
+    return r;
+}
+
+static void (*gOrigDLSetRange)(id, SEL, NuwaFrameRateRange);
+static void nuwaDLSetRange(id self, SEL _cmd, NuwaFrameRateRange r) {
+    if (gOrigDLSetRange) gOrigDLSetRange(self, _cmd, nuwaLift120(r));
+}
+static void (*gOrigAnimSetRange)(id, SEL, NuwaFrameRateRange);
+static void nuwaAnimSetRange(id self, SEL _cmd, NuwaFrameRateRange r) {
+    if (gOrigAnimSetRange) gOrigAnimSetRange(self, _cmd, nuwaLift120(r));
+}
+static void (*gOrigUILinkSetRange)(id, SEL, NuwaFrameRateRange);
+static void nuwaUILinkSetRange(id self, SEL _cmd, NuwaFrameRateRange r) {
+    if (gOrigUILinkSetRange) gOrigUILinkSetRange(self, _cmd, nuwaLift120(r));
+}
+static void (*gOrigDLSetFps)(id, SEL, NSInteger);
+static void nuwaDLSetFps(id self, SEL _cmd, NSInteger fps) {
+    if (fps >= 20 && fps < 120) fps = 120;
+    if (gOrigDLSetFps) gOrigDLSetFps(self, _cmd, fps);
+}
+
+static void nuwaInstallSpringBoard120HzHooks(void) {
+    SEL selRange = sel_registerName("setPreferredFrameRateRange:");
+    SEL selFps = sel_registerName("setPreferredFramesPerSecond:");
+    Class cDL = objc_getClass("CADisplayLink");
+    if (cDL) {
+        Method m1 = class_getInstanceMethod(cDL, selRange);
+        if (m1) gOrigDLSetRange = (void (*)(id, SEL, NuwaFrameRateRange))method_setImplementation(m1, (IMP)nuwaDLSetRange);
+        Method m2 = class_getInstanceMethod(cDL, selFps);
+        if (m2) gOrigDLSetFps = (void (*)(id, SEL, NSInteger))method_setImplementation(m2, (IMP)nuwaDLSetFps);
+    }
+    Class cAnim = objc_getClass("CAAnimation");
+    if (cAnim) {
+        Method m = class_getInstanceMethod(cAnim, selRange);
+        if (m) gOrigAnimSetRange = (void (*)(id, SEL, NuwaFrameRateRange))method_setImplementation(m, (IMP)nuwaAnimSetRange);
+    }
+    Class cLink = objc_getClass("UIUpdateLink") ?: objc_getClass("_UIUpdateLink");
+    if (cLink) {
+        Method m = class_getInstanceMethod(cLink, selRange);
+        if (m) gOrigUILinkSetRange = (void (*)(id, SEL, NuwaFrameRateRange))method_setImplementation(m, (IMP)nuwaUILinkSetRange);
+    }
+}
+
 __attribute__((constructor))
 static void nuwaBacklightModeInit(void) {
-    const char *prog = getprogname();
-    if (!prog || strcmp(prog, "backboardd") != 0) return;
     @autoreleasepool {
+        nuwaSetMetalCacheDir();
+    }
+    const char *prog = getprogname();
+    if (!prog) return;
+    if (strcmp(prog, "SpringBoard") == 0) {
+        @autoreleasepool {
+            nuwaInstallSpringBoard120HzHooks();
+        }
+        return;
+    }
+    if (strcmp(prog, "backboardd") != 0) return;
+    @autoreleasepool {
+        nuwaFbBgraInit();
         dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
         nuwaHookAod();
         for (int i = 1; i <= 20; ++i) {
