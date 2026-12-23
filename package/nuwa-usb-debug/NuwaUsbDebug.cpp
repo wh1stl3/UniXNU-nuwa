@@ -83,6 +83,7 @@ extern volatile uint32_t native_legacy_surfaces[14];
 extern volatile uint32_t nuwa_adsp_ipcc_id;
 extern volatile uint32_t nuwa_adsp_qmp_st;
 extern volatile uint32_t native_adreno_fence_wait[8];
+extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
 extern char native_gpu_coherence_row[120];
 extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
@@ -1177,6 +1178,14 @@ static void dumpStatusToUsb() {
 			         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[1]) : 0u),
 			         gMdpVa[0x4100 / 4], gMdpVa[0x4104 / 4], gMdpVa[0x4108 / 4], gMdpVa[0x6104 / 4]);
 			logRingPush(geom, strlen(geom));
+		}
+		if (&native_dpu9_stats[0] != nullptr) {
+			char d9row[160];
+			snprintf(d9row, sizeof(d9row),
+			         "DPU9 reg=%d pres=%d fast=%d full=%d latch=%d hbb=%d uerr=%d mix=%#x\r\n",
+			         native_dpu9_stats[0], native_dpu9_stats[1], native_dpu9_stats[2], native_dpu9_stats[3],
+			         native_dpu9_stats[4], native_dpu9_stats[5], native_dpu9_stats[6], native_dpu9_stats[7]);
+			logRingPush(d9row, strlen(d9row));
 		}
 		if (&native_adreno_fence_wait[0] != nullptr) {
 			char frow[160];
