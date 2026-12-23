@@ -1363,12 +1363,22 @@ static_assert(kSlots * kPeriodBytes <= NUWA_AUDIO_PD_OFFSET, "RPC page overlaps 
 static_assert(NUWA_AUDIO_PD_OFFSET + NUWA_AUDIO_PD_BYTES <= kCapOffset, "RPC page overlaps capture slots");
 static_assert(NUWA_AUDIO_PD_OFFSET + NUWA_AUDIO_PD_BYTES <= kBufferBytes, "RPC page outside retained buffer");
 volatile int32_t gPdUp, gPdReply, gPdResult;
+ShengAdspChannel *gSharedRpcCh = nullptr;
+void (*gSensorRpcRx)(void *, const uint8_t *, uint32_t) = nullptr;
+extern "C" ShengAdspChannel *nuwa_fastrpc_channel(void) {
+    return __atomic_load_n(&gSharedRpcCh, __ATOMIC_ACQUIRE);
+}
+extern "C" void nuwa_fastrpc_set_rx(void (*fn)(void *, const uint8_t *, uint32_t)) {
+    __atomic_store_n(&gSensorRpcRx, fn, __ATOMIC_RELEASE);
+}
 void audioPdState(void *, int up) {
     __atomic_store_n(&gPdUp, up ? 1 : 0, __ATOMIC_RELEASE);
     native_audio_pd[1] = up ? 1 : 0;
 }
-void audioPdReceive(void *, const uint8_t *data, uint32_t length) {
+void audioPdReceive(void *ctx, const uint8_t *data, uint32_t length) {
     __atomic_fetch_add(&native_audio_pd[2], 1, __ATOMIC_RELAXED);
+    auto sfn = __atomic_load_n(&gSensorRpcRx, __ATOMIC_ACQUIRE);
+    if (sfn) sfn(ctx, data, length);
     int32_t result = 0;
     if (!nuwa_audio_pd_result(data, length, &result)) {
         __atomic_fetch_add(&native_audio_pd[5], 1, __ATOMIC_RELAXED);
@@ -1386,8 +1396,17 @@ bool startAudioPd() {
         native_audio_pd[0] = -1; return false;
     }
     static const ShengAdspClient client = {audioPdState, audioPdReceive};
-    ShengAdspChannel *channel = sheng_adsp_channel("fastrpcglink-apps-dsp", 2048, 4, 0, &client, nullptr);
+    ShengAdspChannel *channel = sheng_adsp_channel("fastrpcglink-apps-dsp", 2048, 24, 0, &client, nullptr);
     if (!channel) { native_audio_pd[0] = -2; return false; }
+    // Share the single fastrpcglink-apps-dsp channel with NuwaSensorProbe only after audiopd RPC finishes.
+    struct PublishRpc {
+        ShengAdspChannel *ch;
+        ~PublishRpc() {
+            if (ch && __atomic_load_n(&gPdUp, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gSharedRpcCh, ch, __ATOMIC_RELEASE);
+            }
+        }
+    } publishRpc{channel};
     native_audio_pd[0] = 2;
     while (!__atomic_load_n(&gPdUp, __ATOMIC_ACQUIRE)) {
         if (__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) { native_audio_pd[0] = 6; return true; }
