@@ -15,7 +15,8 @@ sheng-main-thread-profile.patch
 sheng-cache-input-diagnostic.patch
 sheng-bluetooth-exit-diagnostic.patch
 zzzzzzzzzz-sheng-sigp-reinit-assert.patch
-sheng-appsync-runtime.patch
+# sheng-appsync-runtime.patch  (removed: sideloading IPAInstaller/UniXNUAppSync overlay not needed for native App Store)
+# Retained for native App Store decrypted ad-hoc re-signed apps under /private/var/.../*.app:
 sheng-appsync-user-trust.patch
 zzzzzzzzzzz-sheng-edge-matrix.patch
 zzzzzz-sheng-bsd-checkpoints.patch

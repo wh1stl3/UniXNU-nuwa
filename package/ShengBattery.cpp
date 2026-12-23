@@ -31,6 +31,7 @@ extern "C" {
 }
 
 extern "C" void qcom_dwc3_vbus(int) __attribute__((weak_import));
+extern "C" {extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));}
 // The USB-C owner (32779) shares this channel: QcomDwc3 asks what is on the cable over UCSI.
 extern "C" uint32_t qcom_ucsi_start(uint8_t *) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
@@ -66,7 +67,9 @@ volatile uint32_t gChargeAuthOnline = 0;
 volatile uint32_t gBattmgrMtbfSets = 0;
 volatile uint32_t gBattmgrMtbfTries = 0;
 volatile int32_t gBattmgrMtbfResult = 0;
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kNotifyCooldownMs = 2000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+volatile uint32_t gBattmgrMtbfVal = 0;
+volatile int32_t gBattmgrPort = -1;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kMtbfKeepaliveMs = SHENG_BATTMGR_MTBF_KEEPALIVE_MS, kNotifyCooldownMs = 2000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void chargeRandom(void *bytes, uint32_t count) {read_random(bytes, count);}
 void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
@@ -84,7 +87,7 @@ const ShengChargeCrypto kChargeCrypto = {chargeRandom, chargeHmac};
 class ShengBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(ShengBattery)
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *request = nullptr, *refresh = nullptr;
+    IOTimerEventSource *request = nullptr, *refresh = nullptr, *mtbfTimer = nullptr;
     IOInterruptEventSource *inbox = nullptr;
     IOSimpleLock *ringLock = nullptr;
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
@@ -162,9 +165,23 @@ class ShengBattery : public IOPMPowerSource {
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    bool isAwake() const {
+        if (&native_legacy_panel_off) {
+            return __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u;
+        }
+        return true;
+    }
+    void armMtbfTimer() {
+        if (!mtbfTimer) return;
+        if (wasUp && isAwake() && sheng_battmgr_mtbf_eligible(&bm) && bm.mtbf_fail_streak < 3) {
+            mtbfTimer->setTimeoutMS(kMtbfKeepaliveMs);
+        } else {
+            mtbfTimer->cancelTimeout();
+        }
+    }
     void pump() {
         if (!wasUp) return;
-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.mtbf_in_flight || bm.keyboard_in_flight >= 0) return;
+        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.mtbf_read_in_flight || bm.mtbf_in_flight || bm.keyboard_in_flight >= 0) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
@@ -293,12 +310,17 @@ class ShengBattery : public IOPMPowerSource {
         __atomic_store_n(&gBattmgrMtbfSets, bm.mtbf_sets, __ATOMIC_RELAXED);
         __atomic_store_n(&gBattmgrMtbfTries, bm.mtbf_tries, __ATOMIC_RELAXED);
         __atomic_store_n(&gBattmgrMtbfResult, bm.mtbf_result, __ATOMIC_RELAXED);
+        __atomic_store_n(&gBattmgrMtbfVal, bm.mtbf_val_valid ? bm.mtbf_val : 0u, __ATOMIC_RELAXED);
+        const int port = ((bm.valid >> BmUsbAdapter) & 1u) ? bm.value[BmUsbAdapter]
+                       : ((bm.valid >> BmUsbType) & 1u) ? bm.value[BmUsbType] : -1;
+        __atomic_store_n(&gBattmgrPort, port, __ATOMIC_RELAXED);
     }
     void handle(int result) {
         if (result == BmCycleDone) {
             lastCycleMs = chargeNowMs();
             notifyDeferred = false;
             publish();
+            armMtbfTimer();
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
                 if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
@@ -347,6 +369,7 @@ class ShengBattery : public IOPMPowerSource {
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
                 self->refresh->cancelTimeout();
+                if (self->mtbfTimer) self->mtbfTimer->cancelTimeout();
                 self->lastCycleMs = 0;
                 self->notifyDeferred = false;
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
@@ -435,8 +458,18 @@ class ShengBattery : public IOPMPowerSource {
         } else {
             sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         }
+        self->bm.mtbf_now_ms = chargeNowMs();
+        self->bm.mtbf_awake = self->isAwake() ? 1u : 0u;
         self->handle(BmAnswer);
+        self->armMtbfTimer();
         sender->setTimeoutMS(kRefreshMs);
+    }
+    static void mtbfAction(OSObject *owner, IOTimerEventSource *) {
+        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
+        if (!self || !self->wasUp) return;
+        sheng_battmgr_mtbf_tick(&self->bm, chargeNowMs(), self->isAwake() ? 1 : 0);
+        self->handle(BmAnswer);
+        self->armMtbfTimer();
     }
     static void authAction(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
@@ -465,11 +498,13 @@ public:
         inbox = IOInterruptEventSource::interruptEventSource(this, &ShengBattery::inboxAction);
         request = IOTimerEventSource::timerEventSource(this, &ShengBattery::requestAction);
         refresh = IOTimerEventSource::timerEventSource(this, &ShengBattery::refreshAction);
+        mtbfTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::mtbfAction);
         ucsiTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ucsiTick);
         authTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::authAction);
-        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !authTimer || loop->addEventSource(inbox) != kIOReturnSuccess ||
+        if (!loop || !ringLock || !inbox || !request || !refresh || !mtbfTimer || !ucsiTimer || !authTimer || loop->addEventSource(inbox) != kIOReturnSuccess ||
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess ||
-            loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(authTimer) != kIOReturnSuccess)
+            loop->addEventSource(mtbfTimer) != kIOReturnSuccess || loop->addEventSource(ucsiTimer) != kIOReturnSuccess ||
+            loop->addEventSource(authTimer) != kIOReturnSuccess)
             return false;
         native_battery_stats[0] = 1;
         const ShengAdspClient client = {&ShengBattery::dspState, &ShengBattery::dspReceive};
@@ -528,18 +563,20 @@ extern "C" void nuwa_battery_diag_row(char *buf, size_t cap) {
     const uint32_t ign = ((uint32_t)native_battery_stats[14]) >> 16;
     const uint32_t limSets = ((uint32_t)native_charger_stats[14]) & 0xffu;
     snprintf(buf, cap,
-             "BAT cyc=%d rsp=%d ntf=%d to=%u err=%u ign=%u lim=%u/%d mtbf=%u/%u/%d usb=%d/%dmV",
+             "BAT cyc=%d rsp=%d ntf=%d to=%u err=%u ign=%u port=%d lim=%u/%d mtbf=%u/%u/%d/%umA usb=%d/%dmV",
              (int)native_battery_stats[6],
              (int)native_battery_stats[7],
              (int)native_battery_stats[9],
              (unsigned)(toErr & 0xffffu),
              (unsigned)(toErr >> 16),
              (unsigned)ign,
+             (int)__atomic_load_n(&gBattmgrPort, __ATOMIC_RELAXED),
              (unsigned)limSets,
              (int)native_charger_stats[15],
              (unsigned)__atomic_load_n(&gBattmgrMtbfSets, __ATOMIC_RELAXED),
              (unsigned)__atomic_load_n(&gBattmgrMtbfTries, __ATOMIC_RELAXED),
              (int)__atomic_load_n(&gBattmgrMtbfResult, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&gBattmgrMtbfVal, __ATOMIC_RELAXED),
              (int)native_charger_stats[2],
              (int)native_charger_stats[6]);
 }

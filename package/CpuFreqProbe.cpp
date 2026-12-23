@@ -870,7 +870,7 @@ void governorThread(void *, wait_result_t) {
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
                 if (d == 0 && !gThermalLegacy && heavyFraming && !d2Clipped && !d2SevereClip && !pLmhActive && busy[0] >= 500u) {
-                    while (want + 1 < l.count && l.khz[want] < 1017600u) ++want;
+                    while (want + 1 < l.count && l.khz[want] < 1344000u) ++want;
                 }
             }
             if (busy[d] >= 500 && cur[d] <= l.count) {
@@ -888,13 +888,14 @@ void governorThread(void *, wait_result_t) {
                 }
             }
             if (heavyFraming && (d > 0 || gThermalLegacy) && (pHotMc == kThermalNone || pHotMc < 75000)) {
-                const uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
+                uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
+                if (!boost && busy[d] < 400u && floorPct > 72u) floorPct = 72u;
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
             if (d > 0) {
                 quietNs[d] = busy[d] < 300 ? quietNs[d] + ns : 0;
                 if (boost) {
-                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * 75ull) ++want;
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * 85ull) ++want;
                 } else if (displayOn && quietNs[d] < 192000000ull) {
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
                 }
@@ -1011,7 +1012,7 @@ void governorThread(void *, wait_result_t) {
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
                 memDownNs += ns;
-                if (memDownNs >= 480000000ull) {
+                if (!displayOn || memDownNs >= 960000000ull) {
                     if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
                 }
             } else {
@@ -1151,7 +1152,7 @@ extern "C" void nuwa_cpufreq_wake(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 350, frameMs = 180, framePct = 85, primeFramePct = 95, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 400, frameMs = 100, framePct = 100, primeFramePct = 100, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 82, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
