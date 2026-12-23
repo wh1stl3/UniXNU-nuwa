@@ -432,16 +432,26 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
         }
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcOpMode, opMode);
 
-        // QSEED4 v3.2 programming on VIG pipes.
+        // QSEED4 v3.2 programming on VIG pipes (aligned with scalePipe / Linux scaler3).
         if (sm8550_dpu9::rm::isVig(a.pipe)) {
             sm8550_dpu9::Qseed4Config qcfg{};
             if (sm8550_dpu9::computeQseed4Config(srcW, srcH, outW, outH, L.video.enabled(), qcfg)) {
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, qcfg.opMode);
+                const uint32_t sc = base + sm8550_dpu9::kSsppQseed4Offset;
                 if (qcfg.enabled) {
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4Offset + 0x10u, qcfg.phaseStepX);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4Offset + 0x14u, qcfg.phaseStepY);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4Offset + 0x20u, (qcfg.preloadY << 16) | qcfg.preloadX);
+                    const uint32_t sz = (srcH << 16) | srcW;
+                    const uint32_t out = (outH << 16) | outW;
+                    st.io.wrMdp(st.io.cookie, sc + 0x10u, qcfg.phaseStepX);
+                    st.io.wrMdp(st.io.cookie, sc + 0x14u, qcfg.phaseStepY);
+                    st.io.wrMdp(st.io.cookie, sc + 0x18u, qcfg.phaseStepX);
+                    st.io.wrMdp(st.io.cookie, sc + 0x1cu, qcfg.phaseStepY);
+                    st.io.wrMdp(st.io.cookie, sc + 0x20u, (qcfg.preloadY << 16) | qcfg.preloadX);
+                    st.io.wrMdp(st.io.cookie, sc + 0x40u, sz);
+                    st.io.wrMdp(st.io.cookie, sc + 0x44u, sz);
+                    st.io.wrMdp(st.io.cookie, sc + 0x48u, out);
+                    for (uint32_t ph = 0x90u; ph <= 0x9cu; ph += 4u)
+                        st.io.wrMdp(st.io.cookie, sc + ph, 0u);
                 }
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, qcfg.opMode);
             }
         }
         // SmartDMA Multi-Rect mode control.
