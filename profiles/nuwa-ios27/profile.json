@@ -1084,7 +1084,7 @@
         {
           "path": "../../UniXNU-upstream/out/nuwa/ios-27.0.1-24A446/nuwa_ios27/runtime/gpuaddon.bin",
           "kind": "external",
-          "sha256": "7aa114584f210dbfa8ea7b23541faf10f625b03cea49d7173a7ad0746e007837",
+          "sha256": "b7a6d705001ac01d55bc9837d70fc012945091b34859b2951d4f3bdec9133d05",
           "origin": "external-input",
           "provenance": {
             "source": "macOS-VM iOS 27.0.1 (24A446) runtime addon bundle",
@@ -1095,7 +1095,7 @@
         {
           "path": "../../UniXNU-upstream/out/nuwa/ios-27.0.1-24A446/nuwa_ios27/runtime/owner-trust.bundle",
           "kind": "external",
-          "sha256": "97c7d4b160121886160af71f70bcad12d156d1a6668c46e32d02731163bececd",
+          "sha256": "ba458f06ee1ddcaf4ea35240f0a6fa6b34adebf10227858bdb7113c4cd439af3",
           "origin": "external-input",
           "provenance": {
             "source": "Apple IPSW 24A446 trust caches + macOS-VM owner trust bundle",

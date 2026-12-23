@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "AppsSmmuLock.h"
 
 extern "C" {
 #include "ShengAdsp.h"
@@ -38,6 +39,8 @@ QcomQrtr *sheng_qrtr_get(void);
 int sheng_qrtr_add_client(uint32_t port, QcomQrtrReceive receive, void *context);
 int sheng_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
 int sheng_qrtr_find_service(uint32_t service, uint32_t *out_node, uint32_t *out_port);
+ShengAdspChannel *nuwa_fastrpc_channel(void);
+void nuwa_fastrpc_set_rx(void (*fn)(void *, const uint8_t *, uint32_t));
 
 // Telemetry read by NuwaUsbDebug (`SENS` row):
 // [0] stage (0 off, 1 persist_ro, 2 fastrpc_attach, 3 rev_loop, 4 q190_up, 5 streaming, negative=err)
@@ -61,8 +64,9 @@ constexpr uint32_t kFastrpcHandleInit = 1u;
 constexpr uint32_t kFastrpcScInitAttachSns = (8u << 24) | (1u << 16);
 constexpr uint64_t kSmmuPhys = 0x15000000ULL;
 constexpr uint64_t kSmmuSize = 0x00100000ULL;
-constexpr uint64_t kSensorLowPa = 0xd0020000ULL;
-constexpr uint16_t kSnsStreams[] = {0x1005u, 0x1085u, 0x1065u};
+constexpr uint64_t kSensorLowPa = 0xd0800000ULL;
+constexpr uint32_t kSensorBank = 4u;
+constexpr uint16_t kSnsStreams[] = {0x1004u, 0x1084u, 0x1064u}; // sensors_pd compute-cb11 (NOT audio_pd 0x1005/0x1085/0x1065)
 constexpr uint32_t kQrtrPortBase = 0x4100u;
 
 enum Kind { kAccel = 0, kGyro = 1, kAls = 2, kKindCount = 3 };
@@ -239,13 +243,18 @@ static bool setupSensorSmmu() {
     if (md) md->release();
     if (!map) return false;
     void *va = reinterpret_cast<void *>(map->getVirtualAddress());
-    struct smmu_io io = {va, smmuRd, smmuWr};
     uint32_t mask = 0u;
-    for (unsigned i = 0; i < sizeof(kSnsStreams) / sizeof(kSnsStreams[0]); ++i) {
-        struct smmu_plan plan = smmu_plan_bypass(&io, kSnsStreams[i], kSensorLowPa, 4096);
-        const char *e = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, kSnsStreams[i]);
-        if (!e) mask |= (1u << i);
+    {
+        AppsSmmuLock lock;
+        if (!lock.ready()) { map->release(); return false; }
+        struct smmu_io io = {va, smmuRd, smmuWr};
+        for (unsigned i = 0; i < sizeof(kSnsStreams) / sizeof(kSnsStreams[0]); ++i) {
+            struct smmu_plan plan = smmu_plan_bypass(&io, kSnsStreams[i], kSensorLowPa, 65536u);
+            const char *e = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, kSnsStreams[i]);
+            if (!e) mask |= (1u << i);
+        }
     }
+    map->release();
     return (mask & 1u) != 0u;
 }
 
@@ -258,20 +267,20 @@ static void copyWc(void *dst, const void *src, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) d[i] = s[i];
 }
 
-static void fastrpcState(void *, int up) {
-    __atomic_store_n(&gFastrpcUp, up ? 1 : 0, __ATOMIC_RELEASE);
-}
-
 static void fastrpcRx(void *, const uint8_t *data, uint32_t length) {
-    __atomic_add_fetch(&gFastrpcRxCount, 1u, __ATOMIC_RELAXED);
-    nuwa_sensor_stats[4] = static_cast<int32_t>(gFastrpcRxCount);
     if (length >= sizeof(FastrpcRspV2)) {
         FastrpcRspV2 r = {};
         memcpy(&r, data, sizeof(r));
+        if (r.ctx == 0x3a3ULL) return; // AudioProbe's audiopd reply
+        __atomic_add_fetch(&gFastrpcRxCount, 1u, __ATOMIC_RELAXED);
+        nuwa_sensor_stats[4] = static_cast<int32_t>(gFastrpcRxCount);
         if ((r.ctx & 0xffULL) == 0x52ULL) {
             __atomic_add_fetch(&gNext2RxCount, 1u, __ATOMIC_RELAXED);
         }
+        return;
     }
+    __atomic_add_fetch(&gFastrpcRxCount, 1u, __ATOMIC_RELAXED);
+    nuwa_sensor_stats[4] = static_cast<int32_t>(gFastrpcRxCount);
 }
 
 // Map apps_std path -> overlay path relative to persist root.
@@ -402,6 +411,8 @@ struct OpenDir {
     uint64_t cur;
 };
 
+static uint32_t gSensorMode = 1u;
+
 static void sensorWorker(void *, wait_result_t) {
     sno_init(&gOrient);
     sfx_axes_identity(&gAxes[0]);
@@ -419,35 +430,37 @@ static void sensorWorker(void *, wait_result_t) {
         IOSleep(250);
     }
 
-    // 2. Wait for ADSP GLINK ready.
+    // 2. Always check whether QRTR 0x190 is already up; only attach FastRPC sensors_pd when sensors>=2.
     for (int i = 0; i < 80 && native_adsp_stats[0] < 12; ++i) IOSleep(250);
     if (native_adsp_stats[0] < 12) {
         nuwa_sensor_stats[1] = -19;
         return;
     }
-
-    static const ShengAdspClient kFastrpcClient = {fastrpcState, fastrpcRx};
-    gFastrpcCh = sheng_adsp_channel("fastrpcglink-apps-dsp", 1024, 8, 1, &kFastrpcClient, nullptr);
-    if (!gFastrpcCh) {
-        nuwa_sensor_stats[1] = -12;
+    startSscDiscovery();
+    if (gSensorMode < 2u) {
+        nuwa_sensor_stats[1] = 0;
         return;
     }
-    for (int i = 0; i < 40 && !__atomic_load_n(&gFastrpcUp, __ATOMIC_ACQUIRE); ++i) IOSleep(100);
-    if (!__atomic_load_n(&gFastrpcUp, __ATOMIC_ACQUIRE)) {
+
+    // Reuse AudioProbe's single fastrpcglink-apps-dsp channel (one channel per name on ADSP).
+    for (int i = 0; i < 600 && !(gFastrpcCh = nuwa_fastrpc_channel()); ++i) IOSleep(100);
+    if (!gFastrpcCh) {
         nuwa_sensor_stats[1] = -60;
         return;
     }
+    nuwa_fastrpc_set_rx(fastrpcRx);
+    __atomic_store_n(&gFastrpcUp, 1, __ATOMIC_RELEASE);
 
     (void)setupSensorSmmu();
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kSensorLowPa, 65536u, kIODirectionInOut);
-    IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
     if (md) md->release();
     if (!map) {
         nuwa_sensor_stats[1] = -12;
         return;
     }
     uint8_t *va = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
-    const uint64_t dspBase = kSensorLowPa;
+    const uint64_t dspBase = kSensorLowPa | (static_cast<uint64_t>(kSensorBank) << 32);
     const uint32_t clientId = 1001u;
     nuwa_sensor_stats[0] = 2;
 
@@ -800,6 +813,7 @@ extern "C" void nuwa_sensor_probe(void) {
     if (started) return;
     unsigned enabled = 1u;
     if (PE_parse_boot_argn("sensors", &enabled, sizeof(enabled)) && enabled == 0u) return;
+    gSensorMode = enabled;
     started = 1;
     thread_t th = nullptr;
     if (kernel_thread_start(sensorWorker, nullptr, &th) == KERN_SUCCESS) {
