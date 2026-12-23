@@ -659,7 +659,7 @@ static void nuwaBacklightModeInit(void) {
     }
     const char *prog = getprogname();
     if (!prog) return;
-    if (strcmp(prog, "SpringBoard") == 0) {
+    if (strcmp(prog, "SpringBoard") == 0 || strcmp(prog, "Preferences") == 0) {
         @autoreleasepool {
             nuwaInstallSpringBoard120HzHooks();
         }

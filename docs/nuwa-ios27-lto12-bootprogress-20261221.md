@@ -240,3 +240,19 @@
   2. `bk52` 低亮度约 1/4 处的跳变/切换观感；
   3. 延后体验问题：进 Settings 后卡住、键盘圆角与屏幕圆角不齐、灵动岛挖孔略偏上；
   4. 硬件人工项：ATK-C2 墙充 PD 报文、蓝牙耳机听声、外放/麦克风录音回放、视频色彩肉眼复核。
+
+## bk55–bk56 + Stage 3 离线构建：Settings 闭环、去纯侧载、MTBF 15s 续命与真 120 Hz 提帧（2026-12-23）
+
+- **提交基线**：`bk50–bk54` 已干净提交为 `8098e3e`（`BOOT_ARGS=605 B < 608 B`，`ca-triple-buffer=1`/`ca-free-wakeup=1` 保留因用户态 `NativeAdrenoMetalV2.mm` 读取；`dpu9=0` 因 `NuwaDpu9Backend` 硬编码 1-LM 而实机为 2-LM，暂保持关闭）。
+- **Settings 卡顿实机闭环（`bk54`）**：自动解锁进桌面并精准点击 `Settings (886, 2268)` → 下滑 3 次到底 → 上滑 1 次回顶（`s2_set1/2/3.png` 全正常，`FPS pk=86.6`，`SWP2 ok=1463 rej=0`，`THERM cpu=43.2C`，`Preferences[337]` 无异常/崩溃），**已不再复现**。
+- **`bk55`（`63ce926d…`）：MTBF 15s 周期续命 + 移除纯侧载 `sheng-appsync-runtime.patch`**：
+  - `ShengBattmgr.{h,c}` + `ShengBattery.cpp` 恢复 iOS 16 `XM_PROP_MTBF_CURRENT (0x5D)` 回读 + ~15s 周期续命（息屏/非 SDP 停发，连续失败 3 次退避、成功清零），`BAT` 行新增 `port=` 与 `rb_mA`；`TEST_MTBF_CAP` 主机 7 组单测 PASS（`-O2 -Wall -Wextra -Werror`）。
+  - `patches/xnu-12377/series` 移除纯侧载覆盖 `sheng-appsync-runtime.patch`，保留 `sheng-appsync-user-trust.patch`（App Store 解密重签 App 运行必需）。
+  - 实机验证（`fe5ed56e slot b`）：`port=1 lim=3/0 mtbf=4/3/0/1500mA → 6/5/0/1500mA`（`to=0 err=0`），`IOKIT busy=0 (quiet)`、`AES rc=1`、`DATA st=2 er=0`、`PANEL mode=120 te=8254us` 零回归。
+- **`bk56`（`bc77bb0d…`，当前刷入 `fe5ed56e slot b`，已回 `fastboot` `3842 mV`）：真 120 Hz 提帧整合**：
+  - **同步上游 `UniXNU/NativeMetal @ 24d1597`（PR #69–#88）**：合入 `nuwa` 5 文件补丁（`bit-63` constexpr sampler、Liquid Glass `SYSMEM` 降级、**`RenderBox` `MTLGPUFamilyApple3 -> NO` 小组件防白块修复**、`nm_check_publish_marker()`、`lto="fat"`）+ `LC_LOAD_DYLIB @loader_path/NuwaBacklightMode.dylib`，`CDHash=352a14e7…`，`Page size=4096`。
+  - **修复 `air-cache.nmpack` 漏传 `--fs-desc-set-1` 缺陷**，扩充至 23 个 `.metallib`（`361 fc0`，`1.25 MiB` 原始 / `0.44 MiB` 压缩，rev 完全匹配）。
+  - `CpuFreqProbe.cpp` 对齐 `fuxi`（`boostMs=400`、`frameMs=100`、`framePct=100`、`primeFramePct=100`、轻载降频 `72%`、`A510 1344MHz`、`memDownNs=960ms`，**保留 `boostMaxC=82`**）；`BootWatchdogPolicy.c` `gpu-dcvs-span=1→3`；`apply_nuwa_dpu_fp16.py` 预测唤醒 `1200/300 us` 与 `directToBoot()` 清 `hasBackendLayout=false;`；`NuwaBacklightMode.m` 放开 `Preferences` 120 Hz hook（严格仅 `20..119 → 120`）。
+  - **实机对照（`bk54` → `bk56`）**：桌面连续滑动 **`pk=90.3/91.2 → 96.0/96.0 FPS`**、window **`avg=29.7 → 43.5 FPS`（`+46%`）**、GPU fence **`lat_us=1136–1285 → 766 us`（`-40%`）**、滑动后温度 **`52.6 → 48.3°C`**；Liquid Glass CC 截图（`bk56_settings_ok.png`）与天气/日历小组件（`bk56_after.png`）渲染完美无白块；**`ZERO org.unixnu.metal denials`**、`SWP2 ok=1592 rej=0`、`BAT port=1 lim=3/0 mtbf=9/8/0/1500mA`、`PSCI pd=2262/2271`、`WIFI sta=6 bss=18`、`BT st=2`、`VPU st=6`、`AES rc=1`、`DATA st=2 gib=206 er=0`。
+  - *注：测试脚本中第 2 步 `CC` 收起未完全关闭，导致第 3 步 `55.1 FPS` 实际是在全屏 Liquid Glass CC 模糊背景上滑动；`NUWA_TR_DPU (cat=4)` 逐帧 trace 埋点待下轮接入 `NativeLegacyDisplay`。*
+- **Stage 3 纯离线前置完成（详见 [nuwa-ios27-appleid-appstore-plan.md](nuwa-ios27-appleid-appstore-plan.md)）**：完成 `24A446` 15 个目标 LaunchDaemon 审计（发现 `appleaccountd` 位于 `/usr/libexec/appleaccountd`、`AppStore.app` 不在 `/Applications/`、`itunesstored deny com.apple.fairplayd`）；在 `macos-vm` 独立目录 `~/nuwa-stage3-24a446/`（零接触 `enuma`）交叉编译并 4K 重签 `nuwa-ldid`、`redwood_fpdec`、`redwood_anisetted`、`libNuwaAppleID.dylib`（`STAGE3_VERIFY_PASS`，`ckdiscretionaryd` 样本完整保留 XML slot 5 + DER slot 7），同步至 `.cache/stage3-24a446/`（未污染 `gpuaddon.bin`）。

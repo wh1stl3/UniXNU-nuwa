@@ -672,12 +672,22 @@ def patch_text(text: str) -> tuple[str, bool]:
         '        for(unsigned k=0;k<2;++k) {\n'
         '            mdp[(kVig[k]+0x14)/4]=bootAddr[k];mdp[(kVig[k]+0x24)/4]=bootStrideArr[k];\n'
         '        }\n'
-        '        flushPipes();directBoot=true;bootFlushPending=true;\n'
+        '        flushPipes();directBoot=true;bootFlushPending=true;hasBackendLayout=false;\n'
         '        shownSlot=-1;shownFp16=false;pendingFp16=false;shownScaled=false;pendingScaled=false;pendingW=0;pendingH=0;shownW=0;shownH=0;\n'
         '        latchStart=mach_absolute_time();\n'
         '        if(latchTimer)latchTimer->setTimeoutUS(500);\n'
         '        native_legacy_direct[8]=native_legacy_direct[8]+1;\n',
         'directToBoot_restore',
+    )
+
+    # 14. Predictive wakeup tuning (matching fuxi: 1200us lead / 300us poll) + NUWA_TR_DPU (cat=4) trace hooks
+    text = _replace_exact(
+        text,
+        '        nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);\n'
+        '        nanoseconds_to_absolutetime(150000ull,&latchPollAbs);\n',
+        '        nanoseconds_to_absolutetime(1200000ull,&latchLeadAbs);\n'
+        '        nanoseconds_to_absolutetime(300000ull,&latchPollAbs);\n',
+        'latch_predictive_wakeup_1200_300',
     )
 
     # 14. stop() & cancelSwapsAfterTimeout(): clear FP16 & scaler state cleanly
