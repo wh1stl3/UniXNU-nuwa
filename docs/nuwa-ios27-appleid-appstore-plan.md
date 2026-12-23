@@ -69,17 +69,30 @@
   - 输出目录零 `.p12`/`.pem`/`.key`/`credential.bin`。
   - 注：`NuwaAppleID.mm` 已剔除 `SpringBoard` 重复 120 Hz hook（由 `NuwaBacklightMode.dylib` 负责），禁用未接入的 `locationd` hook，并为 `cloudd`、`cdpd`、`com.apple.sbd` 补充 `kRoleKeychain`。
 
-## 五、等用户恢复人工验证后的最短一键上机测试清单
+## 五、实机接线与验证结果（`bk57`，`2fb9f1988a9c…`）
 
-> **打包原则（控体积红线）**：后续 Stage 3 接入 `libNuwaAppleID.dylib` 时，对 `launchd` 守护进程优先走 **`launchd.plist` `DYLD_INSERT_LIBRARIES` 注入**（或内核 `DYLD_INSERT_LIBRARIES`），**避免整份拷贝重签多 MB 苹果系统二进制撑大 `gpuaddon.bin`**，保持 `board.toml` `size_mib = 185` 稳定不扩容。
+> **打包原则（控体积红线）**：`libNuwaAppleID.dylib` 与 3 个 Stage 3 工具复用现有 `/usr/lib`（`bluetooth-lib/`）与 `/usr/libexec`（`wifi-bin/`）叠加目录，并通过内核 `nuwa-appleid-compat-inject.patch`（`NUWA_P_LCOMPAT` + `AMFI __mac_syscall call 90`）注入，**零拷贝苹果系统二进制**。`gpuaddon.bin` 仅由 `14,521,360 B` 增至 **`14,950,448 B`（`+419 KB`）**，保持 `board.toml` `size_mib = 185` 与 `BOOT_ARGS = 605 B < 608 B`。
 
-1. 核对设备电量 `>= 40%` 并插好稳压电源/USB。
-2. 先合入 `nuwa` 版内核 `DYLD_INSERT_LIBRARIES` 注入补丁（含修正 `/usr/libexec/appleaccountd` 与 `/private/var/staged_system_apps/.../AppStore.app/AppStore`，及去掉 `sheng-appsync-runtime.patch` 后确认 `nuwa-gpu-addon-g17p.patch` 上下文干净）。
-3. 将 staging 出的 `stage3-24a446` 运行时包打入独立测试版 `vendor_boot_b`（保留 `bk54` 回退镜像）。
-4. 启动后依次验收：
-   - `127.0.0.1:6969/health` 与 `test-anisette` 返回 200；
-   - **设置 → Apple Account** 使用个人账号登录（若首次命中 `X-MMe-Nas-Qualify`，按 `nx789j` 指南临时用一次性 `macos_nac_relay` 登录后立即移除配置）；
-   - **设置 → Apple Account → iCloud → 存储空间** 正常加载无 401 循环；
-   - 在已关 SIP 的 macOS 15 VM 一次性签发 `apns_identity.p12` 推入设备（`0600 mobile`），验 `apsd` 直连 `courier.push.apple.com:5223` 获取主 Token；
-   - 一次性提取个人 `credential.bin` 推入 `/private/var/hakios/fairplay/`（`0600`），从 App Store 下载一款免费 App 验自动解密 + `nuwa-ldid` 4K 重签 + 秒开零闪退；
-   - 验收完确认 `Settings`/`Wi-Fi`/`120 Hz`/`THERM` 零回归并记录结果。
+- **已完成接线**：
+  - `patches/xnu-12377/nuwa-appleid-compat-inject.patch`（加入 `series`，`xnu-12377.121.6` 零报错）：修正 `/usr/libexec/appleaccountd`、`/usr/libexec/installd`、`/private/var/staged_system_apps/.../AppStore.app/AppStore`（含容器路径）并覆盖 `cloudd`/`ckdiscretionaryd`/`cdpd`/`com.apple.sbd`（保留 `nuwa-no-appleid-fix=1` 退路）。
+  - `redwood_anisetted`（`259c8196…`, `808,750 B`）：补齐 `GET /anisette` 路由、默认指向 `/usr/libexec/{redwood_fpdec,nuwa-ldid}`、零凭证启动打等待日志、严格监听 `127.0.0.1:6969`（`poll(-1)` 零空闲唤醒）、以 `org.unixnu.anisetted` 合入 `xpc/launchd.plist`（`730 -> 731`，4K detached sig `CDHash=05d26252…`）。
+  - `libNuwaAppleID.dylib`（`ebbf79a1…`, `176,257 B`）：兼容 `redwood_anisetted` 返回格式、移除原 `fuxi` 硬编码 LAN IP `192.168.1.25:16969`、新增 `kRoleInstalld`（`MIExecutableBundle validateSinfWithError:` + `MIInstallableBundle finalizeInstallationWithError:`，无 `.rw_fpdec_armed` 时仅记录等待 `/private/var/hakios/fairplay/credential.bin` 并优雅返回 `YES`）。
+  - 打包脚本：`scripts/stage_nuwa_stage3_addon.py`（`gpuaddon.bin` `7aa11458…` / `owner-trust.bundle` `97c7d4b1…`，16 modules）。
+- **实机验证（`fe5ed56e slot b`，双启测完即回 `fastboot` `3828 mV`）**：
+  - `bk check inputs --deny-history`：`189 unique files, 0 failures`；`bk57` 首启 `ADDN files=25 wr=6 same=19 fail=0 err=0`，二次重启 `wr=0 same=25 fail=0 err=0`。
+  - **14 个 Stage 3 进程全部常驻且 PID 前后不变（0 崩溃循环）**：`redwood_anisetted[64]`、`accountsd[35]`、`amsaccountsd[90]`、`apsd[125/126]`、`itunescloudd[150/142]`、`akd[165/157]`、`appstored[169/165]`、`appleaccountd[171/168]`、`installd[188/176]`、`cloudd[182/181]`、`itunesstored[200/190]`、`cdpd[210/196]`、`com.apple.sbd[289/285]`、`fairplaydeviceidentityd[218]`。
+  - `klog` 捕获 `[nuwa-appleid-inject] pid=190 itunesstored -> /usr/lib/libNuwaAppleID.dylib`、`pid=196 cdpd -> /usr/lib/libNuwaAppleID.dylib`；`fairplayd` 拒绝日志来源于 `com.apple.fairplayd.H2` 暂留 `lite_jobs[]` 禁用列表（因 `KeepAlive: True`，可在人工实测时用 `enable-jobs=com.apple.fairplayd.H2` 放开）。
+  - **全栈零回归（`bk57_unlocked.png`）**：解锁桌面与天气/日历小组件/Liquid Glass Dock 正常无白块、`PANEL mode=120 te=16485->8237us`、`SWP2 ok=352 rej=0`、`ZERO org.unixnu.metal denials`、`WIFI sta=6 bss=19`、`BT st=2`、`UCSI st=9 pd=5`、`BAT port=1 lim=3/0 mtbf=6/5/0/1500mA`、`VPU st=6`、`AES rc=1`、`IOKIT busy=0`、`DATA st=2 gib=206 er=0`、`PSCI pd=135/135 err=0`。
+
+## 六、人工提供 `credential.bin` / `apns_identity.p12` 后的最短验收清单
+
+1. **FairPlay 解密凭证（App Store 下载必需）**：将从个人账号提取的 `arm64e` `credential.bin` 放置到 `/private/var/hakios/fairplay/credential.bin`（权限 `0600`，属主 `root:wheel` 或 `0:0`；目录 `/private/var/hakios/fairplay/` `0700`）。放入后 `redwood_anisetted` 会自动生成 `/private/var/containers/Bundle/Application/.rw_fpdec_armed` 武装 `installd` 自动解密重签。
+2. **APNs 推送证书（可选，iCloud 推送必需）**：在已关 SIP 的 macOS 15 VM 一次性签发后放置：
+   - `/private/var/hakios_sapd/apns_identity.p12`（`0600 mobile:mobile`）
+   - `/private/var/hakios_sapd/apns_identity.pass`（`0600 mobile:mobile`）
+3. **ADI 持久化目录（自动创建）**：`/private/var/hakios_sapd/adi/`（`0700`，`redwood_anisetted` 首次 `GET /` 或 `/anisette` 时懒初始化）。
+4. **人工上机验证步骤**：
+   - 验证 `http://127.0.0.1:6969/health` 与 `/anisette` 返回 200；
+   - **设置 → Apple Account** 登录个人账号（必要时按 `nx789j` 指南一次性处理 `X-MMe-Nas-Qualify`）；
+   - 如需验证原生 `fairplayd.H2`，在启动参数临时追加 `enable-jobs=com.apple.fairplayd.H2`；
+   - 从 **App Store** 下载一款免费 App，核查 `redwood_fpdec` + `nuwa-ldid` 4K 解密重签与首次打开零闪退（`/var/log/redwood_fpdec.log` 与 `/private/var/anisetted.log`）。
