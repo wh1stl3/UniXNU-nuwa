@@ -671,6 +671,10 @@
           "kind": "source"
         },
         {
+          "path": "package/sensors",
+          "kind": "source"
+        },
+        {
           "path": "package/QcomGlink.c",
           "kind": "source"
         },

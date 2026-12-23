@@ -779,6 +779,7 @@ extern void sheng_backlight_probe(void);
 extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
 extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));
 extern "C" void nuwa_rtc_persist_start(void) __attribute__((weak_import));
+extern "C" void nuwa_sensor_probe(void) __attribute__((weak_import));
 extern "C" void nuwa_dpu9_backend_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
@@ -877,6 +878,7 @@ void native_legacy_display_late_probe(void) {
     if (sheng_usb_probe) sheng_usb_probe();
     if (sheng_ethernet_probe) sheng_ethernet_probe();
     sheng_adsp_probe();
+    if (nuwa_sensor_probe) nuwa_sensor_probe();
     sheng_battery_probe();
     sheng_audio_probe();
     nuwa_haptics_probe();

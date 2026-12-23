@@ -112,3 +112,30 @@ void sheng_qrtr_start(void)
     gChannel = sheng_adsp_channel("IPCRTR", 1024, 8, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
 }
+
+QcomQrtr *sheng_qrtr_get(void)
+{
+    return gChannel ? &gQrtr : NULL;
+}
+
+int sheng_qrtr_add_client(uint32_t port, QcomQrtrReceive receive, void *context)
+{
+    if (!gChannel || !receive) return -1;
+    return qcom_qrtr_add_service(&gQrtr, 0u, 0u, port, receive, context);
+}
+
+int sheng_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+    if (!gChannel || !data || !length) return -1;
+    return qcom_qrtr_send_data(&gQrtr, from_port, node, port, data, length);
+}
+
+int sheng_qrtr_find_service(uint32_t service, uint32_t *out_node, uint32_t *out_port)
+{
+    if (!gChannel) return -1;
+    const int idx = qcom_qrtr_find_remote(&gQrtr, service);
+    if (idx < 0) return -1;
+    if (out_node) *out_node = gQrtr.remote[idx].node;
+    if (out_port) *out_port = gQrtr.remote[idx].port;
+    return 0;
+}

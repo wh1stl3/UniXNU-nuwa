@@ -84,6 +84,11 @@ extern volatile uint32_t nuwa_adsp_ipcc_id;
 extern volatile uint32_t nuwa_adsp_qmp_st;
 extern volatile uint32_t native_adreno_fence_wait[8];
 extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern volatile int32_t nuwa_sensor_stats[16] __attribute__((weak_import));
+extern volatile int32_t nuwa_sensor_accel[3] __attribute__((weak_import));
+extern volatile int32_t nuwa_sensor_gyro[3] __attribute__((weak_import));
+extern volatile uint32_t nuwa_sensor_als __attribute__((weak_import));
+extern char nuwa_sensor_chip[64] __attribute__((weak_import));
 extern char native_gpu_coherence_row[120];
 extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
@@ -1186,6 +1191,25 @@ static void dumpStatusToUsb() {
 			         native_dpu9_stats[0], native_dpu9_stats[1], native_dpu9_stats[2], native_dpu9_stats[3],
 			         native_dpu9_stats[4], native_dpu9_stats[5], native_dpu9_stats[6], native_dpu9_stats[7]);
 			logRingPush(d9row, strlen(d9row));
+		}
+		if (&nuwa_sensor_stats[0] != nullptr) {
+			char srow[240];
+			snprintf(srow, sizeof(srow),
+			         "SENS st=%d err=%d pers=%d/%d wr=0 rpc=%d/%d q190=%d fnd=%#x str=%#x acc=%d,%d,%d gyr=%d,%d,%d als=%u ori=%d/%d ov=%d chip=%s\r\n",
+			         nuwa_sensor_stats[0], nuwa_sensor_stats[1],
+			         nuwa_sensor_stats[2], nuwa_sensor_stats[3],
+			         nuwa_sensor_stats[4], nuwa_sensor_stats[5],
+			         nuwa_sensor_stats[6], nuwa_sensor_stats[7], nuwa_sensor_stats[8],
+			         (&nuwa_sensor_accel[0] != nullptr ? nuwa_sensor_accel[0] : 0),
+			         (&nuwa_sensor_accel[0] != nullptr ? nuwa_sensor_accel[1] : 0),
+			         (&nuwa_sensor_accel[0] != nullptr ? nuwa_sensor_accel[2] : 0),
+			         (&nuwa_sensor_gyro[0] != nullptr ? nuwa_sensor_gyro[0] : 0),
+			         (&nuwa_sensor_gyro[0] != nullptr ? nuwa_sensor_gyro[1] : 0),
+			         (&nuwa_sensor_gyro[0] != nullptr ? nuwa_sensor_gyro[2] : 0),
+			         (&nuwa_sensor_als != nullptr ? nuwa_sensor_als : 0u),
+			         nuwa_sensor_stats[12], nuwa_sensor_stats[13], nuwa_sensor_stats[14],
+			         (&nuwa_sensor_chip[0] != nullptr && nuwa_sensor_chip[0] ? nuwa_sensor_chip : "-"));
+			logRingPush(srow, strlen(srow));
 		}
 		if (&native_adreno_fence_wait[0] != nullptr) {
 			char frow[160];
