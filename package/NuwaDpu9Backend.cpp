@@ -737,7 +737,15 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
             const auto &a = plan.items[i];
             programPipeFull(*st, a, mapped[a.layer]);
         }
-        programCtl0Mixers(*st, plan, false);
+        if (st->liveSplit2Lm && layerCount == 1u && plan.count == 2u && plan.pipeMask == 0x3u && !mapped[0].video.enabled()) {
+            // Preserve bootloader's live 2-LM CTL0 layer routing & fetch_pipe_active; flush VIG0|VIG1 only.
+            st->io.barrier(st->io.cookie);
+            st->io.wrMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush, 0x3u);
+            st->io.barrier(st->io.cookie);
+            st->pendingFlushMask = 0x3u;
+        } else {
+            programCtl0Mixers(*st, plan, false);
+        }
         st->lastPlan = plan;
         st->lastLayout = nextLayout;
         st->hasLayout = true;
