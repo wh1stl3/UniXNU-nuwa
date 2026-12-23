@@ -522,11 +522,13 @@ static void programBoot2LmAddresses(Dpu9State &st, uint32_t iova, uint32_t strid
 static bool isFullscreenLinearBgra(const Dpu9State &st, const native_dpu::LayerDesc *layers, uint32_t count) {
     if (!layers || count != 1u || !layers[0].active) return false;
     const auto &L = layers[0];
+    const uint32_t expectHalfSrc = st.liveSplit2Lm ? ((L.geom.sh << 16) | (L.geom.sw / 2u)) : ((L.geom.sh << 16) | L.geom.sw);
     return !L.video.enabled() && !L.ubwc.active && L.format == native_dpu::kFmtBgra8 &&
            L.iova != 0u && L.stride >= L.geom.sw * 4u &&
            L.geom.sx == 0u && L.geom.sy == 0u && L.geom.dx == 0u && L.geom.dy == 0u &&
            L.geom.sw == L.geom.dw && L.geom.sh == L.geom.dh &&
-           L.geom.sw == st.fbWidth && L.geom.sh == st.fbHeight;
+           L.geom.sw == st.fbWidth && L.geom.sh == st.fbHeight &&
+           (!st.liveSplit2Lm || st.liveVig0SrcSize == expectHalfSrc);
 }
 
 static void mapLayersToPanel(const Dpu9State &st, const native_dpu::LayerDesc *in, uint32_t count,
