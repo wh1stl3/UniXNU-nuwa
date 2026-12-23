@@ -186,7 +186,7 @@ struct SurfaceView {
     uint32_t id = 0, format = 0, planes = 0;
     struct { uint64_t width, height, offset, bytesPerRow; } plane[2] = {};
 };
-constexpr uint32_t LockResultBytes = 0xa68; // iOS 16.7.16 (20H392) IOSurfaceRootUserClient sel 0x04/0x22
+constexpr uint32_t LockResultBytes = 0xc68; // iOS/iPadOS 27 (24A446) IOSurfaceRootUserClient sel 0x04/0x22
 
 IOService *surfaceRoot() {
     static IOService *root;
@@ -283,12 +283,12 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
         auto u32 = [&](uint32_t at) { uint32_t v; memcpy(&v, result + at, 4); return v; };
         view.base = u64(0x00);
         view.id = u32(0x18);
-        view.size = u32(0x34);    // 20H392 IOSurface::allocSize (x27+0xac -> result+0x34)
-        view.format = u32(0x30);  // 20H392 IOSurface::pixelFormat (x27+0xa4 -> result+0x30)
-        view.planes = u32(0x38);  // 20H392 IOSurface::planeCount (x27+0xb0 -> result+0x38)
+        view.size = u64(0x20);
+        view.format = u32(0x48);
+        view.planes = u32(0x58);
         for (uint32_t p = 0; p < 2 && p < view.planes; ++p) {
-            const uint32_t at = 0x68 + p * 0x80; // 20H392 planes array at +0x68, stride 0x80, u32 fields
-            view.plane[p] = {u32(at), u32(at + 0x04), u32(at + 0x0c), u32(at + 0x10)};
+            const uint32_t at = 0x88 + p * 0x98;
+            view.plane[p] = {u64(at), u64(at + 0x08), u64(at + 0x18), u64(at + 0x20)};
         }
         good = view.id == id && view.base && view.size && view.planes == 2;
         if (!good) failed(40, int32_t(view.planes));

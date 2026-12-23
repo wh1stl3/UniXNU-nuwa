@@ -51,7 +51,8 @@ static const char lite_jobs[]=
  "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.mobileassetd,com.apple.lskdd,com.apple.airplayd,"
  // Stage 2A thermal fix: disable cameracaptured (150 MB OOM loop + .nm_probe spam) until Stage 3 camera HAL.
  // Stage 2B enables patched 24A446 bluetoothd + QcaBTType0.dylib + BlueTool.
- "com.apple.cameracaptured,com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd";
+ // Stage 2C: SoftwareAES unblocks IOKit busy=0 -> en0 up; gamed (missing group container/fairplayd) and dasd (companion coreduetd/duetexpertd disabled) hit +[NSURL fileURLWithPath:nil] NSInvalidArgumentException.
+ "com.apple.cameracaptured,com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed,com.apple.dasd";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon enabled for the
@@ -72,7 +73,7 @@ static const char lite_jobs[]=
 // scaled timebase itself, signatures are authenticated per block at first use, the cover touchpad takes a lone contact, the
 // scheduler's two-cluster matrix, the boot payload's memory returned, the thermal probe (sampled every 100 ms) and the level macOS
 // reads from it, and the board clock. The Metal plugin reads its own switches from kern.bootargs, so they stay on the command line.
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 nuwa-panel-hz=122 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=128 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 fb-gpu=1 backlight=2 log=1 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 thermal-level=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1 banner=0 armcpu-psci-idle=2 edge-ep-bg-keep=1 edge-gold-spill-e=1 platform-sleep=1 adsp=2 battery=1 charge-auth=1 usb-sdp-ma=900 audio=5 wifi=5 bluetooth=1"
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 nuwa-panel-hz=122 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=128 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 gpu-dcvs-span=1 gpu-dcvs-display-top=1 gpu-dcvs-min=3 gpu-dcvs-active-min=5 fb-gpu=1 backlight=2 log=1 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 thermal-level=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1 banner=0 armcpu-psci-idle=2 edge-ep-bg-keep=1 edge-gold-spill-e=1 platform-sleep=1 adsp=2 battery=1 charge-auth=1 usb-sdp-ma=900 audio=5 wifi=5 bluetooth=1"
 #if XNU_TARGET_OS_OSX
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0"
 #endif

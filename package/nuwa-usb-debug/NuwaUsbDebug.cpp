@@ -37,7 +37,6 @@
 extern "C" {
 extern uint32_t ml_outside_memory_pages;
 extern uint32_t ml_outside_memory_refused;
-extern volatile uint32_t nuwa_aks_identity_bytes;
 extern volatile uint32_t nuwa_wifi_aj_stats[6];
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size);
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted);
@@ -102,19 +101,12 @@ extern volatile int32_t nuwa_rtc_status;
 void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
 extern volatile uint32_t native_ufs_dpu_state;
 extern uint32_t native_ufs_dpu_live(unsigned reg);
-extern volatile uint32_t nuwa_dsp_vy;
-extern volatile int nuwa_wallpaper_stage;
-extern volatile int nuwa_wallpaper_status;
 extern volatile int nuwa_audio_stage;
 extern volatile int nuwa_audio_status;
 extern volatile int native_staged_apps_stage;
 extern volatile int native_staged_apps_files;
 extern volatile int native_staged_apps_failed;
 extern volatile int native_staged_apps_error;
-extern volatile int nuwa_staged_union_stage;
-extern volatile int nuwa_staged_union_status;
-extern volatile uint32_t nuwa_appsync_loaded_count;
-extern volatile uint32_t nuwa_dsp_offer_geom[3];
 void nuwa_adsp_status_row(char *buf, size_t cap);
 void nuwa_adsp_get_glink_ring(uint32_t out[4]);
 void nuwa_speaker_status_row(char *buf, size_t cap);
@@ -133,12 +125,6 @@ void nuwa_ucsi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_sleep_status_row(char *buf, size_t cap);
 void nuwa_video_status_row(char *buf, size_t cap);
 void nuwa_video_diag_dump(char *buf, size_t cap);
-extern volatile uint32_t nuwa_dsp_vo;
-extern volatile uint32_t nuwa_dsp_vb;
-extern volatile uint32_t nuwa_dsp_rej_reason;
-extern volatile uint32_t nuwa_dsp_rej_req[16];
-extern volatile uint64_t nuwa_dsp_rej_surf[7];
-extern volatile uint32_t nuwa_dsp_num_layers[2];
 void nuwa_rtc_persist_stats(int64_t *outOff, uint32_t *outRestored, uint32_t *outSaves, uint32_t *outErrs);
 extern volatile int32_t native_flash_stats[16];
 int nuwa_flash_pulse_safe(uint32_t ma, uint32_t ms);
@@ -147,9 +133,6 @@ extern volatile int32_t native_buttons_stats[10];
 int nuwa_haptics_tap(uint32_t strength_milli);
 int nuwa_adsp_mic_test(uint32_t durationMs, uint32_t *outFrames, uint32_t *outPeriods,
                        uint32_t *outNonZero, int32_t *outPeak);
-void nuwa_camera_status_row(char *buf, size_t cap);
-void nuwa_baseband_status_row(char *buf, size_t cap);
-void nuwa_gpu_boot_diag_rows(char *r44, size_t n44, char *r45, size_t n45, char *r47, size_t n47);
 extern volatile uint32_t nuwa_therm_cpu_cap_pct;
 extern volatile uint32_t nuwa_therm_gpu_max_lvl;
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
@@ -196,8 +179,6 @@ extern volatile int32_t nuwa_aes_init_rc;
 extern volatile uint32_t native_aes_kat_status;
 extern volatile uint32_t native_aes_registered;
 extern volatile uint32_t native_aes_completed;
-extern volatile int nuwa_cryptex_os_stage;
-extern volatile int nuwa_cryptex_os_status;
 extern volatile uint32_t native_data_persist_state;
 extern volatile uint32_t native_data_persist_header;
 extern volatile uint32_t native_data_persist_gpt;
@@ -1146,7 +1127,7 @@ static void dumpStatusToUsb() {
 		         native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
 		         native_legacy_direct[0], native_legacy_swapstat[7],
 		         native_legacy_direct[2], native_legacy_direct[7], native_legacy_direct[13],
-		         __atomic_load_n(&nuwa_dsp_vy, __ATOMIC_RELAXED),
+		         0u,
 		         native_ufs_dpu_state, blReq, blWr, (int)native_backlight_stats[1], hzRc);
 		logRingPush(disp, strlen(disp));
 		if ((native_ufs_dpu_state >> 31) && !gMdpVa) {
@@ -1165,11 +1146,7 @@ static void dumpStatusToUsb() {
 			         gMdpVa[0x4008 / 4], gMdpVa[0x6008 / 4],
 			         gMdpVa[0x4030 / 4], gMdpVa[0x4038 / 4],
 			         (1 ? native_ufs_dpu_live(1u) : 0xffffffffu),
-			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[0], __ATOMIC_RELAXED) : 0u),
-			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[1], __ATOMIC_RELAXED) : 0u),
-			         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[2], __ATOMIC_RELAXED) : 0u),
-			         (1 ? __atomic_load_n(&nuwa_wallpaper_stage, __ATOMIC_RELAXED) : 0),
-			         (1 ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1),
+			         0u, 0u, 0u, 0, -1,
 			         (1 ? __atomic_load_n(&nuwa_audio_stage, __ATOMIC_RELAXED) : 0),
 			         (1 ? __atomic_load_n(&nuwa_audio_status, __ATOMIC_RELAXED) : -1),
 			         (1 ? __atomic_load_n(&native_staged_apps_stage, __ATOMIC_RELAXED) : 0),
@@ -1515,33 +1492,9 @@ static void dumpStatusToUsb() {
 				logRingPush("\r\n", 2);
 			}
 		}
-		if (1) {
-			char crow[160];
-			crow[0] = '\0';
-			nuwa_camera_status_row(crow, sizeof(crow));
-			if (crow[0]) {
-				logRingPush(crow, strlen(crow));
-				logRingPush("\r\n", 2);
-			}
-		}
-		if (1) {
-			char brow[128];
-			brow[0] = '\0';
-			nuwa_baseband_status_row(brow, sizeof(brow));
-			if (brow[0]) {
-				logRingPush(brow, strlen(brow));
-				logRingPush("\r\n", 2);
-			}
-		}
-		if (1) {
-			char mrow[128];
-			mrow[0] = '\0';
-			nuwa_gpu_boot_diag_rows(nullptr, 0, nullptr, 0, mrow, sizeof(mrow));
-			if (mrow[0]) {
-				logRingPush(mrow, strlen(mrow));
-				logRingPush("\r\n", 2);
-			}
-		}
+		logRingPush("CAM n/a\r\n", 9);
+		logRingPush("BB n/a\r\n", 8);
+		logRingPush("GPU_DIAG n/a\r\n", 14);
 		{
 			static constexpr uint64_t kTsensBase[3] = { 0x0c271000ULL, 0x0c272000ULL, 0x0c273000ULL };
 			for (unsigned idx = 0; idx < 3u; ++idx) {
@@ -1594,9 +1547,9 @@ static void dumpStatusToUsb() {
 		         (1 ? __atomic_load_n(&native_aes_kat_status, __ATOMIC_RELAXED) : 0u),
 		         (1 ? __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) : 0u),
 		         (1 ? __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED) : 0u),
-		         (1 ? __atomic_load_n(&nuwa_cryptex_os_stage, __ATOMIC_RELAXED) : -1),
-		         (1 ? __atomic_load_n(&nuwa_cryptex_os_status, __ATOMIC_RELAXED) : -1),
-		         (1 ? __atomic_load_n(&nuwa_aks_identity_bytes, __ATOMIC_RELAXED) : 0u));
+		         -1,
+		         -1,
+		         0u);
 		logRingPush(arow, strlen(arow));
 		{
 			char brow[256] = {};
@@ -1606,9 +1559,9 @@ static void dumpStatusToUsb() {
 	}
 	{
 		char arow[128];
-		int stg = (1) ? nuwa_staged_union_stage : -1;
-		int sts = (1) ? nuwa_staged_union_status : -1;
-		uint32_t asc = (1) ? nuwa_appsync_loaded_count : 0u;
+		int stg = -1;
+		int sts = -1;
+		uint32_t asc = 0u;
 		snprintf(arow, sizeof(arow), "APPS staged=%d/%d appsync=%u\r\n", stg, sts, asc);
 		logRingPush(arow, strlen(arow));
 	}
@@ -1667,11 +1620,7 @@ static void handleBulkCmd(const char *cmd) {
 		char row[256];
 		snprintf(row, sizeof(row),
 		         "DPU  off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u str=%x slen=%u sfmt=%08x/%u sc=%x/%u/%u/%u\r\n",
-		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[0], __ATOMIC_RELAXED) : 0u),
-		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[1], __ATOMIC_RELAXED) : 0u),
-		         (&nuwa_dsp_offer_geom[0] != nullptr ? __atomic_load_n(&nuwa_dsp_offer_geom[2], __ATOMIC_RELAXED) : 0u),
-		         (1 ? __atomic_load_n(&nuwa_wallpaper_stage, __ATOMIC_RELAXED) : 0),
-		         (1 ? __atomic_load_n(&nuwa_wallpaper_status, __ATOMIC_RELAXED) : -1),
+		         0u, 0u, 0u, 0, -1,
 		         (1 ? __atomic_load_n(&nuwa_audio_stage, __ATOMIC_RELAXED) : 0),
 		         (1 ? __atomic_load_n(&nuwa_audio_status, __ATOMIC_RELAXED) : -1),
 		         static_cast<unsigned>(native_legacy_direct[1]),
@@ -1689,31 +1638,9 @@ static void handleBulkCmd(const char *cmd) {
 		char srow[256];
 		snprintf(srow, sizeof(srow),
 		         "SWAP ok=%u rej=%u r=%u sm=%x m=%x/%x/%x r0=%u,%u,%u,%u r1=%u,%u,%u,%u opt=%x/%x/%x surf=%llux%llu fmt=%08x pl=%u str=%llu nl=%u->%u\r\n",
-		         (1 ? __atomic_load_n(&nuwa_dsp_vo, __ATOMIC_RELAXED) : 0u),
-		         (1 ? __atomic_load_n(&nuwa_dsp_vb, __ATOMIC_RELAXED) : 0u),
-		         (1 ? __atomic_load_n(&nuwa_dsp_rej_reason, __ATOMIC_RELAXED) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[1]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[2]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[3]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[4]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[5]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[6]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[7]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[8]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[9]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[10]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[11]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[12]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[13]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[14]) : 0u),
-		         (&nuwa_dsp_rej_req[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_req[15]) : 0u),
-		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned long long>(nuwa_dsp_rej_surf[0]) : 0ULL),
-		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned long long>(nuwa_dsp_rej_surf[1]) : 0ULL),
-		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_surf[2]) : 0u),
-		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned>(nuwa_dsp_rej_surf[3]) : 0u),
-		         (&nuwa_dsp_rej_surf[0] != nullptr ? static_cast<unsigned long long>(nuwa_dsp_rej_surf[4]) : 0ULL),
-		         (&nuwa_dsp_num_layers[0] != nullptr ? __atomic_load_n(&nuwa_dsp_num_layers[0], __ATOMIC_RELAXED) : 0u),
-		         (&nuwa_dsp_num_layers[0] != nullptr ? __atomic_load_n(&nuwa_dsp_num_layers[1], __ATOMIC_RELAXED) : 0u));
+		         0u, 0u, 0u,
+		         0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+		         0ULL, 0ULL, 0u, 0u, 0ULL, 0u, 0u);
 		logRingPush(srow, strlen(srow));
 	} else if (strcmp(cmd, "fps") == 0) {
 		const uint32_t f10 = __atomic_load_n(&gDispFpsX10, __ATOMIC_RELAXED);
@@ -1752,7 +1679,7 @@ static void handleBulkCmd(const char *cmd) {
 		logRingPush(wrow[0] ? wrow : "WIFI unavailable", wrow[0] ? strlen(wrow) : 16u);
 		logRingPush("\r\n", 2);
 		char prow[220];
-		const uint32_t aks = (1) ? __atomic_load_n(&nuwa_aks_identity_bytes, __ATOMIC_RELAXED) : 0u;
+		const uint32_t aks = 0u;
 		const uint32_t m86c = (&nuwa_wifi_aj_stats[0] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[0], __ATOMIC_RELAXED) : 0u;
 		const uint32_t m86e = (&nuwa_wifi_aj_stats[1] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[1], __ATOMIC_RELAXED) : 0u;
 		const uint32_t ac   = (&nuwa_wifi_aj_stats[2] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[2], __ATOMIC_RELAXED) : 0u;
@@ -2625,8 +2552,6 @@ static void executeReboot(uint32_t action) {
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 extern "C" {
-extern volatile uint8_t *nuwa_gpu_mmio_base;
-extern size_t nuwa_gpu_mmio_bytes;
 extern volatile uint32_t native_gpu_dcvs[16];
 }
 
@@ -2672,10 +2597,8 @@ extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason) {
 	r->lr = lr;
 	r->sp = sp;
 #endif
-	volatile uint8_t *gm = (1)
-		? __atomic_load_n(&nuwa_gpu_mmio_base, __ATOMIC_ACQUIRE) : nullptr;
-	const size_t gmSz = (1)
-		? __atomic_load_n(&nuwa_gpu_mmio_bytes, __ATOMIC_RELAXED) : 0u;
+	volatile uint8_t *gm = nullptr;
+	const size_t gmSz = 0u;
 	if (gm && gmSz >= (0x0930u * 4u)) {
 		auto rd = [gm](uint32_t reg) -> uint32_t {
 			return *reinterpret_cast<volatile uint32_t *>(gm + reg * 4u);

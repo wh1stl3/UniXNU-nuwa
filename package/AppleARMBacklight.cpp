@@ -50,6 +50,7 @@ extern "C" uint64_t mach_continuous_time(void);
 extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
 extern "C" void nuwa_sleep_on_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_vblank_set_suspended(bool suspended) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_panel_stats[28] __attribute__((weak_import));
@@ -619,7 +620,9 @@ public:
     void onDisplayPower(bool on) {
         if (!gPanel) return;
         if (!on) {
-            __atomic_store_n(&gDisplayPowered, false, __ATOMIC_RELEASE);
+            if (__atomic_exchange_n(&gDisplayPowered, false, __ATOMIC_ACQ_REL)) {
+                if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(true);
+            }
             return;
         }
         if (!__atomic_exchange_n(&gDisplayPowered, true, __ATOMIC_ACQ_REL)) {
@@ -630,6 +633,7 @@ public:
             const uint64_t wakeTs = mach_continuous_time();
             __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
             setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
+            if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);
         }
     }
     using IOService::copyProperty;
