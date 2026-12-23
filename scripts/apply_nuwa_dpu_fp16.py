@@ -444,7 +444,7 @@ def patch_text(text: str) -> tuple[str, bool]:
         '        const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};\n'
         '        const uint32_t effStride=ubwc.active?ubwc.pixelPitch:stride;\n'
         '        shownStride=effStride;\n'
-        '        if(backendActive && !isFp16) {\n'
+        '        if(backendActive && !isFp16 && ubwc.active) {\n'
         '            restoreScale();\n'
         '            applyFp16Regs(false);\n',
         'flip_signature',
@@ -499,7 +499,7 @@ def patch_text(text: str) -> tuple[str, bool]:
         '    void flipScaled(uint32_t iova,uint32_t stride,uint32_t canvasW,uint32_t canvasH,const DirectSlot *slot=nullptr,bool isFp16=false) {\n'
         '        const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};\n'
         '        const uint32_t effStride=ubwc.active?ubwc.pixelPitch:stride;\n'
-        '        if(backendActive && !isFp16) {\n'
+        '        if(backendActive && !isFp16 && ubwc.active) {\n'
         '            if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {\n'
         '                if(ops->present) {\n'
         '                    native_dpu::LayerDesc layer={};\n'
