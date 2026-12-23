@@ -18,6 +18,28 @@
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
 SYSCTL_DECL(_kern);
+SYSCTL_DECL(_hw);
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
+extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
+static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const bool ready = &native_dpu_ubwc_ready && native_dpu_ubwc_ready();
+  /* Return configured mode directly on reads so early backboardd startup does not cache 0
+   * before dpu9Start() flips native_dpu_ubwc_ready(); setMetadata() still gates on ready. */
+  int value = (&native_dpu9_ubwc_mode)
+      ? (int)__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE)
+      : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (value < 0 || value > 2) return EINVAL;
+  if (value && !ready) return ENOTSUP;
+  if (!&native_dpu9_ubwc_mode) return ENOTSUP;
+  __atomic_store_n(&native_dpu9_ubwc_mode, (int32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu_ubwc_scanout, "I", "Enable DPU UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)");
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
            &boot_diag_request, 0, "Request one enabled diagnostic export");
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_status, CTLFLAG_RD | CTLFLAG_LOCKED,

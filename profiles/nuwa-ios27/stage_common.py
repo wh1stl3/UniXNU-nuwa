@@ -157,12 +157,12 @@ def apply_patch_in_private_dir(target: Path, patch_file: Path, marker_rel: str, 
 def assemble_tree(ctx):
     modules = feeds.resolve(ctx)
     ctx.modules = modules
-    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
+    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'drivers/Adreno740', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
         p = ctx.tree / rel
         if p.exists() and not p.is_symlink() and p.is_dir():
             shutil.rmtree(p)
     ux_tree.assemble(ctx, modules)
-    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
+    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'drivers/Adreno740', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
         _isolate_private_copy(ctx.tree / rel)
     mirror = BK_UNIXNU_OUT.parent / 'offline-downloads'
     if mirror.is_dir():

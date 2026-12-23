@@ -103,6 +103,10 @@
           "kind": "patched-source"
         },
         {
+          "path": "patches/components/Adreno740-nuwa-ubwc-mode.patch",
+          "kind": "patched-source"
+        },
+        {
           "path": "scripts/apply-nuwa-ramblock-patch.py",
           "kind": "source"
         },
@@ -175,6 +179,10 @@
         },
         {
           "path": "patches/components/RamBlock-nuwa-auto-init.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/components/Adreno740-nuwa-ubwc-mode.patch",
           "kind": "patched-source"
         },
         {

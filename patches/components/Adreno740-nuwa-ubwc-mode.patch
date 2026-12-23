@@ -1,0 +1,20 @@
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -234,6 +234,7 @@
+     const Entry &entry=at(token-1);
+     return entry.used && entry.token==token?entry.mapping_leases:0;
+ }
++extern "C" volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
+ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
+ {
+     if(!params)return kIOReturnBadArgument;
+@@ -247,6 +248,9 @@
+         (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u)|
+         (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|
+         NativeAdrenoParamsImportUncachedProbe;
++    const uint32_t ubwcMode=(&native_dpu9_ubwc_mode)?
++        (static_cast<uint32_t>(__atomic_load_n(&native_dpu9_ubwc_mode,__ATOMIC_ACQUIRE))&3u):0u;
++    params->flags|=(ubwcMode<<10);
+     params->max_bo_bytes=maxBoBytes();
+     return kIOReturnSuccess;
+ }
