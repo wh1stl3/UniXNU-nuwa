@@ -3,7 +3,7 @@
 //
 // Registers with GopFramebuffer's NativeDpuBackend.h interface and uses the shared
 // SM8550 DPU 9.0 kit (Sm8550Dpu9Catalog/Planes/Color/Sync.h) to provide:
-//   - 1-LM (1440x3200, DSC 1.2 720x25, splash 0xb8000000, command-mode 120Hz)
+//   - 2-LM (1440x3200, 720x3200/LM, VIG0+VIG1, DSC 1.2 720x25, splash 0xb8000000, command-mode 120Hz)
 //   - Multi-layer SSPP allocation (VIG0..3 + DMA0..5) and SmartDMA v2.5 Multi-Rect
 //   - QSEED4 v3.2 scaling, NV12/P010 CSC10, 10-bit l10r, FP16 RGhA
 //   - UBWC 4.0 (MDSS+0x58 readback + FDT highest_bank_bit) and per-pipe error counters
@@ -41,7 +41,7 @@ namespace {
 
 constexpr uint32_t kNuwaPanelWidth  = 1440u;
 constexpr uint32_t kNuwaPanelHeight = 3200u;
-constexpr uint8_t  kNuwaPanelMixers = 1u;
+constexpr uint8_t  kNuwaPanelMixers = 2u;
 constexpr uint32_t kNuwaDscSliceW   = 720u;
 constexpr uint32_t kNuwaDscSliceH   = 25u;
 constexpr uint64_t kNuwaSplashBase  = 0xb8000000ull;
@@ -219,6 +219,15 @@ struct Dpu9State {
     bool blanked = false;
     bool hasLayout = false;
     bool ubwcReady = false;
+    bool liveSplit2Lm = false;
+    bool preservedBoot2Lm = false;
+    uint32_t fbWidth = kNuwaPanelWidth;
+    uint32_t fbHeight = kNuwaPanelHeight;
+    uint32_t liveVig0SrcSize = 0u;
+    uint32_t liveVig0OutSize = 0u;
+    uint32_t liveVig1SrcSize = 0u;
+    uint32_t liveVig1OutSize = 0u;
+    uint32_t liveVig1SrcXy = 0u;
     uint32_t ubwcPipeMask = 0u;
     uint32_t ubwcDecVer = 0u;
     uint32_t ubwcMdss144 = 0u;
@@ -487,14 +496,55 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, 
     st.pendingFlushMask = flushMask;
 }
 
+static void programBoot2LmAddresses(Dpu9State &st, uint32_t iova, uint32_t stride) {
+    static constexpr uint32_t kPipes[2] = {0u, 1u};
+    for (uint32_t p : kPipes) {
+        const uint32_t base = sm8550_dpu9::vigBase(p);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, iova);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, stride & 0xffffu);
+    }
+    st.io.barrier(st.io.cookie);
+    st.io.wrMdp(st.io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush, 0x3u);
+    st.io.barrier(st.io.cookie);
+    st.pendingFlushMask = 0x3u;
+}
+
+static bool isFullscreenLinearBgra(const Dpu9State &st, const native_dpu::LayerDesc *layers, uint32_t count) {
+    if (!layers || count != 1u || !layers[0].active) return false;
+    const auto &L = layers[0];
+    return !L.video.enabled() && !L.ubwc.active && L.format == native_dpu::kFmtBgra8 &&
+           L.iova != 0u && L.stride >= L.geom.sw * 4u &&
+           L.geom.sx == 0u && L.geom.sy == 0u && L.geom.dx == 0u && L.geom.dy == 0u &&
+           L.geom.sw == L.geom.dw && L.geom.sh == L.geom.dh &&
+           L.geom.sw == st.fbWidth && L.geom.sh == st.fbHeight;
+}
+
+static void mapLayersToPanel(const Dpu9State &st, const native_dpu::LayerDesc *in, uint32_t count,
+                             native_dpu::LayerDesc out[native_dpu::kMaxLayers]) {
+    const uint32_t n = count < native_dpu::kMaxLayers ? count : native_dpu::kMaxLayers;
+    const bool scaleToPanel = (st.fbWidth != 0u && st.fbHeight != 0u &&
+                               (st.fbWidth != st.topo.width || st.fbHeight != st.topo.height));
+    for (uint32_t i = 0; i < n; ++i) {
+        out[i] = in[i];
+        if (!scaleToPanel || !out[i].active) continue;
+        auto &g = out[i].geom;
+        if (g.dx == 0u && g.dy == 0u && g.dw == st.fbWidth && g.dh == st.fbHeight) {
+            g.dw = st.topo.width;
+            g.dh = st.topo.height;
+        } else {
+            g.dx = uint32_t((uint64_t(g.dx) * st.topo.width) / st.fbWidth);
+            g.dy = uint32_t((uint64_t(g.dy) * st.topo.height) / st.fbHeight);
+            g.dw = uint32_t((uint64_t(g.dw) * st.topo.width) / st.fbWidth);
+            g.dh = uint32_t((uint64_t(g.dh) * st.topo.height) / st.fbHeight);
+        }
+    }
+}
+
 static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return false;
     if (!width) width = kNuwaPanelWidth;
     if (!height) height = kNuwaPanelHeight;
-    const uint8_t mixers = (width >= 2048u && (width % 2u) == 0u) ? 2u : 1u;
-    const sm8550_dpu9::PanelTopology topo{width, height, mixers};
-    if (!topo.valid()) return false;
 
 #ifndef NUWA_DPU9_HOST_TEST
     if (!st->io.rdMdp) {
@@ -505,7 +555,33 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     if (!st->io.rdMdp) return false;
 #endif
 
+    // Probe bootloader's live 2-LM VIG0+VIG1 geometry (nuwa 1440x3200 uses 2 LMs of 720x3200).
+    const uint32_t v0Src = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcSize);
+    const uint32_t v0Out = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppOutSize);
+    const uint32_t v1Src = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(1u) + sm8550_dpu9::kSsppSrcSize);
+    const uint32_t v1Out = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(1u) + sm8550_dpu9::kSsppOutSize);
+    const uint32_t v1Sxy = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(1u) + sm8550_dpu9::kSsppSrcXy);
+    const uint32_t v0OutW = v0Out & 0xffffu, v0OutH = v0Out >> 16;
+    const uint32_t v1OutW = v1Out & 0xffffu, v1OutH = v1Out >> 16;
+    const bool hwSplit2Lm = (v0Src != 0u && v1Src != 0u && v0OutW != 0u && v0OutW == v1OutW &&
+                             v0OutH != 0u && v0OutH == v1OutH);
+    const uint32_t panelW = hwSplit2Lm ? (v0OutW + v1OutW) : width;
+    const uint32_t panelH = hwSplit2Lm ? v0OutH : height;
+    const uint8_t mixers = hwSplit2Lm ? 2u :
+                           ((width >= 1320u && (width % 2u) == 0u) ? 2u : 1u);
+    const sm8550_dpu9::PanelTopology topo{panelW, panelH, mixers};
+    if (!topo.valid()) return false;
+
     st->topo = topo;
+    st->fbWidth = width;
+    st->fbHeight = height;
+    st->liveSplit2Lm = hwSplit2Lm;
+    st->preservedBoot2Lm = hwSplit2Lm;
+    st->liveVig0SrcSize = v0Src;
+    st->liveVig0OutSize = v0Out;
+    st->liveVig1SrcSize = v1Src;
+    st->liveVig1OutSize = v1Out;
+    st->liveVig1SrcXy = v1Sxy;
     st->refreshHz = (hz == 60u || hz == 90u || hz == 120u || hz == 144u) ? hz : kNuwaDefaultHz;
     const uint32_t decVer = st->io.rdMdss(st->io.cookie, kMdssUbwcDecHwVer);
     const uint32_t fdtHbb = st->io.fdtHbb ? st->io.fdtHbb(st->io.cookie) : 0u;
@@ -579,6 +655,8 @@ static void dpu9Stop(void *ctx) {
     st->ubwcReady = false;
     st->ubwcPipeMask = 0u;
     st->pendingFlushMask = 0u;
+    st->liveSplit2Lm = false;
+    st->preservedBoot2Lm = false;
     for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
     st->liveKeyCount = 0u;
     st->stagedKeyCount = 0u;
@@ -593,8 +671,12 @@ static void dpu9Stop(void *ctx) {
 static bool dpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
     auto *st = static_cast<const Dpu9State *>(ctx);
     if (!st || !st->started) return false;
+    if (st->liveSplit2Lm && isFullscreenLinearBgra(*st, layers, layerCount)) return true;
+    native_dpu::LayerDesc mapped[native_dpu::kMaxLayers]{};
+    const uint32_t n = layerCount < native_dpu::kMaxLayers ? layerCount : native_dpu::kMaxLayers;
+    mapLayersToPanel(*st, layers, n, mapped);
     sm8550_dpu9::rm::Plan plan{};
-    return validateAndPlan(*st, layers, layerCount, plan);
+    return validateAndPlan(*st, mapped, n, plan);
 }
 
 static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
@@ -603,9 +685,25 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
     if (!st || !st->started) return false;
 
     const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount);
+    const bool boot2LmLinear = st->liveSplit2Lm && isFullscreenLinearBgra(*st, layers, layerCount);
     const bool reusePlan = fastFlip && st->hasLayout && !st->blanked && st->lastLayout.matches(nextLayout);
 
-    if (reusePlan) {
+    if (boot2LmLinear && (st->preservedBoot2Lm || reusePlan)) {
+        // Keep the bootloader's calibrated 2-LM VIG0+VIG1 QSEED4 scaler intact for fullscreen linear BGRA;
+        // update both mixer pipes' base address + stride and flush VIG0|VIG1 (0x3).
+        programBoot2LmAddresses(*st, layers[0].iova, layers[0].stride);
+        if (st->preservedBoot2Lm) {
+            st->lastPlan = {};
+            st->lastPlan.count = 2u;
+            st->lastPlan.pipeMask = 0x3u;
+            st->lastPlan.items[0] = {0u, 0u, 0u, 0u, 5u, 0u, 0u, uint16_t(st->topo.sliceWidth()), 0u, uint16_t(st->topo.height)};
+            st->lastPlan.items[1] = {1u, 0u, 0u, 1u, 5u, 0u, uint16_t(st->topo.sliceWidth()), uint16_t(st->topo.width), 0u, uint16_t(st->topo.height)};
+        }
+        st->lastLayout = nextLayout;
+        st->hasLayout = true;
+        st->blanked = false;
+        ++st->fastFlips;
+    } else if (reusePlan && !st->preservedBoot2Lm) {
         uint32_t flushMask = 0u;
         for (unsigned i = 0; i < st->lastPlan.count; ++i) {
             const auto &a = st->lastPlan.items[i];
@@ -618,17 +716,21 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
         st->pendingFlushMask = flushMask;
         ++st->fastFlips;
     } else {
+        native_dpu::LayerDesc mapped[native_dpu::kMaxLayers]{};
+        const uint32_t n = layerCount < native_dpu::kMaxLayers ? layerCount : native_dpu::kMaxLayers;
+        mapLayersToPanel(*st, layers, n, mapped);
         sm8550_dpu9::rm::Plan plan{};
-        if (!validateAndPlan(*st, layers, layerCount, plan)) return false;
+        if (!validateAndPlan(*st, mapped, n, plan)) return false;
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
-            programPipeFull(*st, a, layers[a.layer]);
+            programPipeFull(*st, a, mapped[a.layer]);
         }
         programCtl0Mixers(*st, plan, false);
         st->lastPlan = plan;
         st->lastLayout = nextLayout;
         st->hasLayout = true;
         st->blanked = false;
+        st->preservedBoot2Lm = false;
         ++st->fullPrograms;
     }
 
@@ -671,6 +773,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     if (blankOn) {
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
+        st->preservedBoot2Lm = false;
         for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
         st->liveKeyCount = 0u;
         st->stagedKeyCount = 0u;
@@ -868,7 +971,7 @@ void syncUbwcDiag(void) {
     native_dpu9_stats[4] = int32_t(gDpu9.latches);
     native_dpu9_stats[5] = int32_t(gDpu9.ubwc.highestBankBit);
     native_dpu9_stats[6] = int32_t(gDpu9.ubwcErrors.totalEvents);
-    native_dpu9_stats[7] = 0;
+    native_dpu9_stats[7] = int32_t(gDpu9.topo.mixers | (gDpu9.liveSplit2Lm ? 0x100u : 0u));
     native_dpu9_ubwc_diag[0] = gDpu9.ubwcReady ? 1u : 0u;
     native_dpu9_ubwc_diag[1] = gDpu9.ubwcDecVer;
     native_dpu9_ubwc_diag[2] = gDpu9.ubwcMdss144;
