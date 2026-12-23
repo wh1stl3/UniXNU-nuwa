@@ -32,13 +32,12 @@
 
 	/*
 	 * 单一连续 DRAM 范围是硬要求（UniXNU scripts/unixnu/devicetree.py 的 ADT 交接只接受一个
-	 * 连续 /memory 区间）。采用 fuxi / pubglite55-UniXNU-nuwa iOS 27 已验证的 8 GiB 交接窗口：
-	 * 在高 DRAM bank 0x8c0000000..0xb00000000 中从 0x8c0004000 起到 0xac0004000，
-	 * 距顶端动态保留区（~0xb0000000）约 1 GiB。
+	 * 连续 /memory 区间）。8 GB / 12 GB 通用安全启动窗口：0x8c0004000..0x9c0004000 (4 GiB)，
+	 * 其余物理 DRAM 通过 xnu-12377 nuwa-window-outside-memory-adoption.patch 动态采纳。
 	 */
 	memory@80000000 {
 		device_type = "memory";
-		reg = <0x08 0xc0004000 0x02 0x00000000>;
+		reg = <0x08 0xc0004000 0x01 0x00000000>;
 	};
 
 	/*

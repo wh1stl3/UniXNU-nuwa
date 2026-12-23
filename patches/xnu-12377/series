@@ -38,3 +38,4 @@ nuwa-block-descriptor-pac.patch
 sheng-psci-idle.patch
 sheng-edge-prime-cpu.patch
 nuwa-appleid-compat-inject.patch
+nuwa-window-outside-memory-adoption.patch
