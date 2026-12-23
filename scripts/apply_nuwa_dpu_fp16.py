@@ -240,7 +240,7 @@ def patch_text(text: str) -> tuple[str, bool]:
         '        const uint32_t outX0=mdp[(kVig[0]+0x10)/4],outX1=mdp[(kVig[1]+0x10)/4];\n'
         '        native_legacy_direct[28]=outX0;native_legacy_direct[29]=outX1;\n'
         '        unsigned fp16=1;PE_parse_boot_argn("dpu-fp16",&fp16,sizeof(fp16));dpuFp16=(fp16!=0);\n'
-        '        unsigned gc=1;PE_parse_boot_argn("dpu-fp16-gc",&gc,sizeof(gc));dpuFp16Gc=(gc!=0);\n'
+        '        unsigned gc=0;PE_parse_boot_argn("dpu-fp16-gc",&gc,sizeof(gc));dpuFp16Gc=(gc!=0);\n'
         '        unsigned scale=1;PE_parse_boot_argn("dpu-scale",&scale,sizeof(scale));\n'
         '        curFp16=false;pendingFp16=false;stagedFp16=false;shownFp16=false;prevScaledFp16=false;\n'
         '        dpuScale=false;programmedScale=false;pendingScaled=false;shownScaled=false;\n'

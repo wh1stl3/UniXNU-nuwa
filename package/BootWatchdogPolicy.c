@@ -48,11 +48,11 @@ static const char lite_jobs[]=
  "com.apple.momentsd,com.apple.adprivacyd,com.apple.fitnesscoachingd,com.apple.metrickitd,com.apple.symptomsd-diag,com.apple.ASPCarryLog,"
  // Spam/crash storms observed on 22G100 (7f6cdd8 SHLOG001 & live syslog, a5bf52e SHLOG001): voicemaild (vmd) burned 70% CPU and spammed
  // ~200 syslog lines/sec, nearbyd and mobileassetd crash-loop every 10s, and lskdd/airplayd crashed 153 times in 2 minutes flooding msgbuf.
- "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.mobileassetd,com.apple.lskdd,com.apple.airplayd,"
+ "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.lskdd,com.apple.airplayd,"
  // Stage 2A thermal fix: disable cameracaptured (150 MB OOM loop + .nm_probe spam) until Stage 3 camera HAL.
  // Stage 2B enables patched 24A446 bluetoothd + QcaBTType0.dylib + BlueTool.
  // Stage 2C: SoftwareAES unblocks IOKit busy=0 -> en0 up; gamed (missing group container/fairplayd) and dasd (companion coreduetd/duetexpertd disabled) hit +[NSURL fileURLWithPath:nil] NSInvalidArgumentException.
- "com.apple.cameracaptured,com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed,com.apple.dasd";
+ "com.apple.cameracaptured,com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon enabled for the
