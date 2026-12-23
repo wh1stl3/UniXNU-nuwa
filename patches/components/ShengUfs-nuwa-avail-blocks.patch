@@ -1,0 +1,27 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1944,6 +1944,23 @@
+ 
+ extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
+ 
++extern "C" bool native_ufs_store_avail_blocks (uint64_t *availBlocks, uint64_t *userdataBlocks)
++{
++  if (availBlocks) *availBlocks = 0;
++  if (userdataBlocks) *userdataBlocks = 0;
++  if (!availBlocks || !gStoreGeometry.valid || !gHost.ready || gStoreGeometry.last < gStoreGeometry.first) return false;
++  const uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
++  const uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
++  const uint64_t reserve = reserveBlocks ();
++  if (userdataBlocks) *userdataBlocks = partition;
++  if (reserve >= partition || !gStoreGeometry.imageBytes || imageBlocks > partition - reserve ||
++      1024 >= (partition - reserve) - imageBlocks) {
++    return false;
++  }
++  *availBlocks = (partition - reserve) - imageBlocks - 1024;
++  return true;
++}
++
+ // Returns 1 and the first absolute 4096-byte LBA of the window, 0 on refusal (reason in *why, may be null).
+ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const char **why)
+ {

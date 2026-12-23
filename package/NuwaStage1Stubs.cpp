@@ -45,7 +45,9 @@ void sheng_board_clock_probe(void) {}
 void sheng_ethernet_probe(void) {}
 void sheng_gpu_pool_probe(void) {}
 void sheng_keyboard_probe(void) {}
+#ifndef NUWA_SOFTWARE_AES
 void sheng_software_aes_probe(void) {}
+#endif
 #ifndef NUWA_VIDEO
 void sheng_video_probe(void) {}
 #endif
@@ -65,6 +67,8 @@ char native_video_fw_error[1][200] = {{0}};
 volatile uint32_t native_video_fw_errors = 0;
 char native_video_fw_text[1][100] = {{0}};
 volatile uint32_t native_video_fw_lines = 0;
+#endif
+#ifndef NUWA_CAMERA
 void nuwa_camera_probe(void) {}
 #endif
 
@@ -72,15 +76,20 @@ void nuwa_camera_probe(void) {}
 void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
 int native_aks_per_user_not_found(void) { return 0; }
 int native_aks_soft_screen_lock(void) { return 0; }
+#ifndef NUWA_DPU9
+void nuwa_dpu9_backend_probe(void) {}
 int native_dpu_retain_ubwc_companion(void) { return 0; }
 int native_dpu_set_scanout_slot(void) { return 0; }
 bool native_dpu_ubwc_companion_matches(uint64_t, const void *, bool cur_active) { return !cur_active; }
 int native_dpu_ubwc_ready(void) { return 0; }
+#endif
 void sheng_display_standby_notify(void) {}
 void sheng_display_standby_wait_awake(void) {}
-void sheng_dpu_vblank_arm(void) {}
+#ifndef NUWA_VBLANK
+void sheng_dpu_vblank_arm(bool) {}
 uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
-int sheng_dpu_vblank_register(void) { return -1; }
+int sheng_dpu_vblank_register(void (*)(void *), void *) { return -1; }
+#endif
 void sheng_gpu_note_display_wait(void) {}
 void sheng_usb_probe(void) {}
 // ArmCpu 13a27d4 weak_import: nuwa has no external display output.

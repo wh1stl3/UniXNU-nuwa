@@ -478,6 +478,18 @@ compile_cpp(KITS / 'ThermalProbe.cpp', OUT / 'ThermalProbe.o', ('-I', str(KITS))
 compile_cpp(KITS / 'NuwaPanelProbe.cpp', OUT / 'NuwaPanelProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaHapticsProbe.cpp', OUT / 'NuwaHapticsProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaFlashProbe.cpp', OUT / 'NuwaFlashProbe.o', ('-I', str(KITS)))
+dpu9_sources = []
+vblank_sources = []
+if BUILD == '24A446':
+    dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
+    compile_cpp(KITS / 'NuwaDpu9Backend.cpp', OUT / 'NuwaDpu9Backend.o', dpu9_extra)
+    dpu9_sources = [
+        KITS / 'NuwaDpu9Backend.cpp',
+        ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
+        *sorted((ROOT / 'kits/Sm8550Platform/dpu').glob('*.h')),
+    ]
+    compile_cpp(KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS)))
+    vblank_sources = [KITS / 'NuwaVblank.cpp']
 gpu_includes = tuple(
     x for d in (
         'kits/sheng',
@@ -648,8 +660,12 @@ if ENABLE_QCA_BT:
     for directory in ('include', 'src', 'shim', 'out/linux'):
         bt_sources += sorted((qca / directory).rglob('*.h'))
 
+if BUILD == '24A446':
+    hw_objects.append(OUT / 'NuwaDpu9Backend.o')
+    hw_objects.append(OUT / 'NuwaVblank.o')
+    stub_flags = ('-DNUWA_DPU9=1', '-DNUWA_VBLANK=1', *stub_flags)
 if BUILD == '22G100':
-    stub_flags = ('-DNUWA_VIDEO=1', *stub_flags)
+    stub_flags = ('-DNUWA_VIDEO=1', '-DNUWA_CAMERA=1', *stub_flags)
     # Video: SM8550 iris VPU (QcomIris), its clock/SMMU helpers, and VideoToolbox paravirtualized codecs.
     # Firmware vpu30_4v.mbn comes from the Data addon (firmware_tools = scripts/stage-video-firmware.py).
     iris = DEVICE / 'drivers/QcomIris'
@@ -686,6 +702,106 @@ if BUILD == '22G100':
                       ROOT / 'scripts/build-camera-hal.py', ROOT / 'scripts/sanitize-camera-d64.py',
                       DEVICE / 'camera/NuwaIspCapture.m', DEVICE / 'camera/NuwaCameraFill.h',
                       DEVICE / 'camera/vcp_hevc.cfg']
+elif BUILD == '24A446':
+    stub_flags = ('-DNUWA_VIDEO=1', *stub_flags)
+    # Video: SM8550 iris VPU30 (QcomIris), clock/SMMU helpers, and VideoToolbox paravirtualized codecs.
+    # Note: QcomMdt.c and QcomRpmh.c are already compiled in adsp_objects.
+    iris = KITS / 'video/QcomIris'
+    iris_dep = iris / 'deps/linux/drivers/media/platform/qcom/iris'
+    iris_out = OUT / 'qcom-iris'
+    iris_out.mkdir(parents=True, exist_ok=True)
+    plat = ROOT / 'kits/Sm8550Platform'
+    iris_c_sources = sorted((iris / 'src').glob('*.c')) + [iris_dep / 'iris_vpu_buffer.c']
+    iris_c_extra = ('-Os', '-I', str(iris / 'include'), '-I', str(iris / 'src'), '-I', str(iris / 'shim'),
+                    '-I', str(iris_dep), '-I', str(ROOT / 'kits/ArmSmmu4K'))
+    for src in iris_c_sources:
+        obj = iris_out / (src.stem + '.o')
+        compile_c(src, obj, extra=iris_c_extra)
+        video_objects.append(obj)
+    for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
+        compile_c(plat / (stem + '.c'), OUT / (stem + '.o'),
+                  extra=('-I', str(plat), '-I', str(ROOT / 'kits/ArmSmmu4K'), '-Os'))
+        video_objects.append(OUT / (stem + '.o'))
+    iris_cpp_flags = ('-Os', '-I', str(KITS), '-I', str(KITS / 'video'), '-I', str(iris / 'include'),
+                      '-I', str(iris / 'kernel'), '-I', str(iris / 'shim'), '-I', str(iris_dep),
+                      '-I', str(plat), '-I', str(ROOT / 'kits/ArmSmmu4K'))
+    for src in (KITS / 'video/NuwaVideoProbe.cpp', KITS / 'video/NuwaVideoToolboxProbe.cpp',
+                iris / 'kernel/IrisMedia.cpp', iris / 'kernel/VtHost.cpp', iris / 'kernel/VtParavirt.cpp'):
+        compile_cpp(src, OUT / (src.stem + '.o'), iris_cpp_flags)
+    vp_late = OUT / 'VtParavirt.late.o'
+    _late_transform_macho(OUT / 'VtParavirt.o', vp_late, '__GLOBAL__sub_I_VtParavirt.cpp')
+    video_objects += [OUT / 'NuwaVideoProbe.o', OUT / 'NuwaVideoToolboxProbe.o',
+                      OUT / 'IrisMedia.o', OUT / 'VtHost.o', vp_late]
+    video_sources = [
+        KITS / 'video/NuwaVideoProbe.cpp',
+        KITS / 'video/NuwaVideoToolboxProbe.cpp',
+        KITS / 'video/AppsSmmuLock.h',
+        KITS / 'video/QcomMdt.h',
+        KITS / 'video/QcomRpmh.h',
+        KITS / 'video/QcomScm.h',
+        KITS / 'adsp/NuwaModemFat.h',
+        iris / 'tools/source-lock.json',
+        iris / 'kernel/IrisMedia.cpp',
+        iris / 'kernel/VtHost.cpp',
+        iris / 'kernel/VtParavirt.cpp',
+        plat / 'Sm8550VideoCc.c',
+        plat / 'Sm8550AppsSmmu.c',
+        *iris_c_sources,
+        *sorted(iris_dep.glob('*.h')),
+    ]
+    for directory in ('include', 'kernel', 'shim', 'src'):
+        video_sources += sorted((iris / directory).glob('*.h'))
+
+aes_objects = []
+aes_sources = []
+if BUILD == '24A446':
+    stub_flags = ('-DNUWA_SOFTWARE_AES=1', *stub_flags)
+    aes_abi_path = ROOT / 'scripts/software-aes-24A446.json'
+    aes_abi = json.loads(aes_abi_path.read_text())
+    aes_slide = int(aes_abi.get('collection_slide', '0'), 16)
+    aes_slots = [(int(t, 16), int(d, 16)) for t, d in aes_abi['slots']]
+    aes_src_dir = ROOT / 'drivers/SoftwareAES'
+    if not (aes_src_dir / 'NativeAES.cpp').is_file():
+        aes_src_dir = DEVICE / 'drivers/SoftwareAES'
+    aes_out = OUT / 'software-aes'
+    aes_out.mkdir(parents=True, exist_ok=True)
+    aes_flags = ('-DNATIVE_AES_DARWIN26=1', '-mgeneral-regs-only', '-I', str(aes_src_dir),
+                 '-I', str(ROOT / '.cache/xnu-work/osfmk'))
+    compile_cpp(aes_src_dir / 'NativeAES.cpp', aes_out / 'NativeAES.o', aes_flags)
+    aes_raw = (aes_out / 'NativeAES.o').read_bytes()
+    aes_found = object_symbols(aes_raw)
+    aes_entries = object_vtable(aes_raw, aes_found, '__ZTV9NativeAES', len(aes_slots))
+    require(all(aes_entries), f'__ZTV9NativeAES: expected {len(aes_slots)} entries')
+    for i, (name, word) in enumerate(aes_entries):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == aes_slots[i][1],
+                f'__ZTV9NativeAES slot {i} ({name}) signed with original diversity {aes_slots[i][1]:#x}')
+    aes_bindings = {n: int(v, 16) + aes_slide for n, v in aes_abi['bindings'].items()}
+    AES_DATA = {
+        '__ZN16IOAESAccelerator10_aes_devswE', '__ZN16IOAESAccelerator10_aes_majorE',
+        '__ZN16IOAESAccelerator10gMetaClassE', '__ZN16IOAESAccelerator10superClassE',
+        '__ZN16IOAESAccelerator9metaClassE', '__ZN16IOAESAccelerator13_aes_devArrayE',
+        '__ZN16IOAESAccelerator8_devLockE', '__ZTV16IOAESAccelerator',
+        '__ZN19IOCryptoAccelerator10gMetaClassE', '__ZN19IOCryptoAccelerator10superClassE',
+        '__ZN19IOCryptoAccelerator9metaClassE',
+    }
+    aes_text, aes_addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(aes_bindings.items()):
+        if name in AES_DATA:
+            aes_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            aes_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            aes_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (aes_out / 'aes-bindings.S').write_text(aes_text)
+    (aes_out / 'aes-addresses.S').write_text(aes_addresses)
+    for stem in ('aes-bindings', 'aes-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+             aes_out / f'{stem}.S', '-o', aes_out / f'{stem}.o'])
+    aes_late = aes_out / 'NativeAES.late.o'
+    _late_transform_macho(aes_out / 'NativeAES.o', aes_late, '__GLOBAL__sub_I_NativeAES.cpp')
+    compile_cpp(KITS / 'SoftwareAesProbe.cpp', aes_out / 'SoftwareAesProbe.o', ('-I', str(KITS)))
+    aes_objects = [aes_late, aes_out / 'aes-bindings.o', aes_out / 'aes-addresses.o', aes_out / 'SoftwareAesProbe.o']
+    aes_sources = [aes_abi_path, aes_src_dir / 'NativeAES.cpp', aes_src_dir / 'OriginalAESABI.h',
+                   KITS / 'SoftwareAesProbe.cpp']
 
 compile_cpp(KITS / 'NuwaStage1Stubs.cpp', OUT / 'NuwaStage1Stubs.o', stub_flags)
 
@@ -933,8 +1049,6 @@ else:
 
 compile_cpp(KITS / 'nuwa-usb-debug/NuwaUsbDebug.cpp', OUT / 'NuwaUsbDebug.o',
             ('-I', str(KITS), '-I', str(KITS / 'nuwa-usb-debug'), '-I', str(KITS / 'nuwa-touch'), '-I', str(KITS / 'common')))
-compile_cpp(KITS / 'NuwaUnportedDrivers27.cpp', OUT / 'NuwaUnportedDrivers27.o',
-            ('-I', str(KITS), '-I', str(KITS / 'nuwa-usb-debug'), '-I', str(KITS / 'nuwa-touch'), '-I', str(KITS / 'common')))
 compile_c(KITS / 'nuwa-usb-debug/NuwaAutotestCore.c', OUT / 'NuwaAutotestCore.o',
           extra=('-I', str(KITS / 'nuwa-usb-debug')))
 
@@ -945,7 +1059,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'KeyStoreProbe.o', keyevents_late,
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaUnportedDrivers27.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *usb_objects])
+     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
 
 if ENABLE_QCA_BT:
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
@@ -954,16 +1068,30 @@ if ENABLE_QCA_BT:
                    '_nuwa_flash_probe'):
         require(sum(line.split()[-2:] == ['T', symbol] for line in symbols) == 1,
                 f'missing or duplicate Bluetooth archive definition: {symbol}')
-if BUILD == '22G100':
+if BUILD in ('22G100', '24A446'):
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
-    for symbol in ('_sheng_video_probe', '_qcom_iris_video_publish', '_vt_paravirt_attach',
-                   '_nuwa_camera_probe', '_nuwa_camera_service_start'):
+    required_syms = ['_sheng_video_probe', '_qcom_iris_video_publish', '_vt_paravirt_attach']
+    if BUILD == '22G100':
+        required_syms += ['_nuwa_camera_probe', '_nuwa_camera_service_start']
+    else:
+        required_syms += [
+            '_nuwa_video_probe', '_nuwa_video_status_row', '_nuwa_video_diag_dump',
+            '_nuwa_dpu9_backend_probe', '_native_dpu_ubwc_ready', '_native_dpu_set_scanout_slot',
+            '_native_dpu_retain_ubwc_companion', '_native_dpu_ubwc_companion_matches',
+            '_sheng_dpu_vblank_register', '_sheng_dpu_vblank_arm',
+            '_sheng_dpu_vblank_last_abs', '_nuwa_vblank_get_stats',
+            '_nuwa_vblank_set_suspended',
+        ]
+    for symbol in required_syms:
         require(sum(line.split()[-2:] == ['T', symbol] for line in symbols) == 1,
-                f'missing or duplicate Video/Camera archive definition: {symbol}')
+                f'missing or duplicate Video/Camera/DPU9 archive definition: {symbol}')
 
 sources = [
     *bt_sources,
+    *dpu9_sources,
+    *vblank_sources,
     *video_sources,
+    *aes_sources,
     *ioa2_sources,
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
     ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
@@ -1056,7 +1184,6 @@ sources = [
     KITS / 'GeniI2c.h',
     ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c',
     KITS / 'nuwa-usb-debug/NuwaUsbDebug.cpp',
-    KITS / 'NuwaUnportedDrivers27.cpp',
     KITS / 'nuwa-usb-debug/NuwaAutotestCore.c',
     *([
         USB / 'QcomDwc3.cpp',

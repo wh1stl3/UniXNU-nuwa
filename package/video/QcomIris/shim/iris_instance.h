@@ -5,6 +5,10 @@
 #ifndef QCOM_IRIS_SHIM_INSTANCE_H
 #define QCOM_IRIS_SHIM_INSTANCE_H
 #include <linux/types.h>
+#ifdef __clang__
+/* Upstream Linux iris_vpu_buffer.{c,h} (SHA-256 locked) has unused parameters in helper signatures. */
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#endif
 
 #define v4l2_fourcc(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
 #define V4L2_PIX_FMT_NV12 v4l2_fourcc('N', 'V', '1', '2')

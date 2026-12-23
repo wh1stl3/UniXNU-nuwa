@@ -193,3 +193,29 @@
   - 因 USB 净掉电（`ma < 0`），验收后已按规则 `reboot-fastboot` 回 fastboot 省电（`product: nuwa`）。
   - **待人工终验项**：蓝牙耳机实际听声、外放与人声麦克风录音回放。
   - **遗留观察项**：`klog` 存在 `Sandbox: backboardd(64) deny(1) iokit-set-properties iokit-class:NativeLegacyDisplay property:IOMFBBrightnessLevel` 刷屏，以及启动峰值时 `THERM cpu=88.4C`（静置息屏回落至 `45.1C`）。
+
+## Stage 2C + 提帧优化：VPU30 + DPU9 + SoftwareAES + NUWADLT1 + HW VBlank/GPU DCVS（2026-12-23，实机双启验收 PASS）
+
+- **构建产物**：
+  - `vendor_boot_bk35.img`（sha256 `82312b06e02006fbe1b174c20432442d6f9df9ca732f0de4af216fe76d14f182`）
+  - `vendor_boot_bk36.img`（sha256 `d62e8fd38e87428bf67a8791bf46165960cc4b2c0ff08518db6bbe89473f116e`，增量构建 **1m52s**，复用 `xnu-objects`/`upstream-archives`/`board-bootprogress`/`board-display`，`prelink` 0 unresolved / 4 Image4 stubs，`bk check inputs --deny-history` `189 unique files, 0 failures`，`BOOT_ARGS` 保持 **569 B** / `boot-progress=2`）。
+- **核心移植与提帧优化**：
+  - **`QcomIris` VPU30 硬解（`24A446`）**：`package/video/QcomIris/kernel/VtHost.cpp` 恢复 iOS 27 `IOSurfaceRootUserClient` 布局（`LockResultBytes = 0xc68`、`view.size = u64(0x20)`、`view.format = u32(0x48)`、`view.planes = u32(0x58)`、`at = 0x88 + p * 0x98`）；`shim/linux/types.h` 以 `#ifndef __cplusplus` 隔离 Linux 2 参数 `ALIGN` 宏；`NuwaVideoProbe.cpp` 导出 `sheng_video_probe` 并隔离未使用的 LUN4 fallback（直接经 VFS 读取 `gpuaddon.bin` 已内置的 `vpu30_4v.mbn`）。
+  - **`NuwaDpu9Backend.cpp`（DPU 9.0 CSC10 `NV12/P010` + UBWC 4.0）**：自 `UniXNU-sheng/package/ShengDpu9Backend.cpp` 适配至 `nuwa`（`1440×3200`、单 mixer 仅刷 `kCtlFlushLm0`、移除 NT36532E video-mode `kCapVfpDcs`、`splash 0xb8000000`、`120 Hz`）；主机 ASan/UBSan 单测 `package/tests/nuwa_dpu9_backend_host.cpp` PASS。
+  - **`SoftwareAES`（`24A446`）**：从真实 `24A446` `kernelcache.decompressed`（`fa07057b…`）提取并校验 `scripts/software-aes-24A446.json`（`collection_slide: 0x0`、`181/181` PAC diversities 与 `26C5035r` 保序一致、`instance_size: 0x120`、`getAlgorithmName() -> "AES-CBC"`、`69` bindings 含 11 数据符号全过校验）；接入 `UniXNU-upstream/drivers/SoftwareAES/NativeAES.cpp`（`-DNATIVE_AES_DARWIN26=1`）与 `package/SoftwareAesProbe.cpp`（导出 `nuwa_aes_*` 封装）。
+  - **D10/D11 `NUWADLT1` 4 档稀疏 Data 自动扩容（`92/206/210/450 GiB`）**：在 `macos-vm` 基于 `100 GiB` `data.dbr`（`2bc2abd5…`）派生 `92`（APFS 无损缩容 `fsck_apfs -n` exit 0）/ `206` / `210` / `450 GiB`（均保留 UUID `0BAA9208-4C2C-44A5-A57A-B134ABD0F66E`），打包为 `21,108 B` 的 `.cache/data-deltas-24A446.bin`（`9b3d4bec…`，不入 Git）；新增 `patches/components/ShengUfs-nuwa-avail-blocks.patch` 与 `patches/components/RamBlock-nuwa-data-deltas.patch`，接入 `profiles/nuwa-ios27/stage_board_storage.py`。
+  - **硬件 VBlank IRQ + GPU DCVS 提帧优化**：从 iOS 16 `ae91485:package/power/NuwaBacklight.cpp` 迁回 `package/NuwaVblank.cpp`（`GIC_SPI 83` / `INTID 115`，`INTF_1_TEAR RD_PTR`，`IOSimpleLock` + 息屏 `nuwa_vblank_set_suspended` 挂起/唤醒）；`package/BootWatchdogPolicy.c` `PE_builtin_boot_args` 启用 `gpu-dcvs-span=1 gpu-dcvs-display-top=1 gpu-dcvs-min=3 gpu-dcvs-active-min=5`（`cpufreq-boost-max-c` 维持 `68°C` 安全裕度）。
+  - **沙盒刷屏与守护进程止血 + 清空临时桩**：`package/LegacyDisplayProbe.cpp` 增加 `display->setProperty("NativeSandboxGrantProcess", "backboardd")` 消除 `IOMFBBrightnessLevel` 刷屏；**彻底删除 `package/NuwaUnportedDrivers27.cpp`**（`NuwaUsbDebug.cpp` 中 Stage 3 `CAM`/`BB`/`GPU_DIAG` 直接输出 `n/a`）。针对 `SoftwareAES` 解除 `IOKIT busy=0` 后 `en0` 上线触发的 `gamed`/`dasd` `sig6`（`+[NSURL fileURLWithPath:nil]`），在 `lite_jobs[]` 隔离 `com.apple.gamed,com.apple.dasd`。
+- **实机双启与提帧验收结果（`fe5ed56e` `slot b`，`COM3`）**：
+  - **提帧前后对比（`120 Hz`，`DBV=340`，`mode=122`）**：`bk34`（`VB en=0`）`fps=21.9 dir_fps=21.0 pk=43.3/42.4 avg=33.7` → **`bk36`（`VB en=1`）实时满帧 `fps=119.9 dir_fps=119.9 pk=120.1/120.1 avg=70.3`**（`flips=744 dir=744 cpy=0`、`VB en=1 irq=753 sp=0 flt=0`、`SWP2 ok=745 rej=0`）；`10× swipe` 窗口（含 COM3 串口往返间隙）`avg=66.1`（前窗口 `avg=89.1`，累计 `5,315` 次翻转 `SWP2 ok=5315 rej=0`、`VB irq=5278 sp=0 flt=0`）。
+  - **`SoftwareAES` 与 IOKit 静默**：`AES rc=1 kat=1 reg=1 if=1 done=3`，**`IOKIT busy=0 (quiet)`**（iOS 27 首次）。
+  - **`QcomIris` VPU30**：`VPU st=6 state=2 err=0 fw=0 rpmh=7 cc=0 irq=2 rec=0 | VTPV st=2/1 op=1 msg=1 e=0(0:0)`。
+  - **D10/D11 `NUWADLT1` 双启持久化**：Boot #1（`bk35`）`DATA st=3 hdr=1 gib=206 lba=73bd8a pgs=54001664 er=0 bm=4454us rej=0 why=ok`；Boot #2（`bk35` & `bk36`）**`DATA st=2 hdr=0 gib=206 lba=73bd8a pgs=54001664 pres=324123 er=0 bm=4378us rej=0 why=ok`**，**`RTC restored=1 saves=0 errs=0`**。
+  - **息屏/唤醒（`bk35`）**：1 轮 `key power 120` 正常（息屏 `SLEEP phase=2 wifi_m3=1 bl=0/0 cpu=58.1C`；唤醒 `entries=1 pwr_wakes=1 asleep_ms=10637 bl=340/340 PANEL peak=120Hz WIFI sta=1 bss=20 m3=1/1/0`，唤醒瞬间 `pk=117.8/118.5 FPS`）。
+  - **零回归与崩溃清零**：`IOMFBBrightnessLevel_DENIALS=0`；**`crashes=1`**（`gamed`/`dasd` 已彻底消失，仅剩既有 `spotlightknowledged` SIGTRAP）；`WIFI bss=25 sc=1 err=0`、`BT st=2 rc=0 tx=248163 rx=24157`、`SPK amps=3 err=0`、`AUDIO st=60 mic=1 ioa2=1/0`、`HAPTICS st=3`、`FLASH st=2`、`UCSI st=9 pd=5 err=0`、`ADDN files=20 wr=0 same=20 fail=0 err=0`。
+  - 验收后已回 `fastboot`（`product: nuwa`）降温省电。
+- **待人工终验项**：
+  1. 拔 PC USB 改接墙充 + ATK-C2 实测 PD/PPS 协商报文与快充功率；
+  2. 蓝牙耳机配对与实际听声；
+  3. 外放与人声麦克风录音回放；
+  4. 视频硬解肉眼色彩复核（`NV12/P010 CSC10` 是否零偏色）与 `120 Hz` 肉眼观感。

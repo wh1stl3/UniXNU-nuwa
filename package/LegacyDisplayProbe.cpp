@@ -779,6 +779,7 @@ extern void sheng_backlight_probe(void);
 extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
 extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));
 extern "C" void nuwa_rtc_persist_start(void) __attribute__((weak_import));
+extern "C" void nuwa_dpu9_backend_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
@@ -886,6 +887,7 @@ void native_legacy_display_late_probe(void) {
     if (sheng_keyboard_probe) sheng_keyboard_probe();
     if (sheng_sleep_probe) sheng_sleep_probe();
     if (nuwa_rtc_persist_start) nuwa_rtc_persist_start();
+    if (nuwa_dpu9_backend_probe) nuwa_dpu9_backend_probe();
     sheng_dpu_probe();
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
@@ -957,6 +959,7 @@ void native_legacy_display_late_probe(void) {
                     if(native_legacy_probe_match)attached=display->attach(nub);
                     if(attached){native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;}
                     if(started && phase==4) {
+                        display->setProperty("NativeSandboxGrantProcess", "backboardd");
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
                         {
                             uint32_t before=0;

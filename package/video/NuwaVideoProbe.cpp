@@ -16,7 +16,9 @@
 #include <sys/vnode.h>
 #include "AppsSmmuLock.h"
 #include "QcomIrisDevice.h"
+#ifdef NUWA_VIDEO_LUN4_FALLBACK
 #include "../adsp/NuwaModemFat.h"
+#endif
 
 extern "C" {
 #include "QcomMdt.h"
@@ -29,8 +31,10 @@ extern "C" {
 
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+#ifdef NUWA_VIDEO_LUN4_FALLBACK
 bool nuwa_adsp_lun4_done(void) __attribute__((weak_import));
 int native_ufs_read_lun_blocks(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
+#endif
 extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile int native_gpu_addon_stage __attribute__((weak_import));
 void qcom_iris_video_publish(void) __attribute__((weak_import));
@@ -290,9 +294,11 @@ struct VpuFwHandle {
     uint64_t size;
 };
 
+#ifdef NUWA_VIDEO_LUN4_FALLBACK
 static bool vpuLun4Read(void *, uint64_t lba, uint32_t blocks, void *dst) {
     return native_ufs_read_lun_blocks(4u, lba, blocks, dst) != 0;
 }
+#endif
 
 static int vpuVfsOpen(VpuFwHandle **out, uint64_t *size) {
     static const char kAddonFwPath[] = "/private/var/ngpu/firmware/qcom/sm8550/sheng/vpu30_4v.mbn";
@@ -338,6 +344,9 @@ static int vpuFwOpen(VpuFwHandle **out, uint64_t *size) {
     *out = nullptr;
     *size = 0;
     if (vpuVfsOpen(out, size) == 0) return 0;
+#ifndef NUWA_VIDEO_LUN4_FALLBACK
+    return -ENOENT;
+#else
     NuwaModemFat::Fs *fs = static_cast<NuwaModemFat::Fs *>(IOMallocZeroData(sizeof(NuwaModemFat::Fs)));
     if (!fs) return -ENOMEM;
     bool mounted = fs->mountFromGpt(vpuLun4Read, nullptr, "modem_b") ||
@@ -370,6 +379,7 @@ static int vpuFwOpen(VpuFwHandle **out, uint64_t *size) {
     *out = h;
     *size = sz;
     return 0;
+#endif
 }
 
 static int vpuFwRead(void *context, uint64_t offset, void *to, size_t length) {
@@ -687,9 +697,11 @@ void vpuInitThread(void *, wait_result_t) {
         IOSleep(250);
     }
     IOSleep(2000);
+#ifdef NUWA_VIDEO_LUN4_FALLBACK
     if (&nuwa_adsp_lun4_done != nullptr) {
         for (unsigned i = 0; i < 150u && !nuwa_adsp_lun4_done(); ++i) IOSleep(100);
     }
+#endif
     if (&native_gpu_addon_stage != nullptr) {
         for (unsigned i = 0; i < 300u && __atomic_load_n(&native_gpu_addon_stage, __ATOMIC_RELAXED) < 1; ++i) IOSleep(100);
     }
@@ -791,6 +803,10 @@ extern "C" void nuwa_video_probe(void) {
     if (kernel_thread_start(vpuInitThread, nullptr, &th) == KERN_SUCCESS && th) {
         thread_deallocate(th);
     }
+}
+
+extern "C" void sheng_video_probe(void) {
+    nuwa_video_probe();
 }
 
 extern "C" void nuwa_video_status_row(char *buf, size_t cap) {

@@ -22,6 +22,7 @@ def main() -> int:
     env = build_env(ctx, modules)
     sync_private_copy(UPSTREAM_ROOT / 'drivers/GopFramebuffer', ctx.tree / 'drivers/GopFramebuffer')
     sync_private_copy(UPSTREAM_ROOT / 'drivers/NativeIOA2Audio', ctx.tree / 'drivers/NativeIOA2Audio')
+    sync_private_copy(UPSTREAM_ROOT / 'drivers/SoftwareAES', ctx.tree / 'drivers/SoftwareAES')
     sync_private_copy(BOARD_ROOT / 'drivers/QcaBluetooth', ctx.tree / 'drivers/QcaBluetooth')
     prepare_sheng_hid_input(ctx)
     run_cmd(['python3', ctx.tree / 'scripts/build-nuwa-legacy-display-27.py'],

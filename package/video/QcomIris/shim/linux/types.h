@@ -15,7 +15,9 @@ typedef int32_t s32;
 typedef int64_t s64;
 #define BIT(n) (1U << (n))
 #define SZ_4K 0x1000
+#ifndef __cplusplus
 #define ALIGN(x, a) (((x) + ((__typeof__(x))(a) - 1)) & ~((__typeof__(x))(a) - 1))   /* __ALIGN_KERNEL */
+#endif
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define __maybe_unused __attribute__((unused))
