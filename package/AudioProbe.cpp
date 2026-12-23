@@ -809,6 +809,9 @@ void startOutput() {
     // so do not wipe gAudio.out here (clearing on start races with short UI clicks written ahead of Start).
     gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
     c->out_frames = 0;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    gAudio.ioa2OutPos = 0;
+#endif
     gAudio.inFlight = 0;
     gAudio.statusRead = false;
     gAudio.running = true;
@@ -1609,18 +1612,21 @@ extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
     const int mic = gAudio.micReady ? 1 : (native_mic_capture[0] < 0 ? (int)native_mic_capture[0] : (int)native_mic_stats[0]);
     int ioa2Pub = 0;
     int ioa2Starts = 0;
+    unsigned ioa2Vol = 0;
+    unsigned peak = (unsigned)(native_audio_service[7] & 0xffff);
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     if (gAudio.ioa2) {
         ioa2Pub = (int)__atomic_load_n(&gAudio.ioa2->published, __ATOMIC_ACQUIRE);
         ioa2Starts = (int)__atomic_load_n(&gAudio.ioa2->speaker_starts, __ATOMIC_RELAXED);
+        ioa2Vol = (unsigned)__atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED);
     }
 #endif
     snprintf(buf, cap,
-             "AUDIO st=%d rc=%d map=%#x tx=%d rx=%d amps=%x/%x/%x mic=%d ioa2=%d/%d",
+             "AUDIO st=%d rc=%d map=%#x tx=%d rx=%d amps=%x/%x/%x mic=%d ioa2=%d/%d vol=%u pk=%u",
              st, rc, (unsigned)native_audio_stats[3],
              (int)native_audio_stats[4], (int)native_audio_stats[5],
              (unsigned)native_audio_stats[6], (unsigned)native_audio_stats[7], (unsigned)native_audio_stats[8],
-             mic, ioa2Pub, ioa2Starts);
+             mic, ioa2Pub, ioa2Starts, ioa2Vol, peak);
 }
 
 extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {

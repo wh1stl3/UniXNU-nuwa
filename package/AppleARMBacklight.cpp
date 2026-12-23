@@ -68,7 +68,7 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
-constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 200, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 0x400;
+constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 200, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 650;
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240, kSleepPowerDelayMs = 1500;
 bool gPanel = false;
 volatile bool gDisplayPowered = true;
@@ -685,11 +685,14 @@ public:
                 onDisplayPower(on);
                 uint32_t goal = on ? __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE) : 0u;
                 if (on && goal < kPanelMinLevel) goal = kPanelDefaultLevel;
+                const uint32_t prevGoal = __atomic_load_n(&gLastReqLevel, __ATOMIC_ACQUIRE);
+                const uint32_t delta = goal > prevGoal ? (goal - prevGoal) : (prevGoal - goal);
+                const uint32_t fadeMs = delta > 120u ? 120u : 0u;
                 bump(1);
                 __atomic_store_n(&gLastReqLevel, goal, __ATOMIC_RELEASE);
                 native_backlight_request[0] = (int32_t)goal;
                 native_backlight_request[1] = 0;
-                __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16), __ATOMIC_RELEASE);
+                __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16) | fadeMs, __ATOMIC_RELEASE);
                 request->setTimeoutUS(1);
                 publish(goal);
                 return kIOReturnSuccess;
@@ -705,11 +708,14 @@ public:
                 const uint32_t goal = curveLevel(t);
                 onDisplayPower(true);
                 __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
+                const uint32_t prevGoal = __atomic_load_n(&gLastReqLevel, __ATOMIC_ACQUIRE);
+                const uint32_t delta = goal > prevGoal ? (goal - prevGoal) : (prevGoal - goal);
+                const uint32_t fadeMs = delta > 120u ? 120u : 0u;
                 bump(1);
                 __atomic_store_n(&gLastReqLevel, goal, __ATOMIC_RELEASE);
                 native_backlight_request[0] = (int32_t)goal;
                 native_backlight_request[1] = 0;
-                __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16), __ATOMIC_RELEASE);
+                __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16) | fadeMs, __ATOMIC_RELEASE);
                 if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
                     request->setTimeoutMS(kStepMs);
                 }

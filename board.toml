@@ -66,12 +66,25 @@ title = "UniXNU"
 size_mib = 185
 panic_screen = true
 text_fixups = [
+  # VirtualAudio (24A446) speaker-protection & read-only volume bypass (from Kerfand-UniXNU-fuxi):
+  # without these, audiomxd refuses to route to built-in speaker ("HAL Speaker Protection is missing")
+  # or calls std::terminate on iPhone17,2 / D94AP.
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e468,49140036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  "VirtualAudio,1464e0,81870054,1f2003d5",
+  "VirtualAudio,31caac,f80a0994,000080d2",
   # Adapted from Kerfand-UniXNU-fuxi (24A446, originally Mrioosts/UniXNU-fuxi 549ed16/f11809b):
   # fix UIKitCore keyboard dictation availability notification loop (100% CPU / >400 MB Spotlight spike).
   # Byte-checked against original 24A446 instruction words by native-text-fixup.patch.
   "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
   "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
   "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
+  # QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:] (24A446, from Kerfand-UniXNU-fuxi):
+  # skip Exclave/SIL indicator-name validation so SpringBoard does not drop lock screen clock layers.
+  "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []

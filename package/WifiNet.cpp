@@ -826,8 +826,16 @@ int apple80211(bool set, apple80211req &rq) {
       if (gLinkSuppressed) {
         nw_wifi_status current; nw_wifi_status_get(&current);
         if (current.state >= NW_STA_AUTH) {
-          if (type == kScanReqMultiple) __atomic_fetch_add(&nuwa_wifi_aj_stats[1], 1u, __ATOMIC_RELAXED);
-          return EBUSY; // preserve pending teardown
+          log(6, "wifi-net: scan after leave: waiting for disconnect drain (state %u)", current.state);
+          for (unsigned waited = 0; waited < 500; waited += 10) {
+            IOSleep(10);
+            nw_wifi_status_get(&current);
+            if (current.state < NW_STA_AUTH) break;
+          }
+          if (current.state >= NW_STA_AUTH) {
+            if (type == kScanReqMultiple) __atomic_fetch_add(&nuwa_wifi_aj_stats[1], 1u, __ATOMIC_RELAXED);
+            return EBUSY; // preserve pending teardown
+          }
         }
       }
       // The channels asked for go with it (WifiScan.h sheng_wifi_scan_frequencies): every band took longer than the scan is waited for.
@@ -942,7 +950,12 @@ int apple80211(bool set, apple80211req &rq) {
       }
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
-    case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+    case kDisassociate: case kDeauth: {
+      log(6, "wifi-net: leave");
+      const int rc = drain_disconnect();
+      if (rc) log(4, "wifi-net: leave disconnect drain returned %d", rc);
+      return 0;
+    }
     case kScanCacheClear:
       memset(&gAir, 0, sizeof gAir);
       gLastHwScanDoneMs = 0;
@@ -1342,6 +1355,7 @@ void publish_registry(const char *ifname) {
   if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
   if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
   wlan->setProperty("IOBuiltin", true); wlan->setProperty("IOPrimaryInterface", true); wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
+  wlan->setProperty("NativeSandboxGrantProcess", "wifid,airportd,configd");
   if (!publish(wlan, controller, "ShengWLAN")) log(3, "wifi-net: the interface service did not start"); else wlan->release();
   controller->release();
 }
@@ -1542,6 +1556,7 @@ extern "C" void nuwa_wifi_net_on_control_attached(void) {
   }
 }
 
+extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 // Called once the module has a station interface and a hardware address.
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   if (gIf) return;
@@ -1549,6 +1564,12 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   if (gGrp) return;   // the ifnet comes later there
 #endif
   memcpy(gMac, mac, 6);
+  // Disable IPv6 privacy/temporary addresses so en0 does not bounce ND / DHCP
+  // into 169.254.0.0 (matching Kerfand-UniXNU-fuxi WifiNet.cpp).
+  {
+    int off = 0;
+    sysctlbyname("net.inet6.ip6.use_tempaddr", nullptr, nullptr, &off, sizeof(off));
+  }
   gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
 #if SHENG_WIFI_ETHERNET
