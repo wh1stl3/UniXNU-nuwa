@@ -14,6 +14,7 @@ constexpr uint32_t kDsi0Bytes = 0x1000u;
 // SM8550 DSI 2.x controller registers (matches UniXNU-aston AstonPanel.cpp).
 constexpr uint32_t kDsiHwVersion = 0x000u;
 constexpr uint32_t kDsiCtrl = 0x004u;
+constexpr uint32_t kDsiStatus = 0x008u;
 constexpr uint32_t kDsiActiveV = 0x028u;
 constexpr uint32_t kDsiDmaCtrl = 0x03cu;
 constexpr uint32_t kDsiDmaLength = 0x04cu;
@@ -25,18 +26,62 @@ constexpr uint32_t kDsiIntCtrl = 0x110u;
 constexpr uint32_t kDsiTpgCtrl = 0x15cu;
 constexpr uint32_t kDsiTpgInit = 0x17cu;
 constexpr uint32_t kDsiTpgFifoReset = 0x1ecu;
+constexpr uint32_t kDsiDmaSchedule = 0x390u;
+constexpr uint32_t kDsiIntStatusBits = 0x55115501u;
+constexpr uint32_t kDsiIntError = 1u << 24;
+constexpr uint32_t kDsiIntDmaDone = 1u << 0;
 
 constexpr uint32_t kDsiCtrlEnable = 1u << 0;
 constexpr uint32_t kDsiCtrlVideo = 1u << 1;
 constexpr uint32_t kDsiCtrlCommand = 1u << 2;
 
-// Samsung E6 OLED (m2-38-0c-0a) DCS 0x51 is 12-bit linear DBV (0..0xfff, HBM above 0x7ff); cap normal slider at 0xbff (3071).
-constexpr uint32_t kPanelMaxLevel = 0xbffu;
-constexpr uint32_t kPanelDefaultLevel = 0x5ffu;
+// Samsung E6 OLED (m2-38-0c-0a) normal DCS 0x51 range is 0..0x7ff (2047); above 0x7ff requires HBM unlock.
+constexpr uint32_t kPanelMaxLevel = 0x7ffu;
+constexpr uint32_t kPanelDefaultLevel = 0x400u;
 
 // MDSS (0xae00000) -> MDP (0xae01000) -> INTF_1 (DSI0) = 0xae36000.
 constexpr uint64_t kIntf1Base = 0x0ae36000ull;
 constexpr uint32_t kIntf1Bytes = 0x1000u;
+
+// Verified from upstream Linux drivers/clk/qcom/dispcc-sm8550.c (SM8550 DISP_CC @ 0x0af00000).
+constexpr uint64_t kDispCcBase = 0x0af00000ull;
+constexpr uint32_t kDispCcBytes = 0x10000u;
+constexpr uint32_t kDispCcPll0 = 0x0000u;
+constexpr uint32_t kDispCcPll1 = 0x1000u;
+constexpr uint32_t kPllMode = 0x00u;
+constexpr uint32_t kPllOpmode = 0x04u;
+constexpr uint32_t kPllLVal = 0x10u;
+constexpr uint32_t kPllAlphaVal = 0x14u;
+constexpr uint32_t kDispCcMdpCbcr = 0x800cu;
+constexpr uint32_t kDispCcMdpLutCbcr = 0x8018u;
+constexpr uint32_t kDispCcMdpCmdRcgr = 0x80d8u;
+constexpr uint32_t kDispCcMdpCfgRcgr = 0x80dcu;
+constexpr uint32_t kDispCcMdp1Cbcr = 0xa004u;
+constexpr uint32_t kDispCcPclk0CmdRcgr = 0x80a8u;
+constexpr uint32_t kDispCcPclk0CfgRcgr = 0x80acu;
+constexpr uint32_t kDispCcByte0CmdRcgr = 0x8108u;
+constexpr uint32_t kDispCcByte0CfgRcgr = 0x810cu;
+constexpr uint32_t kDispCcByte0DivReg = 0x8120u;
+
+constexpr uint64_t kDsi0PhyBase = 0x0ae95000ull;
+constexpr uint32_t kDsi0PhyBytes = 0x1000u;
+constexpr uint32_t kDsiPhyClkCfg0 = 0x010u;
+constexpr uint32_t kDsiPhyClkCfg1 = 0x014u;
+constexpr uint32_t kDsiPllOff = 0x500u;
+constexpr uint32_t kDsiPllDecDiv = 0x0e0u;
+constexpr uint32_t kDsiPllFracLo = 0x0e4u;
+constexpr uint32_t kDsiPllFracMid = 0x0e8u;
+constexpr uint32_t kDsiPllFracHi = 0x0ecu;
+constexpr uint32_t kDsiPllOutdiv = 0x154u;
+
+constexpr uint64_t kMdpVigBase = 0x0ae05000ull; // MDP (0x0ae01000) + VIG0 (0x4000)
+constexpr uint32_t kMdpVigBytes = 0x4000u;       // covers VIG0 (+0x0000) and VIG1 (+0x2000)
+constexpr uint32_t kVigDangerLut = 0x060u;
+constexpr uint32_t kVigSafeLut = 0x064u;
+constexpr uint32_t kVigQosCtrl = 0x06cu;
+constexpr uint32_t kVigCreqLut0 = 0x074u;
+constexpr uint32_t kVigCreqLut1 = 0x078u;
+constexpr uint32_t kVigCdpCntl = 0x134u;
 
 // Linux drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c INTF_TEAR_* offsets.
 constexpr uint32_t kTearVsyncSel = 0x280u;
@@ -102,11 +147,49 @@ inline unsigned packDcsWords(const DcsCmd &cmd, uint32_t *outWords, unsigned max
 // Enable backlight dimming block control (WRCTRLD 0x53 = 0x20, BCTRL=1) per panel-m2-38-0c-0a.dtsi.
 inline constexpr DcsCmd kWrctrldOn = {0x15, 2, {0x53, 0x20}};
 
-// Build Samsung E6 MIPI DCS Write Display Brightness (0x51, big-endian 12-bit DBV 0..0xbff).
+// LineageOS dsi_panel.c:589-592 (M2_PANEL_PA): skip forbidden DBV band [326..331] around the 328 (80-nit) EM-cycle boundary.
+inline constexpr uint32_t sanitizePanelDbv(uint32_t level) {
+    if (level > kPanelMaxLevel) level = kPanelMaxLevel;
+    if (level >= 329u && level <= 331u) return 332u;
+    if (level >= 326u && level <= 328u) return 325u;
+    return level;
+}
+
+// Build Samsung E6 MIPI DCS Write Display Brightness (0x51, big-endian 12-bit DBV 0..0x7ff).
 inline DcsCmd makeBrightnessCmd(uint32_t level) {
-    const uint32_t clamped = level > kPanelMaxLevel ? kPanelMaxLevel : level;
+    const uint32_t clamped = sanitizePanelDbv(level);
     return {0x39, 3, {0x51, uint8_t((clamped >> 8) & 0xffu), uint8_t(clamped & 0xffu)}};
 }
+
+// LineageOS dsi-panel-m2-38-0c-0a-dsc-cmd.dtsi:600-632 EM-cycle 1920Hz PWM switch (manual 120Hz mode).
+// Crossing <= 325 enables 16-pulse gamma (BD 21 8F, 65 04); crossing >= 332 restores 3-pulse (BD 21 82, 65 01).
+inline void buildEm16PulseCmds(bool enable16Pulse, uint32_t dbv, DcsCmd out[12]) {
+    const uint8_t bdMode = enable16Pulse ? 0x8Fu : 0x82u;
+    const uint8_t emSel = enable16Pulse ? 0x04u : 0x01u;
+    const uint32_t clamped = sanitizePanelDbv(dbv);
+    out[0] = {0x39, 3, {0xF0, 0x5A, 0x5A}};
+    out[1] = {0x39, 3, {0xBD, 0x21, bdMode}};
+    out[2] = {0x39, 4, {0xB0, 0x00, 0x21, 0xBD}};
+    if (enable16Pulse) {
+        out[3] = {0x39, 15, {0xBD, 0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40, 0x00, 0x05, 0x00, 0x70, 0x00, 0xB0, 0x00}};
+    } else {
+        out[3] = {0x39, 15, {0xBD, 0x03, 0x00, 0x06, 0x00, 0x09, 0x00, 0x0C, 0x00, 0x01, 0x00, 0x15, 0x00, 0x21, 0x00}};
+    }
+    out[4] = {0x39, 4, {0xB0, 0x00, 0x0C, 0x63}};
+    out[5] = {0x39, 2, {0x63, 0x20}};
+    out[6] = {0x39, 4, {0xB0, 0x03, 0x37, 0x65}};
+    out[7] = {0x15, 2, {0x65, emSel}};
+    out[8] = {0x39, 3, {0xBD, 0x21, bdMode}};
+    out[9] = {0x39, 3, {0x51, uint8_t((clamped >> 8) & 0xffu), uint8_t(clamped & 0xffu)}};
+    out[10] = {0x15, 2, {0xF7, 0x0F}};
+    out[11] = {0x39, 3, {0xF0, 0xA5, 0xA5}};
+}
+
+// Full-panel column/page window (CASET 0..1439, PASET 0..3199) for 1440x3200 Samsung E6.
+inline constexpr DcsCmd kWindowFull[] = {
+    {0x39, 5, {0x2A, 0x00, 0x00, 0x05, 0x9F}},
+    {0x39, 5, {0x2B, 0x00, 0x00, 0x0C, 0x7F}},
+};
 
 // LineageOS dsi-panel-m2-38-0c-0a-dsc-cmd.dtsi timing@wqhd_120hz_index_01 FIX TE ON.
 inline constexpr DcsCmd kFixTe120[] = {
@@ -200,12 +283,19 @@ inline constexpr DcsCmd kManual60[] = {
 };
 
 // nuwa-sm8550-sde-display-mtp.dtsi mi,panel-1920pwm-dbv-threshold = <328> (80 nit):
-// below this DBV the panel uses the 16-pulse gamma / 1920 Hz PWM path, so peak refresh is
-// gated down to 60Hz to avoid low-brightness flicker (matches FrameworkResOverlayNuwa).
+// below this DBV the panel uses the 16-pulse gamma / 1920 Hz PWM path.
+// mode=122 applies hysteresis around 328 and a switch cooldown so slider drags never thrash DCS mode.
 constexpr uint32_t kPeakRefreshDbvThreshold = 328u;
+constexpr uint32_t kPeakRefreshDbvLow = 260u;
+constexpr uint32_t kPeakRefreshDbvHigh = 380u;
+constexpr uint32_t kRefreshSwitchCooldownMs = 250u;
 
 inline constexpr bool wantsPeakRefresh(uint32_t level) {
     return level > kPeakRefreshDbvThreshold;
+}
+
+inline constexpr bool wantsPeakRefreshHyst(uint32_t level, bool currentlyHigh) {
+    return currentlyHigh ? (level > kPeakRefreshDbvLow) : (level >= kPeakRefreshDbvHigh);
 }
 
 }  // namespace nuwa_panel

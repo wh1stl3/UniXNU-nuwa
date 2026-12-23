@@ -38,6 +38,8 @@ extern "C" {
 extern uint32_t ml_outside_memory_pages;
 extern uint32_t ml_outside_memory_refused;
 extern volatile uint32_t nuwa_wifi_aj_stats[6];
+extern volatile uint32_t native_aks_opens __attribute__((weak_import));
+extern volatile uint32_t native_aks_calls __attribute__((weak_import));
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size);
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted);
 void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
@@ -45,6 +47,16 @@ void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
                           uint32_t *vsyncBase, uint32_t *vsyncCur,
                           uint32_t *lastDbv, int32_t *lastRc);
 uint32_t nuwa_panel_measure_te_us(void);
+uint32_t nuwa_panel_read_vsync_reg(void);
+int nuwa_panel_set_mode(uint32_t newMode);
+void nuwa_panel_get_regs(uint32_t dsiRegs[7], uint32_t teRegs[9]);
+void nuwa_panel_measure_timing(uint32_t *wrPerUs, uint32_t *wrActUs, uint32_t *rdPerUs, uint32_t *vInit);
+uint32_t nuwa_panel_measure_dsi_busy_us(void);
+void nuwa_panel_get_dispcc(uint32_t out[12]);
+void nuwa_panel_get_phy_vig(uint32_t phy[12], uint32_t vig[12]);
+int nuwa_panel_set_vig_qos(uint32_t mode);
+int nuwa_panel_set_vsync_count(uint32_t count);
+int nuwa_panel_set_mdp_cfg(uint32_t srcSel, uint32_t hidDiv, uint32_t *outEstKhz);
 void nuwa_wifi_scan_now(char *buf, size_t cap);
 }
 
@@ -112,6 +124,8 @@ void nuwa_adsp_get_glink_ring(uint32_t out[4]);
 void nuwa_speaker_status_row(char *buf, size_t cap);
 void nuwa_audio_status_row(char *buf, size_t cap);
 void nuwa_wifi_status_row(char *buf, size_t cap);
+void nuwa_wifi_traffic_row(char *buf, size_t cap) __attribute__((weak_import));
+void nuwa_wifi_dump_notes(char *buf, size_t cap, unsigned maxLines) __attribute__((weak_import));
 void nuwa_bt_status_row(char *buf, size_t cap);
 extern char nuwa_fts_row[120];
 extern volatile uint32_t nuwa_hid_rpt_ok;
@@ -1603,29 +1617,124 @@ static void handleBulkCmd(const char *cmd) {
 		dumpStatusToUsb();
 	} else if (strcmp(cmd, "panel") == 0) {
 		if (1) {
-			const uint32_t teLive = (1) ? nuwa_panel_measure_te_us() : 0u;
+			const uint32_t teLive = nuwa_panel_measure_te_us();
+			const uint32_t vReg = nuwa_panel_read_vsync_reg();
 			uint32_t pMode = 0, pPeak = 0, pSw = 0, teB = 0, teA = 0, vBase = 0, vCur = 0, pDbv = 0;
 			int32_t pRc = 0;
 			nuwa_panel_get_stats(&pMode, &pPeak, &pSw, &teB, &teA, &vBase, &vCur, &pDbv, &pRc);
-			char prow[192];
+			char prow[224];
 			snprintf(prow, sizeof(prow),
-			         "PANEL mode=%u peak=%uHz sw=%u te_live=%uus te_init=%u->%uus vsync=%08x->%08x dbv=%u/328 rc=%d\r\n",
-			         pMode, pPeak, pSw, teLive, teB, teA, vBase, vCur, pDbv, pRc);
+			         "PANEL mode=%u peak=%uHz sw=%u te_live=%uus te_init=%u->%uus vsync=%08x->%08x vreg=%08x dbv=%u/328 rc=%d\r\n",
+			         pMode, pPeak, pSw, teLive, teB, teA, vBase, vCur, vReg, pDbv, pRc);
 			logRingPush(prow, strlen(prow));
+			uint32_t dr[7] = {}, tr[9] = {};
+			nuwa_panel_get_regs(dr, tr);
+			char rrow[224];
+			uint32_t wrP = 0, wrA = 0, rdP = 0, vInit = 0;
+			nuwa_panel_measure_timing(&wrP, &wrA, &rdP, &vInit);
+			const uint32_t busyUs = nuwa_panel_measure_dsi_busy_us();
+			snprintf(rrow, sizeof(rrow),
+			         "DSI0 ctrl=%x st=%x dma=%x trig=%x int=%x tpg=%x sch=%x busy=%uus\r\n"
+			         "TE   sel=%x en=%x vs=%x h=%x thr=%x pos=%x ic=%x ln=%x au=%x vi=%x wr=%u/%uus rd=%uus\r\n",
+			         dr[0], dr[1], dr[2], dr[3], dr[4], dr[5], dr[6], busyUs,
+			         tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6], tr[7], tr[8], vInit, wrP, wrA, rdP);
+			logRingPush(rrow, strlen(rrow));
+			uint32_t cc[12] = {};
+			nuwa_panel_get_dispcc(cc);
+			const uint32_t p0khz = uint32_t((19200ull * ((uint64_t(cc[7] & 0xffffu) << 16) + (cc[8] & 0xffffu))) >> 16);
+			const uint32_t p1khz = uint32_t((19200ull * ((uint64_t(cc[10] & 0xffffu) << 16) + (cc[11] & 0xffffu))) >> 16);
+			const uint32_t src = (cc[1] >> 8) & 7u;
+			const uint32_t hdiv = cc[1] & 0x1fu;
+			const uint32_t skhz = (src == 0u) ? 19200u : (src == 1u ? p0khz : (src == 4u ? p1khz : 0u));
+			const uint32_t mkhz = skhz ? uint32_t((uint64_t(skhz) * 2ull) / uint64_t(hdiv + 1u)) : 0u;
+			char crow[224];
+			snprintf(crow, sizeof(crow),
+			         "CLK  cmd=%x cfg=%x src=%u hdiv=%u mdp=%uMHz cbcr=%x/%x/%x p0=%x/%x/%uMHz p1=%x/%uMHz\r\n",
+			         cc[0], cc[1], src, hdiv, mkhz / 1000u, cc[2], cc[3], cc[4],
+			         cc[5], cc[6], p0khz / 1000u, cc[9], p1khz / 1000u);
+			logRingPush(crow, strlen(crow));
+			uint32_t phy[12] = {}, vig[12] = {};
+			nuwa_panel_get_phy_vig(phy, vig);
+			const uint32_t dec = phy[7] & 0xffu;
+			const uint32_t frac = (phy[8] & 0xffu) | ((phy[9] & 0xffu) << 8) | ((phy[10] & 0x3u) << 16);
+			const uint32_t vcoMhz = uint32_t((19200ull * 2ull * ((uint64_t(dec) << 18) + frac)) >> 18) / 1000u;
+			const uint32_t outDiv = 1u << (phy[11] & 0x3u);
+			const uint32_t bitDiv = (phy[5] & 0xfu) ? (phy[5] & 0xfu) : 1u;
+			const uint32_t bitMhz = vcoMhz / (outDiv * bitDiv);
+			char prow2[256];
+			snprintf(prow2, sizeof(prow2),
+			         "PHY  pclk=%x byte=%x bdiv=%x c0=%x c1=%x dec=%u frac=%x odiv=%u vco=%uMHz bit=%uMbps\r\n"
+			         "VIG0 d=%x s=%x q=%x cr=%x/%x cdp=%x | VIG1 d=%x s=%x q=%x cr=%x/%x cdp=%x\r\n",
+			         phy[1], phy[3], phy[4], phy[5], phy[6], dec, frac, outDiv, vcoMhz, bitMhz,
+			         vig[0], vig[1], vig[2], vig[3], vig[4], vig[5],
+			         vig[6], vig[7], vig[8], vig[9], vig[10], vig[11]);
+			logRingPush(prow2, strlen(prow2));
 		} else {
 			const char *r = "PANEL unavailable\r\n";
 			logRingPush(r, strlen(r));
 		}
+	} else if (strncmp(cmd, "panel-hz ", 9) == 0) {
+		uint32_t m = 0;
+		for (const char *p = cmd + 9; *p >= '0' && *p <= '9'; ++p) m = m * 10u + uint32_t(*p - '0');
+		const int rc = nuwa_panel_set_mode(m);
+		IOSleep(50);
+		const uint32_t teLive = nuwa_panel_measure_te_us();
+		const uint32_t vReg = nuwa_panel_read_vsync_reg();
+		char prow[160];
+		snprintf(prow, sizeof(prow), "OK panel-hz %u rc=%d te_live=%uus vreg=%08x\r\n", m, rc, teLive, vReg);
+		logRingPush(prow, strlen(prow));
+	} else if (strncmp(cmd, "te-vsync ", 9) == 0) {
+		uint32_t cnt = 0;
+		for (const char *p = cmd + 9; *p >= '0' && *p <= '9'; ++p) cnt = cnt * 10u + uint32_t(*p - '0');
+		const int rc = nuwa_panel_set_vsync_count(cnt);
+		IOSleep(60);
+		uint32_t wrP = 0, wrA = 0, rdP = 0, vInit = 0;
+		nuwa_panel_measure_timing(&wrP, &wrA, &rdP, &vInit);
+		const uint32_t vReg = nuwa_panel_read_vsync_reg();
+		char prow[160];
+		snprintf(prow, sizeof(prow), "OK te-vsync %u rc=%d vreg=%08x wr=%u/%uus rd=%uus\r\n", cnt, rc, vReg, wrP, wrA, rdP);
+		logRingPush(prow, strlen(prow));
+	} else if (strncmp(cmd, "mdp-cfg ", 8) == 0) {
+		const char *p = cmd + 8;
+		uint32_t src = 0, hdiv = 0, estKhz = 0;
+		while (*p >= '0' && *p <= '9') src = src * 10u + uint32_t(*p++ - '0');
+		while (*p == ' ') ++p;
+		while (*p >= '0' && *p <= '9') hdiv = hdiv * 10u + uint32_t(*p++ - '0');
+		const int rc = nuwa_panel_set_mdp_cfg(src, hdiv, &estKhz);
+		IOSleep(60);
+		uint32_t wrP = 0, wrA = 0, rdP = 0, vInit = 0;
+		nuwa_panel_measure_timing(&wrP, &wrA, &rdP, &vInit);
+		const uint32_t busyUs = nuwa_panel_measure_dsi_busy_us();
+		char prow[180];
+		snprintf(prow, sizeof(prow), "OK mdp-cfg %u/%u rc=%d est=%uMHz wr=%u/%uus busy=%uus rd=%uus\r\n",
+		         src, hdiv, rc, estKhz / 1000u, wrP, wrA, busyUs, rdP);
+		logRingPush(prow, strlen(prow));
+	} else if (strncmp(cmd, "vig-qos ", 8) == 0) {
+		uint32_t mode = 0;
+		for (const char *p = cmd + 8; *p >= '0' && *p <= '9'; ++p) mode = mode * 10u + uint32_t(*p - '0');
+		const int rc = nuwa_panel_set_vig_qos(mode);
+		IOSleep(60);
+		uint32_t wrP = 0, wrA = 0, rdP = 0, vInit = 0;
+		nuwa_panel_measure_timing(&wrP, &wrA, &rdP, &vInit);
+		const uint32_t busyUs = nuwa_panel_measure_dsi_busy_us();
+		char prow[160];
+		snprintf(prow, sizeof(prow), "OK vig-qos %u rc=%d wr=%u/%uus busy=%uus rd=%uus\r\n",
+		         mode, rc, wrP, wrA, busyUs, rdP);
+		logRingPush(prow, strlen(prow));
 	} else if (strcmp(cmd, "dpu") == 0) {
-		char row[256];
+		char row[288];
+		const uint32_t dirCnt = static_cast<unsigned>(native_legacy_direct[0]);
+		const uint32_t latMax = static_cast<unsigned>(native_legacy_direct[4]);
+		const uint32_t latAvg = dirCnt ? static_cast<unsigned>(native_legacy_direct[5] / dirCnt) : 0u;
 		snprintf(row, sizeof(row),
-		         "DPU  off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u str=%x slen=%u sfmt=%08x/%u sc=%x/%u/%u/%u\r\n",
+		         "DPU  off=%ux%u/%u wp=%d/%d au=%d/%d map=%u/%u lat_us=%u ll=%u/%uus str=%x slen=%u sfmt=%08x/%u sc=%x/%u/%u/%u\r\n",
 		         0u, 0u, 0u, 0, -1,
 		         (1 ? __atomic_load_n(&nuwa_audio_stage, __ATOMIC_RELAXED) : 0),
 		         (1 ? __atomic_load_n(&nuwa_audio_status, __ATOMIC_RELAXED) : -1),
 		         static_cast<unsigned>(native_legacy_direct[1]),
 		         static_cast<unsigned>(native_legacy_direct[6]),
 		         static_cast<unsigned>(native_legacy_direct[11]),
+		         latMax, latAvg,
 		         (gMdpVa ? gMdpVa[0x4024 / 4] : 0u),
 		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[2]) : 0u),
 		         (&native_legacy_surfaces[0] != nullptr ? static_cast<unsigned>(native_legacy_surfaces[0]) : 0u),
@@ -1679,20 +1788,33 @@ static void handleBulkCmd(const char *cmd) {
 		logRingPush(wrow[0] ? wrow : "WIFI unavailable", wrow[0] ? strlen(wrow) : 16u);
 		logRingPush("\r\n", 2);
 		char prow[220];
-		const uint32_t aks = 0u;
+		const uint32_t aks = (&native_aks_opens != nullptr) ? __atomic_load_n(&native_aks_opens, __ATOMIC_RELAXED) : 0u;
+		const uint32_t aksc = (&native_aks_calls != nullptr) ? __atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED) : 0u;
 		const uint32_t m86c = (&nuwa_wifi_aj_stats[0] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[0], __ATOMIC_RELAXED) : 0u;
 		const uint32_t m86e = (&nuwa_wifi_aj_stats[1] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[1], __ATOMIC_RELAXED) : 0u;
 		const uint32_t ac   = (&nuwa_wifi_aj_stats[2] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[2], __ATOMIC_RELAXED) : 0u;
 		const uint32_t ae   = (&nuwa_wifi_aj_stats[3] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[3], __ATOMIC_RELAXED) : 0u;
 		const uint32_t ar   = (&nuwa_wifi_aj_stats[4] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[4], __ATOMIC_RELAXED) : 0u;
 		const uint32_t pe   = (&nuwa_wifi_aj_stats[5] != nullptr) ? __atomic_load_n(&nuwa_wifi_aj_stats[5], __ATOMIC_RELAXED) : 0u;
+		const int64_t known27 = probeFileSize("/private/var/preferences/SystemConfiguration/com.apple.wifi-networks.plist");
+		const int64_t known = (known27 >= 0) ? known27 : probeFileSize("/private/var/preferences/com.apple.wifi.known-networks.plist");
 		snprintf(prow, sizeof(prow),
-		         "WIFIP known=%lld scwifi=%lld kc=%lld aks=%u aj=m86:%u/%u assoc:%u/%u/%u pwr_ev:%u\r\n",
-		         static_cast<long long>(probeFileSize("/private/var/preferences/com.apple.wifi.known-networks.plist")),
+		         "WIFIP known=%lld scwifi=%lld kc=%lld aks=%u/%u aj=m86:%u/%u assoc:%u/%u/%u pwr_ev:%u\r\n",
+		         static_cast<long long>(known),
 		         static_cast<long long>(probeFileSize("/private/var/preferences/SystemConfiguration/com.apple.wifi.plist")),
 		         static_cast<long long>(probeFileSize("/private/var/Keychains/keychain-2.db")),
-		         aks, m86c, m86e, ac, ae, ar, pe);
+		         aks, aksc, m86c, m86e, ac, ae, ar, pe);
 		logRingPush(prow, strlen(prow));
+		if (&nuwa_wifi_traffic_row != nullptr) {
+			char trow[192] = {};
+			nuwa_wifi_traffic_row(trow, sizeof(trow));
+			if (trow[0]) { logRingPush(trow, strlen(trow)); logRingPush("\r\n", 2); }
+		}
+	} else if (strcmp(cmd, "wifi-log") == 0) {
+		static char wlog[2048];
+		wlog[0] = '\0';
+		if (&nuwa_wifi_dump_notes != nullptr) nuwa_wifi_dump_notes(wlog, sizeof(wlog), 20u);
+		logRingPush(wlog[0] ? wlog : "WIFI_LOG unavailable\r\n", wlog[0] ? strlen(wlog) : 22u);
 	} else if (strcmp(cmd, "wifi-scan") == 0) {
 		static char sbuf[1536];
 		sbuf[0] = '\0';

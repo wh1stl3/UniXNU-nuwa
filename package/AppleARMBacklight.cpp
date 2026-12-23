@@ -68,7 +68,7 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
-constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 2, kPanelMaxLevel = 0xbff, kPanelDefaultLevel = 0x5ff;
+constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 200, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 0x400;
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240, kSleepPowerDelayMs = 1500;
 bool gPanel = false;
 volatile bool gDisplayPowered = true;
@@ -79,13 +79,25 @@ ShengBacklight *volatile gPanelInstance = nullptr;
 
 uint32_t maxLevel() {return gPanel ? kPanelMaxLevel : kMaxLevel;}
 
-// Perceptual cubic (t^3) curve for Samsung E6 OLED: maps normalized t in [0..65536] smoothly onto [kPanelMinLevel..kPanelMaxLevel].
+// 17-point CIE 1976 L* perceptual OLED LUT (proven on iOS 16 package/power/NuwaBacklight.cpp):
+// starts at 200 DBV (indoor-visible minimum) and ramps smoothly to 2047 (0x7ff, normal E6 max).
+uint32_t uiToDbv(uint32_t ui) {
+    static constexpr uint16_t kLut[17] = {
+        200, 226, 260, 300, 350, 410, 478, 558,
+        650, 756, 878, 1016, 1172, 1348, 1548, 1776, 2047
+    };
+    if (ui >= kPanelMaxLevel) return kPanelMaxLevel;
+    const uint32_t idx = ui >> 7;
+    const uint32_t frac = ui & 127u;
+    const uint32_t a = kLut[idx];
+    const uint32_t b = kLut[idx + 1u];
+    return a + (((b - a) * frac) >> 7);
+}
+
 uint32_t curveLevel(uint32_t t) {
     if (t > 65536u) t = 65536u;
-    const uint64_t t2 = ((uint64_t)t * t + 32768ull) >> 16;
-    const uint64_t t3 = (t2 * t + 32768ull) >> 16;
-    const uint32_t level = kPanelMinLevel + (uint32_t)((t3 * (kPanelMaxLevel - kPanelMinLevel) + 32768ull) >> 16);
-    return level < kPanelMinLevel ? kPanelMinLevel : level > kPanelMaxLevel ? kPanelMaxLevel : level;
+    const uint32_t ui = (uint32_t)(((uint64_t)t * kPanelMaxLevel + 32768ull) >> 16);
+    return uiToDbv(ui);
 }
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
@@ -94,6 +106,8 @@ volatile uint32_t gIrqStatus[2];
 IOInterruptEventSource *volatile gInbox;
 // The newest brightness asked for: goal << 16 | fade milliseconds, with bit 63 set while the work loop has not taken it.
 volatile uint64_t gRequest;
+volatile bool gReqScheduled;
+volatile bool gSliderAuthoritative;
 // 1 while the keyboard cover's lid is closed (sheng_backlight_lid): the level written to the panel is none (LidClamshell.h).
 volatile uint32_t gLidClosed;
 // The lid timer of the running service, armed by sheng_backlight_lid to apply the lid on the work loop.
@@ -256,6 +270,7 @@ class ShengBacklight : public IOService {
     static void requestFired(OSObject *owner, IOTimerEventSource *) {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);
         if (!self) return;
+        __atomic_store_n(&gReqScheduled, false, __ATOMIC_RELEASE);
         native_backlight_request[2] = native_backlight_request[2] + 1;
         const uint64_t request = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
         if (request >> 63) {
@@ -682,6 +697,7 @@ public:
             OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("nuwa-slider"));
             if (!slider) slider = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-slider"));
             if (slider) {
+                __atomic_store_n(&gSliderAuthoritative, true, __ATOMIC_RELEASE);
                 __atomic_store_n(&bootDimmed, false, __ATOMIC_RELEASE);
                 if (bootRestore) bootRestore->cancelTimeout();
                 uint32_t t = slider->unsigned32BitValue();
@@ -694,7 +710,9 @@ public:
                 native_backlight_request[0] = (int32_t)goal;
                 native_backlight_request[1] = 0;
                 __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16), __ATOMIC_RELEASE);
-                request->setTimeoutUS(1);
+                if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
+                    request->setTimeoutMS(kStepMs);
+                }
                 publish(goal);
                 return kIOReturnSuccess;
             }
@@ -720,6 +738,7 @@ public:
         uint32_t goal;
         uint64_t milliseconds = 0;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
+            if (gPanel && __atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
             goal = levelForNits((int32_t)nits->unsigned32BitValue());
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
@@ -749,7 +768,9 @@ public:
         // gate; int-277 got 53 requests in the first 41 s and none after): a newer request replaces one not yet taken. The request timer, not
         // the interrupt source, carries it: int-278 signalled the interrupt source for 345 requests and wrote none.
         __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
-        request->setTimeoutUS(1);
+        if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
+            request->setTimeoutMS(goal == 0 ? 1 : kStepMs);
+        }
         publish(goal);
         return kIOReturnSuccess;
     }

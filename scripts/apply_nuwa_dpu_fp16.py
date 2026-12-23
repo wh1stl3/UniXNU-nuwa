@@ -36,9 +36,67 @@ def _replace_exact(text: str, old: str, new: str, label: str) -> str:
     return text.replace(old, new, 1)
 
 
+def _patch_latch_backend_guard(text: str) -> tuple[str, bool]:
+    old = '        if(backendActive) {\n            if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {\n                if(ops->pollLatched) {'
+    new = '        if(backendActive && hasBackendLayout) {\n            if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {\n                if(ops->pollLatched) {'
+    if new in text:
+        return text, False
+    return _replace_exact(text, old, new, 'latchTick_hasBackendLayout'), True
+
+
+def _patch_latch_vblank_disarm(text: str) -> tuple[str, bool]:
+    changed = False
+    disarm = 'if(!vsyncWanted() && !latchRequest && !bootFlushPending && &sheng_dpu_vblank_arm){sheng_dpu_vblank_arm(false);}'
+    pairs = [
+        (
+            '            kickSwapQueue();return;\n'
+            '        }\n'
+            '        if(!latchRequest)return;\n',
+            f'            kickSwapQueue();\n'
+            f'            {disarm}\n'
+            f'            return;\n'
+            '        }\n'
+            '        if(!latchRequest)return;\n',
+            'latchTick_bootFlushPending_disarm',
+        ),
+        (
+            '            if(head && head!=request)kickSwapQueue();\n'
+            '            return;\n'
+            '        }\n'
+            '        if(stagedRequest) {\n',
+            '            if(head && head!=request)kickSwapQueue();\n'
+            f'            {disarm}\n'
+            '            return;\n'
+            '        }\n'
+            '        if(stagedRequest) {\n',
+            'latchTick_retireFail_disarm',
+        ),
+        (
+            '        transferred=false;\n'
+            '        timedKickDeferred=false;\n'
+            '        kickSwapQueue();\n'
+            '    }\n',
+            '        transferred=false;\n'
+            '        timedKickDeferred=false;\n'
+            '        kickSwapQueue();\n'
+            f'        {disarm}\n'
+            '    }\n',
+            'latchTick_drain_disarm',
+        ),
+    ]
+    for old, new, label in pairs:
+        if new in text:
+            continue
+        text = _replace_exact(text, old, new, label)
+        changed = True
+    return text, changed
+
+
 def patch_text(text: str) -> tuple[str, bool]:
     if MARKER in text:
-        return text, False
+        text, c1 = _patch_latch_backend_guard(text)
+        text, c2 = _patch_latch_vblank_disarm(text)
+        return text, (c1 or c2)
 
     # 1. Expand native_legacy_direct[14] -> [32] and define kScaleWords[]
     text = _replace_exact(
@@ -838,6 +896,8 @@ def patch_text(text: str) -> tuple[str, bool]:
         'startHardware_logical_1320x2934',
     )
 
+    text, _ = _patch_latch_backend_guard(text)
+    text, _ = _patch_latch_vblank_disarm(text)
     return text, True
 
 

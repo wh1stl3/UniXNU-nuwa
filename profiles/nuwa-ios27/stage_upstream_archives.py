@@ -32,6 +32,58 @@ def main() -> int:
         'persistent store initialised for this seed',
     )
 
+    # Align with iOS 16 commit 1fa0f36: enable ARMv8 Crypto Extensions HW SHA-256 strictly for
+    # ccsha256_di.c / ccsha256_vng_arm_di.c + the two leaf assembly files (BUILDKERNEL=1 saves NEON regs).
+    cc_script = ctx.tree / 'scripts/build-corecrypto-14.py'
+    if cc_script.is_file():
+        cc_text = cc_script.read_text(encoding='utf-8')
+        if 'sha256_compress_arm64.s' not in cc_text:
+            old_sources = (
+                "sources = [resolve(objects[key]['fileRef']) for key in phase['files']\n"
+                "           if objects[objects[key]['fileRef']].get('path', '').endswith('.c')]"
+            )
+            new_sources = (
+                "sources = [resolve(objects[key]['fileRef']) for key in phase['files']\n"
+                "           if objects[objects[key]['fileRef']].get('path', '').endswith('.c')]\n"
+                "cc_sha256_hw_names = {'ccsha256_di.c', 'ccsha256_vng_arm_di.c'}\n"
+                "cc_sha256_asm = [\n"
+                "    SOURCE / 'acceleratecrypto/Source/sha256/arm64/sha256_compress_arm64.s',\n"
+                "    SOURCE / 'acceleratecrypto/Source/sha256/arm64/sha256_compress_arm64neon.s',\n"
+                "]\n"
+                "for asm_src in cc_sha256_asm:\n"
+                "    if not asm_src.is_file():\n"
+                "        raise SystemExit(f'Missing corecrypto ARM64 SHA-256 asm: {asm_src}')\n"
+                "sources.extend(cc_sha256_asm)"
+            )
+            old_compile = (
+                "    result = subprocess.run([*command, '-c', source, '-o', destination], stdout=subprocess.PIPE,\n"
+                "                            stderr=subprocess.STDOUT, text=True)"
+            )
+            new_compile = (
+                "    if source.suffix == '.s':\n"
+                "        inc_flags = []\n"
+                "        for _i, _a in enumerate(command):\n"
+                "            if _a == '-I' and _i + 1 < len(command):\n"
+                "                inc_flags.extend(['-I', command[_i + 1]])\n"
+                "            elif _a.startswith('-I') and len(_a) > 2:\n"
+                "                inc_flags.append(_a)\n"
+                "        per_cmd = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', TRIPLE, '-march=armv8-a+crypto',\n"
+                "                   '-isysroot', sdk, '-x', 'assembler-with-cpp',\n"
+                "                   '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DBUILDKERNEL=1',\n"
+                "                   '-D__apple_build_version__=14000000', *inc_flags]\n"
+                "    elif source.name in cc_sha256_hw_names:\n"
+                "        per_cmd = [*command, '-UCC_USE_ASM', '-DCC_USE_ASM=1', '-DCCSHA2_VNG_ARM=1']\n"
+                "    else:\n"
+                "        per_cmd = command\n"
+                "    result = subprocess.run([*per_cmd, '-c', source, '-o', destination], stdout=subprocess.PIPE,\n"
+                "                            stderr=subprocess.STDOUT, text=True)"
+            )
+            if old_sources not in cc_text or old_compile not in cc_text:
+                raise RuntimeError('Unexpected build-corecrypto-14.py layout; refusing blind HW SHA-256 patch')
+            cc_text = cc_text.replace(old_sources, new_sources, 1).replace(old_compile, new_compile, 1)
+            cc_text = cc_text.replace("'assembly_enabled': False", "'assembly_enabled': True", 1)
+            cc_script.write_text(cc_text, encoding='utf-8')
+
     plan = [
         ('script', 'build-corecrypto-14.py', 'bk-up-01-corecrypto'),
         ('script', 'build-corecrypto-14.py --namespace', 'bk-up-02-corecrypto-ns'),

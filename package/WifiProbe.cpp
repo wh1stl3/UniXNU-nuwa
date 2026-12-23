@@ -88,6 +88,7 @@ char native_wifi_note[128][112]; volatile uint32_t native_wifi_note_n;}
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
+extern "C" void nuwa_wifi_net_on_control_attached(void) __attribute__((weak_import));
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
 namespace {
 constexpr uint64_t kGcc = 0x100000, kTlmm = 0xf100000, kParf = 0x1c00000, kDbi = 0x60000000, kPhy = 0x1c06000, kTcsrClkref = 0x1fd5000;
@@ -1133,6 +1134,7 @@ errno_t controlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information) 
     if (status) {IOFree(owner, sizeof(*owner)); return controlError(status);}
     owner->unit = address->sc_unit;
     IOLockLock(gControlLock); gControlClient = owner; IOLockUnlock(gControlLock);
+    if (&nuwa_wifi_net_on_control_attached != nullptr) nuwa_wifi_net_on_control_attached();
     *information = owner; return 0;
 }
 errno_t controlDisconnect(kern_ctl_ref, uint32_t, void *information) {
@@ -1383,7 +1385,7 @@ void mhiBring(volatile uint32_t *m, uint64_t barBytes) {
     st[0] = 4; st[13] = elapsed();
     uint32_t level = 0;
     if (!PE_parse_boot_argn("wifi", &level, sizeof level) || level < 3 || !low) return;   // the load itself starts with wifi=3
-    IOSleep(8000);
+    IOSleep(1000);
     programContexts(m, ctx, barBytes);
     for (uint32_t off = 0; off < gDmaUsed; off += 64) __asm__ volatile("dc civac, %0" :: "r"(native_ufs_extra_va + off) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");   // the driver for this chip sets the device's context arrays up before the boot loader is started
@@ -1392,8 +1394,8 @@ void mhiBring(volatile uint32_t *m, uint64_t barBytes) {
     st[14] = 1;   // about to write the boot loader's address and size into BHI
     uint32_t phase = mhi_boot_begin(&boot, 0, sbl.pa, kSbl < fw.amssSize ? kSbl : fw.amssSize, table.pa, entries * (uint32_t)sizeof(MhiBhieEntry), 0x5eed);
     gTraceWrites = 0;
-    // the doorbell is written: stay off the endpoint for a while, each marker telling the log how far the boot got without touching it
-    for (uint32_t quiet = 0; quiet < 3; ++quiet) {st[14] = 0x200 + quiet; IOSleep(2500);}
+    // the doorbell is written: stay off the endpoint briefly so the firmware finishes its early init undisturbed
+    for (uint32_t quiet = 0; quiet < 3; ++quiet) {st[14] = 0x200 + quiet; IOSleep(750);}
     st[14] = 0x203;
     st[14] = 2; st[0] = 5; native_wifi_mhi_ms[4] = elapsed();
     // one step per millisecond; every phase gets two seconds
@@ -1417,7 +1419,7 @@ void mhiBring(volatile uint32_t *m, uint64_t barBytes) {
     }
     if (phase == MhiDone) st[0] = 7;
     eventSnapshot(m, 1);
-    IOSleep(3000);
+    IOSleep(500);
     linkSnapshot(native_wifi_cfg + 8);
     {uint32_t sum = 0; for (uint32_t off = 0; off < kSbl; off += 4) {uint32_t w; memcpy(&w, seg[0].va + off, 4); sum += w;} native_wifi_cfg[30] = sum;}
     if (&native_ufs_extra_fault) native_ufs_extra_fault(const_cast<uint32_t *>(native_wifi_cfg) + 18);

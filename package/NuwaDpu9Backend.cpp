@@ -685,7 +685,8 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
     const uint32_t pending = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
-    if ((pending & st->pendingFlushMask) != 0u) return false;
+    const uint32_t mask = st->pendingFlushMask ? st->pendingFlushMask : 0x3u;
+    if ((pending & mask) != 0u) return false;
 
     st->pendingFlushMask = 0u;
     for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
