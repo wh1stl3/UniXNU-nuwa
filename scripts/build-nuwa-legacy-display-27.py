@@ -540,6 +540,13 @@ for stem in adsp_c:
     compile_c(KITS / (stem + '.c'), OUT / (stem + '.o'),
               'bsd/DEVELOPMENT/kern_exec.o.json' if stem == 'AdspFirmware' else 'osfmk/DEVELOPMENT/startup.o.json')
 adsp_objects = [OUT / (stem + '.o') for stem in adsp_cpp + adsp_c]
+SENS = KITS / 'sensors'
+sens_c = ('NuwaExt4Ro', 'NuwaPersistOverlay', 'SensorsPb', 'SensorsSsc', 'SensorsFixed', 'SensorsOrient')
+for stem in sens_c:
+    compile_c(SENS / (stem + '.c'), OUT / (stem + '.o'), 'osfmk/DEVELOPMENT/startup.o.json', ('-I', str(SENS)))
+    adsp_objects.append(OUT / (stem + '.o'))
+compile_cpp(SENS / 'NuwaSensorProbe.cpp', OUT / 'NuwaSensorProbe.o', ('-I', str(KITS), '-I', str(SENS)))
+adsp_objects.append(OUT / 'NuwaSensorProbe.o')
 # ShengBattery's class is registered by BatteryProbe once the classes this file defines can be loaded:
 # the initializer leaves __mod_init_func and is called by name (as the sheng build does).
 battery_late = OUT / 'ShengBattery.late.o'
@@ -1139,6 +1146,12 @@ sources = [
     KITS / 'ShengChargeAuth.h',
     KITS / 'NuwaUcsi.c',
     KITS / 'NuwaUcsiCore.h',
+    *(KITS / 'sensors' / f for f in (
+        'NuwaExt4Ro.c', 'NuwaExt4Ro.h', 'NuwaPersistOverlay.c', 'NuwaPersistOverlay.h',
+        'SensorsPb.c', 'SensorsPb.h', 'SensorsSsc.c', 'SensorsSsc.h',
+        'SensorsFixed.c', 'SensorsFixed.h', 'SensorsOrient.c', 'SensorsOrient.h',
+        'NuwaSensorProbe.cpp',
+    )),
     KITS / 'FatVolume.c',
     KITS / 'QcomMdt.c',
     KITS / 'QcomQrtr.c',

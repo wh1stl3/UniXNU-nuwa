@@ -1,0 +1,808 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM8550 ADSP Sensors driver for Xiaomi 13 Pro (nuwa):
+//   1. Strictly read-only physical UFS `persist` ext4 mount (NuwaExt4Ro) via native_ufs_part_find/read
+//      + pure-RAM write/rename/tombstone overlay (NuwaPersistOverlay) -- ZERO writes to physical UFS persist.
+//   2. Discovers nuwa's real sensor registry / chip hints dynamically (never hardcodes fuxi device parameters).
+//   3. Attaches FastRPC INIT_ATTACH_SNS (sc=0x08010000) to ADSP sensor_pd and serves apps_std reverse RPC
+//      backed by NuwaPersistOverlay (+ optional read-only /private/var/ngpu/sensors/ fallback).
+//   4. Once QRTR 0x190 (sns_client) comes UP, discovers accel / gyro / ambient_light via SUID lookup,
+//      streams accel+gyro (25 Hz) and als (on-change), feeds accel into SensorsOrient (SnoState), and
+//      exports real-time telemetry to COM3 (`SENS`).
+//
+// Gated by boot-arg `sensors=0` to disable (default 1 when absent; no board.toml kernel_args added).
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/thread.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+extern "C" {
+#include "ShengAdsp.h"
+#include "QcomQrtr.h"
+#include "SmmuBypass.h"
+#include "NuwaExt4Ro.h"
+#include "NuwaPersistOverlay.h"
+#include "SensorsPb.h"
+#include "SensorsSsc.h"
+#include "SensorsFixed.h"
+#include "SensorsOrient.h"
+
+extern volatile int32_t native_adsp_stats[16];
+extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
+extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
+
+QcomQrtr *sheng_qrtr_get(void);
+int sheng_qrtr_add_client(uint32_t port, QcomQrtrReceive receive, void *context);
+int sheng_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
+int sheng_qrtr_find_service(uint32_t service, uint32_t *out_node, uint32_t *out_port);
+
+// Telemetry read by NuwaUsbDebug (`SENS` row):
+// [0] stage (0 off, 1 persist_ro, 2 fastrpc_attach, 3 rev_loop, 4 q190_up, 5 streaming, negative=err)
+// [1] err, [2] persist_ok, [3] persist_files, [4] fastrpc_rx, [5] apps_std_reqs,
+// [6] q190_up, [7] found_mask (b0=accel,b1=gyro,b2=als), [8] stream_mask,
+// [9] ev_accel, [10] ev_gyro, [11] ev_als, [12] orient_state, [13] orient_changes,
+// [14] ov_entries, [15] persist_writes (ALWAYS 0)
+volatile int32_t nuwa_sensor_stats[16];
+volatile int32_t nuwa_sensor_accel[3];   // milli-m/s^2 (or 16.16 g once streaming)
+volatile int32_t nuwa_sensor_gyro[3];    // 16.16 rad/s
+volatile uint32_t nuwa_sensor_als;       // lux
+char nuwa_sensor_chip[64];
+
+void nuwa_sensor_probe(void);
+}
+
+namespace {
+
+constexpr uint32_t kSnsClientSvc = 0x190u;
+constexpr uint32_t kFastrpcHandleInit = 1u;
+constexpr uint32_t kFastrpcScInitAttachSns = (8u << 24) | (1u << 16);
+constexpr uint64_t kSmmuPhys = 0x15000000ULL;
+constexpr uint64_t kSmmuSize = 0x00100000ULL;
+constexpr uint64_t kSensorLowPa = 0xd0020000ULL;
+constexpr uint16_t kSnsStreams[] = {0x1005u, 0x1085u, 0x1065u};
+constexpr uint32_t kQrtrPortBase = 0x4100u;
+
+enum Kind { kAccel = 0, kGyro = 1, kAls = 2, kKindCount = 3 };
+const char *const kKindType[kKindCount] = {"accel", "gyro", "ambient_light"};
+
+struct __attribute__((packed)) FastrpcMsg64 {
+    uint32_t pid;
+    uint32_t tid;
+    uint64_t ctx;
+    uint32_t handle;
+    uint32_t sc;
+    uint64_t addr;
+    uint64_t size;
+};
+
+struct __attribute__((packed)) FastrpcRspV2 {
+    uint64_t ctx;
+    int32_t retval;
+    uint32_t flags;
+    uint32_t version;
+};
+
+struct __attribute__((packed)) FastrpcRemoteBuf { uint64_t pv; uint64_t len; };
+struct __attribute__((packed)) FastrpcPhyPage { uint64_t addr; uint64_t size; };
+
+struct PersistCtx { uint32_t lun; };
+
+PersistCtx gPersistCtx;
+NuwaExt4Vol *gExt4;
+NuwaPersistOverlay *gOv;
+ShengAdspChannel *gFastrpcCh;
+volatile int32_t gFastrpcUp;
+volatile uint32_t gFastrpcRxCount;
+volatile uint32_t gNext2RxCount;
+
+SscSuid gSuid[kKindCount];
+volatile uint32_t gFoundMask;
+volatile uint32_t gStreamMask;
+uint32_t gSnsNode, gSnsPort;
+volatile uint32_t gSnsUp;
+SnoState gOrient;
+SfxAxes gAxes[3];
+uint16_t gTxn = 1u;
+
+static uint64_t nowMs() {
+    uint64_t ns = 0u;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+static void *ovAlloc(void *, size_t n) { return IOMallocData(n); }
+static void  ovFree(void *, void *p, size_t n) { IOFreeData(p, n); }
+
+static int persistReadBlocks(void *ctx, uint64_t lba4k, uint32_t count4k, uint8_t *dst) {
+    // STRICTLY READ-ONLY: only calls native_ufs_part_read; zero write paths exist here.
+    auto *p = static_cast<const PersistCtx *>(ctx);
+    if (!native_ufs_part_read || !dst || count4k == 0u) return -5;
+    return native_ufs_part_read(p->lun, lba4k, count4k, dst) ? 0 : -5;
+}
+
+static bool hasChipHint(const char *name) {
+    static const char *const kHints[] = {
+        "lsm6", "icm4", "bmi2", "bmi3", "ak09", "mmc5", "qmc", "tcs3", "stk3", "sx93", "bmp", "lps"
+    };
+    for (const char *h : kHints) {
+        size_t hl = strlen(h);
+        for (const char *p = name; *p; ++p) {
+            bool match = true;
+            for (size_t k = 0; k < hl; ++k) {
+                char c = p[k];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+                if (c != h[k]) { match = false; break; }
+            }
+            if (match) return true;
+        }
+    }
+    return false;
+}
+
+static void appendChipHint(const char *name) {
+    if (!name || !name[0]) return;
+    char shortName[24];
+    size_t n = 0;
+    while (name[n] && name[n] != '.' && n + 1u < sizeof(shortName)) {
+        shortName[n] = name[n];
+        ++n;
+    }
+    shortName[n] = '\0';
+    if (!n) return;
+    // Avoid duplicates.
+    if (nuwa_sensor_chip[0]) {
+        const char *p = nuwa_sensor_chip;
+        while (*p) {
+            if (strncmp(p, shortName, n) == 0 && (p[n] == '\0' || p[n] == ',')) return;
+            while (*p && *p != ',') ++p;
+            if (*p == ',') ++p;
+        }
+    }
+    size_t cur = strlen(nuwa_sensor_chip);
+    if (cur + (cur ? 1u : 0u) + n + 1u >= sizeof(nuwa_sensor_chip)) return;
+    if (cur) nuwa_sensor_chip[cur++] = ',';
+    memcpy(nuwa_sensor_chip + cur, shortName, n + 1u);
+}
+
+static uint32_t scanPersistDir(const char *dirPath, uint32_t depth) {
+    if (!gExt4 || !gExt4->mounted || depth > 3u) return 0u;
+    NuwaExt4Node dir;
+    if (nuwa_ext4_lookup(gExt4, dirPath, &dir) != 0 || !dir.is_dir) return 0u;
+    uint32_t count = 0u;
+    uint64_t cur = 0u;
+    NuwaExt4DirEnt de;
+    while (nuwa_ext4_readdir(gExt4, &dir, &cur, &de) > 0 && count < 512u) {
+        if (strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0) continue;
+        ++count;
+        if (de.file_type == 1u && hasChipHint(de.name)) {
+            appendChipHint(de.name);
+        } else if (de.file_type == 2u && depth < 2u &&
+                   (strcmp(de.name, "registry") == 0 || strcmp(de.name, "cal_data") == 0)) {
+            char sub[128];
+            snprintf(sub, sizeof(sub), "%s/%s", dirPath, de.name);
+            count += scanPersistDir(sub, depth + 1u);
+        }
+    }
+    return count;
+}
+
+static bool mountPersistReadOnly() {
+    if (!native_ufs_part_find || !native_ufs_part_read) {
+        nuwa_sensor_stats[1] = -19;
+        return false;
+    }
+    uint32_t lun = 0u;
+    uint64_t first = 0u, blocks = 0u;
+    if (!native_ufs_part_find("persist", &lun, &first, &blocks) || blocks < 4u) {
+        nuwa_sensor_stats[1] = -2;
+        return false;
+    }
+    gExt4 = static_cast<NuwaExt4Vol *>(IOMallocData(sizeof(NuwaExt4Vol)));
+    gOv = static_cast<NuwaPersistOverlay *>(IOMallocData(sizeof(NuwaPersistOverlay)));
+    if (!gExt4 || !gOv) {
+        nuwa_sensor_stats[1] = -12;
+        return false;
+    }
+    gPersistCtx.lun = lun;
+    int rc = nuwa_ext4_mount(gExt4, persistReadBlocks, &gPersistCtx, first, blocks);
+    if (rc != 0) {
+        nuwa_sensor_stats[1] = rc;
+        nuwa_ov_init(gOv, nullptr, ovAlloc, ovFree, nullptr);
+        return false;
+    }
+    nuwa_ov_init(gOv, gExt4, ovAlloc, ovFree, nullptr);
+    const uint32_t files = scanPersistDir("/sensors", 0u);
+    nuwa_sensor_stats[2] = 1;
+    nuwa_sensor_stats[3] = static_cast<int32_t>(files);
+    nuwa_sensor_stats[15] = 0; // ALWAYS zero writes to physical persist
+    nuwa_sensor_stats[0] = 1;
+    IOLog("nuwa-sensors: RO persist lun=%u lba=%llu blks=%llu files=%u chip=%s\n",
+          lun, (unsigned long long)first, (unsigned long long)blocks, files,
+          nuwa_sensor_chip[0] ? nuwa_sensor_chip : "-");
+    return true;
+}
+
+static uint32_t smmuRd(void *ctx, unsigned o) {
+    return *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(ctx) + o);
+}
+static void smmuWr(void *ctx, unsigned o, uint32_t v) {
+    *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(ctx) + o) = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool setupSensorSmmu() {
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kSmmuPhys, kSmmuSize, kIODirectionInOut);
+    IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : nullptr;
+    if (md) md->release();
+    if (!map) return false;
+    void *va = reinterpret_cast<void *>(map->getVirtualAddress());
+    struct smmu_io io = {va, smmuRd, smmuWr};
+    uint32_t mask = 0u;
+    for (unsigned i = 0; i < sizeof(kSnsStreams) / sizeof(kSnsStreams[0]); ++i) {
+        struct smmu_plan plan = smmu_plan_bypass(&io, kSnsStreams[i], kSensorLowPa, 4096);
+        const char *e = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, kSnsStreams[i]);
+        if (!e) mask |= (1u << i);
+    }
+    return (mask & 1u) != 0u;
+}
+
+static void zeroWc(uint8_t *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) p[i] = 0u;
+}
+static void copyWc(void *dst, const void *src, uint32_t n) {
+    auto *d = static_cast<uint8_t *>(dst);
+    auto *s = static_cast<const uint8_t *>(src);
+    for (uint32_t i = 0; i < n; ++i) d[i] = s[i];
+}
+
+static void fastrpcState(void *, int up) {
+    __atomic_store_n(&gFastrpcUp, up ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static void fastrpcRx(void *, const uint8_t *data, uint32_t length) {
+    __atomic_add_fetch(&gFastrpcRxCount, 1u, __ATOMIC_RELAXED);
+    nuwa_sensor_stats[4] = static_cast<int32_t>(gFastrpcRxCount);
+    if (length >= sizeof(FastrpcRspV2)) {
+        FastrpcRspV2 r = {};
+        memcpy(&r, data, sizeof(r));
+        if ((r.ctx & 0xffULL) == 0x52ULL) {
+            __atomic_add_fetch(&gNext2RxCount, 1u, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+// Map apps_std path -> overlay path relative to persist root.
+static bool mapPersistPath(const char *in, char *out, size_t cap) {
+    if (!in || !in[0]) return false;
+    static const char *const kPrefixes[] = {"/mnt/vendor/persist", "/persist"};
+    for (const char *pfx : kPrefixes) {
+        size_t n = strlen(pfx);
+        if (strncmp(in, pfx, n) == 0 && (in[n] == '\0' || in[n] == '/')) {
+            const char *rest = in[n] ? in + n : "/";
+            if (strlen(rest) + 1u > cap) return false;
+            strlcpy(out, rest, cap);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void sendSscReq(unsigned kind, const SscSuid *suid, uint32_t msgId, const uint8_t *pay, uint32_t payLen) {
+    if (!__atomic_load_n(&gSnsUp, __ATOMIC_ACQUIRE)) return;
+    uint8_t reqPb[256];
+    const uint32_t rn = ssc_build_request(reqPb, sizeof(reqPb), suid, msgId, 0u, pay, payLen, -1);
+    if (!rn) return;
+    uint8_t qmi[320];
+    const uint32_t qn = ssc_build_qmi_request(qmi, sizeof(qmi), gTxn++, reqPb, rn, -1);
+    if (!qn) return;
+    (void)sheng_qrtr_send_data(kQrtrPortBase + kind, gSnsNode, gSnsPort, qmi, qn);
+}
+
+static void onSscPacket(void *ctx, QcomQrtr *, uint32_t, uint32_t, uint32_t, const uint8_t *data, uint32_t length) {
+    const unsigned kind = static_cast<unsigned>(reinterpret_cast<uintptr_t>(ctx));
+    if (kind >= kKindCount) return;
+    SscQmi q;
+    if (ssc_qmi_parse(data, length, &q) != 0) return;
+    if (q.type != SSC_QMI_INDICATION || (q.message != SSC_QMI_REPORT && q.message != SSC_QMI_JUMBO_REPORT)) return;
+
+    int hasClient = 0;
+    uint64_t cid = 0u;
+    const uint8_t *msg = nullptr;
+    uint32_t msgLen = 0u;
+    if (ssc_qmi_report(&q, &hasClient, &cid, &msg, &msgLen) != 0 || !msg) return;
+
+    SscEvents evs;
+    if (ssc_events_open(&evs, msg, msgLen) != 0) return;
+    SscEvent ev;
+    while (ssc_events_next(&evs, &ev) == 1) {
+        if (ev.msg_id == SSC_MSG_SUID_EVENT) {
+            SscSuidEvent se;
+            if (ssc_parse_suid_event(ev.payload, ev.length, &se) == 0 && se.count > 0u) {
+                gSuid[kind] = se.suid[0];
+                const uint32_t bit = 1u << kind;
+                if ((__atomic_fetch_or(&gFoundMask, bit, __ATOMIC_ACQ_REL) & bit) == 0u) {
+                    nuwa_sensor_stats[7] = static_cast<int32_t>(gFoundMask);
+                    if (kind == kAccel || kind == kGyro) {
+                        uint8_t cfg[32];
+                        const uint32_t cn = ssc_build_sensor_config(cfg, sizeof(cfg), sfx_float_from_ratio(25u, 1u));
+                        sendSscReq(kind, &gSuid[kind], SSC_MSG_SENSOR_CONFIG, cfg, cn);
+                    } else {
+                        sendSscReq(kind, &gSuid[kind], SSC_MSG_ON_CHANGE_CONFIG, nullptr, 0u);
+                    }
+                    __atomic_fetch_or(&gStreamMask, bit, __ATOMIC_RELEASE);
+                    nuwa_sensor_stats[8] = static_cast<int32_t>(gStreamMask);
+                    nuwa_sensor_stats[0] = 5;
+                }
+            }
+        } else if (ev.msg_id == SSC_MSG_SENSOR_EVENT) {
+            SscSensorEvent se;
+            if (ssc_parse_sensor_event(ev.payload, ev.length, &se) != 0 || se.count == 0u) continue;
+            if (kind == kAccel && se.count >= 3u) {
+                int32_t raw[3] = {sfx_accel_ios(se.data[0]), sfx_accel_ios(se.data[1]), sfx_accel_ios(se.data[2])};
+                int32_t mapped[3] = {0, 0, 0};
+                sfx_axes_apply(&gAxes[0], raw, mapped);
+                nuwa_sensor_accel[0] = mapped[0];
+                nuwa_sensor_accel[1] = mapped[1];
+                nuwa_sensor_accel[2] = mapped[2];
+                __atomic_add_fetch(&nuwa_sensor_stats[9], 1, __ATOMIC_RELAXED);
+                const int next = sno_update(&gOrient, mapped[0], mapped[1], mapped[2], nowMs());
+                if (next >= 0) {
+                    nuwa_sensor_stats[12] = next;
+                    __atomic_add_fetch(&nuwa_sensor_stats[13], 1, __ATOMIC_RELAXED);
+                }
+            } else if (kind == kGyro && se.count >= 3u) {
+                int32_t raw[3] = {sfx_fixed(se.data[0]), sfx_fixed(se.data[1]), sfx_fixed(se.data[2])};
+                int32_t mapped[3] = {0, 0, 0};
+                sfx_axes_apply(&gAxes[1], raw, mapped);
+                nuwa_sensor_gyro[0] = mapped[0];
+                nuwa_sensor_gyro[1] = mapped[1];
+                nuwa_sensor_gyro[2] = mapped[2];
+                __atomic_add_fetch(&nuwa_sensor_stats[10], 1, __ATOMIC_RELAXED);
+            } else if (kind == kAls && se.count >= 1u) {
+                nuwa_sensor_als = sfx_lux(se.data[0], 1000u);
+                __atomic_add_fetch(&nuwa_sensor_stats[11], 1, __ATOMIC_RELAXED);
+            }
+        }
+    }
+}
+
+static void startSscDiscovery() {
+    uint32_t node = 0u, port = 0u;
+    if (sheng_qrtr_find_service(kSnsClientSvc, &node, &port) != 0) return;
+    if (__atomic_load_n(&gSnsUp, __ATOMIC_ACQUIRE)) return;
+    gSnsNode = node;
+    gSnsPort = port;
+    __atomic_store_n(&gSnsUp, 1u, __ATOMIC_RELEASE);
+    nuwa_sensor_stats[6] = 1;
+    nuwa_sensor_stats[0] = 4;
+
+    const SscSuid lookupSuid = {0xababababababababULL, 0xababababababababULL};
+    for (unsigned k = 0; k < kKindCount; ++k) {
+        (void)sheng_qrtr_add_client(kQrtrPortBase + k, onSscPacket, reinterpret_cast<void *>(static_cast<uintptr_t>(k)));
+        uint8_t pay[96];
+        const uint32_t pn = ssc_build_suid_req(pay, sizeof(pay), kKindType[k], 1, 1);
+        sendSscReq(k, &lookupSuid, SSC_MSG_SUID_REQ, pay, pn);
+    }
+}
+
+struct OpenFile {
+    bool used;
+    bool write;
+    bool append;
+    char path[NUWA_PERSIST_OV_MAX_PATH];
+    uint32_t pos;
+    uint32_t size;
+};
+struct OpenDir {
+    bool used;
+    char path[NUWA_PERSIST_OV_MAX_PATH];
+    uint64_t cur;
+};
+
+static void sensorWorker(void *, wait_result_t) {
+    sno_init(&gOrient);
+    sfx_axes_identity(&gAxes[0]);
+    sfx_axes_identity(&gAxes[1]);
+    sfx_axes_identity(&gAxes[2]);
+    char axesArg[48] = {};
+    if (PE_parse_boot_arg_str("nuwa-sensors-axes", axesArg, sizeof(axesArg))) {
+        (void)sfx_axes_parse(axesArg, &gAxes[0], &gAxes[1], &gAxes[2]);
+    }
+
+    // 1. Wait briefly for UFS and mount physical persist STRICTLY READ-ONLY.
+    for (int i = 0; i < 40; ++i) {
+        if (mountPersistReadOnly()) break;
+        if (nuwa_sensor_stats[1] != -2 && nuwa_sensor_stats[1] != -19) break;
+        IOSleep(250);
+    }
+
+    // 2. Wait for ADSP GLINK ready.
+    for (int i = 0; i < 80 && native_adsp_stats[0] < 12; ++i) IOSleep(250);
+    if (native_adsp_stats[0] < 12) {
+        nuwa_sensor_stats[1] = -19;
+        return;
+    }
+
+    static const ShengAdspClient kFastrpcClient = {fastrpcState, fastrpcRx};
+    gFastrpcCh = sheng_adsp_channel("fastrpcglink-apps-dsp", 1024, 8, 1, &kFastrpcClient, nullptr);
+    if (!gFastrpcCh) {
+        nuwa_sensor_stats[1] = -12;
+        return;
+    }
+    for (int i = 0; i < 40 && !__atomic_load_n(&gFastrpcUp, __ATOMIC_ACQUIRE); ++i) IOSleep(100);
+    if (!__atomic_load_n(&gFastrpcUp, __ATOMIC_ACQUIRE)) {
+        nuwa_sensor_stats[1] = -60;
+        return;
+    }
+
+    (void)setupSensorSmmu();
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kSensorLowPa, 65536u, kIODirectionInOut);
+    IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : nullptr;
+    if (md) md->release();
+    if (!map) {
+        nuwa_sensor_stats[1] = -12;
+        return;
+    }
+    uint8_t *va = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+    const uint64_t dspBase = kSensorLowPa;
+    const uint32_t clientId = 1001u;
+    nuwa_sensor_stats[0] = 2;
+
+    // INIT_ATTACH_SNS (sc=0x08010000)
+    zeroWc(va, 4096);
+    FastrpcRemoteBuf *rpra = reinterpret_cast<FastrpcRemoteBuf *>(va);
+    rpra[0] = {dspBase + 128ULL, 4ULL};
+    reinterpret_cast<uint32_t *>(va + 64)[0] = 1u;
+    FastrpcPhyPage *p1 = reinterpret_cast<FastrpcPhyPage *>(va + 96);
+    p1[0] = {dspBase, 4096ULL};
+    uint32_t attachPid = 0u;
+    copyWc(va + 128, &attachPid, 4u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    FastrpcMsg64 msg = {};
+    msg.pid = 0u; msg.tid = clientId; msg.ctx = 0x11ULL;
+    msg.handle = kFastrpcHandleInit; msg.sc = kFastrpcScInitAttachSns;
+    msg.addr = dspBase; msg.size = 4096ULL;
+    (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
+    IOSleep(300);
+
+    // Check if sensor_pd already announced 0x190 without needing apps_std.
+    startSscDiscovery();
+
+    // Reverse RPC listener setup (LISTENER_INIT -> LISTENER_NEXT2 -> OPEN(adsp_default_listener))
+    zeroWc(va, 256);
+    __asm__ volatile("dsb sy" ::: "memory");
+    msg.ctx = 0x22ULL; msg.handle = 3u; msg.sc = 0x00000000u; msg.addr = 0u; msg.size = 0u;
+    (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
+    IOSleep(150);
+
+    // Prime LISTENER_NEXT2
+    zeroWc(va, 256);
+    rpra[0] = {dspBase + 128ULL, 16ULL};
+    rpra[1] = {0ULL, 0ULL};
+    rpra[2] = {dspBase + 192ULL, 16ULL};
+    rpra[3] = {dspBase + 0x2000ULL, 8192ULL};
+    uint32_t *l4 = reinterpret_cast<uint32_t *>(va + 64);
+    l4[0] = 1u; l4[2] = 0u; l4[4] = 1u; l4[6] = 1u;
+    p1[0] = {dspBase, 32768ULL};
+    uint32_t initIn[4] = {0u, 0u, 0u, 8192u};
+    copyWc(va + 128, initIn, sizeof(initIn));
+    __asm__ volatile("dsb sy" ::: "memory");
+    msg.ctx = 0x52ULL; msg.handle = 3u; msg.sc = (4u << 24) | (2u << 16) | (2u << 8);
+    msg.addr = dspBase; msg.size = 32768ULL;
+    (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
+    IOSleep(100);
+
+    // Open adsp_default_listener on separate worker tid
+    uint8_t *va2 = va + 4096;
+    const uint64_t dspBase2 = dspBase + 4096ULL;
+    zeroWc(va2, 4096);
+    auto *rpra2 = reinterpret_cast<FastrpcRemoteBuf *>(va2);
+    const char kDefUri[] = "adsp_default_listener";
+    const uint32_t uriLen = sizeof(kDefUri);
+    rpra2[0] = {dspBase2 + 128ULL, 8ULL};
+    rpra2[1] = {dspBase2 + 160ULL, uriLen};
+    rpra2[2] = {dspBase2 + 256ULL, 8ULL};
+    rpra2[3] = {dspBase2 + 320ULL, 256ULL};
+    auto *l4b = reinterpret_cast<uint32_t *>(va2 + 64);
+    l4b[0] = 1u; l4b[2] = 1u; l4b[4] = 1u; l4b[6] = 1u;
+    auto *p2 = reinterpret_cast<FastrpcPhyPage *>(va2 + 96);
+    p2[0] = {dspBase2, 4096ULL};
+    uint32_t openIn0[2] = {uriLen, 256u};
+    copyWc(va2 + 128, openIn0, sizeof(openIn0));
+    copyWc(va2 + 160, kDefUri, uriLen);
+    __asm__ volatile("dsb sy" ::: "memory");
+    msg.tid = clientId + 1u; msg.ctx = 0x72ULL; msg.handle = 0u;
+    msg.sc = (0u << 24) | (2u << 16) | (2u << 8); msg.addr = dspBase2; msg.size = 4096ULL;
+    (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
+    IOSleep(300);
+
+    uint32_t openOut0[2] = {};
+    copyWc(openOut0, va2 + 256, sizeof(openOut0));
+    if (openOut0[0] != 0u) {
+        msg.ctx = 0x92ULL; msg.handle = openOut0[0]; msg.sc = 0u; msg.addr = 0u; msg.size = 0u;
+        (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
+    }
+
+    auto *files = static_cast<OpenFile *>(IOMallocData(sizeof(OpenFile) * 16));
+    auto *dirs = static_cast<OpenDir *>(IOMallocData(sizeof(OpenDir) * 8));
+    auto *reqBuf = static_cast<uint8_t *>(IOMallocData(8192u));
+    auto *ioBuf = static_cast<uint8_t *>(IOMallocData(4096u));
+    if (!files || !dirs || !reqBuf || !ioBuf) return;
+    bzero(files, sizeof(OpenFile) * 16);
+    bzero(dirs, sizeof(OpenDir) * 8);
+
+    nuwa_sensor_stats[0] = 3;
+    uint32_t lastNext2 = 0u;
+    uint32_t nextHandle = 0x101u;
+    uint8_t *req = va + 0x2000;
+    uint8_t *pbuf = va + 0x4000;
+
+    for (uint32_t iter = 0; ; ++iter) {
+        bool gotNext = false;
+        for (int w = 0; w < 250; ++w) {
+            if (__atomic_load_n(&gNext2RxCount, __ATOMIC_ACQUIRE) > lastNext2) {
+                gotNext = true;
+                lastNext2 = __atomic_load_n(&gNext2RxCount, __ATOMIC_ACQUIRE);
+                break;
+            }
+            if (!__atomic_load_n(&gSnsUp, __ATOMIC_ACQUIRE) && (w % 25) == 0) startSscDiscovery();
+            IOSleep(20);
+        }
+        if (!gotNext) {
+            startSscDiscovery();
+            continue;
+        }
+        __atomic_add_fetch(&nuwa_sensor_stats[5], 1, __ATOMIC_RELAXED);
+        __asm__ volatile("dsb sy" ::: "memory");
+        uint32_t o0[4] = {};
+        copyWc(o0, va + 192, sizeof(o0));
+        const uint32_t rctx = o0[0], rh = o0[1], rsc = o0[2];
+        const uint32_t rreq = o0[3] < 8192u ? o0[3] : 8192u;
+        if (rreq) copyWc(reqBuf, req, rreq);
+
+        const uint32_t nIn = (rsc >> 16) & 0xffu, nOut = (rsc >> 8) & 0xffu, method = (rsc >> 24) & 0x1fu;
+        const uint8_t *inPtr[8] = {};
+        uint32_t inLen[8] = {}, outLen[8] = {};
+        uint32_t at = 0u;
+        bool parsed = (nIn <= 8u && nOut <= 8u);
+        for (uint32_t b = 0; parsed && b < nIn; ++b) {
+            if (at + 4u > rreq) { parsed = false; break; }
+            memcpy(&inLen[b], reqBuf + at, 4u); at += 4u;
+            if (inLen[b]) { at = (at + 7u) & ~7u; if (at + inLen[b] > rreq) { parsed = false; break; } inPtr[b] = reqBuf + at; at += inLen[b]; }
+        }
+        for (uint32_t b = 0; parsed && b < nOut; ++b) {
+            if (at + 4u > rreq) { parsed = false; break; }
+            memcpy(&outLen[b], reqBuf + at, 4u); at += 4u;
+        }
+        uint32_t outOff[8] = {}, w0 = 0u;
+        for (uint32_t b = 0; parsed && b < nOut; ++b) {
+            w0 += 4u;
+            if (outLen[b]) { w0 = (w0 + 7u) & ~7u; outOff[b] = w0; w0 += outLen[b]; }
+        }
+        if (w0 > 16384u) parsed = false;
+        zeroWc(pbuf, w0 < 16384u ? w0 + 8u : 16384u);
+
+        uint32_t prim[8] = {};
+        if (parsed && nIn >= 1u && inPtr[0]) copyWc(prim, inPtr[0], inLen[0] < sizeof(prim) ? inLen[0] : sizeof(prim));
+        auto str = [&](uint32_t b) -> const char * {
+            return (b < nIn && inPtr[b] && inLen[b] && inPtr[b][inLen[b] - 1u] == 0)
+                ? reinterpret_cast<const char *>(inPtr[b]) : "";
+        };
+        auto put = [&](uint32_t b, const void *src, uint32_t n) {
+            if (b < nOut && n <= outLen[b]) copyWc(pbuf + outOff[b], src, n);
+        };
+
+        uint32_t prevRes = 2u; // ENOENT default
+        uint32_t mid = (parsed && method == 31u) ? prim[0] : method;
+        char mapped[NUWA_PERSIST_OV_MAX_PATH];
+
+        if (parsed && rh == 0u && method == 0u) {
+            if (strcmp(str(1), "apps_std") == 0) {
+                uint32_t o[2] = {nextHandle++, 0u};
+                put(0, o, 8u);
+                prevRes = 0u;
+            }
+        } else if (parsed && rh == 0u && method == 1u) {
+            prevRes = 0u;
+        } else if (parsed && rh >= 0x101u && rh < nextHandle && gOv) {
+            switch (mid) {
+            case 0: case 19: { // fopen / fopen_with_env
+                const char *name = (mid == 0u) ? str(1) : str(3);
+                const char *mode = (mid == 0u) ? str(2) : str(4);
+                bool write = (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'));
+                bool append = (strchr(mode, 'a') != nullptr);
+                if (!mapPersistPath(name, mapped, sizeof(mapped))) { prevRes = 2u; break; }
+                uint32_t slot = 0u;
+                while (slot < 16u && files[slot].used) ++slot;
+                if (slot == 16u) { prevRes = 24u; break; }
+                uint64_t fsz = 0u;
+                int kind = nuwa_ov_stat(gOv, mapped, &fsz);
+                if (!write && kind != 1) { prevRes = 2u; break; }
+                if (write) {
+                    (void)nuwa_ov_write(gOv, mapped, "", 0u, append ? 1u : 0u, (strchr(mode, 'w') != nullptr) ? 1u : 0u);
+                    (void)nuwa_ov_stat(gOv, mapped, &fsz);
+                    nuwa_sensor_stats[14] = static_cast<int32_t>(gOv->used_count);
+                }
+                files[slot].used = true;
+                files[slot].write = write;
+                files[slot].append = append;
+                files[slot].pos = append ? static_cast<uint32_t>(fsz) : 0u;
+                files[slot].size = static_cast<uint32_t>(fsz);
+                strlcpy(files[slot].path, mapped, sizeof(files[slot].path));
+                uint32_t h = 0x200u + slot;
+                put(0, &h, 4u);
+                prevRes = 0u;
+                break;
+            }
+            case 3: { // fclose
+                uint32_t s = prim[0] - 0x200u;
+                if (s < 16u) files[s] = {};
+                prevRes = 0u;
+                break;
+            }
+            case 4: { // fread
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= 16u || !files[s].used || nOut < 2u) { prevRes = 9u; break; }
+                uint32_t want = outLen[1] < 4096u ? outLen[1] : 4096u;
+                size_t got = 0u;
+                if (nuwa_ov_read(gOv, files[s].path, files[s].pos, ioBuf, want, &got) == 0) {
+                    files[s].pos += static_cast<uint32_t>(got);
+                    uint32_t rlen = static_cast<uint32_t>(got);
+                    uint32_t eof = (files[s].pos >= files[s].size) ? 1u : 0u;
+                    uint32_t res[2] = {rlen, eof};
+                    put(0, res, 8u);
+                    if (rlen) put(1, ioBuf, rlen);
+                    prevRes = 0u;
+                }
+                break;
+            }
+            case 5: { // fwrite (pure-RAM overlay ONLY -- never writes physical UFS persist)
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= 16u || !files[s].used || !files[s].write || nIn < 2u) { prevRes = 9u; break; }
+                if (nuwa_ov_write(gOv, files[s].path, inPtr[1], inLen[1], 1u, 0u) == 0) {
+                    files[s].pos += inLen[1];
+                    if (files[s].pos > files[s].size) files[s].size = files[s].pos;
+                    uint32_t wres[2] = {inLen[1], 0u};
+                    put(0, wres, 8u);
+                    nuwa_sensor_stats[14] = static_cast<int32_t>(gOv->used_count);
+                    prevRes = 0u;
+                } else {
+                    prevRes = 28u;
+                }
+                break;
+            }
+            case 22: { // fileExists
+                uint32_t exists = 0u;
+                if (mapPersistPath(str(1), mapped, sizeof(mapped))) {
+                    exists = (nuwa_ov_stat(gOv, mapped, nullptr) != 0) ? 1u : 0u;
+                }
+                put(0, &exists, 4u);
+                prevRes = 0u;
+                break;
+            }
+            case 24: { // fremove (tombstone in RAM)
+                prevRes = (mapPersistPath(str(1), mapped, sizeof(mapped)) && nuwa_ov_remove(gOv, mapped) == 0) ? 0u : 2u;
+                break;
+            }
+            case 26: { // opendir
+                if (!mapPersistPath(str(1), mapped, sizeof(mapped)) || nuwa_ov_stat(gOv, mapped, nullptr) != 2) {
+                    prevRes = 2u; break;
+                }
+                uint32_t d = 0u;
+                while (d < 8u && dirs[d].used) ++d;
+                if (d == 8u) { prevRes = 24u; break; }
+                dirs[d].used = true; dirs[d].cur = 0u;
+                strlcpy(dirs[d].path, mapped, sizeof(dirs[d].path));
+                uint64_t h = 0x100u + d;
+                put(0, &h, 8u);
+                prevRes = 0u;
+                break;
+            }
+            case 27: { // closedir
+                uint32_t d = prim[0] - 0x100u;
+                if (d < 8u) dirs[d] = {};
+                prevRes = 0u;
+                break;
+            }
+            case 28: { // readdir
+                uint32_t d = prim[0] - 0x100u;
+                if (d >= 8u || !dirs[d].used) { prevRes = 9u; break; }
+                uint8_t ent[264] = {};
+                int32_t ino = 1;
+                memcpy(ent, &ino, 4u);
+                char nm[96] = {};
+                uint8_t isd = 0u;
+                if (nuwa_ov_readdir(gOv, dirs[d].path, &dirs[d].cur, nm, &isd) > 0) {
+                    strlcpy(reinterpret_cast<char *>(ent + 4), nm, 255u);
+                } else {
+                    uint32_t eof = 1u;
+                    memcpy(ent + 260, &eof, 4u);
+                }
+                put(0, ent, 264u);
+                prevRes = 0u;
+                break;
+            }
+            case 29: { // mkdir (RAM only)
+                prevRes = (mapPersistPath(str(1), mapped, sizeof(mapped)) && nuwa_ov_mkdir(gOv, mapped) == 0) ? 0u : 22u;
+                break;
+            }
+            case 31: { // stat
+                uint64_t fsz = 0u;
+                int kind = mapPersistPath(str(1), mapped, sizeof(mapped)) ? nuwa_ov_stat(gOv, mapped, &fsz) : 0;
+                if (kind == 0) { prevRes = 2u; break; }
+                uint8_t st[96] = {};
+                uint32_t mode = (kind == 2) ? 040755u : 0100644u, nlink = 1u;
+                memcpy(st + 24, &mode, 4u);
+                memcpy(st + 28, &nlink, 4u);
+                memcpy(st + 40, &fsz, 8u);
+                put(0, st, 96u);
+                prevRes = 0u;
+                break;
+            }
+            case 33: { // frename (RAM overlay only)
+                char dstMapped[NUWA_PERSIST_OV_MAX_PATH];
+                if (mapPersistPath(str(1), mapped, sizeof(mapped)) &&
+                    mapPersistPath(str(2), dstMapped, sizeof(dstMapped)) &&
+                    nuwa_ov_rename(gOv, mapped, dstMapped) == 0) {
+                    prevRes = 0u;
+                } else {
+                    prevRes = 2u;
+                }
+                break;
+            }
+            case 2: case 23: // fflush / fsync (no-op in RAM overlay)
+                prevRes = 0u;
+                break;
+            default:
+                prevRes = 2u;
+                break;
+            }
+        }
+
+        uint32_t prevLen = 0u;
+        if (parsed) {
+            uint32_t w = 0u;
+            for (uint32_t b = 0; b < nOut; ++b) {
+                copyWc(pbuf + w, &outLen[b], 4u); w += 4u;
+                if (outLen[b]) { w = (w + 7u) & ~7u; w += outLen[b]; }
+            }
+            prevLen = w;
+        }
+        zeroWc(va, 256);
+        rpra[0] = {dspBase + 128ULL, 16ULL};
+        rpra[1] = {prevLen ? (dspBase + 0x4000ULL) : 0ULL, prevLen};
+        rpra[2] = {dspBase + 192ULL, 16ULL};
+        rpra[3] = {dspBase + 0x2000ULL, 8192ULL};
+        l4[0] = 1u; l4[2] = prevLen ? 1u : 0u; l4[4] = 1u; l4[6] = 1u;
+        p1[0] = {dspBase, 32768ULL};
+        uint32_t nextIn0[4] = {rctx, prevRes, prevLen, 8192u};
+        copyWc(va + 128, nextIn0, sizeof(nextIn0));
+        __asm__ volatile("dsb sy" ::: "memory");
+        msg.tid = clientId;
+        msg.ctx = 0x52ULL + (static_cast<uint64_t>((iter + 1u) & 0xfffu) << 8);
+        msg.handle = 3u;
+        msg.sc = (4u << 24) | (2u << 16) | (2u << 8);
+        msg.addr = dspBase; msg.size = 32768ULL;
+        (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
+
+        if (iter == 20u || iter == 60u) startSscDiscovery();
+    }
+}
+
+} // namespace
+
+extern "C" void nuwa_sensor_probe(void) {
+    static int started = 0;
+    if (started) return;
+    unsigned enabled = 1u;
+    if (PE_parse_boot_argn("sensors", &enabled, sizeof(enabled)) && enabled == 0u) return;
+    started = 1;
+    thread_t th = nullptr;
+    if (kernel_thread_start(sensorWorker, nullptr, &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+    }
+}
