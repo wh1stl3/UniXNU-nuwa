@@ -361,11 +361,15 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
     const uint32_t srcY = L.geom.sy;
 
     if (a.rect == 0u) {
+        const bool preserveBootGeom = st.liveSplit2Lm && !L.video.enabled() &&
+                                      outW == sliceW && outH == st.topo.height;
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcSize,    (srcH << 16) | srcW);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcImgSize, (L.geom.sh << 16) | L.geom.sw);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcXy,      (srcY << 16) | srcX);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutSize,    (outH << 16) | outW);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutXy,      (lmY << 16) | lmX);
+        if (!preserveBootGeom) {
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcImgSize, (L.geom.sh << 16) | L.geom.sw);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutSize,    (outH << 16) | outW);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutXy,      (lmY << 16) | lmX);
+        }
 
         uint32_t opMode = 0u;
         if (L.video.enabled()) {
@@ -413,6 +417,20 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
                 st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat, pf.srcFormat);
                 st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat, pf.unpackPattern);
                 st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, L.stride);
+                if (srcW != outW || srcH != outH) {
+                    // Match scalePipe(): QSEED4 scaling requires SW_PIX_EXT and MDSS_MDP_OP_PE_OVERRIDE.
+                    const uint32_t reqSize = (srcH << 16) | srcW;
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Lr, 0u);
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Tb, 0u);
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Req, reqSize);
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Lr, 0u);
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Tb, 0u);
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Req, reqSize);
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Lr, 0u);
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Tb, 0u);
+                    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Req, reqSize);
+                    opMode |= kMdpOpPeOverride;
+                }
                 if (st.ubwcPipeMask & pBit) {
                     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
                     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
@@ -444,14 +462,23 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
                     st.io.wrMdp(st.io.cookie, sc + 0x14u, qcfg.phaseStepY);
                     st.io.wrMdp(st.io.cookie, sc + 0x18u, qcfg.phaseStepX);
                     st.io.wrMdp(st.io.cookie, sc + 0x1cu, qcfg.phaseStepY);
-                    st.io.wrMdp(st.io.cookie, sc + 0x20u, (qcfg.preloadY << 16) | qcfg.preloadX);
+                    // DPU 9.0 QSEED3Lite preload packing: X0=4, Y0=2, X1=4, Y1=2 (matches scalePipe).
+                    st.io.wrMdp(st.io.cookie, sc + 0x20u, L.video.enabled() ? ((qcfg.preloadY << 16) | qcfg.preloadX) : 0x02040204u);
                     st.io.wrMdp(st.io.cookie, sc + 0x40u, sz);
                     st.io.wrMdp(st.io.cookie, sc + 0x44u, sz);
                     st.io.wrMdp(st.io.cookie, sc + 0x48u, out);
                     for (uint32_t ph = 0x90u; ph <= 0x9cu; ph += 4u)
                         st.io.wrMdp(st.io.cookie, sc + ph, 0u);
                 }
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, qcfg.opMode);
+                if (L.video.enabled()) {
+                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, qcfg.opMode);
+                } else {
+                    const bool alpha = (st.io.rdMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat) & (1u << 8)) != 0u;
+                    const uint32_t scOp = qcfg.enabled
+                        ? ((1u << 31) | (3u << 16) | (1u << 14) | 1u | (alpha ? ((1u << 29) | (1u << 10)) : 0u))
+                        : 0u;
+                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, scOp);
+                }
             }
         }
         // SmartDMA Multi-Rect mode control.
@@ -710,6 +737,7 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
             st->lastPlan.pipeMask = 0x3u;
             st->lastPlan.items[0] = {0u, 0u, 0u, 0u, 5u, 0u, 0u, uint16_t(st->topo.sliceWidth()), 0u, uint16_t(st->topo.height)};
             st->lastPlan.items[1] = {1u, 0u, 0u, 1u, 5u, 0u, uint16_t(st->topo.sliceWidth()), uint16_t(st->topo.width), 0u, uint16_t(st->topo.height)};
+            st->preservedBoot2Lm = false;
         }
         st->lastLayout = nextLayout;
         st->hasLayout = true;

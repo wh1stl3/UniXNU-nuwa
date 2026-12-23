@@ -19,6 +19,10 @@ def main() -> int:
     args = parser.parse_args()
 
     ctx = make_ctx()
+    import shutil
+    a740_dir = ctx.tree / 'drivers/Adreno740'
+    if a740_dir.exists() and not a740_dir.is_symlink():
+        shutil.rmtree(a740_dir)
     modules = assemble_tree(ctx)
     env = build_env(ctx, modules)
     env['UNIXNU_PATCH_LIST'] = str(ctx.work / 'xnu-patches.list')
@@ -30,6 +34,16 @@ def main() -> int:
         BOARD_ROOT / 'patches/components/RamBlock-nuwa-auto-init.patch',
         'NativeRamBlock.cpp',
         'persistent store initialised for this seed',
+    )
+    sync_private_copy(UPSTREAM_ROOT / 'drivers/Adreno740', ctx.tree / 'drivers/Adreno740')
+    am_link = ctx.tree / 'drivers/AdrenoMetal'
+    if not am_link.exists() and not am_link.is_symlink():
+        am_link.symlink_to(UPSTREAM_ROOT / 'drivers/AdrenoMetal')
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/Adreno740',
+        BOARD_ROOT / 'patches/components/Adreno740-nuwa-ubwc-mode.patch',
+        'NativeAdrenoUserClient.cpp',
+        'native_dpu9_ubwc_mode',
     )
 
     # Align with iOS 16 commit 1fa0f36: enable ARMv8 Crypto Extensions HW SHA-256 strictly for

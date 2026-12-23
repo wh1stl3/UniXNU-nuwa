@@ -249,6 +249,40 @@ int main() {
     native_adreno_clear_ubwc_surface(0x930000000ull);
     assert(native_dpu_ubwc_companion_matches(0x930000000ull, nullptr, false));
 
-    std::printf("PASS: NuwaDpu9Backend host test (2-LM boot 1320x2934->1440x3200 preserve + NV12 split + UBWC 4.0 2-LM + 1-LM fallback + bk36 guard)\n");
+    // E. 2-LM linear QSEED4 scaled (1320x2934 -> 1440x3200) must set kMdpOpPeOverride and SW_PIX_EXT.
+    {
+        MockRegs mock;
+        resetCounters();
+        mock.mdss[kMdssUbwcDecHwVer] = 0x40030001u;
+        mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcFormat] = 0x237ffu;
+        mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcUnpackPat] = 0x03020001u;
+        gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mNow, mHbb, mBar};
+        assert(ops->start(ops->context, 1320u, 2934u, 120u));
+        gDpu9.topo = {1440u, 3200u, 2u};
+        gDpu9.liveSplit2Lm = true;
+        gDpu9.preservedBoot2Lm = false;
+        native_dpu::LayerDesc linScaled{};
+        linScaled.active = true;
+        linScaled.mrEligible = false;
+        linScaled.format = native_dpu::kFmtBgra8;
+        linScaled.stride = 1320u * 4u;
+        linScaled.iova = 0x24000000u;
+        linScaled.geom = {0, 0, 1320, 2934, 0, 0, 1320, 2934};
+        linScaled.surface = {0x940000000ull, 0x940100000ull, 0x940200000ull, 0x24000000u, 3800u, 7u};
+        uint64_t hint = 0u;
+        assert(ops->present(ops->context, &linScaled, 1u, false, &hint));
+        const uint32_t expectHalfReq = (2934u << 16) | 660u;
+        for (uint32_t pipe = 0; pipe < 2u; ++pipe) {
+            const uint32_t base = sm8550_dpu9::vigBase(pipe);
+            assert((mock.mdp[base + sm8550_dpu9::kSsppSrcOpMode] & kMdpOpPeOverride) == kMdpOpPeOverride);
+            assert((mock.mdp[base + sm8550_dpu9::kSsppSrcOpMode] & kMdpOpBwcEn) == 0u);
+            assert(mock.mdp[base + kSsppSwPixExtC0Req] == expectHalfReq);
+            assert(mock.mdp[base + kSsppSwPixExtC1Req] == expectHalfReq);
+            assert(mock.mdp[base + kSsppSwPixExtC3Req] == expectHalfReq);
+        }
+        ops->stop(ops->context);
+    }
+
+    std::printf("PASS: NuwaDpu9Backend host test (2-LM boot 1320x2934->1440x3200 preserve + NV12 split + UBWC 4.0 2-LM + 1-LM fallback + bk36 guard + linear PE_OVERRIDE)\n");
     return 0;
 }
