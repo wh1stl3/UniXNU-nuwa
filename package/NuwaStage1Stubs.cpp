@@ -106,8 +106,10 @@ void nuwa_vblank_get_stats(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
 }
 void nuwa_vblank_set_suspended(bool) {}
 #endif
+#ifndef NUWA_VIDEO
 void nuwa_video_diag_dump(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
 void nuwa_video_status_row(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
+#endif
 int sheng_sched_has_active_gpu_render(void) { return 0; }
 void sheng_sched_note_gpu_client_thread(void *) {}
 #endif

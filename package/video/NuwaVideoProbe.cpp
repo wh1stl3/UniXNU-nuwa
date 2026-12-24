@@ -693,7 +693,7 @@ bool start() {
 
 void vpuInitThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "nuwa-vpu-init");
-    while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 4u) {
+    while (__atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED) < 1u) {
         IOSleep(250);
     }
     IOSleep(2000);

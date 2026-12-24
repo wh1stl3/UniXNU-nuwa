@@ -717,7 +717,7 @@ if BUILD == '22G100' and (ROOT / 'scripts/build-qcom-iris.py').is_file():
                       ROOT / 'scripts/build-camera-hal.py', ROOT / 'scripts/sanitize-camera-d64.py',
                       DEVICE / 'camera/NuwaIspCapture.m', DEVICE / 'camera/NuwaCameraFill.h',
                       DEVICE / 'camera/vcp_hevc.cfg']
-elif BUILD == '24A446':
+elif BUILD in ('22G100', '24A446'):
     stub_flags = ('-DNUWA_VIDEO=1', *stub_flags)
     # Video: SM8550 iris VPU30 (QcomIris), clock/SMMU helpers, and VideoToolbox paravirtualized codecs.
     # Note: QcomMdt.c and QcomRpmh.c are already compiled in adsp_objects.
