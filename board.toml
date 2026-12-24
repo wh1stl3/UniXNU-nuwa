@@ -110,12 +110,12 @@ kernel_args = [
   "vsync=120",
   "vsync-fixed=1",
   "no-lc=1",
-  "fb-logical-w=1242",
-  "fb-logical-h=2760",
+  "fb-logical-w=1284",
+  "fb-logical-h=2778",
   "dpu-scanout=2",
   "wallpaper-freeze=1",
   # NativeAdrenoMetalV2.mm (userspace) reads these via sysctlbyname("kern.bootargs"),
-  # so they must stay on the command line. Total BOOT_ARGS = 559 B (< 608 B limit).
+  # so they must stay on the command line. Total BOOT_ARGS = 560 B (< 608 B limit).
   "ca-triple-buffer=1",
   "ca-free-wakeup=1",
 ]

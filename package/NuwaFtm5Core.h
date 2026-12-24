@@ -25,6 +25,8 @@ struct nuwa_ftm5_state {
     int super_res;
     int flip_x;
     int flip_y;
+    int letterbox;
+    int lb_dx, lb_dy, lb_w, lb_h; /* logical px within 1440x3200 panel */
 };
 
 static inline void nuwa_ftm5_init(struct nuwa_ftm5_state *st, int super_res, int flip_x, int flip_y) {
@@ -32,6 +34,36 @@ static inline void nuwa_ftm5_init(struct nuwa_ftm5_state *st, int super_res, int
     st->super_res = super_res ? 1 : 0;
     st->flip_x = flip_x ? 1 : 0;
     st->flip_y = flip_y ? 1 : 0;
+}
+
+static inline void nuwa_ftm5_set_letterbox(struct nuwa_ftm5_state *st, int w, int h) {
+    if (!st || w <= 0 || h <= 0 || w > NUWA_FTM5_STD_MAX_X || h > NUWA_FTM5_STD_MAX_Y) return;
+    if (w == NUWA_FTM5_STD_MAX_X && h == NUWA_FTM5_STD_MAX_Y) {
+        st->letterbox = 0;
+        return;
+    }
+    st->letterbox = 1;
+    st->lb_w = w;
+    st->lb_h = h;
+    st->lb_dx = (NUWA_FTM5_STD_MAX_X - w) / 2;
+    st->lb_dy = (NUWA_FTM5_STD_MAX_Y - h) / 2;
+}
+
+static inline int nuwa_ftm5_scale_window(unsigned raw, unsigned raw_max, int win_off, int win_len,
+                                         unsigned hid_max, int flip) {
+    if (raw_max < 2 || hid_max < 2 || win_len < 2) return 0;
+    if (raw >= raw_max) raw = raw_max - 1;
+    if (flip) raw = (raw_max - 1) - raw;
+    const unsigned scale = raw_max / (raw_max >= NUWA_FTM5_SUPER_MAX_X ? NUWA_FTM5_STD_MAX_X : NUWA_FTM5_STD_MAX_X);
+    (void)scale;
+    const int64_t panel_dim = (raw_max > 5000u) ? (int64_t)raw_max / 10 : (int64_t)raw_max;
+    const int64_t start = ((int64_t)win_off * (int64_t)(raw_max - 1)) / panel_dim;
+    const int64_t span = ((int64_t)(win_len - 1) * (int64_t)(raw_max - 1)) / panel_dim;
+    if (span <= 0) return 0;
+    int64_t rel = (int64_t)raw - start;
+    if (rel < 0) rel = 0;
+    if (rel > span) rel = span;
+    return (int)((rel * (int64_t)(hid_max - 1)) / span);
 }
 
 static inline int nuwa_ftm5_scale(unsigned raw, unsigned raw_max, unsigned hid_max, int flip) {
@@ -67,8 +99,12 @@ static inline int nuwa_ftm5_process_event(struct nuwa_ftm5_state *st, const uint
             mx = NUWA_FTM5_STD_MAX_X;
             my = NUWA_FTM5_STD_MAX_Y;
         }
-        const int hx = nuwa_ftm5_scale(rx, mx, NUWA_FTM5_HID_MAX_X, st->flip_x);
-        const int hy = nuwa_ftm5_scale(ry, my, NUWA_FTM5_HID_MAX_Y, st->flip_y);
+        const int hx = st->letterbox
+            ? nuwa_ftm5_scale_window(rx, mx, st->lb_dx, st->lb_w, NUWA_FTM5_HID_MAX_X, st->flip_x)
+            : nuwa_ftm5_scale(rx, mx, NUWA_FTM5_HID_MAX_X, st->flip_x);
+        const int hy = st->letterbox
+            ? nuwa_ftm5_scale_window(ry, my, st->lb_dy, st->lb_h, NUWA_FTM5_HID_MAX_Y, st->flip_y)
+            : nuwa_ftm5_scale(ry, my, NUWA_FTM5_HID_MAX_Y, st->flip_y);
         const uint32_t bit = 1u << tid;
         if (!(st->active_mask & bit) || st->slot_x[tid] != hx || st->slot_y[tid] != hy) {
             st->slot_x[tid] = hx;

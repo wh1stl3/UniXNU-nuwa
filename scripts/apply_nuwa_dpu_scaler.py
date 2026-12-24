@@ -23,8 +23,9 @@ def apply_dpu_scaler(src: str) -> str:
         src,
         'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}',
         'extern "C" {volatile uint32_t native_legacy_direct[32]; volatile uint64_t native_legacy_last_display_wait; extern volatile uint32_t nuwa_dsp_rej_req[16] __attribute__((weak_import));}\n'
-        '// DPU 9.0 QSEED3Lite words modified in scaled mode and restored on return to boot GOP.\n'
-        'static constexpr uint32_t kScaleWords[]={0x00,0x08,0x38,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,\n'
+        '// DPU 9.0 QSEED3Lite words modified in scaled/letterbox mode and restored on return to boot GOP.\n'
+        '// Letterbox reference: pubglite55-UniXNU-nuwa/patches/adrenometal/0004-scanout-letterbox.patch (BSD-2-Clause-Patent).\n'
+        'static constexpr uint32_t kScaleWords[]={0x00,0x08,0x0c,0x10,0x38,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,\n'
         '    0xa10,0xa14,0xa18,0xa1c,0xa20,0xa40,0xa44,0xa48,0xa90,0xa94,0xa98,0xa9c,0xa04};',
         "native_legacy_direct[14]",
     )
@@ -59,8 +60,9 @@ def apply_dpu_scaler(src: str) -> str:
     src = _replace_exact(
         src,
         "    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x1680;\n",
-        "    // SM8550 DPU 9.0 QSEED3Lite hardware scaling (VIG0/VIG1 +0xa00): upscales 1242x2760 logical canvas to 1440x3200 panel.\n"
-        "    bool dpuScale=false,programmedScale=false,pendingScaled=false,shownScaled=false;\n"
+        "    // SM8550 DPU 9.0 QSEED3Lite hardware scaling + centered 1:1 letterbox (default for 1284x2778 on 1440x3200).\n"
+        "    // Letterbox disables QSEED3Lite (0xa04=0) and places 1284x2778 pixel-for-pixel at (78,211) with pure black borders.\n"
+        "    bool dpuScale=false,dpuLetterbox=true,programmedScale=false,pendingScaled=false,shownScaled=false;\n"
         "    bool bootFlushPending=false,recoveringBoot=false,directFault=false;\n"
         "    uint32_t dpuPanelW=0,dpuPanelH=0,scaledW=0,scaledH=0;\n"
         "    uint32_t bootScaleWords[2][sizeof(kScaleWords)/sizeof(kScaleWords[0])]={};\n"
@@ -100,6 +102,8 @@ def apply_dpu_scaler(src: str) -> str:
         "        native_legacy_direct[20]=mdp[(kVig[0]+0xa04)/4];native_legacy_direct[21]=mdp[(kVig[1]+0xa04)/4];\n"
         "        native_legacy_direct[22]=mdp[(0x44000+0x04)/4];native_legacy_direct[23]=mdp[(0x45000+0x04)/4];\n"
         "        unsigned scale=1;PE_parse_boot_argn(\"dpu-scale\",&scale,sizeof scale);\n"
+        "        unsigned lbox=1;PE_parse_boot_argn(\"dpu-letterbox\",&lbox,sizeof lbox);\n"
+        "        dpuLetterbox=(lbox!=0);\n"
         "        const uint32_t outX0=mdp[(kVig[0]+0x10)/4],outX1=mdp[(kVig[1]+0x10)/4];\n"
         "        native_legacy_direct[28]=outX0;native_legacy_direct[29]=outX1;\n"
         "        if(scale!=0) {\n"
@@ -297,13 +301,28 @@ def apply_dpu_scaler(src: str) -> str:
         "        const bool alpha=(mdp[(vig+0x30)/4]&(1u<<8))!=0;\n"
         "        mdp[(sc+0x04)/4]=(1u<<31)|(3u<<16)|(1u<<14)|1u|(alpha?((1u<<29)|(1u<<10)):0);\n"
         "    }\n"
+        "    void letterboxPipe(uint32_t vig,uint32_t bootOpVal,uint32_t srcX,uint32_t srcW,uint32_t srcH,uint32_t outX,uint32_t outY) {\n"
+        "        const uint32_t size=pipeSize(srcW,srcH);\n"
+        "        mdp[(vig+0x08)/4]=srcX;\n"
+        "        mdp[(vig+0x00)/4]=size;\n"
+        "        mdp[(vig+0x0c)/4]=size;\n"
+        "        mdp[(vig+0x10)/4]=(outY<<16)|outX;\n"
+        "        mdp[(vig+0x38)/4]=bootOpVal&~(1u<<31);\n"
+        "        mdp[(vig+0xa04)/4]=0u; // QSEED3Lite OFF: 1:1 physical pixel sharpness\n"
+        "    }\n"
         "    void flipScaled(uint32_t iova,uint32_t stride,uint32_t canvasW,uint32_t canvasH) {\n"
         "        const bool reprogram=!programmedScale || canvasW!=scaledW || canvasH!=scaledH;\n"
         "        shownStride=stride;scaledW=canvasW;scaledH=canvasH;\n"
+        "        const bool useBox=dpuLetterbox && canvasW<=dpuPanelW && canvasH<=dpuPanelH && !(canvasW&1u);\n"
+        "        const uint32_t dx=useBox?(dpuPanelW-canvasW)/2u:0u;\n"
+        "        const uint32_t dy=useBox?(dpuPanelH-canvasH)/2u:0u;\n"
         "        for(unsigned k=0;k<2;++k) {\n"
         "            const uint32_t vig=kVig[k];\n"
         "            mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=(bootStride[k]&0xffff0000u)|(stride&0xffffu);\n"
-        "            if(reprogram)scalePipe(vig,bootOp[k],k?canvasW/2:0,canvasW/2,canvasH,dpuPanelW/2,dpuPanelH);\n"
+        "            if(reprogram) {\n"
+        "                if(useBox)letterboxPipe(vig,bootOp[k],k?canvasW/2:0,canvasW/2,canvasH,k?0u:dx,dy);\n"
+        "                else scalePipe(vig,bootOp[k],k?canvasW/2:0,canvasW/2,canvasH,dpuPanelW/2,dpuPanelH);\n"
+        "            }\n"
         "        }\n"
         "        programmedScale=true;flushPipes();\n"
         "    }\n",
