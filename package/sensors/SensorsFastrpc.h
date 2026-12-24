@@ -18,28 +18,29 @@
 extern "C" {
 #endif
 
-/* Non-overlapping DMA offsets within the 64 KiB sensor FastRPC window:
- *   Region A (0x0000..0x7fff): INIT_ATTACH_SNS and LISTENER_NEXT2
- *   Region B (0x8000..0x8fff): OPEN(adsp_default_listener)
+/* Non-overlapping DMA offsets within the 256 KiB sensor FastRPC window:
+ *   Region A (0x00000..0x1ffff): INIT_ATTACH_SNS and LISTENER_NEXT2 (128 KiB)
+ *   Region B (0x20000..0x20fff): OPEN(adsp_default_listener) (4 KiB)
  */
-#define SFRPC_META_CAP         512u
+#define SFRPC_META_CAP         1024u
 
 #define SFRPC_A_META_OFF       0x0000u
-#define SFRPC_A_IN0_OFF        0x0200u
-#define SFRPC_A_OUT0_OFF       0x0300u
+#define SFRPC_A_IN0_OFF        0x0400u
+#define SFRPC_A_OUT0_OFF       0x0500u
 #define SFRPC_A_REQ_OFF        0x2000u
-#define SFRPC_A_REQ_CAP        0x2000u /* 8 KiB */
-#define SFRPC_A_PBUF_OFF       0x4000u
-#define SFRPC_A_PBUF_CAP       0x4000u /* 16 KiB */
-#define SFRPC_A_WINDOW_SIZE    0x8000u /* 32 KiB */
+#define SFRPC_A_REQ_CAP        0x4000u  /* 16 KiB */
+#define SFRPC_A_PBUF_OFF       0x6000u
+#define SFRPC_A_PBUF_CAP       0x10000u /* 64 KiB */
+#define SFRPC_A_WINDOW_SIZE    0x20000u /* 128 KiB */
 
-#define SFRPC_B_META_OFF       0x8000u
-#define SFRPC_B_IN0_OFF        0x8200u
-#define SFRPC_B_URI_OFF        0x8280u
-#define SFRPC_B_OUT0_OFF       0x8300u
-#define SFRPC_B_OUT1_OFF       0x8400u
-#define SFRPC_B_OUT1_CAP       0x0100u /* 256 B */
-#define SFRPC_B_WINDOW_SIZE    0x1000u /* 4 KiB */
+#define SFRPC_B_META_OFF       0x20000u
+#define SFRPC_B_IN0_OFF        0x20400u
+#define SFRPC_B_URI_OFF        0x20480u
+#define SFRPC_B_OUT0_OFF       0x20500u
+#define SFRPC_B_OUT1_OFF       0x20600u
+#define SFRPC_B_OUT1_CAP       0x0100u  /* 256 B */
+#define SFRPC_B_WINDOW_SIZE    0x1000u  /* 4 KiB */
+#define SFRPC_TOTAL_WINDOW_SIZE 0x40000u /* 256 KiB */
 
 typedef struct {
     uint64_t dsp_addr;

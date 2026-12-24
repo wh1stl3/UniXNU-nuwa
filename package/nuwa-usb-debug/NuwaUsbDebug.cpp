@@ -90,7 +90,7 @@ extern volatile int32_t nuwa_sensor_accel[3] __attribute__((weak_import));
 extern volatile int32_t nuwa_sensor_gyro[3] __attribute__((weak_import));
 extern volatile uint32_t nuwa_sensor_als __attribute__((weak_import));
 extern char nuwa_sensor_chip[64] __attribute__((weak_import));
-extern char nuwa_sensor_frpc_trace[256] __attribute__((weak_import));
+extern char nuwa_sensor_frpc_trace[2048] __attribute__((weak_import));
 extern char native_gpu_coherence_row[120];
 extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));

@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define NUWA_PERSIST_OV_MAX_ENTRIES 128u
+#define NUWA_PERSIST_OV_MAX_ENTRIES 512u
 #define NUWA_PERSIST_OV_MAX_PATH    160u
 #define NUWA_PERSIST_OV_MAX_FILE    65536u
 

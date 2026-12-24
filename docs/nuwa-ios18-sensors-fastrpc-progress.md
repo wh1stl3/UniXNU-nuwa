@@ -29,5 +29,23 @@
 - **全栈零回归（两轮均 PASS）**：`PANEL mode=120 peak=120Hz sw=1 te_live=8252us dbv=336/328`、`CLK mdp=390MHz`、`VPU st=6 state=2 err=0 fw=0 rpmh=7 irq=2 | VTPV st=2/1 e=0(0:0)`、`AUDIO st=60 rc=0 ioa2=1/0`、`SPK amps=3 pll=0 err=0`、`UCSI st=9 ready=1 pd=5 chg=2 err=0`、`PSCI mode=2 att=78 pd=78 err=0`、`THERM 64.4/47.9/48.9°C`、`crashes=0 failed=6 total=215`、`ADDN files=13 same=13`、`MEM 9198MB`、`DATA st=2 gib=210 er=0`、`WIFI st=17`、`BT st=3`、`HAPTICS st=3`、`FLASH st=2`、`IOKIT busy=0 (quiet)`。
 - **设备状态**：`fe5ed56e` 已按 `BAT ma < 0` 策略安全退回 `fastboot`（`100% / 4390 mV`）。
 
-## 后续建议
-- 当前 `NuwaSensorProbe` 已具备干净的 FastRPC 线布局、`/sys/devices/soc0/*`、32/16 槽位及防自旋保护；后续需对齐 SM8550 ADSP `sensors_pd` 的确切 `INIT_ATTACH` / FastRPC 域创建参数（对照 Linux `fastrpc_init_attach` / `qcom,fastrpc-domains`）即可推进至 `q190=1` 与阶段 3 系统 HID/UI 闭环。
+## 阶段 2B 实机突破（2026-12-24，`sens11` → `sens17`，ADSP 零崩溃 + 1,714/1,714 `apps_std` RPC 全通）
+
+经 **Gemini Carbon (High)** 只读卡点分析与 2 轮定向修复后，**彻底消除了 `sensor_process` `sns_registry_sensor.c:32` 崩溃**！
+
+| 轮次 | 镜像 SHA-256 | 关键改动 | `FRPC_TRACE` / `ADSP` / `SENS` | 结论 |
+| --- | --- | --- | --- | --- |
+| `sens11` | `0d7dc260…b856` | `clientId=2001`, `msg.pid=0`, `file=` `sns_reg_config` | `r4..r20` 全过、`r21(stat registry)=0`、`r22(stat "")=2` → `sns_registry_sensor.c:32` | `INIT_ATTACH_SNS` + `OPEN` + `LISTENER_NEXT2` 全通；`file=registry=` 键名错误 |
+| `sens12` | `13703b76…c762` | `nuwa_sensor_frpc_trace` 扩至 `2048 B` | `r21=0` 后 `r22..r31(stat "")=2` × 10 → `sns_registry_sensor.c:32` | 完整复现并定位 `file=registry=` 非保留字 |
+| `sens14` | `1edd7715…8f91` | Carbon 5 项修复：`file=output=`、`fileExists` 1B、补齐 `apps_std` 8..18/20/30/32、256 KiB DMA / 64 KiB `pbuf`、`stat` `dev/ino/mtime`、`ldob9` 3008 mV、`NuwaPersistOverlay` 512 槽 | `l9=1`, `rpc=1725/1721`, `ov=2`, `UCSI st=9`, `AUDIO ioa2=1/0`, `VPU st=6`, `PANEL mode=120`；尾部仍撞 `sns_registry_sensor.c:32` | 反向 RPC 从 `36` 暴涨至 **`1725/1721`** |
+| `sens16` (R1) | `abf9dc5d…dff6` | 修复 `AudioProbe.cpp` `gSharedRpcCh` 早退竞态 + `ERR:`/`LAST:` 环形日志 | `ERR: r1711..r1720(101:1a:/odm/etc/sensors/config)=2` | 前 **1,711 条 RPC 零错误**，精确定位唯一缺口 `/odm/etc/sensors/config` |
+| **`sens17` (R2)** | `c4118de2…b2e0` | `isVirtualDir()` 补入 `/odm/etc/sensors`、`/odm/etc/sensors/config`、`/vendor/etc/sensors/registry` | **`ADSP st=13 err=0`（无崩溃）**、**`ERR: (none)`**、`rpc=1718/1714`、`q190=0` | **`sns_registry` 完整通关**，`THERM 47.9/45.9/46.1°C` |
+
+- **`sens17` 全栈回归**：`PANEL mode=120 peak=120Hz sw=1 te=16500->8190us dbv=336/328`、`VPU st=6 state=2 err=0 fw=0 rpmh=7 irq=2 | VTPV st=2/1 e=0(0:0)`、`AUDIO st=60 rc=0 ioa2=1/0`、`SPK amps=3 pll=0 err=0`、`UCSI st=9 ready=1 pd=5 chg=2 err=0`、`BAT pct=94% mv=4339 ma=-546`、`WIFI st=17`、`BT st=3`、`HAPTICS st=3`、`FLASH st=2`、`MEM 9198MB`、`DATA st=2 gib=210 er=0`、`THERM 47.9/45.9/46.1°C`；`softwareupdated` 出现 1 次 `sig11`（与 ADSP 无关）。
+- **主机单测**：`test_nuwa_sensors_host`（`-O2 -Wall -Wextra -Werror`）**PASS**。
+- **跨仓参考**：已只读 `git fetch` 拉取 `UniXNU-sm8550-common` `origin/main`（`69cbd21`），确认 `kits/Sm8550Platform/sensors/{QcomAlsHidCore.h,QcomQshAls.h,QcomQshPb.h}` 可直接供后续 Stage 3 复用。
+- **设备状态**：按 `BAT ma < 0` 策略与 2 轮止损收口要求，`fe5ed56e` 已安全停在 **`fastboot`**（`battery-voltage: 4362 mV`，`slot b`）。
+
+## 后续建议（接续 `q190=0` → Stage 3）
+- 当前 `sns_registry` 已在零崩溃、零错误下读取完 325 份只读 `persist` 注册表（`ERR: (none)`，`rpc=1718/1714`）。下一步需排查 `q190=0`（为何 `sensor_process` 在完成 `sns_registry` 初始化后尚未向 QRTR 广播 `0x190`，可重点检查 `sensors_pd` 后续是否等待 `QMI`/物理总线或 `apps_std` 目录下的 `sns_reg_config` / `odm` 配置 JSON，以及 `ldob9` 之后的其余电源轨/GPIO）。
+- 一旦 `q190=1` 且 `SENS st=5`，按 Carbon 审查方案接续 Stage 3：独立 4 个 `NativeHidInput` 传感器子实例（不动触控实例；Orientation 带 8B µs 时间戳 + `'ashd'` UserClient；ALS 复用 `QcomAlsHidCore.h` + slot `198` `dispatchEvent`）、在 `sensors>=3` 时放开 `com.apple.locationd` 并动态挂载 `IODeviceTree` 节点。
