@@ -25,11 +25,11 @@ IOA2_THUNK __ZN14IOAudio2DeviceC2EPK11OSMetaClass, 0xc5b8, 0x09b5, 0xfff0, 0xfff
 IOA2_THUNK __ZN14IOAudio2DeviceD2Ev, 0xc620, 0x09b5, 0xfff0, 0xffff
 
 // IOService overrides implemented by IOAudio2Device
-// free() @ 0xfffffff009b5c810
-IOA2_THUNK __ZN14IOAudio2Device4freeEv, 0xc810, 0x09b5, 0xfff0, 0xffff
-IOA2_THUNK _native_ioa2_super_free, 0xc810, 0x09b5, 0xfff0, 0xffff
-// init(OSDictionary *) @ 0xfffffff009b5c864
-IOA2_THUNK __ZN14IOAudio2Device4initEP12OSDictionary, 0xc864, 0x09b5, 0xfff0, 0xffff
+// free() @ 0xfffffff009b5c864
+IOA2_THUNK __ZN14IOAudio2Device4freeEv, 0xc864, 0x09b5, 0xfff0, 0xffff
+IOA2_THUNK _native_ioa2_super_free, 0xc864, 0x09b5, 0xfff0, 0xffff
+// init(OSDictionary *) @ 0xfffffff009b5c810
+IOA2_THUNK __ZN14IOAudio2Device4initEP12OSDictionary, 0xc810, 0x09b5, 0xfff0, 0xffff
 // setProperties(OSObject *) @ 0xfffffff009b5ccf8
 IOA2_THUNK __ZN14IOAudio2Device13setPropertiesEP8OSObject, 0xccf8, 0x09b5, 0xfff0, 0xffff
 // configureReport @ 0xfffffff009b5dc88
