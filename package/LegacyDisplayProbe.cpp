@@ -20,7 +20,11 @@
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
+#ifdef NUWA_IOS18_STAGE1
+#include "IomfbUcSlots18.h"
+#else
 #include "IomfbUcSlots27.h"
+#endif
 #if defined(XNU_QCOM_USB_DEBUG) && XNU_QCOM_USB_DEBUG
 #include <QcomUsbScreenshot.h>
 extern "C" void qcom_usb_debug_set_screenshot_buffer(uint8_t *buffer, size_t bytes);
@@ -423,12 +427,14 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
     recordExternalCall(stat,selector,args,status);
     return status;
 }
+#ifndef NUWA_IOS18_STAGE1
 static IOReturn wrappedExternal2022(IOUserClient *client,uint32_t selector,IOExternalMethodArguments *args) {
     ClientStat *stat=statFor(client);
     IOReturn status=stat?reinterpret_cast<External2022Fn>(stat->original_external2022)(client,selector,args):kIOReturnNotAttached;
     recordExternalCall(stat,selector,args,status);
     return status;
 }
+#endif
 static IOReturn wrappedRegister(IOUserClient *client,mach_port_t port,UInt32 type,UInt32 refCon) {
     ClientStat *stat=statFor(client);
     IOReturn status=stat?reinterpret_cast<RegisterFn>(stat->original_register)(client,port,type,refCon):kIOReturnNotAttached;
@@ -496,6 +502,7 @@ static void interpose(IOUserClient *client,int pid) {
             origReg=fn;
             copy[i]=ptrauth_auth_and_resign(reinterpret_cast<void *>(&wrappedRegister),
                 ptrauth_key_function_pointer,0,ptrauth_key_function_pointer,newDiv);
+#ifndef NUWA_IOS18_STAGE1
         } else if(i==186) {
             if(fn==reinterpret_cast<void *>(&wrappedExternal2022)) {
                 IOFree(rawCopy,(kIomfbUcSlots+2u)*sizeof(void *));
@@ -504,12 +511,17 @@ static void interpose(IOUserClient *client,int pid) {
             origExt2022=fn;
             copy[i]=ptrauth_auth_and_resign(reinterpret_cast<void *>(&wrappedExternal2022),
                 ptrauth_key_function_pointer,0,ptrauth_key_function_pointer,newDiv);
+#endif
         } else {
             copy[i]=ptrauth_auth_and_resign(fn,
                 ptrauth_key_function_pointer,0,ptrauth_key_function_pointer,newDiv);
         }
     }
+#ifdef NUWA_IOS18_STAGE1
+    if(!origExt || !origReg || !origReg64) {
+#else
     if(!origExt || !origExt2022 || !origReg || !origReg64) {
+#endif
         __atomic_fetch_add(&interposeFail,1u,__ATOMIC_RELAXED);
         interposeFailSlot=997;
         IOFree(rawCopy,(kIomfbUcSlots+2u)*sizeof(void *));
@@ -964,8 +976,13 @@ void native_legacy_display_late_probe(void) {
                         display->setProperty("NativeSandboxGrantProcess", "backboardd");
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
                         {
+#ifdef NUWA_IOS18_STAGE1
+                            static constexpr size_t kReqOnOff=6116u,kApplyStateSlot=364u;
+#else
+                            static constexpr size_t kReqOnOff=7180u,kApplyStateSlot=375u;
+#endif
                             uint32_t before=0;
-                            memcpy(&before,reinterpret_cast<const unsigned char *>(display)+7180,4);
+                            memcpy(&before,reinterpret_cast<const unsigned char *>(display)+kReqOnOff,4);
                             reqOnBefore=before;
 #if __has_feature(ptrauth_calls)
                             if(before==0) {
@@ -979,9 +996,9 @@ void native_legacy_display_late_probe(void) {
                                     if(ptrauth_sign_unauthenticated(
                                             const_cast<void *>(static_cast<const void *>(table)),
                                             ptrauth_key_cxx_vtable_pointer,vptrDiv)==signedVptr) {
-                                        const void *rawSlot=table[375];
+                                        const void *rawSlot=table[kApplyStateSlot];
                                         if(rawSlot) {
-                                            const uintptr_t slotDisc=ptrauth_blend_discriminator(&table[375],0x74f2u);
+                                            const uintptr_t slotDisc=ptrauth_blend_discriminator(&table[kApplyStateSlot],0x74f2u);
                                             void *fn=ptrauth_auth_function(
                                                 const_cast<void *>(rawSlot),ptrauth_key_function_pointer,slotDisc);
                                             if(ptrauth_auth_and_resign(
@@ -1000,7 +1017,7 @@ void native_legacy_display_late_probe(void) {
                                 }
                                 reqOnTried=1;
                                 reqOnRc=rc;
-                                memcpy(&after,reinterpret_cast<const unsigned char *>(display)+7180,4);
+                                memcpy(&after,reinterpret_cast<const unsigned char *>(display)+kReqOnOff,4);
                                 reqOnAfter=after;
                                 IOLog("NativeLegacyDisplay: reqOn before=%u after=%u rc=%d\n",before,after,rc);
                             }

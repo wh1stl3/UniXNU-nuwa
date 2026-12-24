@@ -689,6 +689,160 @@
       "original_sha256": "46ba55ed4478c1a4995b87e14126c3a0255a8d32d1e69efcc3a88bf4c398e78b",
       "native_symbol": "_kprintf",
       "evidence": "Exported kernel kprintf() called by AppleARMPlatform (+0x3b64/+0x3c08/+0x3e04/+0x3f44), AppleARMWatchdogTimer (+0x12f4), ApplePMGR, IOGPUFamily, IOSurface, corecrypto and 7 other kexts (722 B/BL callsites and 13 __DATA_CONST GOT slots); pinned directly so DEVELOPMENT debug/console patches changing pair_data voters cannot unmap _kprintf."
+    },
+    {
+      "original": "0xfffffff008532140",
+      "native_symbol": "__ZN8OSSymbol17withCStringNoCopyEPKc",
+      "evidence": "Panic caller 0xfffffff008848930 (x0=\"newAppleARMFunction\") calls 0xfffffff008532140; between OSSymbol::withString and OSSymbol::withCString.",
+      "original_size": 364,
+      "original_sha256": "b2f7b466e526fca3197435b05fb93ddbba00fdeb9074c148a4440f59f935c963"
+    },
+    {
+      "original": "0xfffffff0085c1ab8",
+      "native_symbol": "__ZN13IOCommandPool15gatedGetCommandEPP9IOCommandb",
+      "evidence": "LTO reference neighbor order between gatedReturnCommand and returnCommand.",
+      "original_size": 248,
+      "original_sha256": "1584b87069d4cbfbd719c1ce05c9281e47c648f44cc8696f4e216de50db8ced4"
+    },
+    {
+      "original": "0xfffffff0085c1bb0",
+      "native_symbol": "__ZN13IOCommandPool13returnCommandEP9IOCommand",
+      "evidence": "LTO reference neighbor order between gatedReturnCommand and gatedReturnCommand_vfpthunk_.",
+      "original_size": 140,
+      "original_sha256": "b7545fa25c74a1264e46835fc46ccd6af6e94fe11b40c2b32b5b171a8a481e4a"
+    },
+    {
+      "original": "0xfffffff0085c1c68",
+      "native_symbol": "__ZN13IOCommandPool10getCommandEb",
+      "evidence": "LTO reference neighbor order between gatedReturnCommand_vfpthunk_ and gatedGetCommand_vfpthunk_.",
+      "original_size": 180,
+      "original_sha256": "e497e231819c3455bb4c93af582e77cc02c469e196f0dc380964a0fa682c4b51"
+    },
+    {
+      "original": "0xfffffff008616638",
+      "native_symbol": "__ZN17IOSharedDataQueue16initWithCapacityEj",
+      "evidence": "LTO reference neighbor order between IOSharedDataQueue::enqueue and IOSharedDataQueue::free.",
+      "original_size": 380,
+      "original_sha256": "8b54192dedb982983068b40526296a559a3def6aceefd6d1aae690ca35c588aa"
+    },
+    {
+      "original": "0xfffffff00852982c",
+      "native_symbol": "__ZNK12OSOrderedSet9isEqualToEPK15OSMetaClassBase",
+      "evidence": "LTO reference neighbor order between OSOrderedSet::free and OSOrderedSet::getMetaClass.",
+      "original_size": 176,
+      "original_sha256": "f694e1b2c4cb8de46eb8fdb778e0ac7f43cd575d25ec8eabbd220780da3fb57f"
+    },
+    {
+      "original": "0xfffffff008065068",
+      "native_symbol": "_ml_set_reset_time",
+      "evidence": "LTO reference neighbor order between _exclaves_get_ipc_buffer and _ml_set_max_cpus; str x0, [addr] + ret.",
+      "original_size": 16,
+      "original_sha256": "5da791485c94068252b7d34711e676b08bdb82b320485e39f29fd017299432fe"
+    },
+    {
+      "original": "0xfffffff00852d59c",
+      "native_symbol": "__ZN5OSSet13initWithArrayEPK7OSArrayj",
+      "evidence": "LTO reference neighbor order between OSSet::initWithSet and OSSet::initWithObjects.",
+      "original_size": 104,
+      "original_sha256": "f0f5cf7765d7a1a45e7fa59df48b1e9df4260f37f9fdda556933da0bf54fb87d"
+    },
+    {
+      "original": "0xfffffff00852db9c",
+      "native_symbol": "__ZN5OSSet15flushCollectionEv",
+      "evidence": "LTO reference neighbor order between OSSet::setOptions and OSSet::ensureCapacity.",
+      "original_size": 80,
+      "original_sha256": "a45eea4fdea34cb07af3f6aa346dace7de4fa401032b1aa97920db43dda70736"
+    },
+    {
+      "original": "0xfffffff00852dda8",
+      "native_symbol": "__ZNK5OSSet9isEqualToEPK15OSMetaClassBase",
+      "evidence": "LTO reference neighbor order between OSSet::free and OSSet::getMetaClass.",
+      "original_size": 176,
+      "original_sha256": "a73642d8d7e801863f2e07474745057a940a2e2c11e59d5e2d79c06fd4aec2d2"
+    },
+    {
+      "original": "0xfffffff00852de68",
+      "native_symbol": "__ZNK5OSSet9serializeEP11OSSerialize",
+      "evidence": "LTO reference neighbor order between OSSet::getMetaClass and OSSet::D0Ev.",
+      "original_size": 392,
+      "original_sha256": "cec951bdc7dd578d12ca513cef0c4b71459d019b3c0a81d66adb587cf039501c"
+    },
+    {
+      "original": "0xfffffff0085c04ac",
+      "native_symbol": "__ZN13IOCommandGate6enableEv",
+      "evidence": "LTO reference neighbor order between IOCommandGate::disable and IOCommandGate::setWorkLoop.",
+      "original_size": 228,
+      "original_sha256": "60f79ebe7e9e412e7d57ef7ac73a6886100f6af60d2b7bae82c84444496dcad1"
+    },
+    {
+      "original": "0xfffffff0085c0784",
+      "native_symbol": "__ZN13IOCommandGate4freeEv",
+      "evidence": "LTO reference neighbor order between IOCommandGate::setWorkLoop and IOCommandGate::getMetaClass.",
+      "original_size": 92,
+      "original_sha256": "04682061ee9828cc2b98b79183cf56c101eed84770d7f5f77983ce690f242207"
+    },
+    {
+      "original": "0xfffffff0085c4ea0",
+      "native_symbol": "__ZN18IOTimerEventSource10setTimeoutEjyy",
+      "evidence": "LTO reference neighbor order between IOTimerEventSource::wakeAtTime and IOTimerEventSource::init.",
+      "original_size": 112,
+      "original_sha256": "0cda2f1fbd500eb538b3c1b06f33d17afb3cb3cfa2f4575b80222951e81b7d02"
+    },
+    {
+      "original": "0xfffffff0085c5904",
+      "native_symbol": "__ZN18IOTimerEventSource11setWorkLoopEP10IOWorkLoop",
+      "evidence": "LTO reference neighbor order between IOTimerEventSource::enable and IOTimerEventSource::free.",
+      "original_size": 172,
+      "original_sha256": "4b861aff2b9c5f1cafa9132e2edfbc8c92b59287a603ba5c72d45c54467a337d"
+    },
+    {
+      "original": "0xfffffff0085c59b0",
+      "native_symbol": "__ZN18IOTimerEventSource12checkForWorkEv",
+      "evidence": "LTO reference neighbor order between IOTimerEventSource::enable and IOTimerEventSource::free.",
+      "original_size": 92,
+      "original_sha256": "20d43b16467699cc55cd53c424df11e2d8b65575f63409f1cf5cd9eb20ba89e4"
+    },
+    {
+      "original": "0xfffffff0085ea460",
+      "native_symbol": "__ZNK5IOCPU19serializePropertiesEP11OSSerialize",
+      "evidence": "LTO reference neighbor order between IOCPU::setProperties and IOCPU::getMetaClass.",
+      "original_size": 220,
+      "original_sha256": "caccfea4e737394a757ea54113e117d166c0168c76f2fba03931e153c41db65e"
+    },
+    {
+      "original": "0xfffffff0085ea53c",
+      "native_symbol": "__ZNK5IOCPU11getPropertyEPK8OSSymbol",
+      "evidence": "LTO reference neighbor order between IOCPU::setProperties and IOCPU::getMetaClass.",
+      "original_size": 20,
+      "original_sha256": "3279b597cf0e2137ea9d583072ef12b55108dbfa4c382c73d4c3bd3973718a27"
+    },
+    {
+      "original": "0xfffffff0085ea550",
+      "native_symbol": "__ZN5IOCPU11setPropertyEPK8OSSymbolP8OSObject",
+      "evidence": "LTO reference neighbor order between IOCPU::setProperties and IOCPU::getMetaClass.",
+      "original_size": 20,
+      "original_sha256": "eeef2861e2aa52280707c3006a37e7e6110cd976854df875d0c782cea9fe3572"
+    },
+    {
+      "original": "0xfffffff0085c00a8",
+      "native_symbol": "__ZN13IOCommandGate9runActionEPFiP8OSObjectPvS2_S2_S2_ES2_S2_S2_S2_",
+      "evidence": "LTO reference neighbor order between IOCommandGate::attemptCommand and IOCommandGate::runCommand.",
+      "original_size": 652,
+      "original_sha256": "7f65fa46baa21db1a13ffdd45c9ef15ca189376aebdde92a2e62309f788309cf"
+    },
+    {
+      "original": "0xfffffff0085e0b2c",
+      "native_symbol": "__ZN21IOSubMemoryDescriptor8redirectEP4taskb",
+      "evidence": "LTO reference neighbor order between IOSubMemoryDescriptor::makeMapping and IOSubMemoryDescriptor::complete.",
+      "original_size": 100,
+      "original_sha256": "085d3be37952b01ec57f44440d250c629155a1bb2adb0f88dca638806f38e694"
+    },
+    {
+      "original": "0xfffffff0085be7d4",
+      "native_symbol": "__ZN22IOInterruptEventSource24disableInterruptOccurredEPvP9IOServicei",
+      "evidence": "LTO reference neighbor order between IOEventSource::setActionBlock and IOInterruptEventSource::normalInterruptOccurred.",
+      "original_size": 248,
+      "original_sha256": "3cafc072d1434ef9f63d93f4beadc41bfb52eac34bb1284aaf20b5b005581d9d"
     }
   ],
   "data": [
@@ -775,6 +929,72 @@
       "native_symbol": "_gPEClockFrequencyInfo",
       "addend": 0,
       "evidence": "Global clock_frequency_info_t read by _arm_init, _wfe_timeout_configure, _sysctl_tbfrequency, _pe_identify_machine, IOPlatformExpert::start, and AppleARMPlatform."
+    },
+    {
+      "original": "0xfffffff007a42ef8",
+      "native_symbol": "__ZN5IOCPU9metaClassE",
+      "addend": 0,
+      "evidence": "Pointer slot in 22G100 __DATA_CONST points to __ZN5IOCPU10gMetaClassE (0xfffffff00a691668); exact LTO reference order before __ZTV5IOCPU."
+    },
+    {
+      "original": "0xfffffff007a79990",
+      "native_symbol": "__ZN9OSBoolean9metaClassE",
+      "addend": 0,
+      "evidence": "+0x8 from __ZN12OSDictionary9metaClassE in 22G100 __DATA_CONST; exact LTO reference order."
+    },
+    {
+      "original": "0xfffffff007a799a8",
+      "native_symbol": "__ZN9IOService9metaClassE",
+      "addend": 0,
+      "evidence": "Pointer slot +0x20 from __ZN12OSDictionary9metaClassE points to __ZN9IOService10gMetaClassE (0xfffffff00a692ac0); exact LTO reference order."
+    },
+    {
+      "original": "0xfffffff007a799b0",
+      "native_symbol": "__ZN8OSString9metaClassE",
+      "addend": 0,
+      "evidence": "+0x28 from __ZN12OSDictionary9metaClassE in 22G100 __DATA_CONST; exact LTO reference order."
+    },
+    {
+      "original": "0xfffffff007a799b8",
+      "native_symbol": "_kOSBooleanFalse",
+      "addend": 0,
+      "evidence": "+0x30 from __ZN12OSDictionary9metaClassE in 22G100 __DATA_CONST; points to 0xfffffff00a6c2750."
+    },
+    {
+      "original": "0xfffffff007a799c0",
+      "native_symbol": "__ZN6OSData9metaClassE",
+      "addend": 0,
+      "evidence": "+0x38 from __ZN12OSDictionary9metaClassE in 22G100 __DATA_CONST; exact LTO reference order."
+    },
+    {
+      "original": "0xfffffff007a799c8",
+      "native_symbol": "__ZN7OSArray9metaClassE",
+      "addend": 0,
+      "evidence": "Pointer slot +0x40 from __ZN12OSDictionary9metaClassE points to __ZN7OSArray10gMetaClassE (0xfffffff00a68ff60); exact LTO reference order."
+    },
+    {
+      "original": "0xfffffff007a799d0",
+      "native_symbol": "__ZN8OSSymbol9metaClassE",
+      "addend": 0,
+      "evidence": "+0x48 from __ZN12OSDictionary9metaClassE in 22G100 __DATA_CONST; exact LTO reference order."
+    },
+    {
+      "original": "0xfffffff007a7a758",
+      "native_symbol": "_kOSBooleanTrue",
+      "addend": 0,
+      "evidence": "Pointer slot in 22G100 __DATA_CONST points to 0xfffffff00a6c2748 (-0x8 from _kOSBooleanFalse target)."
+    },
+    {
+      "original": "0xfffffff00a68f67c",
+      "native_symbol": "_rootdev",
+      "addend": 0,
+      "evidence": "-0x54 from _rootvp (0xfffffff00a68f6d0); exact LTO reference offset match."
+    },
+    {
+      "original": "0xfffffff00a690a90",
+      "native_symbol": "_gIODTAAPLInterruptsKey",
+      "addend": 0,
+      "evidence": "+0x48 from _gIODTNameKey (0xfffffff00a690a48); exact LTO reference offset match."
     }
   ],
   "sites": [

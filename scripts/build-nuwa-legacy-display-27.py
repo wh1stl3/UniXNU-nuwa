@@ -355,6 +355,8 @@ def compile_cpp(src, dst, extra=(), includes=()):
 legacy_display_extra = ()
 if (ROOT / 'build/qcom-usb-debug/libQcomXnuUsbDebug.a').is_file() and (ROOT / 'refer/QcomXnuUsbDebug/include/QcomUsbScreenshot.h').is_file():
     legacy_display_extra = ('-I', str(ROOT / 'refer/QcomXnuUsbDebug/include'), '-DXNU_QCOM_USB_DEBUG=1')
+if BUILD == '22G100':
+    legacy_display_extra = ('-DNUWA_IOS18_STAGE1=1', *legacy_display_extra)
 compile_cpp(KITS / 'LegacyDisplayProbe.cpp', OUT / 'LegacyDisplayProbe.o', legacy_display_extra)
 support = OUT / 'LegacyDisplaySupport27.cpp'
 support_parts = ['// SPDX-License-Identifier: BSD-2-Clause-Patent\n#include <stdint.h>\n']
@@ -533,7 +535,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
 # ShengChargeAuth the charger handshake. BatteryProbe starts the battery when the DSP runs (adsp=2).
 adsp_cpp = ('AdspProbe', 'BatteryProbe', 'ShengBattery')
 adsp_c = ('AdspFirmware', 'FatVolume', 'QcomMdt', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p',
-          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth', 'NuwaUcsi')
+          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth') + (('NuwaUcsi',) if BUILD != '22G100' else ())
 for stem in adsp_cpp:
     compile_cpp(KITS / (stem + '.cpp'), OUT / (stem + '.o'))
 for stem in adsp_c:
@@ -638,6 +640,8 @@ bt_sources = []
 video_objects = []
 video_sources = []
 stub_flags = ('-DXNU_BOOT_PROGRESS=1',) if os.environ.get('XNU_BOOT_PROGRESS') == '1' else ()
+if BUILD == '22G100':
+    stub_flags = ('-DNUWA_IOS18_STAGE1=1', *stub_flags)
 ENABLE_QCA_BT = BUILD in ('22G100', '24A446') and (ROOT / 'drivers/QcaBluetooth/include/qbt.h').is_file()
 if ENABLE_QCA_BT:
     qca = ROOT / 'drivers/QcaBluetooth'
@@ -671,7 +675,7 @@ if BUILD == '24A446':
     hw_objects.append(OUT / 'NuwaDpu9Backend.o')
     hw_objects.append(OUT / 'NuwaVblank.o')
     stub_flags = ('-DNUWA_DPU9=1', '-DNUWA_VBLANK=1', *stub_flags)
-if BUILD == '22G100':
+if BUILD == '22G100' and (ROOT / 'scripts/build-qcom-iris.py').is_file():
     stub_flags = ('-DNUWA_VIDEO=1', '-DNUWA_CAMERA=1', *stub_flags)
     # Video: SM8550 iris VPU (QcomIris), its clock/SMMU helpers, and VideoToolbox paravirtualized codecs.
     # Firmware vpu30_4v.mbn comes from the Data addon (firmware_tools = scripts/stage-video-firmware.py).
@@ -761,9 +765,9 @@ elif BUILD == '24A446':
 
 aes_objects = []
 aes_sources = []
-if BUILD == '24A446':
+if BUILD in ('22G100', '24A446'):
     stub_flags = ('-DNUWA_SOFTWARE_AES=1', *stub_flags)
-    aes_abi_path = ROOT / 'scripts/software-aes-24A446.json'
+    aes_abi_path = ROOT / f'scripts/software-aes-{BUILD}.json'
     aes_abi = json.loads(aes_abi_path.read_text())
     aes_slide = int(aes_abi.get('collection_slide', '0'), 16)
     aes_slots = [(int(t, 16), int(d, 16)) for t, d in aes_abi['slots']]
@@ -864,7 +868,10 @@ _late_transform_macho(OUT / 'NativeHidInput.o', hid_late, '__GLOBAL__sub_I_Nativ
 compile_c(ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c', OUT / 'Sm8550Gcc.o',
           extra=('-I', str(ROOT / 'kits/Sm8550Platform')))
 usb_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xdci-{BUILD}.json').read_text())
-NUWA_APPLE_USB = usb_abi['kernelcache_sha256'] == abi['kernelcache_sha256']
+NUWA_APPLE_USB = (
+    (BUILD != '22G100' or os.environ.get('NUWA_IOS18_ENABLE_USB') == '1')
+    and usb_abi['kernelcache_sha256'] == abi['kernelcache_sha256']
+)
 if NUWA_APPLE_USB:
     xhci_abi_early = json.loads(Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json').read_text())
 if not NUWA_APPLE_USB:
@@ -1075,10 +1082,10 @@ if ENABLE_QCA_BT:
                    '_nuwa_flash_probe'):
         require(sum(line.split()[-2:] == ['T', symbol] for line in symbols) == 1,
                 f'missing or duplicate Bluetooth archive definition: {symbol}')
-if BUILD in ('22G100', '24A446'):
+if BUILD in ('22G100', '24A446') and (BUILD != '22G100' or (ROOT / 'scripts/build-qcom-iris.py').is_file()):
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
     required_syms = ['_sheng_video_probe', '_qcom_iris_video_publish', '_vt_paravirt_attach']
-    if BUILD == '22G100':
+    if BUILD == '22G100' and (ROOT / 'scripts/build-qcom-iris.py').is_file():
         required_syms += ['_nuwa_camera_probe', '_nuwa_camera_service_start']
     else:
         required_syms += [
