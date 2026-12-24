@@ -16,6 +16,7 @@
 #include "QcomRpmh.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
+#include "NuwaCpuFreqPolicy.h"
 
 extern "C" {
 char native_cpufreq_row[120];
@@ -41,6 +42,7 @@ volatile uint32_t nuwa_therm_cpu_cap_pct = 100u;
 volatile uint32_t nuwa_therm_gpu_max_lvl = 8u;
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 extern volatile uint32_t armcpu_cpu_init_completed;
+extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
@@ -211,6 +213,7 @@ unsigned gBoostMs, gFrameMs, gFramePct, gPrimeFramePct;
 bool gHidBoost = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
+bool gCpuFreqLog = false;
 bool gThermalLegacy = false;
 bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
@@ -748,6 +751,18 @@ void governorThread(void *, wait_result_t) {
         const bool framing = displayOn && t < frameEnd;
         const bool boost = displayOn && t < boostEnd;
         prevBoost = boost;
+        bool frameIdle250ms = true;
+        if (displayOn) {
+            uint64_t nowNsChk = 0;
+            absolutetime_to_nanoseconds(t, &nowNsChk);
+            uint64_t dispAgeNs = UINT64_MAX;
+            if (&native_legacy_last_display_wait) {
+                const uint64_t dispWait = __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED);
+                if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
+            }
+            const uint64_t subAgeNs = (haveSubmit && nowNsChk >= lastSubmitNs) ? (nowNsChk - lastSubmitNs) : UINT64_MAX;
+            frameIdle250ms = (dispAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS) && (subAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS);
+        }
         uint64_t busy[3] = {};
         uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -887,17 +902,19 @@ void governorThread(void *, wait_result_t) {
                     fullState[d] += stateKHz / 1000;
                 }
             }
-            if (heavyFraming && (d > 0 || gThermalLegacy) && (pHotMc == kThermalNone || pHotMc < 75000)) {
+            /* Step 1: Never cliff-cut d1/d2 heavyFraming floor at 75 C; let smooth E-first thermal ramp handle heat. */
+            if (heavyFraming && (d > 0 || gThermalLegacy)) {
                 uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
                 if (!boost && busy[d] < 400u && floorPct > 72u) floorPct = 72u;
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
             if (d > 0) {
                 quietNs[d] = busy[d] < 300 ? quietNs[d] + ns : 0;
-                if (boost) {
-                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * 85ull) ++want;
-                } else if (displayOn && quietNs[d] < 192000000ull) {
-                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
+                const uint32_t polFloor = nuwa_cpufreq_domain_floor_pct(
+                    d, heavyFraming ? 1 : 0, boost ? 1 : 0, displayOn ? 1 : 0, quietNs[d]);
+                if (polFloor > 0u) {
+                    const uint32_t effFloor = boost ? (polFloor < 85u ? 85u : polFloor) : polFloor;
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * effFloor) ++want;
                 }
             } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
@@ -970,7 +987,9 @@ void governorThread(void *, wait_result_t) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
                 downNs[d] += ns;
-                const uint64_t downHoldNs = (!gThermalLegacy && heavyFraming && d == 2) ? 160000000ull : 64000000ull;
+                const uint64_t downHoldNs = gThermalLegacy
+                    ? 64000000ull
+                    : nuwa_cpufreq_down_hold_ns(displayOn ? 1 : 0, boost ? 1 : 0, heavyFraming ? 1 : 0, frameIdle250ms ? 1 : 0);
                 if ((cur[d] == l.count && !boostAllowed) || thermalUrgent || downNs[d] >= downHoldNs) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
                 }
@@ -988,8 +1007,8 @@ void governorThread(void *, wait_result_t) {
             displayOn ? 1 : 0, heavyFraming ? 1 : 0, boost ? 1 : 0,
             (uint32_t)busy[0], (uint32_t)busy[1], (uint32_t)busy[2], sumBusy);
         if (pHotMc != kThermalNone) {
-            if (pHotMc >= 80000) wantTier = 0u;
-            else if (pHotMc >= 74000 && wantTier > 1u) wantTier = 1u;
+            if (pHotMc >= 86000) wantTier = 0u;
+            else if (pHotMc >= 80000 && wantTier > 1u) wantTier = 1u;
         }
         if (gL3.va && gMode >= 4) voteL3Tier(wantTier);
         else if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
@@ -1037,7 +1056,7 @@ void governorThread(void *, wait_result_t) {
                 full[d] = late[d] = 0; fullVote[d] = fullState[d] = 0;
             }
             ++loggedWindows;
-            if (loggedWindows <= 12 || (loggedWindows <= 120 && loggedWindows % 6 == 0)) {
+            if (gCpuFreqLog && (loggedWindows <= 12 || (loggedWindows <= 120 && loggedWindows % 6 == 0))) {
                 printf("[nuwa-cpufreq] w%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) L3=%uMHz memT=%u(s%u) boosts=%u disp=%u temp=%d/%d/%dC\n",
                        loggedWindows,
                        native_cpufreq_gov[1], native_cpufreq_gov[2],
@@ -1198,6 +1217,9 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-boost-resume-c", &boostResumeC, sizeof(boostResumeC));
     if (boostResumeC >= boostMaxC) boostResumeC = boostMaxC - 1;
     PE_parse_boot_argn("cpufreq-mem-bcm", &memBcmEn, sizeof(memBcmEn));
+    unsigned cpufreqLog = 0;
+    PE_parse_boot_argn("cpufreq-log", &cpufreqLog, sizeof(cpufreqLog));
+    gCpuFreqLog = (cpufreqLog != 0);
     gBoostEnabled = (boostEn != 0);
     gMemBcmEnabled = (memBcmEn != 0);
     gBoostMaxMc = (int32_t)boostMaxC * 1000;
