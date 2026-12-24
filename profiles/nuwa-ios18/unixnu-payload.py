@@ -55,8 +55,6 @@ def stage_payload(args):
     line = ux_payload.check_args(arguments)
     if len(line) >= 608:
         raise RuntimeError(f'BOOT_ARGS length {len(line)} B >= 608 B limit')
-    if 'boot-progress=2' not in arguments:
-        raise RuntimeError('board.toml kernel_args missing boot-progress=2')
 
     # Clean host environment (without Darwin CROSS_EXTRA_FLAGS / clt wrapper) for freestanding aarch64-none-elf clang.
     host_env = dict(os.environ)
