@@ -847,6 +847,7 @@ static void mdpBoostThread(void *, wait_result_t) {
                 rc = nuwa_panel_set_mdp_cfg(1u, 4u, &estKhz);
             }
             if (rc == 0) {
+                (void)nuwa_panel_set_mode(120u);
                 IOSleep(50);
                 volatile uint32_t *intf = ensureIntf();
                 if (intf) nuwa_panel_stats[12] = measureTePeriodUs(intf);
