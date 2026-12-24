@@ -348,7 +348,11 @@ def compile_cpp(src, dst, extra=(), includes=()):
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-mgeneral-regs-only',
-            '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+            '-I', str(ROOT / 'kits/Sm8550Platform/bus'),
+            '-I', str(ROOT / 'kits/Sm8550Platform/ipc'),
+            '-I', str(ROOT / 'kits/Sm8550Platform/trustzone'),
+            *extra]
     run(cmd, cwd=r['directory'])
 
 
@@ -525,7 +529,11 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-mgeneral-regs-only',
-            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(KITS), *extra]
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(KITS),
+            '-I', str(ROOT / 'kits/Sm8550Platform/bus'),
+            '-I', str(ROOT / 'kits/Sm8550Platform/ipc'),
+            '-I', str(ROOT / 'kits/Sm8550Platform/trustzone'),
+            *extra]
     run(cmd, cwd=rc['directory'])
 
 
@@ -533,14 +541,20 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
 # (PAS authentication, QMP load_state, RPMh rails) and serves GLINK; ShengBattery publishes the
 # IOPMPowerSource from the battery manager's properties; ShengBattmgr codes the messages and
 # ShengChargeAuth the charger handshake. BatteryProbe starts the battery when the DSP runs (adsp=2).
+PLAT_BUS = ROOT / 'kits/Sm8550Platform/bus'
+PLAT_IPC = ROOT / 'kits/Sm8550Platform/ipc'
+PLAT_TZ = ROOT / 'kits/Sm8550Platform/trustzone'
 adsp_cpp = ('AdspProbe', 'BatteryProbe', 'ShengBattery')
-adsp_c = ('AdspFirmware', 'FatVolume', 'QcomMdt', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p',
-          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth', 'NuwaUcsi')
+adsp_c_local = ('AdspFirmware', 'FatVolume', 'ShengQrtr', 'ShengBattmgr', 'ShengChargeAuth', 'NuwaUcsi')
+adsp_c_ipc = ('QcomMdt', 'QcomQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh')
+adsp_c = adsp_c_local + adsp_c_ipc
 for stem in adsp_cpp:
     compile_cpp(KITS / (stem + '.cpp'), OUT / (stem + '.o'))
-for stem in adsp_c:
+for stem in adsp_c_local:
     compile_c(KITS / (stem + '.c'), OUT / (stem + '.o'),
               'bsd/DEVELOPMENT/kern_exec.o.json' if stem == 'AdspFirmware' else 'osfmk/DEVELOPMENT/startup.o.json')
+for stem in adsp_c_ipc:
+    compile_c(PLAT_IPC / (stem + '.c'), OUT / (stem + '.o'), 'osfmk/DEVELOPMENT/startup.o.json')
 adsp_objects = [OUT / (stem + '.o') for stem in adsp_cpp + adsp_c]
 SENS = KITS / 'sensors'
 sens_c = ('NuwaExt4Ro', 'NuwaPersistOverlay', 'SensorsPb', 'SensorsSsc', 'SensorsFixed', 'SensorsOrient')
@@ -605,9 +619,11 @@ for stem, extra in (
     late_obj = OUT / (stem + '.late.o')
     _late_transform_macho(OUT / (stem + '.o'), late_obj, f'__GLOBAL__sub_I_{stem}.cpp')
     hw_objects.append(late_obj)
-for stem in ('GeniI2c', 'MhiBoot', 'ShengGpr', 'ShengAudioReach', 'NuwaCs35l41'):
+for stem in ('GeniI2c', 'ShengGpr', 'ShengAudioReach', 'NuwaCs35l41'):
     compile_c(KITS / (stem + '.c'), OUT / (stem + '.o'))
     hw_objects.append(OUT / (stem + '.o'))
+compile_c(PLAT_BUS / 'MhiBoot.c', OUT / 'MhiBoot.o')
+hw_objects.append(OUT / 'MhiBoot.o')
 ioa2_sources = []
 if USE_NATIVE_IOA2_AUDIO:
     IOA2_OUT = OUT / 'native-ioa2-audio'
@@ -750,10 +766,10 @@ elif BUILD in ('22G100', '24A446'):
     video_sources = [
         KITS / 'video/NuwaVideoProbe.cpp',
         KITS / 'video/NuwaVideoToolboxProbe.cpp',
-        KITS / 'video/AppsSmmuLock.h',
-        KITS / 'video/QcomMdt.h',
-        KITS / 'video/QcomRpmh.h',
-        KITS / 'video/QcomScm.h',
+        PLAT_BUS / 'AppsSmmuLock.h',
+        PLAT_IPC / 'QcomMdt.h',
+        PLAT_IPC / 'QcomRpmh.h',
+        PLAT_TZ / 'QcomScm.h',
         KITS / 'adsp/NuwaModemFat.h',
         iris / 'tools/source-lock.json',
         iris / 'kernel/IrisMedia.cpp',
@@ -1130,7 +1146,7 @@ sources = [
     KITS / 'ButtonProbe.cpp',
     KITS / 'NuwaFtm5Touch.cpp',
     KITS / 'NuwaFtm5Core.h',
-    KITS / 'AppsSmmuLock.h',
+    PLAT_BUS / 'AppsSmmuLock.h',
     KITS / 'CpuFreqProbe.cpp',
     KITS / 'CpuFreqSnapshot.h',
     KITS / 'ThermalPolicy.h',
@@ -1164,14 +1180,14 @@ sources = [
         'NuwaSensorProbe.cpp',
     )),
     KITS / 'FatVolume.c',
-    KITS / 'QcomMdt.c',
-    KITS / 'QcomQrtr.c',
+    PLAT_IPC / 'QcomMdt.c',
+    PLAT_IPC / 'QcomQrtr.c',
     KITS / 'ShengQrtr.c',
-    KITS / 'QcomSmem.c',
-    KITS / 'QcomSmp2p.c',
-    KITS / 'QcomGlink.c',
-    KITS / 'QcomQmp.c',
-    KITS / 'QcomRpmh.c',
+    PLAT_IPC / 'QcomSmem.c',
+    PLAT_IPC / 'QcomSmp2p.c',
+    PLAT_IPC / 'QcomGlink.c',
+    PLAT_IPC / 'QcomQmp.c',
+    PLAT_IPC / 'QcomRpmh.c',
     KITS / 'BootResetCore.h',
     KITS / 'ShengSleep.cpp',
     KITS / 'ShengSleep.h',
@@ -1183,14 +1199,14 @@ sources = [
     KITS / 'LidClamshell.h',
     KITS / 'WifiProbe.cpp',
     KITS / 'WifiNet.cpp',
-    KITS / 'WifiPcieTables.h',
+    PLAT_BUS / 'WifiPcieTables.h',
     KITS / 'WifiScan.h',
     KITS / 'WifiScanResult.h',
     KITS / 'WifiScanPolicy.h',
     KITS / 'WifiProtocol.h',
     KITS / 'WcnPower.h',
-    KITS / 'MhiBoot.c',
-    KITS / 'MhiBoot.h',
+    PLAT_BUS / 'MhiBoot.c',
+    PLAT_BUS / 'MhiBoot.h',
     KITS / 'AudioProbe.cpp',
     KITS / 'AudioI2cDiag.h',
     KITS / 'NuwaAudioI2cClock.h',

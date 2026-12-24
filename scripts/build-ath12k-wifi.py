@@ -97,6 +97,7 @@ keep = {'_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_
 keep.update({'_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',
              '_nw_wifi_control_receive', '_nw_wifi_control_writable', '_nw_wifi_control_stats_get'})
 keep.add('_nw_wifi_set_platform')
+keep.update({'_nw_wifi_m3_request', '_nw_wifi_m3_state', '_nw_wifi_teardown_pending'})
 objs = [o for _, o, _ in jobs]
 names = set()
 if shutil.which('brew'):
