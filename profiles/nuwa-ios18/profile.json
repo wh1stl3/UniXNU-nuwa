@@ -308,10 +308,6 @@
         {
           "path": "package/FatVolume.h",
           "kind": "source"
-        },
-        {
-          "path": "package/QcomMdt.h",
-          "kind": "source"
         }
       ],
       "outputs": [
@@ -523,10 +519,6 @@
           "kind": "source"
         },
         {
-          "path": "package/AppsSmmuLock.h",
-          "kind": "source"
-        },
-        {
           "path": "package/AudioI2cDiag.h",
           "kind": "source"
         },
@@ -599,14 +591,6 @@
           "kind": "source"
         },
         {
-          "path": "package/MhiBoot.c",
-          "kind": "source"
-        },
-        {
-          "path": "package/MhiBoot.h",
-          "kind": "source"
-        },
-        {
           "path": "package/NuwaAudioI2cClock.h",
           "kind": "source"
         },
@@ -620,10 +604,6 @@
         },
         {
           "path": "package/NuwaCs35l41.c",
-          "kind": "source"
-        },
-        {
-          "path": "package/NuwaDpu9Backend.cpp",
           "kind": "source"
         },
         {
@@ -676,34 +656,6 @@
         },
         {
           "path": "package/sensors",
-          "kind": "source"
-        },
-        {
-          "path": "package/QcomGlink.c",
-          "kind": "source"
-        },
-        {
-          "path": "package/QcomMdt.c",
-          "kind": "source"
-        },
-        {
-          "path": "package/QcomQmp.c",
-          "kind": "source"
-        },
-        {
-          "path": "package/QcomQrtr.c",
-          "kind": "source"
-        },
-        {
-          "path": "package/QcomRpmh.c",
-          "kind": "source"
-        },
-        {
-          "path": "package/QcomSmem.c",
-          "kind": "source"
-        },
-        {
-          "path": "package/QcomSmp2p.c",
           "kind": "source"
         },
         {
@@ -812,10 +764,6 @@
         },
         {
           "path": "package/WifiNet.cpp",
-          "kind": "source"
-        },
-        {
-          "path": "package/WifiPcieTables.h",
           "kind": "source"
         },
         {
