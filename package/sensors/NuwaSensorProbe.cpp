@@ -23,6 +23,7 @@
 extern "C" {
 #include "ShengAdsp.h"
 #include "QcomQrtr.h"
+#include "QcomRpmh.h"
 #include "SmmuBypass.h"
 #include "NuwaExt4Ro.h"
 #include "NuwaPersistOverlay.h"
@@ -33,6 +34,7 @@ extern "C" {
 #include "SensorsOrient.h"
 
 extern volatile int32_t native_adsp_stats[16];
+extern volatile int32_t native_audio_pd[16] __attribute__((weak_import));
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
 
@@ -54,7 +56,7 @@ volatile int32_t nuwa_sensor_accel[3];   // milli-m/s^2 (or 16.16 g once streami
 volatile int32_t nuwa_sensor_gyro[3];    // 16.16 rad/s
 volatile uint32_t nuwa_sensor_als;       // lux
 char nuwa_sensor_chip[64];
-char nuwa_sensor_frpc_trace[256];
+char nuwa_sensor_frpc_trace[2048];
 
 void nuwa_sensor_probe(void);
 }
@@ -240,6 +242,58 @@ static void smmuWr(void *ctx, unsigned o, uint32_t v) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static bool voteSensorRailLdob9() {
+    constexpr uint64_t kCmdDbPhys = 0x81c60000ULL;
+    constexpr size_t kCmdDbSize = 0x20000u;
+    constexpr uint64_t kRscPhys = 0x17a20000ULL;
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    if (!db) return false;
+    IOMemoryDescriptor *mdDb = IOMemoryDescriptor::withPhysicalAddress(kCmdDbPhys, kCmdDbSize, kIODirectionInOut);
+    IOMemoryMap *mapDb = mdDb ? mdDb->map(kIOMapInhibitCache) : nullptr;
+    if (mdDb) mdDb->release();
+    if (!mapDb) { IOFreeData(db, kCmdDbSize); return false; }
+    uintptr_t dbVa = mapDb->getVirtualAddress();
+    for (size_t i = 0; i < kCmdDbSize; i += 4u) {
+        uint32_t w = *reinterpret_cast<volatile uint32_t *>(dbVa + i);
+        memcpy(db + i, &w, 4u);
+    }
+    mapDb->release();
+
+    QcomRpmhResource res = {};
+    int rc = qcom_cmd_db_find(db, kCmdDbSize, "ldob9", &res);
+    IOFreeData(db, kCmdDbSize);
+    if (rc != 0) return false;
+
+    IOMemoryDescriptor *mdRsc = IOMemoryDescriptor::withPhysicalAddress(kRscPhys, 0x10000u, kIODirectionInOut);
+    IOMemoryMap *mapRsc = mdRsc ? mdRsc->map(kIOMapInhibitCache) : nullptr;
+    if (mdRsc) mdRsc->release();
+    if (!mapRsc) return false;
+    uintptr_t rscVa = mapRsc->getVirtualAddress();
+    const QcomRscLayout layout = qcom_rsc_layout(*reinterpret_cast<volatile uint32_t *>(rscVa));
+    {
+        AppsSmmuLock tcsOwner;
+        if (!tcsOwner.ready()) { mapRsc->release(); return false; }
+        auto send = [&](uint32_t address, uint32_t value) {
+            QcomRpmhWrite writes[16];
+            const unsigned n = qcom_rpmh_active_request(&layout, 2, &address, &value, 1, writes, 16);
+            for (unsigned i = 0; i < n; ++i) {
+                *reinterpret_cast<volatile uint32_t *>(rscVa + 0xd00u + writes[i].offset) = writes[i].value;
+            }
+            IOSleep(2);
+            const unsigned m = qcom_rpmh_finish(&layout, 2, writes, 16);
+            for (unsigned i = 0; i < m; ++i) {
+                *reinterpret_cast<volatile uint32_t *>(rscVa + 0xd00u + writes[i].offset) = writes[i].value;
+            }
+        };
+        // nuwa.dts ldob9 (pm_humu_l9): qcom,init-voltage = 0x2de600 (3008 mV), HPM mode 7, enable 1
+        send(res.address + 8u, 7u);
+        send(res.address, 3008u);
+        send(res.address + 4u, 1u);
+    }
+    mapRsc->release();
+    return true;
+}
+
 static bool setupSensorSmmu() {
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kSmmuPhys, kSmmuSize, kIODirectionInOut);
     IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : nullptr;
@@ -252,7 +306,7 @@ static bool setupSensorSmmu() {
         if (!lock.ready()) { map->release(); return false; }
         struct smmu_io io = {va, smmuRd, smmuWr};
         for (unsigned i = 0; i < sizeof(kSnsStreams) / sizeof(kSnsStreams[0]); ++i) {
-            struct smmu_plan plan = smmu_plan_bypass(&io, kSnsStreams[i], kSensorLowPa, 65536u);
+            struct smmu_plan plan = smmu_plan_bypass(&io, kSnsStreams[i], kSensorLowPa, SFRPC_TOTAL_WINDOW_SIZE);
             const char *e = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, kSnsStreams[i]);
             if (!e) mask |= (1u << i);
         }
@@ -270,13 +324,48 @@ static void copyWc(void *dst, const void *src, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) d[i] = s[i];
 }
 
-static uint32_t gFrpcTraceLen = 0u;
+static char gHdrTrace[256];
+static uint32_t gHdrTraceLen = 0u;
+static char gErrTrace[900];
+static uint32_t gErrTraceLen = 0u;
+static char gLastRing[10][96];
+static uint32_t gLastRingIdx = 0u;
+
 static void frpcTraceAppend(const char *s) {
     if (!s) return;
-    while (*s && gFrpcTraceLen + 1u < sizeof(nuwa_sensor_frpc_trace)) {
-        nuwa_sensor_frpc_trace[gFrpcTraceLen++] = *s++;
+    while (*s && gHdrTraceLen + 1u < sizeof(gHdrTrace)) {
+        gHdrTrace[gHdrTraceLen++] = *s++;
     }
-    nuwa_sensor_frpc_trace[gFrpcTraceLen] = '\0';
+    gHdrTrace[gHdrTraceLen] = '\0';
+    if (gLastRingIdx == 0u) {
+        strlcpy(nuwa_sensor_frpc_trace, gHdrTrace, sizeof(nuwa_sensor_frpc_trace));
+    }
+}
+
+static void frpcErrAppend(const char *s) {
+    if (!s) return;
+    while (*s && gErrTraceLen + 1u < sizeof(gErrTrace)) {
+        gErrTrace[gErrTraceLen++] = *s++;
+    }
+    gErrTrace[gErrTraceLen] = '\0';
+}
+
+static void frpcTracePublish() {
+    char out[2048];
+    size_t pos = 0u;
+    int n = snprintf(out + pos, sizeof(out) - pos, "%s| ERR: %s| LAST: ",
+                     gHdrTrace, gErrTrace[0] ? gErrTrace : "(none) ");
+    if (n > 0) pos += static_cast<size_t>(n) < sizeof(out) - pos ? static_cast<size_t>(n) : sizeof(out) - pos - 1u;
+    const uint32_t total = gLastRingIdx;
+    const uint32_t count = total < 10u ? total : 10u;
+    const uint32_t start = total - count;
+    for (uint32_t i = 0u; i < count && pos + 1u < sizeof(out); ++i) {
+        const char *entry = gLastRing[(start + i) % 10u];
+        int m = snprintf(out + pos, sizeof(out) - pos, "%s", entry);
+        if (m > 0) pos += static_cast<size_t>(m) < sizeof(out) - pos ? static_cast<size_t>(m) : sizeof(out) - pos - 1u;
+    }
+    out[sizeof(out) - 1u] = '\0';
+    memcpy(nuwa_sensor_frpc_trace, out, sizeof(nuwa_sensor_frpc_trace));
 }
 
 static void fastrpcRx(void *, const uint8_t *data, uint32_t length) {
@@ -284,9 +373,11 @@ static void fastrpcRx(void *, const uint8_t *data, uint32_t length) {
         FastrpcRspV2 r = {};
         memcpy(&r, data, sizeof(r));
         if (r.ctx == 0x3a3ULL) return; // AudioProbe's audiopd reply
-        char tb[48];
-        snprintf(tb, sizeof(tb), "rx(%llx:%d/%x) ", (unsigned long long)r.ctx, r.retval, r.flags);
-        frpcTraceAppend(tb);
+        if ((r.ctx & 0xffULL) != 0x52ULL || r.retval != 0 || r.flags != 0u) {
+            char tb[48];
+            snprintf(tb, sizeof(tb), "rx(%llx:%d/%x) ", (unsigned long long)r.ctx, r.retval, r.flags);
+            frpcTraceAppend(tb);
+        }
         __atomic_add_fetch(&gFastrpcRxCount, 1u, __ATOMIC_RELAXED);
         nuwa_sensor_stats[4] = static_cast<int32_t>(gFastrpcRxCount);
         if ((r.ctx & 0xffULL) == 0x52ULL) {
@@ -315,8 +406,30 @@ static const char *lookupSoc0Virtual(const char *path) {
     if (strcmp(path, "/sys/devices/soc0/revision") == 0) return "2.0\n";
     if (strcmp(path, "/sys/devices/soc0/family") == 0) return "Snapdragon\n";
     if (strcmp(path, "/sys/devices/soc0/machine") == 0) return "Kalama\n";
+    if (strcmp(path, "/sys/devices/soc0/platform_subtype") == 0) return "0\n";
     if (strcmp(path, "/sys/devices/soc0/platform_subtype_id") == 0) return "0\n";
+    if (strcmp(path, "/sys/devices/soc0/platform_version") == 0) return "65536\n";
+    if (strcmp(path, "/sys/devices/soc0/hw_platform") == 0) return "MTP\n";
+    if (strcmp(path, "/vendor/etc/sensors/sns_reg_config") == 0) {
+        return "version=2\n"
+               "file=output=/mnt/vendor/persist/sensors/registry/registry\n"
+               "file=hw_platform=/sys/devices/soc0/hw_platform\n"
+               "file=platform_subtype=/sys/devices/soc0/platform_subtype\n"
+               "file=platform_subtype_id=/sys/devices/soc0/platform_subtype_id\n"
+               "file=platform_version=/sys/devices/soc0/platform_version\n"
+               "file=soc_id=/sys/devices/soc0/soc_id\n"
+               "file=revision=/sys/devices/soc0/revision\n";
+    }
     return nullptr;
+}
+
+static bool isVirtualDir(const char *path) {
+    if (!path) return false;
+    return strcmp(path, "/vendor/etc/sensors") == 0 ||
+           strcmp(path, "/vendor/etc/sensors/config") == 0 ||
+           strcmp(path, "/odm/etc/sensors") == 0 ||
+           strcmp(path, "/odm/etc/sensors/config") == 0 ||
+           strcmp(path, "/vendor/etc/sensors/registry") == 0;
 }
 
 // Map apps_std path -> overlay path relative to persist root.
@@ -437,6 +550,8 @@ struct OpenFile {
     bool used;
     bool write;
     bool append;
+    bool eof;
+    bool err;
     char path[NUWA_PERSIST_OV_MAX_PATH];
     uint32_t pos;
     uint32_t size;
@@ -479,8 +594,13 @@ static void sensorWorker(void *, wait_result_t) {
     }
 
     // Reuse AudioProbe's single fastrpcglink-apps-dsp channel (one channel per name on ADSP).
-    for (int i = 0; i < 600 && !(gFastrpcCh = nuwa_fastrpc_channel()); ++i) IOSleep(100);
+    for (int i = 0; i < 900 && !(gFastrpcCh = nuwa_fastrpc_channel()); ++i) IOSleep(100);
     if (!gFastrpcCh) {
+        char tb[48];
+        snprintf(tb, sizeof(tb), "no-ch(apd=%d/%d) ",
+                 (&native_audio_pd[0] != nullptr) ? (int)native_audio_pd[0] : -99,
+                 (&native_audio_pd[0] != nullptr) ? (int)native_audio_pd[1] : -99);
+        frpcTraceAppend(tb);
         nuwa_sensor_stats[1] = -60;
         return;
     }
@@ -488,7 +608,9 @@ static void sensorWorker(void *, wait_result_t) {
     __atomic_store_n(&gFastrpcUp, 1, __ATOMIC_RELEASE);
 
     (void)setupSensorSmmu();
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kSensorLowPa, 65536u, kIODirectionInOut);
+    const bool ldob9Ok = voteSensorRailLdob9();
+    frpcTraceAppend(ldob9Ok ? "l9=1 " : "l9=0 ");
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kSensorLowPa, SFRPC_TOTAL_WINDOW_SIZE, kIODirectionInOut);
     IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
     if (md) md->release();
     if (!map) {
@@ -497,15 +619,16 @@ static void sensorWorker(void *, wait_result_t) {
     }
     uint8_t *va = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
     const uint64_t dspBase = kSensorLowPa | (static_cast<uint64_t>(kSensorBank) << 32);
-    const uint32_t clientId = 1001u;
+    const uint32_t clientId = 2001u; // avoid collision with audiopd (pid/tid 1002)
     nuwa_sensor_stats[0] = 2;
 
-    // INIT_ATTACH_SNS (sc=0x08010000) in Region A (META@0x0, IN0@0x200)
+    // INIT_ATTACH_SNS (sc=0x00010000) in Region A (META@0x0, IN0@0x400)
+    // Per Linux fastrpc.c:1357-1363,1951-1965: msg.pid=0 (kernel=true), args[0]=clientId
     {
         SfrpcBuf initBufs[1] = {
             {dspBase + SFRPC_A_IN0_OFF, 4ULL, dspBase, 4096ULL}
         };
-        uint32_t attachPid = 0u;
+        uint32_t attachPid = clientId;
         copyWc(va + SFRPC_A_IN0_OFF, &attachPid, 4u);
         (void)sfrpc_pack_meta(va + SFRPC_A_META_OFF, SFRPC_META_CAP, initBufs, 1u, nullptr);
     }
@@ -524,6 +647,7 @@ static void sensorWorker(void *, wait_result_t) {
     // Reverse RPC listener setup (LISTENER_INIT -> LISTENER_NEXT2 -> OPEN(adsp_default_listener))
     zeroWc(va + SFRPC_A_META_OFF, SFRPC_META_CAP);
     __asm__ volatile("dsb sy" ::: "memory");
+    msg.pid = clientId; msg.tid = clientId;
     msg.ctx = 0x22ULL; msg.handle = 3u; msg.sc = 0x00000000u; msg.addr = 0u; msg.size = 0u;
     (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
     IOSleep(150);
@@ -586,7 +710,7 @@ static void sensorWorker(void *, wait_result_t) {
     auto *files = static_cast<OpenFile *>(IOMallocData(sizeof(OpenFile) * kMaxOpenFiles));
     auto *dirs = static_cast<OpenDir *>(IOMallocData(sizeof(OpenDir) * kMaxOpenDirs));
     auto *reqBuf = static_cast<uint8_t *>(IOMallocData(SFRPC_A_REQ_CAP));
-    auto *ioBuf = static_cast<uint8_t *>(IOMallocData(4096u));
+    auto *ioBuf = static_cast<uint8_t *>(IOMallocData(SFRPC_A_PBUF_CAP));
     if (!files || !dirs || !reqBuf || !ioBuf) return;
     bzero(files, sizeof(OpenFile) * kMaxOpenFiles);
     bzero(dirs, sizeof(OpenDir) * kMaxOpenDirs);
@@ -609,11 +733,13 @@ static void sensorWorker(void *, wait_result_t) {
             IOSleep(20);
         }
         if (!gotNext) {
+            frpcTracePublish();
             startSscDiscovery();
             continue;
         }
         if (__atomic_load_n(&gNext2ErrStreak, __ATOMIC_ACQUIRE) >= 3u) {
             frpcTraceAppend("spin-guard ");
+            frpcTracePublish();
             break;
         }
         __atomic_add_fetch(&nuwa_sensor_stats[5], 1, __ATOMIC_RELAXED);
@@ -643,8 +769,8 @@ static void sensorWorker(void *, wait_result_t) {
             w0 += 4u;
             if (outLen[b]) { w0 = (w0 + 7u) & ~7u; outOff[b] = w0; w0 += outLen[b]; }
         }
-        if (w0 > 16384u) parsed = false;
-        zeroWc(pbuf, w0 < 16384u ? w0 + 8u : 16384u);
+        if (w0 > SFRPC_A_PBUF_CAP) parsed = false;
+        zeroWc(pbuf, w0 < SFRPC_A_PBUF_CAP ? (w0 + 8u <= SFRPC_A_PBUF_CAP ? w0 + 8u : SFRPC_A_PBUF_CAP) : SFRPC_A_PBUF_CAP);
 
         uint32_t prim[8] = {};
         if (parsed && nIn >= 1u && inPtr[0]) copyWc(prim, inPtr[0], inLen[0] < sizeof(prim) ? inLen[0] : sizeof(prim));
@@ -660,11 +786,6 @@ static void sensorWorker(void *, wait_result_t) {
         uint32_t mid = (parsed && method == 31u) ? prim[0] : method;
         char mapped[NUWA_PERSIST_OV_MAX_PATH];
 
-        if (iter < 8u) {
-            char tb[32];
-            snprintf(tb, sizeof(tb), "r%u(h%x:m%x) ", iter, rh, mid);
-            frpcTraceAppend(tb);
-        }
         if (parsed && rh == 0u && method == 0u) {
             if (strcmp(str(1), "apps_std") == 0) {
                 uint32_t o[2] = {nextHandle++, 0u};
@@ -728,12 +849,15 @@ static void sensorWorker(void *, wait_result_t) {
             case 4: { // fread
                 uint32_t s = prim[0] - 0x200u;
                 if (s >= kMaxOpenFiles || !files[s].used || nOut < 2u) { prevRes = 9u; break; }
-                uint32_t want = outLen[1] < 4096u ? outLen[1] : 4096u;
+                uint32_t asked = (inLen[0] >= 8u) ? prim[1] : outLen[1];
+                uint32_t want = outLen[1] < SFRPC_A_PBUF_CAP ? outLen[1] : SFRPC_A_PBUF_CAP;
+                if (asked > 0u && asked < want) want = asked;
                 const char *vSoc = lookupSoc0Virtual(files[s].path);
                 if (vSoc) {
                     const uint32_t rem = (files[s].pos < files[s].size) ? (files[s].size - files[s].pos) : 0u;
                     const uint32_t rlen = (want < rem) ? want : rem;
-                    uint32_t eof = ((files[s].pos + rlen) >= files[s].size) ? 1u : 0u;
+                    uint32_t eof = (rlen < asked || (files[s].pos + rlen) >= files[s].size) ? 1u : 0u;
+                    files[s].eof = (eof != 0u);
                     uint32_t res[2] = {rlen, eof};
                     put(0, res, 8u);
                     if (rlen) put(1, vSoc + files[s].pos, rlen);
@@ -745,12 +869,144 @@ static void sensorWorker(void *, wait_result_t) {
                 if (nuwa_ov_read(gOv, files[s].path, files[s].pos, ioBuf, want, &got) == 0) {
                     files[s].pos += static_cast<uint32_t>(got);
                     uint32_t rlen = static_cast<uint32_t>(got);
-                    uint32_t eof = (files[s].pos >= files[s].size) ? 1u : 0u;
+                    uint32_t eof = (rlen < asked || files[s].pos >= files[s].size) ? 1u : 0u;
+                    files[s].eof = (eof != 0u);
                     uint32_t res[2] = {rlen, eof};
                     put(0, res, 8u);
                     if (rlen) put(1, ioBuf, rlen);
                     prevRes = 0u;
+                } else {
+                    files[s].err = true;
                 }
+                break;
+            }
+            case 8: { // ftell
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= kMaxOpenFiles || !files[s].used) { prevRes = 9u; break; }
+                uint32_t pos = files[s].pos;
+                put(0, &pos, 4u);
+                prevRes = 0u;
+                break;
+            }
+            case 9: { // fseek (fd, offset, whence)
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= kMaxOpenFiles || !files[s].used) { prevRes = 9u; break; }
+                int32_t off = static_cast<int32_t>(prim[1]);
+                uint32_t whence = prim[2];
+                int64_t np = 0;
+                if (whence == 0u) np = off;
+                else if (whence == 1u) np = static_cast<int64_t>(files[s].pos) + off;
+                else if (whence == 2u) np = static_cast<int64_t>(files[s].size) + off;
+                else { prevRes = 22u; break; }
+                if (np < 0) np = 0;
+                if (np > static_cast<int64_t>(files[s].size)) np = files[s].size;
+                files[s].pos = static_cast<uint32_t>(np);
+                files[s].eof = false;
+                prevRes = 0u;
+                break;
+            }
+            case 10: { // flen (fd, out u64 len)
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= kMaxOpenFiles || !files[s].used) { prevRes = 9u; break; }
+                uint64_t sz = files[s].size;
+                put(0, &sz, 8u);
+                prevRes = 0u;
+                break;
+            }
+            case 11: { // rewind
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= kMaxOpenFiles || !files[s].used) { prevRes = 9u; break; }
+                files[s].pos = 0u; files[s].eof = false; files[s].err = false;
+                prevRes = 0u;
+                break;
+            }
+            case 12: { // feof
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= kMaxOpenFiles || !files[s].used) { prevRes = 9u; break; }
+                uint32_t v = files[s].eof ? 1u : 0u;
+                if (nOut > 0u && outLen[0] == 1u) { uint8_t b = static_cast<uint8_t>(v); put(0, &b, 1u); }
+                else put(0, &v, 4u);
+                prevRes = 0u;
+                break;
+            }
+            case 13: { // ferror
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= kMaxOpenFiles || !files[s].used) { prevRes = 9u; break; }
+                uint32_t v = files[s].err ? 1u : 0u;
+                if (nOut > 0u && outLen[0] == 1u) { uint8_t b = static_cast<uint8_t>(v); put(0, &b, 1u); }
+                else put(0, &v, 4u);
+                prevRes = 0u;
+                break;
+            }
+            case 14: { // clearerr
+                uint32_t s = prim[0] - 0x200u;
+                if (s < kMaxOpenFiles && files[s].used) { files[s].eof = false; files[s].err = false; }
+                prevRes = 0u;
+                break;
+            }
+            case 15: { // print_string
+                prevRes = 0u;
+                break;
+            }
+            case 16: { // getenv
+                const char *k = str(1);
+                const char *val = nullptr;
+                if (strcmp(k, "ADSP_LIBRARY_PATH") == 0) val = "/vendor/lib/rfsa/adsp;/vendor/dsp/adsp";
+                else if (strcmp(k, "DSP_LIBRARY_PATH") == 0) val = "/vendor/lib/rfsa/adsp";
+                if (val && nOut > 0u) {
+                    uint32_t vl = static_cast<uint32_t>(strlen(val) + 1u);
+                    if (vl <= outLen[0]) { put(0, val, vl); prevRes = 0u; }
+                    else prevRes = 2u;
+                } else {
+                    prevRes = 0xffffffffu; // -1 not found
+                }
+                break;
+            }
+            case 17: case 18: { // setenv / unsetenv
+                prevRes = 0u;
+                break;
+            }
+            case 20: { // fgets (fd, out buf, out bEOF)
+                uint32_t s = prim[0] - 0x200u;
+                if (s >= kMaxOpenFiles || !files[s].used || nOut < 1u) { prevRes = 9u; break; }
+                uint32_t cap = (outLen[0] > 1u) ? (outLen[0] - 1u) : 0u;
+                if (cap > SFRPC_A_PBUF_CAP - 1u) cap = SFRPC_A_PBUF_CAP - 1u;
+                const char *vSoc = lookupSoc0Virtual(files[s].path);
+                uint32_t rlen = 0u;
+                bool eof = false;
+                if (vSoc) {
+                    while (rlen < cap && files[s].pos + rlen < files[s].size) {
+                        char c = vSoc[files[s].pos + rlen];
+                        ioBuf[rlen++] = static_cast<uint8_t>(c);
+                        if (c == '\n') break;
+                    }
+                    files[s].pos += rlen;
+                    eof = (files[s].pos >= files[s].size);
+                } else {
+                    size_t got = 0u;
+                    if (nuwa_ov_read(gOv, files[s].path, files[s].pos, ioBuf, cap, &got) == 0) {
+                        uint32_t n = static_cast<uint32_t>(got);
+                        for (uint32_t i = 0u; i < n; ++i) {
+                            ++rlen;
+                            if (ioBuf[i] == '\n') break;
+                        }
+                        files[s].pos += rlen;
+                        eof = (rlen == 0u || files[s].pos >= files[s].size);
+                    } else {
+                        files[s].err = true;
+                        prevRes = 9u;
+                        break;
+                    }
+                }
+                ioBuf[rlen] = '\0';
+                files[s].eof = eof;
+                put(0, ioBuf, rlen + 1u);
+                if (nOut >= 2u) {
+                    uint8_t b = eof ? 1u : 0u;
+                    if (outLen[1] == 1u) put(1, &b, 1u);
+                    else { uint32_t be = eof ? 1u : 0u; put(1, &be, 4u); }
+                }
+                prevRes = 0u;
                 break;
             }
             case 5: { // fwrite (pure-RAM overlay ONLY -- never writes physical UFS persist)
@@ -768,15 +1024,20 @@ static void sensorWorker(void *, wait_result_t) {
                 }
                 break;
             }
-            case 22: { // fileExists
+            case 22: { // fileExists (out[0] is QAIC boolean: 1 byte!)
                 uint32_t exists = 0u;
                 const char *fn = str(1);
-                if (lookupSoc0Virtual(fn)) {
+                if (lookupSoc0Virtual(fn) || isVirtualDir(fn)) {
                     exists = 1u;
                 } else if (mapPersistPath(fn, mapped, sizeof(mapped))) {
                     exists = (nuwa_ov_stat(gOv, mapped, nullptr) != 0) ? 1u : 0u;
                 }
-                put(0, &exists, 4u);
+                if (nOut > 0u && outLen[0] == 1u) {
+                    uint8_t b = exists ? 1u : 0u;
+                    put(0, &b, 1u);
+                } else {
+                    put(0, &exists, 4u);
+                }
                 prevRes = 0u;
                 break;
             }
@@ -785,7 +1046,19 @@ static void sensorWorker(void *, wait_result_t) {
                 break;
             }
             case 26: { // opendir
-                if (!mapPersistPath(str(1), mapped, sizeof(mapped)) || nuwa_ov_stat(gOv, mapped, nullptr) != 2) {
+                const char *dn = str(1);
+                if (isVirtualDir(dn)) {
+                    uint32_t d = 0u;
+                    while (d < kMaxOpenDirs && dirs[d].used) ++d;
+                    if (d == kMaxOpenDirs) { prevRes = 24u; break; }
+                    dirs[d].used = true; dirs[d].cur = 0u;
+                    strlcpy(dirs[d].path, dn, sizeof(dirs[d].path));
+                    uint64_t h = 0x100u + d;
+                    put(0, &h, 8u);
+                    prevRes = 0u;
+                    break;
+                }
+                if (!mapPersistPath(dn, mapped, sizeof(mapped)) || nuwa_ov_stat(gOv, mapped, nullptr) != 2) {
                     prevRes = 2u; break;
                 }
                 uint32_t d = 0u;
@@ -812,7 +1085,10 @@ static void sensorWorker(void *, wait_result_t) {
                 memcpy(ent, &ino, 4u);
                 char nm[96] = {};
                 uint8_t isd = 0u;
-                if (nuwa_ov_readdir(gOv, dirs[d].path, &dirs[d].cur, nm, &isd) > 0) {
+                if (isVirtualDir(dirs[d].path)) {
+                    uint32_t eof = 1u;
+                    memcpy(ent + 260, &eof, 4u);
+                } else if (nuwa_ov_readdir(gOv, dirs[d].path, &dirs[d].cur, nm, &isd) > 0) {
                     strlcpy(reinterpret_cast<char *>(ent + 4), nm, 255u);
                 } else {
                     uint32_t eof = 1u;
@@ -826,12 +1102,19 @@ static void sensorWorker(void *, wait_result_t) {
                 prevRes = (mapPersistPath(str(1), mapped, sizeof(mapped)) && nuwa_ov_mkdir(gOv, mapped) == 0) ? 0u : 22u;
                 break;
             }
+            case 30: { // rmdir (RAM only)
+                prevRes = (mapPersistPath(str(1), mapped, sizeof(mapped)) && nuwa_ov_remove(gOv, mapped) == 0) ? 0u : 2u;
+                break;
+            }
             case 31: { // stat
                 const char *sn = str(1);
                 const char *vSoc = lookupSoc0Virtual(sn);
                 uint64_t fsz = 0u;
                 int kind = 0;
-                if (vSoc) {
+                if (isVirtualDir(sn)) {
+                    kind = 2;
+                    fsz = 0u;
+                } else if (vSoc) {
                     kind = 1;
                     fsz = strlen(vSoc);
                 } else if (mapPersistPath(sn, mapped, sizeof(mapped))) {
@@ -839,11 +1122,31 @@ static void sensorWorker(void *, wait_result_t) {
                 }
                 if (kind == 0) { prevRes = 2u; break; }
                 uint8_t st[96] = {};
+                uint64_t dev = 1ULL;
+                uint64_t ino = 1ULL;
+                for (const char *c = sn; *c; ++c) ino = ino * 131ULL + static_cast<uint8_t>(*c);
+                if (ino == 0ULL) ino = 1ULL;
                 uint32_t mode = (kind == 2) ? 040755u : 0100644u, nlink = 1u;
+                int64_t ts = 1230768000LL;
+                memcpy(st + 8, &dev, 8u);
+                memcpy(st + 16, &ino, 8u);
                 memcpy(st + 24, &mode, 4u);
                 memcpy(st + 28, &nlink, 4u);
                 memcpy(st + 40, &fsz, 8u);
+                memcpy(st + 48, &ts, 8u);
+                memcpy(st + 64, &ts, 8u);
+                memcpy(st + 80, &ts, 8u);
                 put(0, st, 96u);
+                prevRes = 0u;
+                break;
+            }
+            case 32: { // ftrunc (ext method: prim[0]=32, prim[1]=fd, prim[2]=new_len)
+                uint32_t s = prim[1] - 0x200u;
+                if (s >= kMaxOpenFiles || !files[s].used) { prevRes = 9u; break; }
+                if (prim[2] == 0u && files[s].write) {
+                    (void)nuwa_ov_write(gOv, files[s].path, "", 0u, 0u, 1u);
+                    files[s].pos = 0u; files[s].size = 0u;
+                }
                 prevRes = 0u;
                 break;
             }
@@ -864,6 +1167,42 @@ static void sensorWorker(void *, wait_result_t) {
             default:
                 prevRes = 2u;
                 break;
+            }
+        }
+
+        if (parsed) {
+            const char *pstr = "";
+            if (rh == 0u && method == 0u) pstr = str(1);
+            else if (rh >= 0x101u && mid == 19u) pstr = str(3);
+            else if (rh >= 0x101u && (mid == 0u || mid == 22u || mid == 26u || mid == 29u || mid == 31u)) pstr = str(1);
+            else if (rh >= 0x101u && mid == 33u) pstr = str(2);
+            char tb[96];
+            if (pstr && pstr[0]) {
+                snprintf(tb, sizeof(tb), "r%u(%x:%x:%s)=%u ", iter, rh, mid, pstr, prevRes);
+            } else if (prevRes != 0u) {
+                char s2[32] = {};
+                if (nIn > 1u && inPtr[1] && inLen[1]) {
+                    uint32_t k = inLen[1] < 31u ? inLen[1] : 31u;
+                    for (uint32_t j = 0; j < k; ++j) {
+                        uint8_t c = inPtr[1][j];
+                        s2[j] = (c >= 32 && c < 127) ? (char)c : '.';
+                    }
+                }
+                snprintf(tb, sizeof(tb), "r%u(%x:%x:n=%u,l=%u/%u,'%s')=%u ",
+                         iter, rh, mid, nIn, inLen[0], inLen[1], s2, prevRes);
+            } else {
+                snprintf(tb, sizeof(tb), "r%u(%x:%x)=%u ", iter, rh, mid, prevRes);
+            }
+            strlcpy(gLastRing[gLastRingIdx % 10u], tb, sizeof(gLastRing[0]));
+            ++gLastRingIdx;
+            if (iter < 4u) {
+                frpcTraceAppend(tb);
+            }
+            if (prevRes != 0u && !(iter == 2u && strcmp(pstr, "oemconfig.so") == 0)) {
+                frpcErrAppend(tb);
+            }
+            if (iter < 8u || prevRes != 0u || (iter & 31u) == 0u) {
+                frpcTracePublish();
             }
         }
 
@@ -889,6 +1228,7 @@ static void sensorWorker(void *, wait_result_t) {
             (void)sfrpc_pack_meta(va + SFRPC_A_META_OFF, SFRPC_META_CAP, nextRep, 4u, nullptr);
         }
         __asm__ volatile("dsb sy" ::: "memory");
+        msg.pid = clientId;
         msg.tid = clientId;
         msg.ctx = 0x52ULL + (static_cast<uint64_t>((iter + 1u) & 0xfffu) << 8);
         msg.handle = 3u;

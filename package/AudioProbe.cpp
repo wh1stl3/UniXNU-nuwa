@@ -1365,6 +1365,7 @@ static_assert(NUWA_AUDIO_PD_OFFSET + NUWA_AUDIO_PD_BYTES <= kCapOffset, "RPC pag
 static_assert(NUWA_AUDIO_PD_OFFSET + NUWA_AUDIO_PD_BYTES <= kBufferBytes, "RPC page outside retained buffer");
 volatile int32_t gPdUp, gPdReply, gPdResult;
 ShengAdspChannel *gSharedRpcCh = nullptr;
+ShengAdspChannel *gAudioPdCh = nullptr;
 void (*gSensorRpcRx)(void *, const uint8_t *, uint32_t) = nullptr;
 extern "C" ShengAdspChannel *nuwa_fastrpc_channel(void) {
     return __atomic_load_n(&gSharedRpcCh, __ATOMIC_ACQUIRE);
@@ -1375,6 +1376,10 @@ extern "C" void nuwa_fastrpc_set_rx(void (*fn)(void *, const uint8_t *, uint32_t
 void audioPdState(void *, int up) {
     __atomic_store_n(&gPdUp, up ? 1 : 0, __ATOMIC_RELEASE);
     native_audio_pd[1] = up ? 1 : 0;
+    if (up) {
+        ShengAdspChannel *ch = __atomic_load_n(&gAudioPdCh, __ATOMIC_ACQUIRE);
+        if (ch) __atomic_store_n(&gSharedRpcCh, ch, __ATOMIC_RELEASE);
+    }
 }
 void audioPdReceive(void *ctx, const uint8_t *data, uint32_t length) {
     __atomic_fetch_add(&native_audio_pd[2], 1, __ATOMIC_RELAXED);
@@ -1399,6 +1404,10 @@ bool startAudioPd() {
     static const ShengAdspClient client = {audioPdState, audioPdReceive};
     ShengAdspChannel *channel = sheng_adsp_channel("fastrpcglink-apps-dsp", 2048, 24, 0, &client, nullptr);
     if (!channel) { native_audio_pd[0] = -2; return false; }
+    __atomic_store_n(&gAudioPdCh, channel, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gPdUp, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gSharedRpcCh, channel, __ATOMIC_RELEASE);
+    }
     // Share the single fastrpcglink-apps-dsp channel with NuwaSensorProbe only after audiopd RPC finishes.
     struct PublishRpc {
         ShengAdspChannel *ch;
@@ -1410,7 +1419,11 @@ bool startAudioPd() {
     } publishRpc{channel};
     native_audio_pd[0] = 2;
     while (!__atomic_load_n(&gPdUp, __ATOMIC_ACQUIRE)) {
-        if (__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) { native_audio_pd[0] = 6; return true; }
+        if (__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) {
+            native_audio_pd[0] = 6;
+            __atomic_store_n(&gSharedRpcCh, channel, __ATOMIC_RELEASE);
+            return true;
+        }
         if (nowMs() - began >= 60000) { native_audio_pd[0] = -3; return false; }
         IOSleep(10);
     }
