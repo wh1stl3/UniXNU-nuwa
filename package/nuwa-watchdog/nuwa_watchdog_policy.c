@@ -204,6 +204,8 @@ nuwa_ensure_ls_dirs(proc_t p, user_addr_t scratch)
 		{ "/private/var/mobile/Library/Caches", 501, 501, 0755 },
 		{ "/private/var/mobile/Library/Caches/com.apple.LaunchServices", 501, 501, 0755 },
 		{ "/private/var/mobile/Library/Caches/com.apple.IconsCache", 501, 501, 0777 },
+		{ "/private/var/db/timed", 266, 266, 0755 },
+		{ "/private/var/db/timezone", 0, 0, 0755 },
 	};
 	unsigned created = 0, errs = 0;
 
@@ -244,6 +246,44 @@ nuwa_ensure_ls_dirs(proc_t p, user_addr_t scratch)
 			}
 			(void)fchmod(p, &mode, &result);
 			(void)sys_close(p, &cl, &result);
+		}
+	}
+	/* Seed com.apple.timed.plist with overwrite=0 (O_CREAT | O_EXCL) so user settings persist. */
+	{
+		static const char timed_path[] = "/private/var/mobile/Library/Preferences/com.apple.timed.plist";
+		static const char timed_xml[] =
+		    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+		    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+		    "<plist version=\"1.0\"><dict>"
+		    "<key>TMAutomaticTimeOnlyEnabled</key><true/>"
+		    "<key>TMAutomaticTimeZoneEnabled</key><true/>"
+		    "</dict></plist>\n";
+		int32_t result = 0;
+		if (copyout(timed_path, scratch, sizeof(timed_path)) == 0) {
+			struct open_args op = {
+				.path = scratch,
+				.flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+				.mode = 0644,
+			};
+			if (open(p, &op, &result) == 0) {
+				int tfd = result;
+				if (copyout(timed_xml, scratch + 0x100, sizeof(timed_xml) - 1) == 0) {
+					struct write_args wr = {
+						.fd = tfd,
+						.cbuf = scratch + 0x100,
+						.nbyte = sizeof(timed_xml) - 1,
+					};
+					(void)write(p, &wr, &result);
+				}
+				struct fchown_args owner = { .fd = tfd, .uid = 501, .gid = 501 };
+				struct fchmod_args mode = { .fd = tfd, .mode = 0644 };
+				struct close_args cl = { .fd = tfd };
+				(void)fchown(p, &owner, &result);
+				(void)fchmod(p, &mode, &result);
+				(void)sys_close(p, &cl, &result);
+				created++;
+			}
 		}
 	}
 	printf("nuwa: ls-dirs created=%u err=%u\n", created, errs);

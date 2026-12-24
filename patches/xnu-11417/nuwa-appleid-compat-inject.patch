@@ -6,7 +6,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index e5a9563..a1d2c90 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -1333,6 +1333,66 @@ grade:
+@@ -1333,6 +1333,68 @@ grade:
  	}
  #endif
  
@@ -46,7 +46,9 @@ index e5a9563..a1d2c90 100644
 +							break;
 +						}
 +					}
-+					if (imgp->ip_fuxi_compat == NULL) {
++					if (strcmp(fpath, "/usr/libexec/locationd") == 0) {
++						imgp->ip_fuxi_compat = "/usr/lib/libNuwaLocationdShim.dylib";
++					} else if (imgp->ip_fuxi_compat == NULL) {
 +						static const char *const fuxi_appleid_suffixes[] = {
 +							"/AppStore.app/AppStore",
 +							"/Preferences.app/Preferences",
