@@ -517,6 +517,15 @@ void touchThread(void *, wait_result_t) {
 
     nuwa_ftm5_state st;
     nuwa_ftm5_init(&st, static_cast<int>(superRes), static_cast<int>(flipX), static_cast<int>(flipY));
+    {
+        unsigned lw = 0, lh = 0, lbox = 1;
+        PE_parse_boot_argn("fb-logical-w", &lw, sizeof lw);
+        PE_parse_boot_argn("fb-logical-h", &lh, sizeof lh);
+        PE_parse_boot_argn("dpu-letterbox", &lbox, sizeof lbox);
+        if (lbox && lw == 1284u && lh == 2778u) {
+            nuwa_ftm5_set_letterbox(&st, 1284, 2778);
+        }
+    }
     nanoseconds_to_absolutetime(16000000ULL, &gKeepalive.keepaliveIntervalAbs);
     uint8_t fifo[NUWA_FTM5_MAX_EVENTS * 8];
     int ids[NUWA_FTM5_MAX_SLOTS], xs[NUWA_FTM5_MAX_SLOTS], ys[NUWA_FTM5_MAX_SLOTS];
