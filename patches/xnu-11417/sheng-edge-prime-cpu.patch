@@ -6,7 +6,7 @@ Prefer an idle Prime core on PSET_AMP_P when edge-prime-cpu=<cpu> is set.
  
  #define         MAX_POLL_QUANTA                 2
  TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
-+TUNABLE(int, sheng_edge_prime_cpu, "edge-prime-cpu", -1);
++TUNABLE(int, sheng_edge_prime_cpu, "edge-prime-cpu", 7);
 +
 +static inline int
 +sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next)

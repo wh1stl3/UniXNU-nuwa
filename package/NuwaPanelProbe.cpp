@@ -167,6 +167,7 @@ volatile uint32_t *gVig = nullptr;
 bool gSavedVigValid = false;
 uint32_t gSavedVig[2][6] = {};
 uint32_t gLastLevel = 0xffffffffu;
+int gEm16State = -1;
 bool gPeakHigh = true;
 uint64_t gLastSwitchAbs = 0;
 
@@ -315,10 +316,30 @@ extern "C" int nuwa_panel_level(uint32_t level) {
     IOLockLock(gDsiLock);
     int rc = 0;
     if (clamped != gLastLevel) {
-        rc = sendSequence(gDsi, &cmd, 1) == 0 ? 0 : -3;
-        if (rc == 0) {
-            gLastLevel = clamped;
-            nuwa_panel_stats[26] = clamped;
+        if (clamped > 0u) {
+            const int wantEm16 = (clamped <= 325u) ? 1 : 0;
+            if (wantEm16 != gEm16State) {
+                nuwa_panel::DcsCmd emCmds[12];
+                nuwa_panel::buildEm16PulseCmds(wantEm16 == 1, clamped, emCmds);
+                rc = sendSequence(gDsi, emCmds, 12) == 0 ? 0 : -3;
+                if (rc == 0) {
+                    gEm16State = wantEm16;
+                    gLastLevel = clamped;
+                    nuwa_panel_stats[26] = clamped;
+                }
+            } else {
+                rc = sendSequence(gDsi, &cmd, 1) == 0 ? 0 : -3;
+                if (rc == 0) {
+                    gLastLevel = clamped;
+                    nuwa_panel_stats[26] = clamped;
+                }
+            }
+        } else {
+            rc = sendSequence(gDsi, &cmd, 1) == 0 ? 0 : -3;
+            if (rc == 0) {
+                gLastLevel = clamped;
+                nuwa_panel_stats[26] = clamped;
+            }
         }
     }
     if (rc == 0 && mode == 122u) {
