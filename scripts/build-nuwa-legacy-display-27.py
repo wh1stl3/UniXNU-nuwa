@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the nuwa display and peripheral archive for 22G100/D64AP or 24A446/D94AP."""
+"""Build the nuwa display and peripheral archive for iOS 18.6.2 (22G100 / D64AP)."""
 import hashlib
 import importlib.util
 import json
@@ -12,14 +12,13 @@ import sys
 import tomllib
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
 
-BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
+BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '22G100'
 _SUPPORTED_TARGETS = {
-    ('27', '24A446'): ('d94ap', 'ios-27.0.1-24A446'),
     ('18', '22G100'): ('d64ap', 'ios-18.6.2-22G100'),
 }
 _TARGET_KEY = (IOS_VERSION.split('.')[0], BUILD)
 if ARCH != 'arm64e' or _TARGET_KEY not in _SUPPORTED_TARGETS:
-    raise SystemExit(f'build-nuwa-legacy-display-27.py supports arm64e iOS 27 (24A446) or iOS 18 (22G100), got {ARCH} {IOS_VERSION} {BUILD}.')
+    raise SystemExit(f'build-nuwa-legacy-display-27.py supports arm64e iOS 18 (22G100), got {ARCH} {IOS_VERSION} {BUILD}.')
 _DEVICE_CLASS, _DEFAULT_PROFILE = _SUPPORTED_TARGETS[_TARGET_KEY]
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -485,15 +484,6 @@ compile_cpp(KITS / 'NuwaPanelProbe.cpp', OUT / 'NuwaPanelProbe.o', ('-I', str(KI
 compile_cpp(KITS / 'NuwaHapticsProbe.cpp', OUT / 'NuwaHapticsProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaFlashProbe.cpp', OUT / 'NuwaFlashProbe.o', ('-I', str(KITS)))
 dpu9_sources = []
-vblank_sources = []
-if BUILD == '24A446':
-    dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
-    compile_cpp(KITS / 'NuwaDpu9Backend.cpp', OUT / 'NuwaDpu9Backend.o', dpu9_extra)
-    dpu9_sources = [
-        KITS / 'NuwaDpu9Backend.cpp',
-        ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
-        *sorted((ROOT / 'kits/Sm8550Platform/dpu').glob('*.h')),
-    ]
 compile_cpp(KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS)))
 vblank_sources = [KITS / 'NuwaVblank.cpp']
 gpu_includes = tuple(
@@ -597,7 +587,7 @@ def compile_cpp_asm(src, dst, extra=()):
 
 
 IOA2 = ROOT / 'drivers/NativeIOA2Audio'
-USE_NATIVE_IOA2_AUDIO = (BUILD in ('24A446', '22G100')) and (IOA2 / 'include/NativeIOA2Audio.h').is_file()
+USE_NATIVE_IOA2_AUDIO = (BUILD == '22G100') and (IOA2 / 'include/NativeIOA2Audio.h').is_file()
 audio_extra = ('-I', str(KITS), '-DNUWA_AUDIO_CS35L41=1') + (('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ())
 for stem, extra in (
     ('BacklightProbe', ('-I', str(KITS))),
@@ -639,7 +629,7 @@ if USE_NATIVE_IOA2_AUDIO:
         patch_cmd += ['--kernelcache', Path(kc_env)]
     run(patch_cmd)
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2_OUT / 'NativeIOA2Audio.s', '-o', IOA2_OUT / 'NativeIOA2Audio.late.o'])
-    ioa2_bindings = (KITS / 'abi/ios18-22G100/IOAudio2Bindings.S') if BUILD == '22G100' else (IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S')
+    ioa2_bindings = KITS / 'abi/ios18-22G100/IOAudio2Bindings.S'
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ioa2_bindings, '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
     hw_objects += [IOA2_OUT / 'NativeIOA2Core.o', IOA2_OUT / 'NativeIOA2Audio.late.o', IOA2_OUT / 'IOAudio2Bindings.o']
     ioa2_sources = [IOA2 / 'include/NativeIOA2Audio.h', IOA2 / 'src/NativeIOA2Core.c',
@@ -661,7 +651,7 @@ video_sources = []
 stub_flags = ('-DXNU_BOOT_PROGRESS=1',) if os.environ.get('XNU_BOOT_PROGRESS') == '1' else ()
 if BUILD == '22G100':
     stub_flags = ('-DNUWA_IOS18_STAGE1=1', *stub_flags)
-ENABLE_QCA_BT = BUILD in ('22G100', '24A446') and (ROOT / 'drivers/QcaBluetooth/include/qbt.h').is_file()
+ENABLE_QCA_BT = (BUILD == '22G100') and (ROOT / 'drivers/QcaBluetooth/include/qbt.h').is_file()
 if ENABLE_QCA_BT:
     qca = ROOT / 'drivers/QcaBluetooth'
     soc = ROOT / 'kits/Sm8550Platform'
@@ -690,9 +680,6 @@ if ENABLE_QCA_BT:
     for directory in ('include', 'src', 'shim', 'out/linux'):
         bt_sources += sorted((qca / directory).rglob('*.h'))
 
-if BUILD == '24A446':
-    hw_objects.append(OUT / 'NuwaDpu9Backend.o')
-    stub_flags = ('-DNUWA_DPU9=1', *stub_flags)
 hw_objects.append(OUT / 'NuwaVblank.o')
 stub_flags = ('-DNUWA_VBLANK=1', *stub_flags)
 if BUILD == '22G100' and (ROOT / 'scripts/build-qcom-iris.py').is_file():
@@ -733,7 +720,7 @@ if BUILD == '22G100' and (ROOT / 'scripts/build-qcom-iris.py').is_file():
                       ROOT / 'scripts/build-camera-hal.py', ROOT / 'scripts/sanitize-camera-d64.py',
                       DEVICE / 'camera/NuwaIspCapture.m', DEVICE / 'camera/NuwaCameraFill.h',
                       DEVICE / 'camera/vcp_hevc.cfg']
-elif BUILD in ('22G100', '24A446'):
+elif BUILD == '22G100':
     stub_flags = ('-DNUWA_VIDEO=1', *stub_flags)
     # Video: SM8550 iris VPU30 (QcomIris), clock/SMMU helpers, and VideoToolbox paravirtualized codecs.
     # Note: QcomMdt.c and QcomRpmh.c are already compiled in adsp_objects.
@@ -785,7 +772,7 @@ elif BUILD in ('22G100', '24A446'):
 
 aes_objects = []
 aes_sources = []
-if BUILD in ('22G100', '24A446'):
+if BUILD == '22G100':
     stub_flags = ('-DNUWA_SOFTWARE_AES=1', *stub_flags)
     aes_abi_path = ROOT / f'scripts/software-aes-{BUILD}.json'
     aes_abi = json.loads(aes_abi_path.read_text())
