@@ -237,7 +237,7 @@ static void test_fastrpc_wire_layout(void) {
     assert(pp.addr == dspA && pp.size == 4096ULL);
     assert(24u + 16u <= SFRPC_A_IN0_OFF);
 
-    /* 2. LISTENER_NEXT2 initial (buf[1].len == 0): N=4, rpra@0, inv@64, phy@96, pages=3 */
+    /* 2. LISTENER_NEXT2 initial (buf[1].len == 0): N=4, shared page deduplicated -> pages=1 */
     SfrpcBuf next_init[4] = {
         {dspA + SFRPC_A_IN0_OFF, 16ULL, dspA, SFRPC_A_WINDOW_SIZE},
         {0ULL, 0ULL, 0ULL, 0ULL},
@@ -245,20 +245,17 @@ static void test_fastrpc_wire_layout(void) {
         {dspA + SFRPC_A_REQ_OFF, SFRPC_A_REQ_CAP, dspA, SFRPC_A_WINDOW_SIZE},
     };
     assert(sfrpc_pack_meta(meta, sizeof(meta), next_init, 4u, &pages) == 0);
-    assert(pages == 3u);
+    assert(pages == 1u);
     const uint32_t exp_np[4] = {1u, 0u, 1u, 1u};
-    const uint32_t exp_pi[4] = {0u, 0u, 1u, 2u};
     for (uint32_t i = 0u; i < 4u; ++i) {
         memcpy(&ib, meta + 64u + i * 8u, sizeof(ib));
-        assert(ib.num_pages == exp_np[i] && ib.pgidx == exp_pi[i]);
+        assert(ib.num_pages == exp_np[i] && ib.pgidx == 0u);
     }
-    for (uint32_t p = 0u; p < 3u; ++p) {
-        memcpy(&pp, meta + 96u + p * 16u, sizeof(pp));
-        assert(pp.addr == dspA && pp.size == SFRPC_A_WINDOW_SIZE);
-    }
-    assert(96u + 3u * 16u <= SFRPC_A_IN0_OFF);
+    memcpy(&pp, meta + 96u, sizeof(pp));
+    assert(pp.addr == dspA && pp.size == SFRPC_A_WINDOW_SIZE);
+    assert(96u + 16u <= SFRPC_A_IN0_OFF);
 
-    /* 3. LISTENER_NEXT2 reply (buf[1].len == 64): N=4, pages=4, meta_end=160 <= 512 */
+    /* 3. LISTENER_NEXT2 reply (buf[1].len == 64): N=4, shared page deduplicated -> pages=1 */
     SfrpcBuf next_rep[4] = {
         {dspA + SFRPC_A_IN0_OFF, 16ULL, dspA, SFRPC_A_WINDOW_SIZE},
         {dspA + SFRPC_A_PBUF_OFF, 64ULL, dspA, SFRPC_A_WINDOW_SIZE},
@@ -266,14 +263,13 @@ static void test_fastrpc_wire_layout(void) {
         {dspA + SFRPC_A_REQ_OFF, SFRPC_A_REQ_CAP, dspA, SFRPC_A_WINDOW_SIZE},
     };
     assert(sfrpc_pack_meta(meta, sizeof(meta), next_rep, 4u, &pages) == 0);
-    assert(pages == 4u);
+    assert(pages == 1u);
     for (uint32_t i = 0u; i < 4u; ++i) {
         memcpy(&ib, meta + 64u + i * 8u, sizeof(ib));
-        assert(ib.num_pages == 1u && ib.pgidx == i);
-        memcpy(&pp, meta + 96u + i * 16u, sizeof(pp));
-        assert(pp.addr == dspA && pp.size == SFRPC_A_WINDOW_SIZE);
+        assert(ib.num_pages == 1u && ib.pgidx == 0u);
     }
-    assert(96u + 4u * 16u == 160u && 160u <= SFRPC_META_CAP);
+    memcpy(&pp, meta + 96u, sizeof(pp));
+    assert(pp.addr == dspA && pp.size == SFRPC_A_WINDOW_SIZE);
 
     /* 4. OPEN(adsp_default_listener) in Region B (disjoint from Region A 0x0000..0x7fff) */
     SfrpcBuf open_bufs[4] = {
@@ -289,11 +285,9 @@ static void test_fastrpc_wire_layout(void) {
     assert(SFRPC_B_OUT1_OFF > SFRPC_B_OUT0_OFF + 8u);
     assert(SFRPC_B_OUT1_OFF + SFRPC_B_OUT1_CAP <= SFRPC_B_META_OFF + SFRPC_B_WINDOW_SIZE);
     assert(sfrpc_pack_meta(meta, sizeof(meta), open_bufs, 4u, &pages) == 0);
-    assert(pages == 4u);
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        memcpy(&pp, meta + 96u + i * 16u, sizeof(pp));
-        assert(pp.addr == dspB && pp.size == SFRPC_B_WINDOW_SIZE);
-    }
+    assert(pages == 1u);
+    memcpy(&pp, meta + 96u, sizeof(pp));
+    assert(pp.addr == dspB && pp.size == SFRPC_B_WINDOW_SIZE);
 
     /* 5. Reject missing page_addr/page_size and metadata overflow */
     SfrpcBuf bad[1] = {{dspA + SFRPC_A_IN0_OFF, 4ULL, 0ULL, 4096ULL}};
