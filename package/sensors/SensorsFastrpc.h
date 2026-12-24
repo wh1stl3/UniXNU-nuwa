@@ -92,7 +92,18 @@ static inline int sfrpc_pack_meta(uint8_t *meta, size_t meta_cap,
             if (bufs[i].dsp_addr == 0u || bufs[i].page_addr == 0u || bufs[i].page_size == 0u) {
                 return -1;
             }
-            ++total_pages;
+            int dup = 0;
+            for (uint32_t j = 0; j < i; ++j) {
+                if (bufs[j].len > 0u &&
+                    bufs[j].page_addr == bufs[i].page_addr &&
+                    bufs[j].page_size == bufs[i].page_size) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup) {
+                ++total_pages;
+            }
         }
     }
     const size_t rpra_bytes = (size_t)nbufs * sizeof(SfrpcRemoteArg);
@@ -108,16 +119,29 @@ static inline int sfrpc_pack_meta(uint8_t *meta, size_t meta_cap,
         SfrpcRemoteArg ra;
         SfrpcInvokeBuf ib;
         if (bufs[i].len > 0u) {
+            uint32_t found = pg;
+            for (uint32_t j = 0; j < i; ++j) {
+                if (bufs[j].len > 0u &&
+                    bufs[j].page_addr == bufs[i].page_addr &&
+                    bufs[j].page_size == bufs[i].page_size) {
+                    SfrpcInvokeBuf prev_ib;
+                    memcpy(&prev_ib, meta + rpra_bytes + (size_t)j * sizeof(SfrpcInvokeBuf), sizeof(prev_ib));
+                    found = prev_ib.pgidx;
+                    break;
+                }
+            }
             ra.pv = bufs[i].dsp_addr;
             ra.len = bufs[i].len;
             ib.num_pages = 1u;
-            ib.pgidx = pg;
-            SfrpcPhyPage pp;
-            pp.addr = bufs[i].page_addr;
-            pp.size = bufs[i].page_size;
-            sfrpc_copy_wc(meta + rpra_bytes + inv_bytes + (size_t)pg * sizeof(SfrpcPhyPage),
-                          &pp, sizeof(pp));
-            ++pg;
+            ib.pgidx = found;
+            if (found == pg) {
+                SfrpcPhyPage pp;
+                pp.addr = bufs[i].page_addr;
+                pp.size = bufs[i].page_size;
+                sfrpc_copy_wc(meta + rpra_bytes + inv_bytes + (size_t)pg * sizeof(SfrpcPhyPage),
+                              &pp, sizeof(pp));
+                ++pg;
+            }
         } else {
             ra.pv = 0u;
             ra.len = 0u;

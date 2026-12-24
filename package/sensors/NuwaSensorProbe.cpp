@@ -63,7 +63,7 @@ namespace {
 
 constexpr uint32_t kSnsClientSvc = 0x190u;
 constexpr uint32_t kFastrpcHandleInit = 1u;
-constexpr uint32_t kFastrpcScInitAttachSns = (8u << 24) | (1u << 16);
+constexpr uint32_t kFastrpcScInitAttachSns = (0u << 24) | (1u << 16); // FASTRPC_RMID_INIT_ATTACH = 0
 constexpr uint64_t kSmmuPhys = 0x15000000ULL;
 constexpr uint64_t kSmmuSize = 0x00100000ULL;
 constexpr uint64_t kSensorLowPa = 0xd0800000ULL;
@@ -512,7 +512,7 @@ static void sensorWorker(void *, wait_result_t) {
     __asm__ volatile("dsb sy" ::: "memory");
 
     FastrpcMsg64 msg = {};
-    msg.pid = 0u; msg.tid = clientId; msg.ctx = 0x11ULL;
+    msg.pid = 0u; msg.tid = clientId; msg.ctx = 0x12ULL; // low 2 bits = SENSORS_PD (2)
     msg.handle = kFastrpcHandleInit; msg.sc = kFastrpcScInitAttachSns;
     msg.addr = dspBase; msg.size = 4096ULL;
     (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
@@ -660,7 +660,7 @@ static void sensorWorker(void *, wait_result_t) {
         uint32_t mid = (parsed && method == 31u) ? prim[0] : method;
         char mapped[NUWA_PERSIST_OV_MAX_PATH];
 
-        if (iter < 4u) {
+        if (iter < 8u) {
             char tb[32];
             snprintf(tb, sizeof(tb), "r%u(h%x:m%x) ", iter, rh, mid);
             frpcTraceAppend(tb);
