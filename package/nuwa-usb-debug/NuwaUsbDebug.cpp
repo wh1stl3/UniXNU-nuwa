@@ -395,6 +395,7 @@ static volatile uint32_t gPeakFpsX10 = 0;
 static volatile uint32_t gPeakDirFpsX10 = 0;
 static volatile uint32_t gAvgFpsX10 = 0;
 static volatile uint32_t gLow1FpsX10 = 0;
+static volatile uint32_t gFpsResetSeq = 0;
 static IOMemoryMap *gMdpMap = nullptr;
 static volatile uint32_t *gMdpVa = nullptr;
 static IOMemoryMap *gTsensMap[3] = { nullptr, nullptr, nullptr };
@@ -442,7 +443,7 @@ static void logRingPush(const char *s, size_t n) {
 	}
 	for (size_t i = 0; i < n; ++i) {
 		uint32_t w = __atomic_load_n(&gLogWr, __ATOMIC_RELAXED);
-		for (;;) {
+	for (;;) {
 			const uint32_t r = __atomic_load_n(&gLogRd, __ATOMIC_ACQUIRE);
 			if ((w - r) >= kLogRingSize - 1u) {
 				/* Drop newest when full so only logRingPop writes gLogRd. */
@@ -1803,6 +1804,7 @@ static void handleBulkCmd(const char *cmd) {
 		__atomic_store_n(&gPeakDirFpsX10, 0u, __ATOMIC_RELAXED);
 		__atomic_store_n(&gAvgFpsX10, 0u, __ATOMIC_RELAXED);
 		__atomic_store_n(&gLow1FpsX10, 0u, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&gFpsResetSeq, 1u, __ATOMIC_RELEASE);
 		const char *r = "OK fps-reset\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "gpu") == 0) {
@@ -3111,6 +3113,7 @@ static void usbDebugThread(void *, wait_result_t) {
 	uint64_t lastReenumNs = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &lastReenumNs);
 	uint64_t lastHpNs = 0;
+	uint32_t seenFpsReset = 0, lastTracedFlips = 0;
 	for (;;) {
 		const uint32_t act = __atomic_load_n(&gRebootAction, __ATOMIC_ACQUIRE);
 		if (act != 0u) {
@@ -3154,6 +3157,22 @@ static void usbDebugThread(void *, wait_result_t) {
 				setDwc3Pullup(false);
 				IOSleep(450);
 				setDwc3Pullup(true);
+			}
+		}
+		{
+			const uint32_t rs = __atomic_load_n(&gFpsResetSeq, __ATOMIC_ACQUIRE);
+			if (rs != seenFpsReset) {
+				seenFpsReset = rs;
+				fpsHistWr = 0;
+				fpsHistCnt = 0;
+				fpsWinFlips = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
+				fpsWinDir = __atomic_load_n(&native_legacy_direct[0], __ATOMIC_RELAXED);
+				absolutetime_to_nanoseconds(mach_absolute_time(), &fpsWinStartNs);
+			}
+			const uint32_t tf = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
+			if (tf != lastTracedFlips) {
+				lastTracedFlips = tf;
+				nuwa_trace_event(4, 1, tf, 0);
 			}
 		}
 		if ((++tick & 0x3fu) == 0u) {
