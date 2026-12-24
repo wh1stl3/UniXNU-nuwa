@@ -34,6 +34,7 @@ extern "C" {
 #ifdef NUWA_AUDIO_CS35L41
 #include "NuwaAudioI2cClock.h"
 #include "NuwaAudioPd.h"
+#include "NuwaCs35Halo.h"
 #endif
 #include "TouchBoard.h"
 #include "SmmuBypass.h"
@@ -74,6 +75,7 @@ extern "C" {volatile int32_t native_audio_pd[10];} // stage/up/rx/send/result/ig
 extern "C" {volatile int32_t native_audio_passed;}   // buffer answers command() passed on to handle()
 // Per amplifier: device id, revision, EINT1, EINT2 while playing.
 extern "C" {volatile uint32_t native_audio_amps[CS35_AMPS][4];}
+extern "C" {volatile uint32_t native_audio_halo[4];} // [0]=active, [1]=a0.phase|(a1.phase<<8)|(avail<<16), [2]=fault_reg, [3]=fault_val
 // The microphone path (audio bit 2, after the speaker graphs): [0] stage (positive progress, negative the step that failed), [1] last PRM
 // status, [2] codec rail (bit 0 found, bit 1 voted), [3] TX SoundWire master version, [4] its link status, [5] device status register
 // (2 bits per device number), [6] device 1 id bytes 5..4 | 3..0 low word, [7] high word, [8] the codec's efuse register, [9] its chip
@@ -94,9 +96,9 @@ constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2, kSlots = 8, kBu
 // late (i539: write-ahead -734..6738 frames with a 120 ms safety offset), and each late cycle was a gap; a run raises it when the DSP's
 // queue needs more (syncPlayback).
 #ifdef NUWA_AUDIO_CS35L41
-constexpr uint32_t kInFlight = 4, kLeadFrames = 6 * kPeriodFrames, kKeepMs = 5000;
+constexpr uint32_t kInFlight = 4, kLeadFrames = 6 * kPeriodFrames, kKeepMs = 30000;
 #else
-constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
+constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 30000;
 #endif
 // Capture periods (mono) live in the second half of the DSP buffer; the microphone graphs start in this order and stop in reverse.
 constexpr uint32_t kCapBytes = kPeriodFrames * 2, kCapOffset = 32 * 1024, kCapSlots = 8;
@@ -243,7 +245,13 @@ struct Audio {
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     NativeIOA2SharedState *ioa2;
     uint64_t ioa2OutPos;
+    uint64_t ioa2DmaPos;
     uint32_t ioa2OutEpoch;
+#endif
+#ifdef NUWA_AUDIO_CS35L41
+    Cs35HaloRuntime halo[kAmpCount];
+    bool haloActive;
+    bool haloLogged;
 #endif
 };
 Audio gAudio;
@@ -577,6 +585,102 @@ bool setupAmps() {
     return found != 0;
 }
 
+#ifdef NUWA_AUDIO_CS35L41
+bool haloTransfer(unsigned amp, uint32_t reg, uint8_t *data, uint32_t bytes, bool isRead) {
+    if (amp >= kAmpCount || !data || !bytes || bytes > CS35_HALO_TRANSFER_BYTES || (reg & 3) || (bytes & 3)) return false;
+    uint8_t wire[4 + CS35_HALO_TRANSFER_BYTES];
+    wire[0] = (uint8_t)(reg >> 24); wire[1] = (uint8_t)(reg >> 16);
+    wire[2] = (uint8_t)(reg >> 8); wire[3] = (uint8_t)reg;
+    GeniI2c &g = gAudio.bus[0];
+    g.address = (uint8_t)(amp == 0 ? 0x40 : 0x42);
+    if (!isRead) memcpy(wire + 4, data, bytes);
+    const int started = isRead ? geni_i2c_start_read_buffer(&g, wire, 4, data, bytes)
+                               : geni_i2c_start_write_buffer(&g, wire, 4 + bytes);
+    if (started) return false;
+    for (int stageLeft = 3; stageLeft > 0; ) {
+        for (unsigned i = 0; i < 1000; ++i) {
+            const int r = geni_i2c_poll(&g);
+            if (r == GeniDone) return true;
+            if (r == GeniFailed) {native_audio_stats[13] = native_audio_stats[13] + 1; return false;}
+            IODelay(20);
+        }
+        if (geni_i2c_timeout(&g) != GeniPending) break;
+        --stageLeft;
+    }
+    native_audio_stats[13] = native_audio_stats[13] + 1;
+    return false;
+}
+int haloRead(void *c, uint32_t r, uint8_t *d, uint32_t n) {
+    return haloTransfer((unsigned)(uintptr_t)c, r, d, n, true) ? 1 : 0;
+}
+int haloWrite(void *c, uint32_t r, const uint8_t *d, uint32_t n) {
+    return haloTransfer((unsigned)(uintptr_t)c, r, const_cast<uint8_t *>(d), n, false) ? 1 : 0;
+}
+void haloDelay(void *, uint32_t ms) { IOSleep(ms); }
+
+void publishHaloStats(bool ok) {
+    native_audio_halo[0] = ok ? 1u : 0u;
+    native_audio_halo[1] = (gAudio.halo[0].phase & 0xffu) | ((gAudio.halo[1].phase & 0xffu) << 8) | ((nuwa_stock_audio.available & 0xffu) << 16);
+    native_audio_halo[2] = ok ? gAudio.halo[0].fault_value : (gAudio.halo[0].fault_reg ? gAudio.halo[0].fault_reg : gAudio.halo[1].fault_reg);
+    native_audio_halo[3] = ok ? gAudio.halo[1].fault_value : (gAudio.halo[0].fault_reg ? gAudio.halo[0].fault_value : gAudio.halo[1].fault_value);
+}
+
+void bootHaloAmps() {
+    if (native_audio_stats[6] != 3 || !nuwa_stock_audio.available) return;
+    Cs35Step steps[CS35_MAX_STEPS];
+    Cs35Run run;
+    bool ok = true;
+    for (unsigned amp = 0; amp < kAmpCount; ++amp) {
+        const Cs35HaloIo io = { reinterpret_cast<void *>((uintptr_t)amp), haloRead, haloWrite, haloDelay };
+        memset(&gAudio.halo[amp], 0, sizeof(gAudio.halo[amp]));
+        if (!cs35_halo_load(&io, &nuwa_stock_audio, amp, &gAudio.halo[amp])) {
+            IOLog("[nuwa-halo] amp=%u load failed phase=%u reg=0x%x val=0x%x io=%u\n",
+                  amp, gAudio.halo[amp].fault_phase, gAudio.halo[amp].fault_reg,
+                  gAudio.halo[amp].fault_value, gAudio.halo[amp].fault_io);
+            ok = false;
+            break;
+        }
+    }
+    gAudio.haloActive = ok;
+    publishHaloStats(ok);
+    if (!ok) {
+        for (unsigned amp = 0; amp < kAmpCount; ++amp) {
+            const unsigned slot = amp == 0 ? 1u : 0u;
+            runProgram(amp, steps, cs35_init_program(steps, slot), run, true);
+        }
+        IOLog("[nuwa-halo] fallback to DSP bypass mode\n");
+    }
+}
+void startHaloAmps() {
+    if (!gAudio.haloActive) return;
+    Cs35Step steps[CS35_MAX_STEPS];
+    Cs35Run run;
+    bool ok = true;
+    for (unsigned amp = 0; amp < kAmpCount; ++amp) {
+        const Cs35HaloIo io = { reinterpret_cast<void *>((uintptr_t)amp), haloRead, haloWrite, haloDelay };
+        const uint32_t ph = gAudio.halo[amp].phase;
+        int rc = 1;
+        if (ph == Cs35HaloLoaded) rc = cs35_halo_start(&io, &gAudio.halo[amp]);
+        else if (ph == Cs35HaloRunning) rc = cs35_halo_resume(&io, &gAudio.halo[amp]);
+        if (!rc) {
+            IOLog("[nuwa-halo] amp=%u start/resume failed phase=%u reg=0x%x val=0x%x io=%u\n",
+                  amp, gAudio.halo[amp].fault_phase, gAudio.halo[amp].fault_reg,
+                  gAudio.halo[amp].fault_value, gAudio.halo[amp].fault_io);
+            ok = false;
+            break;
+        }
+    }
+    gAudio.haloActive = ok;
+    publishHaloStats(ok);
+    if (!ok) {
+        for (unsigned amp = 0; amp < kAmpCount; ++amp) {
+            const unsigned slot = amp == 0 ? 1u : 0u;
+            runProgram(amp, steps, cs35_init_program(steps, slot), run, true);
+        }
+    }
+}
+#endif
+
 void readAmpStatus() {
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
@@ -735,21 +839,61 @@ bool submit(uint64_t n) {
     int16_t period[kPeriodFrames * kChannels];
     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames), head = kRingFrames - at < kPeriodFrames ? kRingFrames - at : kPeriodFrames;
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
-    if (!gAudio.tone && gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) && gAudio.ioa2->speaker_ring) {
+    if (!gAudio.tone && gAudio.ioa2 && gAudio.ioa2->speaker_ring) {
+        const uint32_t spkRunning = __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE);
         const uint32_t curEpoch = __atomic_load_n(&gAudio.ioa2->output_epoch, __ATOMIC_ACQUIRE);
         if (curEpoch != gAudio.ioa2OutEpoch) {
             gAudio.ioa2OutEpoch = curEpoch;
             gAudio.ioa2OutPos = 0;
+            gAudio.ioa2DmaPos = 0;
         }
-        const uint32_t q15 = native_ioa2_volume_q15(__atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED));
-        const int16_t *ring = gAudio.ioa2->speaker_ring;
-        const uint64_t pos = gAudio.ioa2OutPos;
-        for (uint32_t i = 0; i < kPeriodFrames; ++i) {
-            const uint32_t idx = (uint32_t)((pos + i) % NATIVE_IOA2_RING_FRAMES) * kChannels;
-            period[2 * i]     = (int16_t)(((int32_t)ring[idx]     * (int32_t)q15) >> 15);
-            period[2 * i + 1] = (int16_t)(((int32_t)ring[idx + 1] * (int32_t)q15) >> 15);
+        const uint64_t cpos = native_ioa2_client_output_pos(NATIVE_IOA2_ROUTE_SPEAKER);
+        uint64_t pos = gAudio.ioa2OutPos;
+        // Resync if cpos reset without an epoch bump (prevents silent deadlock during kKeepMs).
+        if (cpos < pos) {
+            pos = (cpos >= kPeriodFrames) ? (cpos - kPeriodFrames) : 0;
+            gAudio.ioa2OutPos = pos;
+        } else if (cpos > pos && (cpos - pos) > (NATIVE_IOA2_RING_FRAMES - kPeriodFrames)) {
+            pos = cpos - kPeriodFrames;
+            gAudio.ioa2OutPos = pos;
         }
-        gAudio.ioa2OutPos = pos + kPeriodFrames;
+        const uint64_t avail = cpos - pos;
+        if (avail >= kPeriodFrames || (!spkRunning && avail > 0)) {
+            const uint32_t take = (avail >= kPeriodFrames) ? kPeriodFrames : (uint32_t)avail;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t vol = __atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED);
+            /* Stock Xiaomi nuwa DEFAULT_DEVICE_CATEGORY_SPEAKER_VOLUME_CURVE:
+             * 1 -> -58.0 dB, 20 -> -40.0 dB, 60 -> -17.0 dB, 100 -> 0.0 dB */
+            static const uint16_t kNuwaVolQ15[101] = {
+                0,41,46,51,57,64,71,79,89,99,
+                110,123,137,153,170,190,212,236,263,294,
+                328,350,374,400,427,456,487,521,556,595,
+                635,679,725,775,828,884,945,1010,1079,1153,
+                1232,1316,1406,1502,1605,1715,1832,1957,2091,2235,
+                2387,2551,2725,2912,3111,3324,3552,3795,4054,4332,
+                4628,4861,5104,5360,5629,5911,6208,6519,6846,7189,
+                7550,7928,8326,8744,9182,9642,10126,10634,11167,11727,
+                12315,12933,13581,14262,14977,15728,16517,17345,18215,19129,
+                20088,21095,22153,23264,24431,25656,26942,28294,29712,31202,
+                32767,
+            };
+            const uint32_t vIdx = vol > 100u ? 100u : vol;
+            const uint32_t q15 = kNuwaVolQ15[vIdx];
+            int16_t *ring = gAudio.ioa2->speaker_ring;
+            for (uint32_t i = 0; i < take; ++i) {
+                const uint32_t idx = (uint32_t)((pos + i) % NATIVE_IOA2_RING_FRAMES) * kChannels;
+                period[2 * i]     = (int16_t)(((int32_t)ring[idx]     * (int32_t)q15) >> 16);
+                period[2 * i + 1] = (int16_t)(((int32_t)ring[idx + 1] * (int32_t)q15) >> 16);
+                ring[idx] = 0;
+                ring[idx + 1] = 0;
+            }
+            if (take < kPeriodFrames) {
+                memset(period + take * kChannels, 0, (kPeriodFrames - take) * kChannels * sizeof(int16_t));
+            }
+            gAudio.ioa2OutPos = pos + take;
+        } else {
+            memset(period, 0, sizeof(period));
+        }
     } else
 #endif
     {
@@ -804,8 +948,32 @@ void powerUpAmps() {
 
 void startOutput() {
     if (gAudio.running) return;
-    powerUpAmps();
-    if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {powerDownAmps(); return;}
+#ifdef NUWA_AUDIO_CS35L41
+    if (!gAudio.haloLogged) {
+        gAudio.haloLogged = true;
+        IOLog("[nuwa-halo] active=%u avail=%u a0=%u/%u/0x%x/0x%x a1=%u/%u/0x%x/0x%x\n",
+              gAudio.haloActive ? 1u : 0u, nuwa_stock_audio.available,
+              gAudio.halo[0].phase, gAudio.halo[0].fault_phase, gAudio.halo[0].fault_reg, gAudio.halo[0].fault_value,
+              gAudio.halo[1].phase, gAudio.halo[1].fault_phase, gAudio.halo[1].fault_reg, gAudio.halo[1].fault_value);
+    }
+#endif
+    if (gAudio.bufferVa) {
+        zeroDevice(gAudio.bufferVa, kSlots * kPeriodBytes);
+        cacheClean(const_cast<const uint8_t *>(gAudio.bufferVa), kSlots * kPeriodBytes);
+    }
+#ifdef NUWA_AUDIO_CS35L41
+    if (gAudio.haloActive) {
+        // Like UniXNU-sheng: start ADSP graphs first so 48 kHz BCLK/LRCLK are live before cs35_halo_start().
+        if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {powerDownAmps(); return;}
+        IOSleep(5);
+        startHaloAmps();
+        powerUpAmps();
+    } else
+#endif
+    {
+        powerUpAmps();
+        if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {powerDownAmps(); return;}
+    }
     // The DSP plays the first period at once, so it is the period of the timeline that plays now; the ones queued behind it follow in
     // order. (i533 labelled it kLeadFrames later, so every period was taken before the audio server wrote it: gaps, stutter and pops.)
     ShengAudioControl *c = gAudio.ctl;
@@ -815,6 +983,7 @@ void startOutput() {
     c->out_frames = 0;
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     gAudio.ioa2OutPos = 0;
+    gAudio.ioa2DmaPos = 0;
 #endif
     gAudio.inFlight = 0;
     gAudio.statusRead = false;
@@ -829,7 +998,15 @@ void stopOutput() {
     gAudio.running = false;
     graphs(AR_OP_GRAPH_STOP);
     powerDownAmps();
+    if (gAudio.bufferVa) {
+        zeroDevice(gAudio.bufferVa, kSlots * kPeriodBytes);
+        cacheClean(const_cast<const uint8_t *>(gAudio.bufferVa), kSlots * kPeriodBytes);
+    }
     if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    if (gAudio.ioa2 && gAudio.ioa2->speaker_ring && !__atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE))
+        memset(gAudio.ioa2->speaker_ring, 0, NATIVE_IOA2_RING_FRAMES * kChannels * sizeof(int16_t));
+#endif
     __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
 }
@@ -907,11 +1084,6 @@ void handle(const ArAnswer &a) {
         if (gAudio.inFlight) gAudio.inFlight--;
         gAudio.done++;
         gAudio.ctl->out_frames = (gAudio.done - gAudio.first) * kPeriodFrames;
-#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
-        if (gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE)) {
-            native_ioa2_on_output_dma(NATIVE_IOA2_ROUTE_SPEAKER, gAudio.ctl->out_frames, mach_absolute_time());
-        }
-#endif
         if (gAudio.running) {
             if (!gAudio.tone) syncPlayback();
             while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
@@ -933,7 +1105,9 @@ void serve(uint32_t ms) {
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
         if (gAudio.ioa2) {
             native_ioa2_audio_tick();
-            if (__atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE)) want |= ShengAudioOutputRunning;
+            if (__atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&gAudio.ioa2->output_epoch, __ATOMIC_ACQUIRE) != gAudio.ioa2OutEpoch)
+                want |= ShengAudioOutputRunning;
             if (__atomic_load_n(&gAudio.ioa2->mic_running, __ATOMIC_ACQUIRE)) want |= ShengAudioInputRunning;
         }
 #endif
@@ -946,7 +1120,11 @@ void serve(uint32_t ms) {
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }
         ArAnswer a;
-        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000, &seenReq)) handle(a);
+        uint32_t waitMs = (gAudio.running || gAudio.capturing) ? 100 : 1000;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+        if (gAudio.ioa2 && waitMs > 20) waitMs = 20;
+#endif
+        if (nextAnswer(a, waitMs, &seenReq)) handle(a);
         if (end && nowMs() >= end) return;
     }
 }
@@ -1343,6 +1521,7 @@ extern "C" void sheng_ahs_notifier_start(void);
 extern "C" volatile int32_t native_haptics_stats[10];
 extern "C" int nuwa_haptics_set(uint32_t amp, uint32_t duration_ms);
 
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 static int nuwaActuatorStart(void *) {
     for (unsigned i = 0; i < 100 && native_haptics_stats[0] >= 0 && native_haptics_stats[0] < 3; ++i) {
         IOSleep(100);
@@ -1355,6 +1534,7 @@ static void nuwaActuatorEnqueue(void *, uint8_t amplitude) {
 static void nuwaActuatorCancel(void *) {
     (void)nuwa_haptics_set(0u, 0u);
 }
+#endif
 
 bool publishService() {
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
@@ -1559,6 +1739,9 @@ void audioThread(void *, wait_result_t) {
     stage(52);
     if (!openGraphs()) return;
     stage(56);
+#ifdef NUWA_AUDIO_CS35L41
+    bootHaloAmps();
+#endif
     if (gAudio.toneMs) playTone();
     if (gAudio.mode & 4) micBringUp();
 #if !defined(NUWA_AUDIO_CS35L41) || (defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX))
@@ -1688,10 +1871,12 @@ extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
 extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
     snprintf(buf, cap,
-             "SPK amps=%x pll=%x err=%x a0=%#x/%#x a1=%#x/%#x",
+             "SPK amps=%x pll=%x err=%x a0=%#x/%#x a1=%#x/%#x halo=%u/%x/%x/%x",
              (unsigned)native_audio_stats[6], (unsigned)native_audio_stats[7], (unsigned)native_audio_stats[8],
              (unsigned)native_audio_amps[0][0], (unsigned)native_audio_amps[0][1],
-             (unsigned)native_audio_amps[1][0], (unsigned)native_audio_amps[1][1]);
+             (unsigned)native_audio_amps[1][0], (unsigned)native_audio_amps[1][1],
+             (unsigned)native_audio_halo[0], (unsigned)native_audio_halo[1],
+             (unsigned)native_audio_halo[2], (unsigned)native_audio_halo[3]);
 }
 
 extern "C" int nuwa_adsp_mic_test(uint32_t, uint32_t *outFrames, uint32_t *outPeriods,

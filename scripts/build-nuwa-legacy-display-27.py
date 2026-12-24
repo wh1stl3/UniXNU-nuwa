@@ -609,9 +609,19 @@ for stem, extra in (
     late_obj = OUT / (stem + '.late.o')
     _late_transform_macho(OUT / (stem + '.o'), late_obj, f'__GLOBAL__sub_I_{stem}.cpp')
     hw_objects.append(late_obj)
-for stem in ('GeniI2c', 'ShengGpr', 'ShengAudioReach', 'NuwaCs35l41'):
+for stem in ('GeniI2c', 'ShengGpr', 'ShengAudioReach', 'NuwaCs35l41', 'NuwaCs35Halo'):
     compile_c(KITS / (stem + '.c'), OUT / (stem + '.o'))
     hw_objects.append(OUT / (stem + '.o'))
+HALO_OUT = OUT / 'nuwa-stock-audio'
+halo_fw_dir = Path(os.environ.get('NUWA_STOCK_AUDIO_DIR') or (ROOT / '.cache/nuwa-stock-audio'))
+halo_info = run(['python3', ROOT / 'scripts/prepare-nuwa-stock-audio.py',
+                 '--fw-dir', halo_fw_dir, '--out', HALO_OUT], text=True)
+print('Halo DSP:', halo_info.strip())
+halo_meta = json.loads(halo_info)
+if os.environ.get('NUWA_STOCK_AUDIO_DIR') and not halo_meta.get('available'):
+    raise SystemExit(f'Halo DSP firmware requested via NUWA_STOCK_AUDIO_DIR={halo_fw_dir} but not available!')
+compile_c(HALO_OUT / 'NuwaStockAudioData.c', HALO_OUT / 'NuwaStockAudioData.o', extra=('-I', str(KITS)))
+hw_objects.append(HALO_OUT / 'NuwaStockAudioData.o')
 compile_c(PLAT_BUS / 'MhiBoot.c', OUT / 'MhiBoot.o')
 hw_objects.append(OUT / 'MhiBoot.o')
 ioa2_sources = []
@@ -1207,6 +1217,10 @@ sources = [
     KITS / 'ShengAudioReach.h',
     KITS / 'ShengCs35l43.h',
     KITS / 'NuwaCs35l41.c',
+    KITS / 'NuwaCs35Halo.c',
+    KITS / 'NuwaCs35Halo.h',
+    KITS / 'NuwaStockAudio.h',
+    ROOT / 'scripts/prepare-nuwa-stock-audio.py',
     KITS / 'GeniI2c.c',
     KITS / 'GeniI2c.h',
     ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c',
