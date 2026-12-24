@@ -60,14 +60,3 @@ new file mode 100755
 +    if OLD not in text:
 +        raise SystemExit(f'{name}: SimpleMemberFunctionCast block not found')
 +    path.write_text(text.replace(OLD, NEW, 1))
-diff --git a/iokit/Tests/TestServices/Makefile b/iokit/Tests/TestServices/Makefile
---- a/iokit/Tests/TestServices/Makefile
-+++ b/iokit/Tests/TestServices/Makefile
-@@ -34,6 +34,7 @@
- 	%.h : %.iig
- 	@$(LOG_IIG) "$@"
- 	$(_v)$(IIG) --def $< --header $@ --impl $(patsubst %.h,%.iig.cpp.tmp,$@) ${OTHER_IIG_FLAGS} -- ${OTHER_IIG_CFLAGS} $(_vstdout)
-+	$(_v)python3 $(SRCROOT)/iokit/DriverKit/fix-iig-member-function-pac.py $(patsubst %.h,%.iig.cpp.tmp,$@)
- 	$(_v)$(ECHO) '#if DEBUG || DEVELOPMENT' > $(patsubst %.h,%.iig.cpp,$@)
- 	$(_v)$(CAT) $(patsubst %.h,%.iig.cpp.tmp,$@) >> $(patsubst %.h,%.iig.cpp,$@)
- 	$(_v)$(ECHO) '#endif' >> $(patsubst %.h,%.iig.cpp,$@)

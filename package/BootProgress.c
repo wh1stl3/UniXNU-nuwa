@@ -920,8 +920,6 @@ extern volatile uint64_t native_legacy_copy_sum __attribute__((weak_import));
 extern volatile uint64_t native_legacy_copy_bytes_last __attribute__((weak_import));
 extern volatile uint64_t native_legacy_copy_bytes_sum __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
-extern char native_wi_log[4][100] __attribute__((weak_import));
-extern volatile unsigned native_wi_count __attribute__((weak_import));
 extern volatile uint64_t armcpu_timer_interrupts __attribute__((weak_import));
 extern volatile uint64_t native_adreno_cache_stats[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_coherence[8] __attribute__((weak_import));
@@ -946,7 +944,7 @@ static void crash_banner(unsigned now) {
   for(unsigned i=0;i<2;++i)for(unsigned k=0;k<111;++k)gpu_sig=gpu_sig*131ULL+(unsigned char)boot_progress_ext_wide[i][k];
   for(unsigned k=0;k<255;++k)gpu_sig=gpu_sig*131ULL+(unsigned char)boot_progress_panic_text[k];
   uint64_t swaps=(&native_legacy_swap_validation_calls?native_legacy_swap_validation_calls:0)*31ULL+(&native_gop_gpu_offers?native_gop_gpu_offers+native_gop_gpu_completions*3:0);
-  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+(now/10)*977ULL+(&native_wi_count?native_wi_count:0)*7919ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;
+  uint64_t signature=(&native_legacy_copy_n?native_legacy_copy_n:0)*1000003ULL+swaps*1009ULL+(now/10)*977ULL+exit_records.crashes*131ULL+exit_records.failed+gpu_sig*17ULL;
   if(signature==banner_signature)return;
   banner_signature=signature;banner_second=now;
   char rows[48][120];unsigned n=0;
@@ -1012,11 +1010,10 @@ static void crash_banner(unsigned now) {
   // SpringBoard's threads as the stack tracer last saw them (main thread registers and 24 return addresses, then the other threads), then
   // the wait chain boot-ui-follow traces: the process SpringBoard sends to (role U) and the one that process sends to (role B).
   // They take only what the panel's height leaves after the rows below (load, UFS, scheduler, CPU, eight GPU rows, three panic rows).
-  unsigned stack_rows=0;
   if(&boot_ui_trace_role_rows) {
     unsigned fit=(display.height-8)/(14*display.scale),cap=fit>2?fit-2:0;if(cap>48)cap=48;
     static const unsigned roles[3]={1,3,0},limit[3]={8,7,6};
-    for(unsigned k=0;k<3 && n+15+6<=cap;++k){unsigned room=cap-15-n;unsigned got=boot_ui_trace_role_rows(roles[k],rows+n,room<limit[k]?room:limit[k],k==0);n+=got;stack_rows+=got;}
+    for(unsigned k=0;k<3 && n+15+6<=cap;++k){unsigned room=cap-15-n;unsigned got=boot_ui_trace_role_rows(roles[k],rows+n,room<limit[k]?room:limit[k],k==0);n+=got;}
   }
   // Where the time goes: scheduler ticks since the last paint (user/system/idle percent over all cores) and UFS work since then
   // (hashing/verification ms, transport read ms, 4 KiB blocks verified, read requests).
@@ -1047,11 +1044,6 @@ static void crash_banner(unsigned now) {
       (unsigned long long)(sn-banner_sleep_n),(unsigned long long)((ss-banner_sleep_sum)/dn),(unsigned long long)sm,
       (unsigned long long)(sl-banner_sleep_late),(unsigned long long)(ti-banner_tint),(unsigned long long)(ip-banner_ipi));
     banner_sleep_n=sn;banner_sleep_sum=ss;banner_sleep_late=sl;banner_tint=ti;banner_ipi=ip;
-  }
-  // The work-interval log gives its rows to the stack rows (the banner must fit the panel's height).
-  if(!stack_rows && &native_wi_count && native_wi_count) {
-    unsigned c=native_wi_count;
-    for(unsigned i=0;i<3 && i<c;++i)snprintf(rows[n++],120,"%s",native_wi_log[(c-1-i)%4]);
   }
   if(&native_cpufreq_row && native_cpufreq_row[0])snprintf(rows[n++],120,"CPU   %.110s",native_cpufreq_row);
   // The extension slots are drawn only on the boot page (display bound); the GPU slots 2-7 also go to the live banner.

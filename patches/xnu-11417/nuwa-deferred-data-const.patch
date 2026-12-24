@@ -30,22 +30,18 @@ index 1890ebc..d36a445 100644
  #if XNU_MONITOR
  	segPPLDATAB      = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PPLDATA", &segSizePPLDATA);
  #endif
-@@ -2081,16 +2088,28 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2081,23 +2088,27 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		assert(segLASTB);                                                      // kernel LAST can be empty, but it must have
  		                                                                       // a valid address for computations below.
  
--		assert(segKCTEXTEXECB <= segLASTB);                                    // KC TEXT_EXEC must contain kernel LAST
--		assert(segKCTEXTEXECB + segSizeKCTEXTEXEC >= segLASTB + segSizeLAST);
--		segPLKTEXTEXECB = segLASTB + segSizeLAST;
--		segSizePLKTEXTEXEC = segSizeKCTEXTEXEC - (segPLKTEXTEXECB - segKCTEXTEXECB);
-+		if (segKCTEXTEXECB <= segLASTB && segLASTB + segSizeLAST <= segKCTEXTEXECB + segSizeKCTEXTEXEC) {
-+			segPLKTEXTEXECB = segLASTB + segSizeLAST;
-+			segSizePLKTEXTEXEC = segSizeKCTEXTEXEC - (segPLKTEXTEXECB - segKCTEXTEXECB);
-+		} else {
-+			/* Deferred kernel __TEXT_EXEC sits outside KC __TEXT_EXEC; kext code spans all of KC __TEXT_EXEC. */
-+			segPLKTEXTEXECB = segKCTEXTEXECB;
-+			segSizePLKTEXTEXEC = segSizeKCTEXTEXEC;
-+		}
+ 		if (segKCTEXTEXECB <= segLASTB && segLASTB + segSizeLAST <= segKCTEXTEXECB + segSizeKCTEXTEXEC) {
+ 			segPLKTEXTEXECB = segLASTB + segSizeLAST;
+ 			segSizePLKTEXTEXEC = segSizeKCTEXTEXEC - (segPLKTEXTEXECB - segKCTEXTEXECB);
+ 		} else {
+ 			/* Deferred kernel __TEXT_EXEC sits outside KC __TEXT_EXEC; kext code spans all of KC __TEXT_EXEC. */
+ 			segPLKTEXTEXECB = segKCTEXTEXECB;
+ 			segSizePLKTEXTEXEC = segSizeKCTEXTEXEC;
+ 		}
  
  		// fileset has kext PLK_DATA_CONST under kernel collection DATA_CONST following kernel's LASTDATA_CONST
  		segKCDATACONSTB = (vm_offset_t) getsegdatafromheader(kc_mh,            "__DATA_CONST", &segSizeKCDATACONST);

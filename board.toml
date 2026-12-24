@@ -95,12 +95,11 @@ kernel_args = [
   "offline-mobile-graphics-load=1",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
-  "offline-legacy-unit-scale=3",
+  "offline-legacy-phase=4",
   "offline-legacy-pm=1",
   "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
-  "offline-legacy-phase=4",
   "aks=1",
   "smp=1",
   "armcpu-spi-ipi=1",
@@ -109,13 +108,12 @@ kernel_args = [
   "disable-watchdogd=1",
   "vsync=120",
   "vsync-fixed=1",
-  "no-lc=1",
   "fb-logical-w=1284",
   "fb-logical-h=2778",
   "dpu-scanout=2",
   "wallpaper-freeze=1",
   # NativeAdrenoMetalV2.mm (userspace) reads these via sysctlbyname("kern.bootargs"),
-  # so they must stay on the command line. Total BOOT_ARGS = 560 B (< 608 B limit).
+  # so they must stay on the command line. Total BOOT_ARGS = 524 B (<= 540 B target, < 608 B limit).
   "ca-triple-buffer=1",
   "ca-free-wakeup=1",
 ]
