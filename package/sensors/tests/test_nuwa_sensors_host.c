@@ -9,6 +9,7 @@
 #include "../NuwaExt4Ro.h"
 #include "../NuwaPersistOverlay.h"
 #include "../SensorsFixed.h"
+#include "../SensorsFastrpc.h"
 #include "../SensorsOrient.h"
 #include "../SensorsPb.h"
 #include "../SensorsSsc.h"
@@ -215,10 +216,96 @@ static void test_ssc_pb_roundtrip(void) {
     assert(on > 10u);
 }
 
+static void test_fastrpc_wire_layout(void) {
+    const uint64_t dspA = 0x4d0800000ULL;
+    const uint64_t dspB = dspA + SFRPC_B_META_OFF;
+    uint8_t meta[SFRPC_META_CAP];
+    SfrpcRemoteArg ra;
+    SfrpcInvokeBuf ib;
+    SfrpcPhyPage pp;
+    uint32_t pages = 0u;
+
+    /* 1. INIT_ATTACH_SNS: N=1, rpra@0, inv@16, phy@24, total=40 <= 512, IN0@0x200 disjoint */
+    SfrpcBuf init_bufs[1] = {{dspA + SFRPC_A_IN0_OFF, 4ULL, dspA, 4096ULL}};
+    assert(sfrpc_pack_meta(meta, sizeof(meta), init_bufs, 1u, &pages) == 0);
+    assert(pages == 1u);
+    memcpy(&ra, meta + 0u, sizeof(ra));
+    memcpy(&ib, meta + 16u, sizeof(ib));
+    memcpy(&pp, meta + 24u, sizeof(pp));
+    assert(ra.pv == dspA + SFRPC_A_IN0_OFF && ra.len == 4ULL);
+    assert(ib.num_pages == 1u && ib.pgidx == 0u);
+    assert(pp.addr == dspA && pp.size == 4096ULL);
+    assert(24u + 16u <= SFRPC_A_IN0_OFF);
+
+    /* 2. LISTENER_NEXT2 initial (buf[1].len == 0): N=4, rpra@0, inv@64, phy@96, pages=3 */
+    SfrpcBuf next_init[4] = {
+        {dspA + SFRPC_A_IN0_OFF, 16ULL, dspA, SFRPC_A_WINDOW_SIZE},
+        {0ULL, 0ULL, 0ULL, 0ULL},
+        {dspA + SFRPC_A_OUT0_OFF, 16ULL, dspA, SFRPC_A_WINDOW_SIZE},
+        {dspA + SFRPC_A_REQ_OFF, SFRPC_A_REQ_CAP, dspA, SFRPC_A_WINDOW_SIZE},
+    };
+    assert(sfrpc_pack_meta(meta, sizeof(meta), next_init, 4u, &pages) == 0);
+    assert(pages == 3u);
+    const uint32_t exp_np[4] = {1u, 0u, 1u, 1u};
+    const uint32_t exp_pi[4] = {0u, 0u, 1u, 2u};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        memcpy(&ib, meta + 64u + i * 8u, sizeof(ib));
+        assert(ib.num_pages == exp_np[i] && ib.pgidx == exp_pi[i]);
+    }
+    for (uint32_t p = 0u; p < 3u; ++p) {
+        memcpy(&pp, meta + 96u + p * 16u, sizeof(pp));
+        assert(pp.addr == dspA && pp.size == SFRPC_A_WINDOW_SIZE);
+    }
+    assert(96u + 3u * 16u <= SFRPC_A_IN0_OFF);
+
+    /* 3. LISTENER_NEXT2 reply (buf[1].len == 64): N=4, pages=4, meta_end=160 <= 512 */
+    SfrpcBuf next_rep[4] = {
+        {dspA + SFRPC_A_IN0_OFF, 16ULL, dspA, SFRPC_A_WINDOW_SIZE},
+        {dspA + SFRPC_A_PBUF_OFF, 64ULL, dspA, SFRPC_A_WINDOW_SIZE},
+        {dspA + SFRPC_A_OUT0_OFF, 16ULL, dspA, SFRPC_A_WINDOW_SIZE},
+        {dspA + SFRPC_A_REQ_OFF, SFRPC_A_REQ_CAP, dspA, SFRPC_A_WINDOW_SIZE},
+    };
+    assert(sfrpc_pack_meta(meta, sizeof(meta), next_rep, 4u, &pages) == 0);
+    assert(pages == 4u);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        memcpy(&ib, meta + 64u + i * 8u, sizeof(ib));
+        assert(ib.num_pages == 1u && ib.pgidx == i);
+        memcpy(&pp, meta + 96u + i * 16u, sizeof(pp));
+        assert(pp.addr == dspA && pp.size == SFRPC_A_WINDOW_SIZE);
+    }
+    assert(96u + 4u * 16u == 160u && 160u <= SFRPC_META_CAP);
+
+    /* 4. OPEN(adsp_default_listener) in Region B (disjoint from Region A 0x0000..0x7fff) */
+    SfrpcBuf open_bufs[4] = {
+        {dspA + SFRPC_B_IN0_OFF, 8ULL, dspB, SFRPC_B_WINDOW_SIZE},
+        {dspA + SFRPC_B_URI_OFF, 22ULL, dspB, SFRPC_B_WINDOW_SIZE},
+        {dspA + SFRPC_B_OUT0_OFF, 8ULL, dspB, SFRPC_B_WINDOW_SIZE},
+        {dspA + SFRPC_B_OUT1_OFF, SFRPC_B_OUT1_CAP, dspB, SFRPC_B_WINDOW_SIZE},
+    };
+    assert(SFRPC_B_META_OFF >= SFRPC_A_WINDOW_SIZE);
+    assert(SFRPC_B_IN0_OFF >= SFRPC_B_META_OFF + SFRPC_META_CAP);
+    assert(SFRPC_B_URI_OFF > SFRPC_B_IN0_OFF + 8u);
+    assert(SFRPC_B_OUT0_OFF > SFRPC_B_URI_OFF + 22u);
+    assert(SFRPC_B_OUT1_OFF > SFRPC_B_OUT0_OFF + 8u);
+    assert(SFRPC_B_OUT1_OFF + SFRPC_B_OUT1_CAP <= SFRPC_B_META_OFF + SFRPC_B_WINDOW_SIZE);
+    assert(sfrpc_pack_meta(meta, sizeof(meta), open_bufs, 4u, &pages) == 0);
+    assert(pages == 4u);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        memcpy(&pp, meta + 96u + i * 16u, sizeof(pp));
+        assert(pp.addr == dspB && pp.size == SFRPC_B_WINDOW_SIZE);
+    }
+
+    /* 5. Reject missing page_addr/page_size and metadata overflow */
+    SfrpcBuf bad[1] = {{dspA + SFRPC_A_IN0_OFF, 4ULL, 0ULL, 4096ULL}};
+    assert(sfrpc_pack_meta(meta, sizeof(meta), bad, 1u, &pages) == -1);
+    assert(sfrpc_pack_meta(meta, 32u, init_bufs, 1u, &pages) == -1);
+}
+
 int main(void) {
     test_ext4_and_overlay();
     test_fixed_and_orient();
     test_ssc_pb_roundtrip();
-    printf("PASS: nuwa SM8550 Sensors host tests (ext4 RO, RAM overlay 0-write, fixed/axes, orient, SSC/PB)\n");
+    test_fastrpc_wire_layout();
+    printf("PASS: nuwa SM8550 Sensors host tests (ext4 RO, RAM overlay 0-write, fixed/axes, orient, SSC/PB, FastRPC)\n");
     return 0;
 }
