@@ -62,7 +62,7 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
-constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 2, kPanelMaxLevel = 0xbff, kPanelDefaultLevel = 0x5ff;
+constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 8, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 0x400;
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240, kSleepPowerDelayMs = 1500;
 bool gPanel = false;
 volatile bool gDisplayPowered = true;
@@ -70,15 +70,6 @@ volatile uint64_t gDisplayOnTs = 0;
 volatile uint32_t gLastLit = kPanelDefaultLevel;
 
 uint32_t maxLevel() {return gPanel ? kPanelMaxLevel : kMaxLevel;}
-
-// Perceptual cubic (t^3) curve for Samsung E6 OLED: maps normalized t in [0..65536] smoothly onto [kPanelMinLevel..kPanelMaxLevel].
-uint32_t curveLevel(uint32_t t) {
-    if (t > 65536u) t = 65536u;
-    const uint64_t t2 = ((uint64_t)t * t + 32768ull) >> 16;
-    const uint64_t t3 = (t2 * t + 32768ull) >> 16;
-    const uint32_t level = kPanelMinLevel + (uint32_t)((t3 * (kPanelMaxLevel - kPanelMinLevel) + 32768ull) >> 16);
-    return level < kPanelMinLevel ? kPanelMinLevel : level > kPanelMaxLevel ? kPanelMaxLevel : level;
-}
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gGcc, gSe[2];
@@ -328,10 +319,14 @@ class ShengBacklight : public IOService {
         target = lid_backlight_level(value, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
                                                               __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0));
         if (gPanel) {
-            if (target == lastSent) return;
-            if (nuwa_panel_level && nuwa_panel_level(target) == 0) {
-                lastSent = target;
-                native_backlight_stats[2] = (int32_t)target;
+            // Only allow DCS 0x51 00 00 when powered down; clamp awake requests to [kPanelMinLevel..kPanelMaxLevel].
+            const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+            const uint32_t clamped = (!target && !powered) ? 0u :
+                (target < kPanelMinLevel ? kPanelMinLevel : target > kPanelMaxLevel ? kPanelMaxLevel : target);
+            if (clamped == lastSent) return;
+            if (nuwa_panel_level && nuwa_panel_level(clamped) == 0) {
+                lastSent = clamped;
+                native_backlight_stats[2] = (int32_t)clamped;
                 bump(15);
             } else {
                 bump(5);
@@ -509,8 +504,8 @@ class ShengBacklight : public IOService {
         }
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
-        // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
-        if (gPanel || __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) setLevel(level);
+        // Do not touch panel brightness during XNU boot; wait for OS CoreBrightness / user requests.
+        if (!gPanel && __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) setLevel(level);
     }
 public:
     bool startPanel() {
@@ -564,7 +559,8 @@ public:
         loop->runAction(&ShengBacklight::begin, this);
         return true;
     }
-    // Level for signed 16.16 nits: perceptual cubic (t^3) on Samsung E6 OLED (gPanel), proportional LED current on KTZ8866.
+    // Level for signed 16.16 nits: CoreBrightness already applies perceptual mapping before sending
+    // brightness-nits, so map linearly onto [kPanelMinLevel..kPanelMaxLevel] (no double curve).
     static uint32_t levelForNits(int32_t fixed) {
         if (fixed <= 0) return 0;
         if (gPanel) {
@@ -572,8 +568,9 @@ public:
             const int64_t maxFixed = (int64_t)kMaxNits << 16;
             if (fixed <= minFixed) return kPanelMinLevel;
             if (fixed >= maxFixed) return kPanelMaxLevel;
-            const uint32_t t = (uint32_t)(((uint64_t)(fixed - minFixed) << 16) / (uint64_t)(maxFixed - minFixed));
-            return curveLevel(t);
+            const uint32_t level = kPanelMinLevel +
+                (uint32_t)(((uint64_t)(fixed - minFixed) * (kPanelMaxLevel - kPanelMinLevel)) / (uint64_t)(maxFixed - minFixed));
+            return level < kPanelMinLevel ? kPanelMinLevel : level > kPanelMaxLevel ? kPanelMaxLevel : level;
         }
         const uint64_t scale = (uint64_t)kMaxNits << 16;
         const uint64_t scaled = ((uint64_t)fixed * kMaxLevel + scale / 2) / scale;

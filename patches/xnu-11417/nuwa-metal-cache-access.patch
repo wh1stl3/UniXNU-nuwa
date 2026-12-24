@@ -16,6 +16,7 @@ diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 +{
 +	static const char org_name[] = "org.unixnu.metal";
 +	static const char air_name[] = "NativeAdrenoMetalV2-air-cache";
++	static const char air3_name[] = "air-v3";
 +	bool matched = false;
 +
 +	if (!vp) {
@@ -25,13 +26,14 @@ diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 +	if (child_name && child_len > 0 && vp->v_name &&
 +	    (strcmp(vp->v_name, "Caches") == 0 || strcmp(vp->v_name, "tmp") == 0) &&
 +	    (((size_t)child_len == sizeof(org_name) - 1 && strncmp(child_name, org_name, (size_t)child_len) == 0) ||
-+	     ((size_t)child_len == sizeof(air_name) - 1 && strncmp(child_name, air_name, (size_t)child_len) == 0))) {
++	     ((size_t)child_len == sizeof(air_name) - 1 && strncmp(child_name, air_name, (size_t)child_len) == 0) ||
++	     ((size_t)child_len == sizeof(air3_name) - 1 && strncmp(child_name, air3_name, (size_t)child_len) == 0))) {
 +		matched = true;
 +	} else {
 +		vnode_t cur = vp;
 +		for (int depth = 0; cur && depth < 4; ++depth, cur = cur->v_parent) {
 +			const char *name = cur->v_name;
-+			if (name && (strcmp(name, org_name) == 0 || strcmp(name, air_name) == 0)) {
++			if (name && (strcmp(name, org_name) == 0 || strcmp(name, air_name) == 0 || strcmp(name, air3_name) == 0)) {
 +				vnode_t parent = cur->v_parent;
 +				if (parent && parent->v_name &&
 +				    (strcmp(parent->v_name, "Caches") == 0 || strcmp(parent->v_name, "tmp") == 0)) {

@@ -12,7 +12,7 @@ index bbc5d69..7b90ee9 100644
 + * 30 MB ActiveHard / 15 MB InactiveHard jetsam crash-loops on 12 GB RAM.
 + * Override or disable (=0) via boot-arg jetsam-min-mb=<MB>.
 + */
-+static int32_t memorystatus_min_memlimit_mb = 128;
++static int32_t memorystatus_min_memlimit_mb = 256;
  
  __private_extern__ void
  memorystatus_init(void)
