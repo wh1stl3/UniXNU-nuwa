@@ -33,7 +33,7 @@
 #include <sys/vnode.h>
 
 #include "../nuwa-touch/BootResetCore.h"
-#include "../nuwa-touch/SmmuBypass.h"
+#include "SmmuBypass.h"
 extern "C" {
 extern uint32_t ml_outside_memory_pages;
 extern uint32_t ml_outside_memory_refused;
