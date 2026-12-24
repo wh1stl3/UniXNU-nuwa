@@ -35,9 +35,9 @@ constexpr uint32_t kDsiCtrlEnable = 1u << 0;
 constexpr uint32_t kDsiCtrlVideo = 1u << 1;
 constexpr uint32_t kDsiCtrlCommand = 1u << 2;
 
-// Samsung E6 OLED (m2-38-0c-0a) normal DCS 0x51 range is 0..0x7ff (2047); above 0x7ff requires HBM unlock.
-constexpr uint32_t kPanelMaxLevel = 0x7ffu;
-constexpr uint32_t kPanelDefaultLevel = 0x400u;
+// Samsung E6 OLED (m2-38-0c-0a) DCS 0x51 is 12-bit linear DBV (0..0xfff, HBM above 0x7ff); cap normal slider at 0xbff (3071), matching pubglite55-UniXNU-nuwa.
+constexpr uint32_t kPanelMaxLevel = 0xbffu;
+constexpr uint32_t kPanelDefaultLevel = 0x5ffu;
 
 // MDSS (0xae00000) -> MDP (0xae01000) -> INTF_1 (DSI0) = 0xae36000.
 constexpr uint64_t kIntf1Base = 0x0ae36000ull;

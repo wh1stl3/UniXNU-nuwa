@@ -167,7 +167,6 @@ volatile uint32_t *gVig = nullptr;
 bool gSavedVigValid = false;
 uint32_t gSavedVig[2][6] = {};
 uint32_t gLastLevel = 0xffffffffu;
-bool gEm16Pulse = false;
 bool gPeakHigh = true;
 uint64_t gLastSwitchAbs = 0;
 
@@ -316,22 +315,7 @@ extern "C" int nuwa_panel_level(uint32_t level) {
     IOLockLock(gDsiLock);
     int rc = 0;
     if (clamped != gLastLevel) {
-        // Sync DCS brightness / EM-cycle write to DSI_STATUS bit 2 (MDP_BUSY) idle gap (nx789j pattern)
-        // so brightness updates never collide mid-frame with DPU scanout transfers.
-        for (unsigned w = 0; w < 160u; ++w) {
-            if ((mmioRd(gDsi, nuwa_panel::kDsiStatus) & 4u) == 0u) break;
-            IODelay(50);
-        }
-        const bool want16Pulse = (clamped > 0u && clamped <= 325u);
-        const bool toggleEm = (mode == 120u && clamped > 0u && want16Pulse != gEm16Pulse);
-        if (toggleEm) {
-            nuwa_panel::DcsCmd emCmds[12];
-            nuwa_panel::buildEm16PulseCmds(want16Pulse, clamped, emCmds);
-            rc = sendSequence(gDsi, emCmds, 12u) == 0 ? 0 : -3;
-            if (rc == 0) gEm16Pulse = want16Pulse;
-        } else {
-            rc = sendSequence(gDsi, &cmd, 1) == 0 ? 0 : -3;
-        }
+        rc = sendSequence(gDsi, &cmd, 1) == 0 ? 0 : -3;
         if (rc == 0) {
             gLastLevel = clamped;
             nuwa_panel_stats[26] = clamped;

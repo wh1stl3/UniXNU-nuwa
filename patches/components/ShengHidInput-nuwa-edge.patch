@@ -8,8 +8,8 @@ index 8e7d692..6a1a1a9 100644
  enum : uint32_t {kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
 -// 48 panel pixels of 3048 x 2032 (the sweet reference uses 48 px), in the driver's normalised IOFixed coordinates.
 -static const int32_t kEdgeX=48*65536/3048,kEdgeY=48*65536/2032;
-+// 48 panel pixels of 1440 x 3200 (nuwa physical panel), in the driver's normalised IOFixed coordinates.
-+static const int32_t kEdgeX=48*65536/1440,kEdgeY=48*65536/3200;
++// 12 panel pixels of 1440 x 3200 (minimal curved-edge palm margin without blocking bottom-left "123" key).
++static const int32_t kEdgeX=12*65536/1440,kEdgeY=12*65536/3200;
  #if __has_feature(ptrauth_calls)
  static void (*originalDispatch)(IOService *,OSObject *,IOOptionBits);
  #else
