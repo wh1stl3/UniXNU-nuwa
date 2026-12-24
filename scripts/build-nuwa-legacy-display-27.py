@@ -583,7 +583,7 @@ def compile_cpp_asm(src, dst, extra=()):
 
 
 IOA2 = ROOT / 'drivers/NativeIOA2Audio'
-USE_NATIVE_IOA2_AUDIO = (BUILD == '24A446') and (IOA2 / 'include/NativeIOA2Audio.h').is_file()
+USE_NATIVE_IOA2_AUDIO = (BUILD in ('24A446', '22G100')) and (IOA2 / 'include/NativeIOA2Audio.h').is_file()
 audio_extra = ('-I', str(KITS), '-DNUWA_AUDIO_CS35L41=1') + (('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ())
 for stem, extra in (
     ('BacklightProbe', ('-I', str(KITS))),
@@ -616,17 +616,20 @@ if USE_NATIVE_IOA2_AUDIO:
     compile_cpp_asm(IOA2 / 'src/NativeIOA2Audio.cpp', IOA2_OUT / 'NativeIOA2Audio.raw.s', ('-Oz', '-I', str(IOA2 / 'include')))
     patch_cmd = ['python3', IOA2 / 'scripts/patch_ioa2_asm.py',
                  '--in', IOA2_OUT / 'NativeIOA2Audio.raw.s', '--out', IOA2_OUT / 'NativeIOA2Audio.s']
+    if BUILD == '22G100':
+        patch_cmd += ['--vtable-va', '0xfffffff007d76890']
     kc_env = os.environ.get('UNIXNU_KERNELCACHE_DECOMPRESSED')
     if kc_env and Path(kc_env).is_file():
         patch_cmd += ['--kernelcache', Path(kc_env)]
     run(patch_cmd)
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2_OUT / 'NativeIOA2Audio.s', '-o', IOA2_OUT / 'NativeIOA2Audio.late.o'])
-    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S', '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
+    ioa2_bindings = (KITS / 'abi/ios18-22G100/IOAudio2Bindings.S') if BUILD == '22G100' else (IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S')
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ioa2_bindings, '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
     hw_objects += [IOA2_OUT / 'NativeIOA2Core.o', IOA2_OUT / 'NativeIOA2Audio.late.o', IOA2_OUT / 'IOAudio2Bindings.o']
     ioa2_sources = [IOA2 / 'include/NativeIOA2Audio.h', IOA2 / 'src/NativeIOA2Core.c',
                     IOA2 / 'src/NativeIOA2Audio.cpp', IOA2 / 'scripts/patch_ioa2_asm.py',
-                    IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S']
-    print('Audio: pure-kernel NativeIOA2Audio bound for iOS 27 (24A446)')
+                    ioa2_bindings]
+    print(f'Audio: pure-kernel NativeIOA2Audio bound for {BUILD}')
 wifi_objects = [
     Path(line.split(' ', 1)[1])
     for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, OUT / 'ath12k-wifi'], text=True).splitlines()
