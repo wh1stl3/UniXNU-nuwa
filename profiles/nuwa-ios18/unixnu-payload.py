@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 BOARD_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,6 +29,30 @@ def run_cmd(cmd, cwd, env, log_file):
     if done.returncode != 0:
         tail = Path(log_file).read_text(errors='replace')[-6000:]
         raise RuntimeError(f'Command failed ({done.returncode}): {cmd}\n{tail}')
+
+
+def validate_gpu_addon(addon_path: Path) -> None:
+    """Assert NGPUADD2 carries a non-empty precompiled 22G100 air-cache.nmpack."""
+    data = addon_path.read_bytes()
+    if len(data) < 24:
+        raise RuntimeError(f'GPU addon too small: {addon_path}')
+    magic, count, _flags, total = struct.unpack_from('<8sIIQ', data, 0)
+    if magic != b'NGPUADD2' or total != len(data):
+        raise RuntimeError(f'Invalid NGPUADD2 header in {addon_path}: magic={magic!r} total={total} len={len(data)}')
+    at = 24
+    found_size = None
+    for _ in range(count):
+        plen, _fmode, fsize, packed = struct.unpack_from('<IIQQ', data, at)
+        at += 24
+        name = data[at:at + plen - 1].decode('utf-8', 'replace')
+        at += (plen + 7) & ~7
+        at += (packed + 7) & ~7
+        if name == 'addons/NativeAdrenoMetal.bundle/air-cache.nmpack':
+            found_size = fsize
+            break
+    if found_size is None or found_size == 0:
+        raise RuntimeError(f'{addon_path}: missing or empty addons/NativeAdrenoMetal.bundle/air-cache.nmpack')
+    print(f'Verified gpuaddon air-cache.nmpack: {found_size} bytes ({count} entries)')
 
 
 def stage_payload(args):
@@ -93,6 +119,8 @@ def stage_payload(args):
                     cwd=ctx.tree, env=seal_env, log_file=ctx.logs / 'bk-payload-seal.log',
                 )
 
+        if spec.get('runtime', {}).get('gpu_addon') and not addon_in.name.endswith('.bak-t2'):
+            validate_gpu_addon(addon_in)
         shutil.copyfile(trust_in, payloads / 'kernel.macho.trustcache')
         shutil.copyfile(addon_in, payloads / 'kernel.macho.gpuaddon')
         shutil.copyfile(policies_in, payloads / 'kernel.macho.vroot')
