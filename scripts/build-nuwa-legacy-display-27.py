@@ -490,8 +490,8 @@ if BUILD == '24A446':
         ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
         *sorted((ROOT / 'kits/Sm8550Platform/dpu').glob('*.h')),
     ]
-    compile_cpp(KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS)))
-    vblank_sources = [KITS / 'NuwaVblank.cpp']
+compile_cpp(KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS)))
+vblank_sources = [KITS / 'NuwaVblank.cpp']
 gpu_includes = tuple(
     x for d in (
         'kits/sheng',
@@ -535,7 +535,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
 # ShengChargeAuth the charger handshake. BatteryProbe starts the battery when the DSP runs (adsp=2).
 adsp_cpp = ('AdspProbe', 'BatteryProbe', 'ShengBattery')
 adsp_c = ('AdspFirmware', 'FatVolume', 'QcomMdt', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p',
-          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth') + (('NuwaUcsi',) if BUILD != '22G100' else ())
+          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth', 'NuwaUcsi')
 for stem in adsp_cpp:
     compile_cpp(KITS / (stem + '.cpp'), OUT / (stem + '.o'))
 for stem in adsp_c:
@@ -673,8 +673,9 @@ if ENABLE_QCA_BT:
 
 if BUILD == '24A446':
     hw_objects.append(OUT / 'NuwaDpu9Backend.o')
-    hw_objects.append(OUT / 'NuwaVblank.o')
-    stub_flags = ('-DNUWA_DPU9=1', '-DNUWA_VBLANK=1', *stub_flags)
+    stub_flags = ('-DNUWA_DPU9=1', *stub_flags)
+hw_objects.append(OUT / 'NuwaVblank.o')
+stub_flags = ('-DNUWA_VBLANK=1', *stub_flags)
 if BUILD == '22G100' and (ROOT / 'scripts/build-qcom-iris.py').is_file():
     stub_flags = ('-DNUWA_VIDEO=1', '-DNUWA_CAMERA=1', *stub_flags)
     # Video: SM8550 iris VPU (QcomIris), its clock/SMMU helpers, and VideoToolbox paravirtualized codecs.

@@ -135,8 +135,8 @@ confirm_args = ["data-reset=1"]
 
 [payload.runtime]
 tool = "scripts/build-boot-runtime.py"
-target = "ios27"
-build = "24A446"
+target = "ios18"
+build = "22G100"
 data_gib = 100
 skip_setup = true
 wallpapers = []
