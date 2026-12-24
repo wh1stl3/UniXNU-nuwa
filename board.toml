@@ -85,8 +85,6 @@ trust_cache_sha256 = []
 # 其余 EfiConventionalMemory 由 nuwa-window-outside-memory-adoption.patch 2 MiB 批量动态采纳。
 dram_size = "0x100000000"
 kernel_args = [
-  "-v",
-  "debug=0x14e",
   "wdt=-1",
   "kt_fixed_zones=120",
   "-no_slto_panic",
@@ -115,9 +113,8 @@ kernel_args = [
   "fb-logical-w=1284",
   "fb-logical-h=2778",
   "dpu-scanout=2",
-  "boot-progress=2",
   # NativeAdrenoMetalV2.mm (userspace) reads these two via sysctlbyname("kern.bootargs"),
-  # so they must stay on the command line. Total BOOT_ARGS = 605 B (< 608 B limit).
+  # so they must stay on the command line. Total BOOT_ARGS = 541 B (< 608 B limit).
   "ca-triple-buffer=1",
   "ca-free-wakeup=1",
 ]
