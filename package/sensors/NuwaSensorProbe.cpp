@@ -53,6 +53,7 @@ volatile int32_t nuwa_sensor_accel[3];   // milli-m/s^2 (or 16.16 g once streami
 volatile int32_t nuwa_sensor_gyro[3];    // 16.16 rad/s
 volatile uint32_t nuwa_sensor_als;       // lux
 char nuwa_sensor_chip[64];
+char nuwa_sensor_frpc_trace[256];
 
 void nuwa_sensor_probe(void);
 }
@@ -267,11 +268,23 @@ static void copyWc(void *dst, const void *src, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) d[i] = s[i];
 }
 
+static uint32_t gFrpcTraceLen = 0u;
+static void frpcTraceAppend(const char *s) {
+    if (!s) return;
+    while (*s && gFrpcTraceLen + 1u < sizeof(nuwa_sensor_frpc_trace)) {
+        nuwa_sensor_frpc_trace[gFrpcTraceLen++] = *s++;
+    }
+    nuwa_sensor_frpc_trace[gFrpcTraceLen] = '\0';
+}
+
 static void fastrpcRx(void *, const uint8_t *data, uint32_t length) {
     if (length >= sizeof(FastrpcRspV2)) {
         FastrpcRspV2 r = {};
         memcpy(&r, data, sizeof(r));
         if (r.ctx == 0x3a3ULL) return; // AudioProbe's audiopd reply
+        char tb[48];
+        snprintf(tb, sizeof(tb), "rx(%llx:%d/%x) ", (unsigned long long)r.ctx, r.retval, r.flags);
+        frpcTraceAppend(tb);
         __atomic_add_fetch(&gFastrpcRxCount, 1u, __ATOMIC_RELAXED);
         nuwa_sensor_stats[4] = static_cast<int32_t>(gFastrpcRxCount);
         if ((r.ctx & 0xffULL) == 0x52ULL) {
@@ -279,6 +292,9 @@ static void fastrpcRx(void *, const uint8_t *data, uint32_t length) {
         }
         return;
     }
+    char tb[24];
+    snprintf(tb, sizeof(tb), "raw(%u) ", length);
+    frpcTraceAppend(tb);
     __atomic_add_fetch(&gFastrpcRxCount, 1u, __ATOMIC_RELAXED);
     nuwa_sensor_stats[4] = static_cast<int32_t>(gFastrpcRxCount);
 }
@@ -464,7 +480,7 @@ static void sensorWorker(void *, wait_result_t) {
     const uint32_t clientId = 1001u;
     nuwa_sensor_stats[0] = 2;
 
-    // INIT_ATTACH_SNS (sc=0x08010000)
+    // INIT_ATTACH_SNS (sc=0x08010000): keep non-crashing layout until sns_registry apps_std LISTENER_NEXT2 is resolved
     zeroWc(va, 4096);
     FastrpcRemoteBuf *rpra = reinterpret_cast<FastrpcRemoteBuf *>(va);
     rpra[0] = {dspBase + 128ULL, 4ULL};
@@ -535,6 +551,11 @@ static void sensorWorker(void *, wait_result_t) {
 
     uint32_t openOut0[2] = {};
     copyWc(openOut0, va2 + 256, sizeof(openOut0));
+    {
+        char tb[36];
+        snprintf(tb, sizeof(tb), "open=%x/%x ", openOut0[0], openOut0[1]);
+        frpcTraceAppend(tb);
+    }
     if (openOut0[0] != 0u) {
         msg.ctx = 0x92ULL; msg.handle = openOut0[0]; msg.sc = 0u; msg.addr = 0u; msg.size = 0u;
         (void)sheng_adsp_send(gFastrpcCh, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));

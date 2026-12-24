@@ -90,6 +90,7 @@ extern volatile int32_t nuwa_sensor_accel[3] __attribute__((weak_import));
 extern volatile int32_t nuwa_sensor_gyro[3] __attribute__((weak_import));
 extern volatile uint32_t nuwa_sensor_als __attribute__((weak_import));
 extern char nuwa_sensor_chip[64] __attribute__((weak_import));
+extern char nuwa_sensor_frpc_trace[256] __attribute__((weak_import));
 extern char native_gpu_coherence_row[120];
 extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
@@ -1859,6 +1860,12 @@ static void handleBulkCmd(const char *cmd) {
 		if (1) nuwa_adsp_status_row(arow, sizeof(arow));
 		logRingPush(arow[0] ? arow : "ADSP unavailable", arow[0] ? strlen(arow) : 16u);
 		logRingPush("\r\n", 2);
+		if (&nuwa_sensor_frpc_trace[0] != nullptr) {
+			logRingPush("FRPC_TRACE: ", 12);
+			const size_t tlen = strnlen(nuwa_sensor_frpc_trace, sizeof(nuwa_sensor_frpc_trace));
+			logRingPush(tlen ? nuwa_sensor_frpc_trace : "(empty)", tlen ? tlen : 7u);
+			logRingPush("\r\n", 2);
+		}
 	} else if (strcmp(cmd, "spk") == 0) {
 		char srow[160] = {};
 		if (1) nuwa_speaker_status_row(srow, sizeof(srow));
