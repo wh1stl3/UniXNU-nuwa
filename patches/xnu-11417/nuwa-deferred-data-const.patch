@@ -1,0 +1,89 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 1890ebc..d36a445 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -249,6 +249,8 @@ SECURITY_READ_ONLY_LATE(unsigned long) segSizeTEXTEXEC;
+ 
+ SECURITY_READ_ONLY_LATE(static vm_offset_t)   segDATAB;
+ SECURITY_READ_ONLY_LATE(static unsigned long) segSizeDATA;
++SECURITY_READ_ONLY_LATE(static vm_offset_t)   segNATIVERODATAB;
++SECURITY_READ_ONLY_LATE(static unsigned long) segSizeNATIVERODATA;
+ 
+ #if XNU_MONITOR
+ SECURITY_READ_ONLY_LATE(vm_offset_t)          segPPLDATAB;
+@@ -1651,6 +1653,10 @@ arm_vm_prot_init(__unused boot_args * args)
+ 
+ 	/* DATA segment will remain RWNX */
+ 	arm_vm_page_granular_RWNX(segDATAB, segSizeDATA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	if (segNATIVERODATAB && segSizeNATIVERODATA) {
++		/* Split native __TEXT read-only sections emitted by XnuPrelink (__NATIVE_RODATA). */
++		arm_vm_page_granular_RNX(segNATIVERODATAB, segSizeNATIVERODATA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	}
+ #if XNU_MONITOR
+ 	arm_vm_page_granular_RWNX(segPPLDATAB, segSizePPLDATA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+ #endif
+@@ -2070,6 +2076,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	segPPLDATACONSTB = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PPLDATA_CONST", &segSizePPLDATACONST);
+ #endif
+ 	segDATAB         = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__DATA", &segSizeDATA);
++	segNATIVERODATAB = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__NATIVE_RODATA", &segSizeNATIVERODATA);
+ #if XNU_MONITOR
+ 	segPPLDATAB      = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PPLDATA", &segSizePPLDATA);
+ #endif
+@@ -2081,16 +2088,28 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		assert(segLASTB);                                                      // kernel LAST can be empty, but it must have
+ 		                                                                       // a valid address for computations below.
+ 
+-		assert(segKCTEXTEXECB <= segLASTB);                                    // KC TEXT_EXEC must contain kernel LAST
+-		assert(segKCTEXTEXECB + segSizeKCTEXTEXEC >= segLASTB + segSizeLAST);
+-		segPLKTEXTEXECB = segLASTB + segSizeLAST;
+-		segSizePLKTEXTEXEC = segSizeKCTEXTEXEC - (segPLKTEXTEXECB - segKCTEXTEXECB);
++		if (segKCTEXTEXECB <= segLASTB && segLASTB + segSizeLAST <= segKCTEXTEXECB + segSizeKCTEXTEXEC) {
++			segPLKTEXTEXECB = segLASTB + segSizeLAST;
++			segSizePLKTEXTEXEC = segSizeKCTEXTEXEC - (segPLKTEXTEXECB - segKCTEXTEXECB);
++		} else {
++			/* Deferred kernel __TEXT_EXEC sits outside KC __TEXT_EXEC; kext code spans all of KC __TEXT_EXEC. */
++			segPLKTEXTEXECB = segKCTEXTEXECB;
++			segSizePLKTEXTEXEC = segSizeKCTEXTEXEC;
++		}
+ 
+ 		// fileset has kext PLK_DATA_CONST under kernel collection DATA_CONST following kernel's LASTDATA_CONST
+ 		segKCDATACONSTB = (vm_offset_t) getsegdatafromheader(kc_mh,            "__DATA_CONST", &segSizeKCDATACONST);
+ 		assert(segPLKDATACONSTB && !segSizePLKDATACONST);                      // kernel PLK_DATA_CONST must be empty
+ 		assert(segLASTDATACONSTB && segSizeLASTDATACONST);                     // kernel LASTDATA_CONST must be non-empty
+-		assert(segKCDATACONSTB <= segLASTDATACONSTB);                          // KC DATA_CONST must contain kernel LASTDATA_CONST
+-		assert(segKCDATACONSTB + segSizeKCDATACONST >= segLASTDATACONSTB + segSizeLASTDATACONST);
+-		segPLKDATACONSTB = segLASTDATACONSTB + segSizeLASTDATACONST;
+-		segSizePLKDATACONST = segSizeKCDATACONST - (segPLKDATACONSTB - segKCDATACONSTB);
++		if (segKCDATACONSTB <= segLASTDATACONSTB && segLASTDATACONSTB + segSizeLASTDATACONST <= segKCDATACONSTB + segSizeKCDATACONST) {
++			segPLKDATACONSTB = segLASTDATACONSTB + segSizeLASTDATACONST;
++			segSizePLKDATACONST = segSizeKCDATACONST - (segPLKDATACONSTB - segKCDATACONSTB);
++		} else {
++			/* Deferred kernel __DATA_CONST sits outside KC __DATA_CONST; kext constants span all of KC __DATA_CONST. */
++			segPLKDATACONSTB = segKCDATACONSTB;
++			segSizePLKDATACONST = segSizeKCDATACONST;
++		}
+ 
+ 		// fileset has kext PRELINK_DATA under kernel collection DATA following kernel's empty PRELINK_DATA
+ 		segKCDATAB      = (vm_offset_t) getsegdatafromheader(kc_mh,            "__DATA", &segSizeKCDATA);
+@@ -2271,6 +2290,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		if (edata > vm_kernel_slid_top) {
+ 			vm_kernel_slid_top = edata;
+ 		}
++		if (end_kern > vm_kernel_slid_top) {
++			vm_kernel_slid_top = end_kern;
++		}
+ 	} else {
+ 		assert(segDATACONSTB == segTEXTB + segSizeTEXT);
+ 		assert(segTEXTEXECB == segDATACONSTB + segSizeDATACONST);
+@@ -2673,6 +2695,10 @@ kernel_text_contains(vm_offset_t addr)
+ 	if (segTEXTB <= addr && addr < (segTEXTB + segSizeTEXT)) {
+ 		return true;
+ 	}
++	if (segNATIVERODATAB && segSizeNATIVERODATA &&
++	    segNATIVERODATAB <= addr && addr < (segNATIVERODATAB + segSizeNATIVERODATA)) {
++		return true;
++	}
+ 	if (segTEXTEXECB <= addr && addr < (segTEXTEXECB + segSizeTEXTEXEC)) {
+ 		return true;
+ 	}

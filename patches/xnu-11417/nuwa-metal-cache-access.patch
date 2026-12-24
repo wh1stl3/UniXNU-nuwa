@@ -1,0 +1,273 @@
+diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
+--- a/bsd/vfs/vfs_cache.c
++++ b/bsd/vfs/vfs_cache.c
+@@ -3666,4 +3666,45 @@
+ 	}
+ 	lck_rw_done(&strtable_rw_lock);
+ }
+ #endif  /* DUMP_STRING_TABLE */
++
++/*
++ * nuwa (adapted from Kerfand-UniXNU-fuxi fuxi-metal-cache-access.patch):
++ * Locked v_name / v_parent check for native Metal shader cache directories strictly under Caches or tmp.
++ */
++bool
++vfs_vnode_in_metal_cache(vnode_t vp, const char *child_name, int child_len)
++{
++	static const char org_name[] = "org.unixnu.metal";
++	static const char air_name[] = "NativeAdrenoMetalV2-air-cache";
++	bool matched = false;
++
++	if (!vp) {
++		return false;
++	}
++	NAME_CACHE_LOCK_SHARED();
++	if (child_name && child_len > 0 && vp->v_name &&
++	    (strcmp(vp->v_name, "Caches") == 0 || strcmp(vp->v_name, "tmp") == 0) &&
++	    (((size_t)child_len == sizeof(org_name) - 1 && strncmp(child_name, org_name, (size_t)child_len) == 0) ||
++	     ((size_t)child_len == sizeof(air_name) - 1 && strncmp(child_name, air_name, (size_t)child_len) == 0))) {
++		matched = true;
++	} else {
++		vnode_t cur = vp;
++		for (int depth = 0; cur && depth < 4; ++depth, cur = cur->v_parent) {
++			const char *name = cur->v_name;
++			if (name && (strcmp(name, org_name) == 0 || strcmp(name, air_name) == 0)) {
++				vnode_t parent = cur->v_parent;
++				if (parent && parent->v_name &&
++				    (strcmp(parent->v_name, "Caches") == 0 || strcmp(parent->v_name, "tmp") == 0)) {
++					matched = true;
++					break;
++				}
++				if (strcmp(name, org_name) == 0) {
++					break;
++				}
++			}
++		}
++	}
++	NAME_CACHE_UNLOCK();
++	return matched;
++}
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1011,10 +1011,40 @@
+ 	return result;
+ }
+ 
++/*
++ * nuwa (adapted from Kerfand-UniXNU-fuxi fuxi-metal-cache-access.patch):
++ * Allow mobile (501) and root to use the native Metal shader cache directories strictly below Caches/tmp:
++ * org.unixnu.metal and NativeAdrenoMetalV2-air-cache (observed denied in nuwa bk11 logs).
++ */
++extern bool vfs_vnode_in_metal_cache(struct vnode *vp, const char *child_name, int child_len);
++static bool __attribute__((noinline))
++fuxi_metal_cache_vnode(vfs_context_t ctx, struct vnode *vp, struct componentname *cnp)
++{
++#if SECURITY_MAC_CHECK_ENFORCE
++	if (!mac_vnode_enforce) {
++		return false;
++	}
++#endif
++	if (!ctx || !vp) {
++		return false;
++	}
++	kauth_cred_t cred = vfs_context_ucred(ctx);
++	if (!IS_VALID_CRED(cred) || !mac_cred_check_enforce(cred)) {
++		return false;
++	}
++	if (kauth_cred_getuid(cred) > 501) {
++		return false;
++	}
++	return vfs_vnode_in_metal_cache(vp, cnp ? cnp->cn_nameptr : NULL, cnp ? cnp->cn_namelen : 0);
++}
++
+ int
+ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+     int acc_mode)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 	int mask;
+@@ -1110,6 +1140,9 @@
+ mac_vnode_check_create(vfs_context_t ctx, struct vnode *dvp,
+     struct componentname *cnp, struct vnode_attr *vap)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, cnp)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1181,6 +1214,9 @@
+ mac_vnode_check_deleteextattr(vfs_context_t ctx, struct vnode *vp,
+     const char *name)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1252,6 +1288,9 @@
+ mac_vnode_check_getattr(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp, struct vnode_attr *va)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1275,6 +1314,9 @@
+ mac_vnode_check_getattrlist(vfs_context_t ctx, struct vnode *vp,
+     struct attrlist *alist, uint64_t options)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1571,6 +1613,9 @@
+ mac_vnode_check_getextattr(vfs_context_t ctx, struct vnode *vp,
+     const char *name, struct uio *uio)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1665,6 +1710,9 @@
+ int
+ mac_vnode_check_listextattr(vfs_context_t ctx, struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1688,6 +1736,9 @@
+ mac_vnode_check_lookup_preflight(vfs_context_t ctx, struct vnode *dvp,
+     const char *path, size_t pathlen)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1738,6 +1789,9 @@
+ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+     struct componentname *cnp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, cnp)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1760,6 +1814,9 @@
+ int
+ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1809,6 +1866,9 @@
+ int
+ mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1879,6 +1939,9 @@
+     struct vnode *fvp, struct componentname *fcnp, struct vnode *tdvp,
+     struct vnode *tvp, struct componentname *tcnp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, fdvp, NULL) && fuxi_metal_cache_vnode(ctx, tdvp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2008,6 +2071,9 @@
+ mac_vnode_check_setattrlist(vfs_context_t ctx, struct vnode *vp,
+     struct attrlist *alist)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2031,6 +2097,9 @@
+ mac_vnode_check_setextattr(vfs_context_t ctx, struct vnode *vp,
+     const char *name, struct uio *uio)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2099,6 +2168,9 @@
+ mac_vnode_check_setowner(vfs_context_t ctx, struct vnode *vp, uid_t uid,
+     gid_t gid)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2122,6 +2194,9 @@
+ mac_vnode_check_setutimes(vfs_context_t ctx, struct vnode *vp,
+     struct timespec atime, struct timespec mtime)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2146,6 +2221,9 @@
+ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2194,6 +2272,9 @@
+ mac_vnode_check_truncate(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2219,6 +2300,9 @@
+ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 

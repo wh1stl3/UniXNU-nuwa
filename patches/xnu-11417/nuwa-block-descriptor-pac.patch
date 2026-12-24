@@ -1,0 +1,54 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Apple arm64e kexts in 24A446 (e.g. com.apple.iokit.IOHIDFamily, 2721 pacda sites
+with discriminator 0xC0BB) sign Block_layout::descriptor with ptrauth_key_asda
+and ptrauth_blend_discriminator(&aBlock->descriptor, 0xC0BB). Linux LLVM 24 does
+not implement ptrauth_signed_block_descriptors, so _Block_copy() / Block_size()
+dereferenced the PAC-signed descriptor directly (bk22 panic: __Block_copy+0x30
+called by OSAction::SetAbortedHandler+0x1c, x8=0x4281bef0082afbc8,
+far=0x4281bef0082afbd0).
+
+Authenticate and re-sign descriptors whose bits 63:39 are not all ones (signed
+Apple kext blocks), while leaving canonical unsigned kernel-built descriptors
+(>= 0xffffff8000000000ULL) untouched.
+diff --git a/libkern/libkern/Block_private.h b/libkern/libkern/Block_private.h
+--- a/libkern/libkern/Block_private.h
++++ b/libkern/libkern/Block_private.h
+@@ -439,7 +439,15 @@ _Block_get_descriptor(struct Block_layout *aBlock)
+ #if __has_feature(ptrauth_signed_block_descriptors)
+ 	uintptr_t disc = ptrauth_blend_discriminator(
+ 		&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+ 	return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
++#elif __has_feature(ptrauth_calls)
++	void *desc = aBlock->descriptor;
++	if (desc && (uintptr_t)desc < 0xffffff8000000000ULL) {
++		uintptr_t disc = ptrauth_blend_discriminator(
++			&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++		return ptrauth_auth_data(desc, ptrauth_key_asda, disc);
++	}
++	return desc;
+ #else
+ 	return aBlock->descriptor;
+ #endif
+diff --git a/libkern/libclosure/runtime.cpp b/libkern/libclosure/runtime.cpp
+--- a/libkern/libclosure/runtime.cpp
++++ b/libkern/libclosure/runtime.cpp
+@@ -315,5 +315,19 @@ _Block_copy(const void *arg)
+ 		result->descriptor =
+ 		    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
+ 		    ptrauth_key_asda, newDesc);
++#elif __has_feature(ptrauth_calls)
++		void *desc = aBlock->descriptor;
++		if (desc && (uintptr_t)desc < 0xffffff8000000000ULL) {
++			uintptr_t oldDesc =
++			    ptrauth_blend_discriminator(
++			    &aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++			uintptr_t newDesc =
++			    ptrauth_blend_discriminator(
++			    &result->descriptor, _Block_descriptor_ptrauth_discriminator);
++
++			result->descriptor =
++			    (struct Block_descriptor_1 *)ptrauth_auth_and_resign(
++			        desc, ptrauth_key_asda, oldDesc, ptrauth_key_asda, newDesc);
++		}
+ #endif
+ #endif

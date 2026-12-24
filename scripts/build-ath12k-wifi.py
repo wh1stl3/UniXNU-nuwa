@@ -24,9 +24,8 @@ flags = ['-target', TRIPLE, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-bu
          '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
          '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
          '-I', str(module / 'shim/include'), '-I', str(module / 'include'), '-I', str(module / 'out/pinned'), '-I', str(module / 'src')]
-if not is_ios18:
-    flags.append('-DCONFIG_ATH12K_DEBUG')
-else:
+flags.append('-DCONFIG_ATH12K_DEBUG')
+if is_ios18:
     flags.append(f'-fmacro-prefix-map={module}=ath12k')
 flags += ['-I', str(module / 'out')]
 trees = {'ath12k': ['-I', str(module / 'out/ath12k-src'), '-I', str(module / 'out/ath12k-src/wifi7')],

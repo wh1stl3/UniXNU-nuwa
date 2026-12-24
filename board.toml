@@ -6,17 +6,17 @@ schema_version = 2
 name = "nuwa"
 soc = "SM8550"
 soc_source = "sm8550"
-os_profile = "ios-27.0.1-24A446"
-description = "Xiaomi 13 Pro (nuwa), SM8550, iOS 27.0.1 (24A446 / D94AP) target"
+os_profile = "ios-18.6.2-22G100"
+description = "Xiaomi 13 Pro (nuwa), SM8550, iOS 18.6.2 (22G100 / D64AP / iPhone14,3) target"
 kit = "sheng"
 
 [components]
 include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "NativeMetal", "Ath12kWifi"]
 
 [kernel]
-defconfig = "nuwa_ios27_defconfig"
+defconfig = "nuwa_ios18_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
-patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+patch_series = ["device:patches/xnu-11417/series"]
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
@@ -27,7 +27,7 @@ archives = [
   "apply-nuwa-ramblock-patch.py",
   "apply-nuwa-bootprogress-build-patch.py",
   "apply-nuwa-prelink-layout-patch.py",
-  "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0.1-24A446",
+  "build-sheng-source-storage.py --policy-dir scripts/policies/ios-18.6.2-22G100",
   "component:RamBlock",
   "component:Adreno740",
   "fetch-sheng-dts.py",
@@ -43,20 +43,20 @@ archives = [
 ]
 
 [kernel.prelink]
-regression_policy = "scripts/policies/ios-27.0.1-24A446/prelink-regression.json"
+regression_policy = "scripts/policies/ios-18.6.2-22G100/prelink-regression.json"
 
 [kernel.embedded_components]
-ShengUfs = "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0.1-24A446"
+ShengUfs = "build-sheng-source-storage.py --policy-dir scripts/policies/ios-18.6.2-22G100"
 
 [device_tree]
 source = "device:dts/nuwa.dts"
 include_dirs = ["soc:dts"]
 
 [ipsw]
-product = "iPhone17,2"
-version = "27.0.1"
-build = "24A446"
-device_class = "d94ap"
+product = "iPhone14,3"
+version = "18.6.2"
+build = "22G100"
+device_class = "d64ap"
 fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 [payload]
@@ -66,25 +66,19 @@ title = "UniXNU"
 size_mib = 185
 panic_screen = true
 text_fixups = [
-  # VirtualAudio (24A446) speaker-protection & read-only volume bypass (from Kerfand-UniXNU-fuxi):
-  # without these, audiomxd refuses to route to built-in speaker ("HAL Speaker Protection is missing")
-  # or calls std::terminate on iPhone17,2 / D94AP.
-  "VirtualAudio,1460b4,73170036,1f2003d5",
-  "VirtualAudio,10e468,49140036,1f2003d5",
-  "VirtualAudio,10e6e4,000600b7,30000014",
-  "VirtualAudio,35ae74,c0010036,1f2003d5",
-  "VirtualAudio,173350,801d0035,1f2003d5",
-  "VirtualAudio,1464e0,81870054,1f2003d5",
-  "VirtualAudio,31caac,f80a0994,000080d2",
-  # Adapted from Kerfand-UniXNU-fuxi (24A446, originally Mrioosts/UniXNU-fuxi 549ed16/f11809b):
-  # fix UIKitCore keyboard dictation availability notification loop (100% CPU / >400 MB Spotlight spike).
-  # Byte-checked against original 24A446 instruction words by native-text-fixup.patch.
-  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
-  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
-  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
-  # QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:] (24A446, from Kerfand-UniXNU-fuxi):
-  # skip Exclave/SIL indicator-name validation so SpringBoard does not drop lock screen clock layers.
-  "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
+  # D64AP (iPhone 13 Pro Max, 22G100) UIKitCore dictation storm fixes (from pubglite55-UniXNU-nuwa):
+  "dyld_shared_cache_arm64e.03,314b94,17010037,08000014",
+  "dyld_shared_cache_arm64e.03,31c34c,c0120034,96000014",
+  "dyld_shared_cache_arm64e.03,4a06f8,40030037,40150037",
+  # D64AP (22G100) VirtualAudio built-in speaker route bypasses (no Apple AOP speaker protection):
+  "VirtualAudio,271340,94120036,1f2003d5",
+  "VirtualAudio,274558,88120036,1f2003d5",
+  "VirtualAudio,27479c,000600b7,30000014",
+  "VirtualAudio,270494,c0010036,1f2003d5",
+  "VirtualAudio,312884,40120035,1f2003d5",
+  "VirtualAudio,3128c4,c8180034,1f2003d5",
+  "VirtualAudio,271700,81bf0054,1f2003d5",
+  "VirtualAudio,21e0b0,fdee0994,000080d2",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []
@@ -102,7 +96,6 @@ kernel_args = [
   "native-ufs-root=1",
   "pmgr=2",
   "offline-mobile-graphics-load=1",
-  "offline-mobile-graphics-client=1",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=3",

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Buildkit stage: upstream-archives."""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from stage_common import (  # noqa: E402
+    BOARD_ROOT, UPSTREAM_ROOT, apply_patch_in_private_dir, assemble_tree,
+    build_env, make_ctx, run_archive_entry, sha256_file, sync_private_copy,
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--xnu-objects', nargs='+', required=True)
+    parser.add_argument('--output', required=True)
+    args = parser.parse_args()
+
+    ctx = make_ctx()
+    import shutil
+    a740_dir = ctx.tree / 'drivers/Adreno740'
+    if a740_dir.exists() and not a740_dir.is_symlink():
+        shutil.rmtree(a740_dir)
+    modules = assemble_tree(ctx)
+    env = build_env(ctx, modules)
+    env['UNIXNU_PATCH_LIST'] = str(ctx.work / 'xnu-patches.list')
+    specs = {spec['id']: spec for spec in ctx.component_specs}
+
+    sync_private_copy(UPSTREAM_ROOT / 'drivers/RamBlock', ctx.tree / 'drivers/RamBlock')
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/RamBlock',
+        BOARD_ROOT / 'patches/components/RamBlock-nuwa-auto-init.patch',
+        'NativeRamBlock.cpp',
+        'persistent store initialised for this seed',
+    )
+    sync_private_copy(UPSTREAM_ROOT / 'drivers/Adreno740', ctx.tree / 'drivers/Adreno740')
+    am_link = ctx.tree / 'drivers/AdrenoMetal'
+    if not am_link.exists() and not am_link.is_symlink():
+        am_link.symlink_to(UPSTREAM_ROOT / 'drivers/AdrenoMetal')
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/Adreno740',
+        BOARD_ROOT / 'patches/components/Adreno740-nuwa-ubwc-mode.patch',
+        'NativeAdrenoUserClient.cpp',
+        'native_dpu9_ubwc_mode',
+    )
+
+    # Align with iOS 16 commit 1fa0f36: enable ARMv8 Crypto Extensions HW SHA-256 strictly for
+    # ccsha256_di.c / ccsha256_vng_arm_di.c + the two leaf assembly files (BUILDKERNEL=1 saves NEON regs).
+    cc_script = ctx.tree / 'scripts/build-corecrypto-14.py'
+    if cc_script.is_file():
+        cc_text = cc_script.read_text(encoding='utf-8')
+        if 'sha256_compress_arm64.s' not in cc_text:
+            old_sources = (
+                "sources = [resolve(objects[key]['fileRef']) for key in phase['files']\n"
+                "           if objects[objects[key]['fileRef']].get('path', '').endswith('.c')]"
+            )
+            new_sources = (
+                "sources = [resolve(objects[key]['fileRef']) for key in phase['files']\n"
+                "           if objects[objects[key]['fileRef']].get('path', '').endswith('.c')]\n"
+                "cc_sha256_hw_names = {'ccsha256_di.c', 'ccsha256_vng_arm_di.c'}\n"
+                "cc_sha256_asm = [\n"
+                "    SOURCE / 'acceleratecrypto/Source/sha256/arm64/sha256_compress_arm64.s',\n"
+                "    SOURCE / 'acceleratecrypto/Source/sha256/arm64/sha256_compress_arm64neon.s',\n"
+                "]\n"
+                "for asm_src in cc_sha256_asm:\n"
+                "    if not asm_src.is_file():\n"
+                "        raise SystemExit(f'Missing corecrypto ARM64 SHA-256 asm: {asm_src}')\n"
+                "sources.extend(cc_sha256_asm)"
+            )
+            old_compile = (
+                "    result = subprocess.run([*command, '-c', source, '-o', destination], stdout=subprocess.PIPE,\n"
+                "                            stderr=subprocess.STDOUT, text=True)"
+            )
+            new_compile = (
+                "    if source.suffix == '.s':\n"
+                "        inc_flags = []\n"
+                "        for _i, _a in enumerate(command):\n"
+                "            if _a == '-I' and _i + 1 < len(command):\n"
+                "                inc_flags.extend(['-I', command[_i + 1]])\n"
+                "            elif _a.startswith('-I') and len(_a) > 2:\n"
+                "                inc_flags.append(_a)\n"
+                "        per_cmd = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', TRIPLE, '-march=armv8-a+crypto',\n"
+                "                   '-isysroot', sdk, '-x', 'assembler-with-cpp',\n"
+                "                   '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DBUILDKERNEL=1',\n"
+                "                   '-D__apple_build_version__=14000000', *inc_flags]\n"
+                "    elif source.name in cc_sha256_hw_names:\n"
+                "        per_cmd = [*command, '-UCC_USE_ASM', '-DCC_USE_ASM=1', '-DCCSHA2_VNG_ARM=1']\n"
+                "    else:\n"
+                "        per_cmd = command\n"
+                "    result = subprocess.run([*per_cmd, '-c', source, '-o', destination], stdout=subprocess.PIPE,\n"
+                "                            stderr=subprocess.STDOUT, text=True)"
+            )
+            if old_sources not in cc_text or old_compile not in cc_text:
+                raise RuntimeError('Unexpected build-corecrypto-14.py layout; refusing blind HW SHA-256 patch')
+            cc_text = cc_text.replace(old_sources, new_sources, 1).replace(old_compile, new_compile, 1)
+            cc_text = cc_text.replace("'assembly_enabled': False", "'assembly_enabled': True", 1)
+            cc_script.write_text(cc_text, encoding='utf-8')
+
+    # Ensure 22G100 IOAcceleratorES base ABI is used instead of hardcoded 24A446.
+    ioacc_src = BOARD_ROOT / 'scripts/data/ioaccelerator-base-abi-22G100.json'
+    if ioacc_src.is_file():
+        ioacc_dst = ctx.tree / 'scripts/data/ioaccelerator-base-abi-22G100.json'
+        ioacc_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ioacc_src, ioacc_dst)
+    accel_script = ctx.tree / 'scripts/build-adreno740-accelerator.py'
+    if accel_script.is_file() and not accel_script.is_symlink():
+        atxt = accel_script.read_text(encoding='utf-8')
+        atxt2 = atxt.replace(
+            "FILESET = ARCH == 'arm64e' and IOS_VERSION.split('.')[0] == '27'",
+            "FILESET = ARCH == 'arm64e' and IOS_VERSION.split('.')[0] in ('18', '27')",
+            1,
+        ).replace(
+            "if os.environ.get('UNIXNU_XNU_TARGET') != 'macosx':",
+            "if os.environ.get('UNIXNU_XNU_TARGET') != 'macosx' and not os.environ.get('UNIXNU_IPSW_BUILD'):",
+            1,
+        )
+        if atxt2 != atxt:
+            accel_script.write_text(atxt2, encoding='utf-8')
+
+    plan = [
+        ('script', 'build-corecrypto-14.py', 'bk-up-01-corecrypto'),
+        ('script', 'build-corecrypto-14.py --namespace', 'bk-up-02-corecrypto-ns'),
+        ('component', specs['ArmDTPlatform'], 'bk-up-03-ArmDTPlatform'),
+        ('component', specs['ArmCpu'], 'bk-up-04-ArmCpu'),
+        ('script', 'build-libpthread-kernel.py', 'bk-up-05-libpthread'),
+        ('component', specs['RamBlock'], 'bk-up-06-RamBlock'),
+        ('component', specs['Adreno740'], 'bk-up-07-Adreno740'),
+        ('script', 'fetch-sheng-dts.py', 'bk-up-08-sheng-dts'),
+        ('script', 'fetch-adreno-inputs.py', 'bk-up-09-adreno-inputs'),
+        ('script', 'prepare-sheng-gmu.py', 'bk-up-10-sheng-gmu'),
+        ('script', 'prepare-sheng-gpu-smmu.py', 'bk-up-11-sheng-gpu-smmu'),
+        ('script', 'prepare-sheng-gmu-votes.py', 'bk-up-12-sheng-gmu-votes'),
+        ('script', 'build-adreno740-kits.py', 'bk-up-13-adreno740-kits'),
+        ('script', 'build-adreno740-accelerator.py', 'bk-up-14-adreno740-accel'),
+        ('component', specs['AppleKeyStoreState'], 'bk-up-15-AppleKeyStoreState'),
+    ]
+    for kind, entry, label in plan:
+        run_archive_entry(ctx, modules, env, kind, entry, label)
+
+    archives = {
+        'corecrypto': ctx.tree / 'build/corecrypto-2023/libcorecrypto_kernel_noasm-namespaced.a',
+        'armdt': ctx.tree / 'build/armdt-platform/libArmDTPlatform.a',
+        'armcpu': ctx.tree / 'build/armcpu/libArmCpu.a',
+        'libpthread': ctx.tree / 'build/libpthread-kernel/libpthread_kernel.a',
+        'ramblock': ctx.tree / 'build/ram-block/libRamBlock.a',
+        'adreno740': ctx.tree / 'build/adreno740/libAdreno740.a',
+        'aks': ctx.tree / 'build/apple-key-store-state/libAppleKeyStoreState.a',
+    }
+    missing = [f'{k}={p}' for k, p in archives.items() if not p.is_file()]
+    if missing:
+        raise RuntimeError('Missing upstream archive outputs: ' + ', '.join(missing))
+
+    manifest = {
+        'tree': str(ctx.tree),
+        'archives': {k: {'path': str(p), 'sha256': sha256_file(p)} for k, p in archives.items()},
+    }
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -96,4 +96,39 @@ void sheng_usb_probe(void) {}
 volatile uint32_t native_external_display_active = 0;
 // Stage 2B Wi-Fi MHI M3 hooks moved to WifiNet.cpp.
 
+#ifdef NUWA_IOS18_STAGE1
+// iOS 18.6.2 (22G100) Stage 1: linear GOP scanout (no DPU9/VBlank), deferred Audio/Video/VPU.
+volatile int32_t native_dpu9_stats[8] = {0};
+volatile uint32_t native_dpu9_ubwc_mode = 0;
+int nuwa_adsp_mic_test(uint32_t, uint32_t *f, uint32_t *p, uint32_t *nz, int32_t *pk) {
+    if (f) *f = 0; if (p) *p = 0; if (nz) *nz = 0; if (pk) *pk = 0; return -1;
+}
+int nuwa_adsp_xm_scan(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; return 0; }
+volatile int nuwa_audio_stage = 0;
+volatile int nuwa_audio_status = -1;
+void nuwa_audio_status_row(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
+void nuwa_speaker_status_row(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
+void nuwa_vblank_get_stats(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0;
+}
+void nuwa_vblank_set_suspended(bool) {}
+void nuwa_video_diag_dump(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
+void nuwa_video_status_row(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
+void nuwa_ucsi_status_row(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
+int sheng_sched_has_active_gpu_render(void) { return 0; }
+void sheng_sched_note_gpu_client_thread(void *) {}
+// ArmCpu PSCI idle hook pointers (defined by sheng-psci-idle.patch on xnu-12377).
+void *arm64_platform_idle_enter_hook = nullptr;
+void *arm64_platform_idle_resume_hook = nullptr;
+// QcomDwc3 / UCSI deferred in Stage 1 so NuwaUsbDebug owns DWC3 for COM3.
+void qcom_dwc3_vbus(int) {}
+uint32_t qcom_ucsi_start(uint8_t *) { return 0; }
+uint32_t qcom_ucsi_receive(const uint8_t *, uint32_t, uint8_t *) { return 0; }
+uint32_t qcom_ucsi_tick(uint8_t *) { return 0; }
+bool qcom_ucsi_polling(void) { return false; }
+uint32_t qcom_ucsi_request_data_host(uint8_t *) { return 0; }
+int qcom_ucsi_data_host(void) { return -95; }
+bool qcom_ucsi_connection(uint32_t *, uint32_t *) { return false; }
+#endif
+
 }
