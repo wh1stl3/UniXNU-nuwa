@@ -58,6 +58,7 @@ int nuwa_panel_set_vig_qos(uint32_t mode);
 int nuwa_panel_set_vsync_count(uint32_t count);
 int nuwa_panel_set_mdp_cfg(uint32_t srcSel, uint32_t hidDiv, uint32_t *outEstKhz);
 void nuwa_wifi_scan_now(char *buf, size_t cap);
+extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 }
 
 #include "../common/AppsSmmuLock.h"
@@ -2780,7 +2781,23 @@ extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason) {
 		r->gpu_busy = native_gpu_dcvs[4];
 		r->gpu_mhz  = native_gpu_dcvs[2];
 	}
-	if (msgbufp && msgbufp->msg_magic == MSG_MAGIC && msgbufp->msg_bufc && msgbufp->msg_size > 0) {
+	if (reason == NUWA_LH_REASON_PANIC && &boot_progress_panic_text && boot_progress_panic_text[0]) {
+		size_t plen = 0;
+		while (plen < 2048u && plen < (NUWA_LASTHANG_KLOG_CAP - 1u) && boot_progress_panic_text[plen]) {
+			r->klog[plen] = boot_progress_panic_text[plen];
+			++plen;
+		}
+		if (plen < NUWA_LASTHANG_KLOG_CAP - 1u) r->klog[plen++] = '\n';
+		uint32_t tailLen = 0;
+		if (msgbufp && msgbufp->msg_magic == MSG_MAGIC && msgbufp->msg_bufc && msgbufp->msg_size > 0 &&
+		    plen + 64u < NUWA_LASTHANG_KLOG_CAP) {
+			tailLen = nuwa_lasthang_copy_klog_tail(
+				msgbufp->msg_bufc, static_cast<uint32_t>(msgbufp->msg_size),
+				static_cast<uint32_t>(msgbufp->msg_bufx), r->klog + plen,
+				static_cast<uint32_t>(NUWA_LASTHANG_KLOG_CAP - plen));
+		}
+		r->klog_len = static_cast<uint32_t>(plen) + tailLen;
+	} else if (msgbufp && msgbufp->msg_magic == MSG_MAGIC && msgbufp->msg_bufc && msgbufp->msg_size > 0) {
 		r->klog_len = nuwa_lasthang_copy_klog_tail(
 			msgbufp->msg_bufc, static_cast<uint32_t>(msgbufp->msg_size),
 			static_cast<uint32_t>(msgbufp->msg_bufx), r->klog, NUWA_LASTHANG_KLOG_CAP);
