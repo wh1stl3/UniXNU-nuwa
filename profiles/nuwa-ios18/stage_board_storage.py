@@ -101,6 +101,12 @@ def main() -> int:
         'NativeUfs.cpp',
         'native_ufs_store_avail_blocks',
     )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/ShengUfs',
+        BOARD_ROOT / 'patches/components/ShengUfs-nuwa-readv-stats.patch',
+        'NativeUfs.cpp',
+        'gReadvBatches',
+    )
     sync_private_copy(UPSTREAM_ROOT / 'drivers/RamBlock', ctx.tree / 'drivers/RamBlock')
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',

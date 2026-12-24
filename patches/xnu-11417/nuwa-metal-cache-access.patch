@@ -1,7 +1,7 @@
 diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 --- a/bsd/vfs/vfs_cache.c
 +++ b/bsd/vfs/vfs_cache.c
-@@ -3666,4 +3666,45 @@
+@@ -3666,4 +3666,47 @@
  	}
  	lck_rw_done(&strtable_rw_lock);
  }

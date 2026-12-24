@@ -696,10 +696,10 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     }
 #endif
     native_legacy_gop_mapping_checkpoint();
-    unsigned enabled=0;PE_parse_boot_argn("offline-legacy-unit-scale",&enabled,sizeof(enabled));
+    unsigned enabled=3;PE_parse_boot_argn("offline-legacy-unit-scale",&enabled,sizeof(enabled));
     if(!enabled)return true;
     native_legacy_unit_scale_calls=native_legacy_unit_scale_calls+1;native_legacy_unit_scale_status=1;
-    unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
+    unsigned phase=4;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
     PE_Video video={};
     // The value is the UI scale: logical points = actual scanout pixels / scale (1..3). It changes
     // only the published display-scale; the scanout copy still moves one actual pixel per pixel.
@@ -753,7 +753,7 @@ void native_legacy_display_probe(void) {
     native_legacy_object_size=display->getMetaClass()->getClassSize();
     native_legacy_parent_match=(display->metaCast("IOMobileFramebufferLegacy") && display->metaCast("IOMobileFramebuffer") && display->metaCast("IOService"));
     native_legacy_stage=3;native_legacy_init_result=display->init();
-    unsigned phase=1;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
+    unsigned phase=4;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
     if(native_legacy_init_result && (phase==2 || phase==3 || phase==4)) {
         // IOSurface matches the real IOBSD resource, published by bsd_autoconf.
         // Retain this actual object until that normal lifecycle boundary.
@@ -949,7 +949,7 @@ void native_legacy_display_late_probe(void) {
             }
             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);
             if(nubStarted) {
-                unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
+                unsigned phase=4;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
                 if(phase==4) {
                     // This is the actually implemented GOP display subsystem,
                     // attached to its real firmware framebuffer memory resource.
