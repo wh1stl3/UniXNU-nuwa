@@ -43,6 +43,7 @@ volatile uint32_t nuwa_therm_gpu_max_lvl = 8u;
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 extern volatile uint32_t armcpu_cpu_init_completed;
 extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
+extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
@@ -214,6 +215,7 @@ bool gHidBoost = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
 bool gCpuFreqLog = false;
+bool gPsciActiveWfi = true;
 bool gThermalLegacy = false;
 bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
@@ -701,7 +703,8 @@ void governorThread(void *, wait_result_t) {
     bool fastPoll = false, idlePoll = false, prevBoost = false;
     ShengThermalBoostSnapshot lastValidTsnap = {};
     bool haveLastValidTsnap = false;
-    uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
+    uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0, psciStaticIdleNs = 0;
+    int appliedPsciMode = -1;
     sheng_gold_shed_state goldShedSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
@@ -1023,6 +1026,23 @@ void governorThread(void *, wait_result_t) {
         fastPoll = displayOn && (heavyFraming || boost || busy[1] >= 400 || busy[2] >= 350);
         idlePoll = displayOn && !fastPoll && busy[0] < 200 &&
                    quietNs[1] >= 192000000ull && quietNs[2] >= 192000000ull;
+        /* Step 2: Keep PSCI in shallow WFI (mode=1) while bright and active/scrolling;
+         * switch to deep power-down (mode=2) only on screen-off or >= 2 s static idle. */
+        if (gPsciActiveWfi && &armcpu_psci_idle_control) {
+            if (!displayOn) {
+                psciStaticIdleNs = 2000000000ULL;
+            } else if (frameIdle250ms && !boost && !heavyFraming && busy[1] < 150 && busy[2] < 150) {
+                psciStaticIdleNs += ns;
+            } else {
+                psciStaticIdleNs = 0;
+            }
+            const int wantPsciMode = (!displayOn || psciStaticIdleNs >= 2000000000ULL) ? 2 : 1;
+            if (wantPsciMode != appliedPsciMode) {
+                if (armcpu_psci_idle_control(1, wantPsciMode) == 0) {
+                    appliedPsciMode = wantPsciMode;
+                }
+            }
+        }
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();
             memTier = gMemBcm.tier;
@@ -1220,6 +1240,9 @@ extern "C" void sheng_cpufreq_probe(void) {
     unsigned cpufreqLog = 0;
     PE_parse_boot_argn("cpufreq-log", &cpufreqLog, sizeof(cpufreqLog));
     gCpuFreqLog = (cpufreqLog != 0);
+    unsigned psciActiveWfi = 1;
+    PE_parse_boot_argn("psci-active-wfi", &psciActiveWfi, sizeof(psciActiveWfi));
+    gPsciActiveWfi = (psciActiveWfi != 0);
     gBoostEnabled = (boostEn != 0);
     gMemBcmEnabled = (memBcmEn != 0);
     gBoostMaxMc = (int32_t)boostMaxC * 1000;

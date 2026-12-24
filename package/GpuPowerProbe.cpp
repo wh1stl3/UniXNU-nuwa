@@ -2057,7 +2057,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             down = 0;
         }
-        idlePoll = dispOn && idle && cur == floor && t >= touchEnd && t >= wakeEnd;
+        idlePoll = dispOn && idle && cur == floor && t >= touchEnd && t >= wakeEnd && dispAgeNs >= 500000000ull;
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
             for (unsigned l = 1; l <= kGpuTop; ++l) {native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}
