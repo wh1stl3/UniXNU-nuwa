@@ -1,4 +1,4 @@
-Inject /usr/lib/libFuxiAppleID.dylib into Apple ID / Activation / AMS / Preferences
+Inject /usr/lib/libNuwaAppleID.dylib into Apple ID / Activation / AMS / Preferences
 on nuwa iOS 18.6.2 (xnu-11417.140.69).
 All behavioral additions are guarded with #if DEVELOPMENT || DEBUG for XnuPrelink RELEASE parity.
 
@@ -42,7 +42,7 @@ index e5a9563..a1d2c90 100644
 +					};
 +					for (size_t i = 0; i < sizeof(fuxi_appleid_targets) / sizeof(fuxi_appleid_targets[0]); ++i) {
 +						if (strcmp(fpath, fuxi_appleid_targets[i]) == 0) {
-+							imgp->ip_fuxi_compat = "/usr/lib/libFuxiAppleID.dylib";
++							imgp->ip_fuxi_compat = "/usr/lib/libNuwaAppleID.dylib";
 +							break;
 +						}
 +					}
@@ -58,7 +58,7 @@ index e5a9563..a1d2c90 100644
 +						for (size_t i = 0; i < sizeof(fuxi_appleid_suffixes) / sizeof(fuxi_appleid_suffixes[0]); ++i) {
 +							size_t slen = strlen(fuxi_appleid_suffixes[i]);
 +							if (nlen >= slen && strcmp(fpath + nlen - slen, fuxi_appleid_suffixes[i]) == 0) {
-+								imgp->ip_fuxi_compat = "/usr/lib/libFuxiAppleID.dylib";
++								imgp->ip_fuxi_compat = "/usr/lib/libNuwaAppleID.dylib";
 +								break;
 +							}
 +						}

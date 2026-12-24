@@ -78,7 +78,6 @@ text_fixups = [
   "VirtualAudio,312884,40120035,1f2003d5",
   "VirtualAudio,3128c4,c8180034,1f2003d5",
   "VirtualAudio,271700,81bf0054,1f2003d5",
-  "VirtualAudio,21e0b0,fdee0994,000080d2",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []
