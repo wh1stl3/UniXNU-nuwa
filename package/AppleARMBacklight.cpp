@@ -68,7 +68,7 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
-constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 200, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 650;
+constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 336, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 650;
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240, kSleepPowerDelayMs = 1500;
 bool gPanel = false;
 volatile bool gDisplayPowered = true;
@@ -83,7 +83,7 @@ uint32_t maxLevel() {return gPanel ? kPanelMaxLevel : kMaxLevel;}
 // starts at 200 DBV (indoor-visible minimum) and ramps smoothly to 2047 (0x7ff, normal E6 max).
 uint32_t uiToDbv(uint32_t ui) {
     static constexpr uint16_t kLut[17] = {
-        200, 226, 260, 300, 350, 410, 478, 558,
+        336, 350, 380, 410, 444, 478, 518, 558,
         650, 756, 878, 1016, 1172, 1348, 1548, 1776, 2047
     };
     if (ui >= kPanelMaxLevel) return kPanelMaxLevel;
