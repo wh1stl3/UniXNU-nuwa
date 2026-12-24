@@ -243,6 +243,7 @@ struct Audio {
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     NativeIOA2SharedState *ioa2;
     uint64_t ioa2OutPos;
+    uint32_t ioa2OutEpoch;
 #endif
 };
 Audio gAudio;
@@ -735,6 +736,11 @@ bool submit(uint64_t n) {
     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames), head = kRingFrames - at < kPeriodFrames ? kRingFrames - at : kPeriodFrames;
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     if (!gAudio.tone && gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) && gAudio.ioa2->speaker_ring) {
+        const uint32_t curEpoch = __atomic_load_n(&gAudio.ioa2->output_epoch, __ATOMIC_ACQUIRE);
+        if (curEpoch != gAudio.ioa2OutEpoch) {
+            gAudio.ioa2OutEpoch = curEpoch;
+            gAudio.ioa2OutPos = 0;
+        }
         const uint32_t q15 = native_ioa2_volume_q15(__atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED));
         const int16_t *ring = gAudio.ioa2->speaker_ring;
         const uint64_t pos = gAudio.ioa2OutPos;
@@ -1333,9 +1339,33 @@ bool micBringUp() {
     return true;
 }
 
+extern "C" void sheng_ahs_notifier_start(void);
+extern "C" volatile int32_t native_haptics_stats[10];
+extern "C" int nuwa_haptics_set(uint32_t amp, uint32_t duration_ms);
+
+static int nuwaActuatorStart(void *) {
+    for (unsigned i = 0; i < 100 && native_haptics_stats[0] >= 0 && native_haptics_stats[0] < 3; ++i) {
+        IOSleep(100);
+    }
+    return native_haptics_stats[0] >= 3 ? 0 : -19;
+}
+static void nuwaActuatorEnqueue(void *, uint8_t amplitude) {
+    (void)nuwa_haptics_set(amplitude, 16u);
+}
+static void nuwaActuatorCancel(void *) {
+    (void)nuwa_haptics_set(0u, 0u);
+}
+
 bool publishService() {
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
-    // Pure-kernel IOAudio2Device path for iOS 27 (zero userspace HAL plugins).
+    // Pure-kernel IOAudio2Device path (zero userspace HAL plugins).
+    static const NativeIOA2ActuatorOps kNuwaActuatorOps = {
+        nullptr,
+        nuwaActuatorStart,
+        nullptr,
+        nuwaActuatorEnqueue,
+        nuwaActuatorCancel,
+    };
     NativeIOA2Config cfg;
     native_ioa2_config_init_defaults(&cfg);
     native_ioa2_config_set_slew_19_2mhz(&cfg);
@@ -1343,10 +1373,18 @@ bool publishService() {
     cfg.endpoint_mask = NATIVE_IOA2_EP_SPEAKER | (gAudio.micReady ? NATIVE_IOA2_EP_MIC : 0u);
     cfg.speaker_channels = SHENG_AUDIO_OUT_CHANNELS;
     cfg.mic_channels = SHENG_AUDIO_IN_CHANNELS;
+    cfg.enable_actuator = true;
+    cfg.actuator_ops = &kNuwaActuatorOps;
     cfg.manufacturer = "Apple";
     if (native_ioa2_audio_publish(&cfg) == 0) {
         gAudio.ioa2 = native_ioa2_audio_state();
         gAudio.ioa2OutPos = 0;
+        if (void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name)) {
+            native_audio_service_static_init();
+            if (!OSMetaClass::postModLoad(handle)) {
+                sheng_ahs_notifier_start();
+            }
+        }
         return true;
     }
 #endif

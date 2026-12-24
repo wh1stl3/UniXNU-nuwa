@@ -159,6 +159,27 @@ public:
 };
 OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService)
 
+// Publish AHSFirmwareReadyNotifier so iOS AVHapticServer (com.apple.audio.hapticd) initializes cleanly;
+// PM8550B HAP525_HV serves the Actuator stream via NativeIOA2Audio or ShengAudioSetHaptic.
+extern "C" void sheng_ahs_notifier_start(void) {
+    if (native_ahs_notifier_state == 1) return;
+    AHSFirmwareReadyNotifier *ahs = OSTypeAlloc(AHSFirmwareReadyNotifier);
+    if (!ahs || !ahs->init() || !ahs->attach(IOService::getPlatform())) {
+        if (ahs) ahs->release();
+        native_ahs_notifier_state = -1;
+        return;
+    }
+    if (!ahs->start(IOService::getPlatform()) || !ahs->startNotifier()) {
+        native_ahs_notifier_state = -2;
+        ahs->detach(IOService::getPlatform());
+        ahs->release();
+        return;
+    }
+    native_ahs_notifier_state = 1;
+    ahs->release();
+    IOLog("[nuwa-haptics] AHSFirmwareReadyNotifier published\n");
+}
+
 // Called by AudioProbe.cpp once the speaker path is ready and this file's classes are registered.
 extern "C" void sheng_audio_service_start(void) {
     ShengAudio *audio = OSTypeAlloc(ShengAudio);
@@ -175,22 +196,5 @@ extern "C" void sheng_audio_service_start(void) {
     }
     native_audio_service[0] = 1;
     audio->release();   // the platform's attachment keeps it
-
-    // Publish AHSFirmwareReadyNotifier so iOS AVHapticServer (com.apple.audio.hapticd) initializes cleanly;
-    // PM8550B HAP525_HV serves the Actuator stream via ShengAudioSetHaptic.
-    AHSFirmwareReadyNotifier *ahs = OSTypeAlloc(AHSFirmwareReadyNotifier);
-    if (!ahs || !ahs->init() || !ahs->attach(IOService::getPlatform())) {
-        if (ahs) ahs->release();
-        native_ahs_notifier_state = -1;
-        return;
-    }
-    if (!ahs->start(IOService::getPlatform()) || !ahs->startNotifier()) {
-        native_ahs_notifier_state = -2;
-        ahs->detach(IOService::getPlatform());
-        ahs->release();
-        return;
-    }
-    native_ahs_notifier_state = 1;
-    ahs->release();
-    IOLog("[nuwa-haptics] AHSFirmwareReadyNotifier published\n");
+    sheng_ahs_notifier_start();
 }

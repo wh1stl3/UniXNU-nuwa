@@ -10,7 +10,7 @@ def prepare_sheng_hid_input(ctx) -> None:
         target,
         BOARD_ROOT / 'patches/components/ShengHidInput-nuwa-edge.patch',
         'NativeHidInput.cpp',
-        'kEdgeX=48*65536/1440,kEdgeY=48*65536/3200',
+        'kEdgeX=12*65536/1440,kEdgeY=12*65536/3200',
     )
     apply_patch_in_private_dir(
         target,

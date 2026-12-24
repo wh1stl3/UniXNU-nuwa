@@ -105,7 +105,7 @@ void fail(int step, int rc) {
 
 void workerThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "nuwa-haptics");
-    IOSleep(18000);
+    IOSleep(3000);
 
     gArb.ee = 0;
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000)) { fail(1, -12); return; }

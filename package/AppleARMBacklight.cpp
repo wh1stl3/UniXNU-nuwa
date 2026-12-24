@@ -39,7 +39,6 @@
 // GeniI2c.h error, or a setup code), [10] interrupts from engine a, [11] from engine b, [12] interrupt mode (0 polling, 1 attached, else
 // the attach result), [13] transfer timeouts, [14] attach tries, [15] transfers done
 extern "C" {extern volatile int32_t native_backlight_stats[16];}
-extern "C" {extern volatile uint32_t native_legacy_panel_off;}
 // The last brightness asked for: [0] level, [1] fade in milliseconds; [2] request timer runs, [3] fades begun from a request; [4] interrupts
 // with no status bit set, [5] the last status an interrupt saw.
 extern "C" {volatile int32_t native_backlight_request[6];}
@@ -49,13 +48,8 @@ extern "C" int nuwa_panel_level(uint32_t) __attribute__((weak_import));
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
-extern "C" void nuwa_sleep_on_display_power(bool on) __attribute__((weak_import));
-extern "C" void nuwa_vblank_set_suspended(bool suspended) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
-extern "C" volatile uint32_t nuwa_panel_stats[28] __attribute__((weak_import));
-
-class ShengBacklight;
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;
@@ -68,36 +62,22 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
-constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 336, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 650;
+constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 2, kPanelMaxLevel = 0xbff, kPanelDefaultLevel = 0x5ff;
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240, kSleepPowerDelayMs = 1500;
 bool gPanel = false;
 volatile bool gDisplayPowered = true;
 volatile uint64_t gDisplayOnTs = 0;
 volatile uint32_t gLastLit = kPanelDefaultLevel;
-volatile uint32_t gLastReqLevel = kPanelDefaultLevel;
-ShengBacklight *volatile gPanelInstance = nullptr;
 
 uint32_t maxLevel() {return gPanel ? kPanelMaxLevel : kMaxLevel;}
 
-// 17-point CIE 1976 L* perceptual OLED LUT (proven on iOS 16 package/power/NuwaBacklight.cpp):
-// starts at 200 DBV (indoor-visible minimum) and ramps smoothly to 2047 (0x7ff, normal E6 max).
-uint32_t uiToDbv(uint32_t ui) {
-    static constexpr uint16_t kLut[17] = {
-        336, 350, 380, 410, 444, 478, 518, 558,
-        650, 756, 878, 1016, 1172, 1348, 1548, 1776, 2047
-    };
-    if (ui >= kPanelMaxLevel) return kPanelMaxLevel;
-    const uint32_t idx = ui >> 7;
-    const uint32_t frac = ui & 127u;
-    const uint32_t a = kLut[idx];
-    const uint32_t b = kLut[idx + 1u];
-    return a + (((b - a) * frac) >> 7);
-}
-
+// Perceptual cubic (t^3) curve for Samsung E6 OLED: maps normalized t in [0..65536] smoothly onto [kPanelMinLevel..kPanelMaxLevel].
 uint32_t curveLevel(uint32_t t) {
     if (t > 65536u) t = 65536u;
-    const uint32_t ui = (uint32_t)(((uint64_t)t * kPanelMaxLevel + 32768ull) >> 16);
-    return uiToDbv(ui);
+    const uint64_t t2 = ((uint64_t)t * t + 32768ull) >> 16;
+    const uint64_t t3 = (t2 * t + 32768ull) >> 16;
+    const uint32_t level = kPanelMinLevel + (uint32_t)((t3 * (kPanelMaxLevel - kPanelMinLevel) + 32768ull) >> 16);
+    return level < kPanelMinLevel ? kPanelMinLevel : level > kPanelMaxLevel ? kPanelMaxLevel : level;
 }
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
@@ -106,8 +86,6 @@ volatile uint32_t gIrqStatus[2];
 IOInterruptEventSource *volatile gInbox;
 // The newest brightness asked for: goal << 16 | fade milliseconds, with bit 63 set while the work loop has not taken it.
 volatile uint64_t gRequest;
-volatile bool gReqScheduled;
-volatile bool gSliderAuthoritative;
 // 1 while the keyboard cover's lid is closed (sheng_backlight_lid): the level written to the panel is none (LidClamshell.h).
 volatile uint32_t gLidClosed;
 // The lid timer of the running service, armed by sheng_backlight_lid to apply the lid on the work loop.
@@ -166,11 +144,11 @@ class ShengBacklight : public IOService {
     struct Engine {GeniI2c bus; Step step; bool started, usable; uint8_t lsb; int32_t written; uint32_t sending; uint64_t deadline;};
     Engine engine[2] = {};
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr, *sleepPower = nullptr, *bootRestore = nullptr;
+    IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr, *sleepPower = nullptr;
     IOInterruptEventSource *inbox = nullptr;
     uint32_t level = 0, from = 0, to = 0, target = 0, attachTries = 0, lastSent = 0xffffffffu;
     uint64_t start = 0, period = 0;
-    bool irqMode = false, published = false, bootDimmed = false;
+    bool irqMode = false, published = false;
 
     static uint64_t now() {return mach_absolute_time();}
     static uint64_t after(uint32_t ms) {uint64_t delta = 0; nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta); return now() + delta;}
@@ -270,15 +248,9 @@ class ShengBacklight : public IOService {
     static void requestFired(OSObject *owner, IOTimerEventSource *) {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);
         if (!self) return;
-        __atomic_store_n(&gReqScheduled, false, __ATOMIC_RELEASE);
         native_backlight_request[2] = native_backlight_request[2] + 1;
         const uint64_t request = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
-        if (request >> 63) {
-            __atomic_store_n(&self->bootDimmed, false, __ATOMIC_RELEASE);
-            if (self->bootRestore) self->bootRestore->cancelTimeout();
-            native_backlight_request[3] = native_backlight_request[3] + 1;
-            self->beginFade((uint32_t)(request >> 16) & 0xffff, (uint32_t)request & 0xffff);
-        }
+        if (request >> 63) {native_backlight_request[3] = native_backlight_request[3] + 1; self->beginFade((uint32_t)(request >> 16) & 0xffff, (uint32_t)request & 0xffff);}
     }
     static void tickFired(OSObject *owner, IOTimerEventSource *) {
         if (ShengBacklight *self = static_cast<ShengBacklight *>(owner)) self->service();
@@ -348,25 +320,9 @@ class ShengBacklight : public IOService {
     // Delayed display-off downclock (1500 ms after blanking) so lock/wake transitions never starve SpringBoard.
     static void sleepPowerFired(OSObject *, IOTimerEventSource *) {
         if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE);
             nuwa_cpufreq_display_power(false);
             nuwa_gpu_display_power(false);
-            if (&nuwa_sleep_on_display_power) nuwa_sleep_on_display_power(false);
         }
-    }
-    static void bootRestoreFired(OSObject *owner, IOTimerEventSource *sender) {
-        ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()
-        if (!self || !__atomic_load_n(&self->bootDimmed, __ATOMIC_ACQUIRE)) return;
-        bool counted = false;
-        const uint32_t frames = shownFrames(counted);
-        if (counted && frames > 3u) {
-            __atomic_store_n(&self->bootDimmed, false, __ATOMIC_RELEASE);
-            uint32_t goal = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
-            if (goal < kPanelMinLevel) goal = kPanelDefaultLevel;
-            self->beginFade(goal, 400u);
-            return;
-        }
-        sender->setTimeoutMS(500);
     }
     void setLevel(uint32_t value) {
         target = lid_backlight_level(value, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
@@ -554,16 +510,9 @@ class ShengBacklight : public IOService {
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
         // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
-        if (gPanel) {
-            IOLog("nuwa-backlight: keeping UEFI brightness until OS takes over\n");
-        } else if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) {
-            setLevel(level);
-        }
+        if (gPanel || __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) setLevel(level);
     }
 public:
-    void triggerRequest() {
-        if (request) request->setTimeoutUS(1);
-    }
     bool startPanel() {
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &ShengBacklight::fadeStep);
@@ -571,13 +520,11 @@ public:
         lid = IOTimerEventSource::timerEventSource(this, &ShengBacklight::lidFired);
         wake = IOTimerEventSource::timerEventSource(this, &ShengBacklight::wakeFired);
         sleepPower = IOTimerEventSource::timerEventSource(this, &ShengBacklight::sleepPowerFired);
-        bootRestore = IOTimerEventSource::timerEventSource(this, &ShengBacklight::bootRestoreFired);
-        if (!loop || !fade || !request || !lid || !wake || !sleepPower || !bootRestore) return false;
+        if (!loop || !fade || !request || !lid || !wake || !sleepPower) return false;
         if (loop->addEventSource(fade) || loop->addEventSource(request) || loop->addEventSource(lid) ||
-            loop->addEventSource(wake) || loop->addEventSource(sleepPower) || loop->addEventSource(bootRestore)) return false;
+            loop->addEventSource(wake) || loop->addEventSource(sleepPower)) return false;
         gLidTimer = lid;
         gWakeTimer = wake;
-        __atomic_store_n(&gPanelInstance, this, __ATOMIC_RELEASE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!registerSleepWakeInterest(&sleepWake, nullptr, nullptr)) IOLog("sheng backlight: no sleep/wake interest\n");
 #endif
@@ -632,30 +579,8 @@ public:
         const uint64_t scaled = ((uint64_t)fixed * kMaxLevel + scale / 2) / scale;
         return scaled < 1 ? 1 : scaled > kMaxLevel ? kMaxLevel : (uint32_t)scaled;
     }
-    void onDisplayPower(bool on) {
-        if (!gPanel) return;
-        if (!on) {
-            if (__atomic_exchange_n(&gDisplayPowered, false, __ATOMIC_ACQ_REL)) {
-                if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(true);
-            }
-            return;
-        }
-        if (!__atomic_exchange_n(&gDisplayPowered, true, __ATOMIC_ACQ_REL)) {
-            __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
-            nuwa_cpufreq_display_power(true);
-            nuwa_gpu_display_power(true);
-            if (&nuwa_sleep_on_display_power) nuwa_sleep_on_display_power(true);
-            const uint64_t wakeTs = mach_continuous_time();
-            __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
-            setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
-            if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);
-        }
-    }
     using IOService::copyProperty;
     OSObject *copyDisplayTimestamp() const {
-        if (gPanel && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
-            const_cast<ShengBacklight *>(this)->onDisplayPower(true);
-        }
         uint64_t ts = __atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE);
         if (!ts) {
             ts = mach_continuous_time();
@@ -676,52 +601,6 @@ public:
         if (!dictionary) return kIOReturnBadArgument;
         // Pre-lock auto-dim factor (0..65535): dims OLED level without mutating gLastLit or Control Center slider.
         if (gPanel) {
-            OSNumber *dpwr = OSDynamicCast(OSNumber, dictionary->getObject("nuwa-display-power"));
-            if (!dpwr) dpwr = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-display-power"));
-            if (dpwr) {
-                const bool on = dpwr->unsigned32BitValue() != 0u;
-                __atomic_store_n(&bootDimmed, false, __ATOMIC_RELEASE);
-                if (bootRestore) bootRestore->cancelTimeout();
-                onDisplayPower(on);
-                uint32_t goal = on ? __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE) : 0u;
-                if (on && goal < kPanelMinLevel) goal = kPanelDefaultLevel;
-                const uint32_t prevGoal = __atomic_load_n(&gLastReqLevel, __ATOMIC_ACQUIRE);
-                const uint32_t delta = goal > prevGoal ? (goal - prevGoal) : (prevGoal - goal);
-                const uint32_t fadeMs = delta > 120u ? 120u : 0u;
-                bump(1);
-                __atomic_store_n(&gLastReqLevel, goal, __ATOMIC_RELEASE);
-                native_backlight_request[0] = (int32_t)goal;
-                native_backlight_request[1] = 0;
-                __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16) | fadeMs, __ATOMIC_RELEASE);
-                request->setTimeoutUS(1);
-                publish(goal);
-                return kIOReturnSuccess;
-            }
-            OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("nuwa-slider"));
-            if (!slider) slider = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-slider"));
-            if (slider) {
-                __atomic_store_n(&gSliderAuthoritative, true, __ATOMIC_RELEASE);
-                __atomic_store_n(&bootDimmed, false, __ATOMIC_RELEASE);
-                if (bootRestore) bootRestore->cancelTimeout();
-                uint32_t t = slider->unsigned32BitValue();
-                if (t > 65535u) t = 65535u;
-                const uint32_t goal = curveLevel(t);
-                onDisplayPower(true);
-                __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
-                const uint32_t prevGoal = __atomic_load_n(&gLastReqLevel, __ATOMIC_ACQUIRE);
-                const uint32_t delta = goal > prevGoal ? (goal - prevGoal) : (prevGoal - goal);
-                const uint32_t fadeMs = delta > 120u ? 120u : 0u;
-                bump(1);
-                __atomic_store_n(&gLastReqLevel, goal, __ATOMIC_RELEASE);
-                native_backlight_request[0] = (int32_t)goal;
-                native_backlight_request[1] = 0;
-                __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16) | fadeMs, __ATOMIC_RELEASE);
-                if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
-                    request->setTimeoutMS(kStepMs);
-                }
-                publish(goal);
-                return kIOReturnSuccess;
-            }
             OSNumber *dim = OSDynamicCast(OSNumber, dictionary->getObject("nuwa-dim-factor"));
             if (!dim) dim = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-dim-factor"));
             if (dim) {
@@ -744,7 +623,6 @@ public:
         uint32_t goal;
         uint64_t milliseconds = 0;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
-            if (gPanel && __atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
             goal = levelForNits((int32_t)nits->unsigned32BitValue());
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
@@ -757,26 +635,27 @@ public:
             return kIOReturnSuccess;
         }
         if (gPanel) {
-            __atomic_store_n(&bootDimmed, false, __ATOMIC_RELEASE);
-            if (bootRestore) bootRestore->cancelTimeout();
             if (goal == 0) {
-                onDisplayPower(false);
+                __atomic_store_n(&gDisplayPowered, false, __ATOMIC_RELEASE);
             } else {
                 __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
-                onDisplayPower(true);
+                if (!__atomic_exchange_n(&gDisplayPowered, true, __ATOMIC_ACQ_REL)) {
+                    nuwa_cpufreq_display_power(true);
+                    nuwa_gpu_display_power(true);
+                    const uint64_t wakeTs = mach_continuous_time();
+                    __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
+                    setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
+                }
             }
         }
         bump(1);
-        __atomic_store_n(&gLastReqLevel, goal, __ATOMIC_RELEASE);
         native_backlight_request[0] = (int32_t)goal;
         native_backlight_request[1] = (int32_t)milliseconds;
         // Handed to the work loop without waiting for it (a runAction here blocks backboardd's brightness thread on the work loop's
         // gate; int-277 got 53 requests in the first 41 s and none after): a newer request replaces one not yet taken. The request timer, not
         // the interrupt source, carries it: int-278 signalled the interrupt source for 345 requests and wrote none.
         __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
-        if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
-            request->setTimeoutMS(goal == 0 ? 1 : kStepMs);
-        }
+        request->setTimeoutUS(1);
         publish(goal);
         return kIOReturnSuccess;
     }
@@ -843,29 +722,17 @@ extern "C" void sheng_backlight_start(void) {
 }
 
 extern "C" void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc) {
-    if (lastReq) *lastReq = __atomic_load_n(&gLastReqLevel, __ATOMIC_ACQUIRE);
-    if (lastWr)  *lastWr  = (uint32_t)native_backlight_stats[2];
-    if (hz120Rc) *hz120Rc = &nuwa_panel_stats ? (int32_t)nuwa_panel_stats[0] : -19;
+    if (lastReq) *lastReq = (uint32_t)native_backlight_request[0];
+    if (lastWr) *lastWr = (uint32_t)native_backlight_stats[2];
+    if (hz120Rc) *hz120Rc = 3;
 }
 
 extern "C" void nuwa_backlight_force(uint32_t level) {
     const uint32_t top = maxLevel();
     if (level > top) level = top;
-    ShengBacklight *inst = __atomic_load_n(&gPanelInstance, __ATOMIC_ACQUIRE);
-    if (gPanel) {
-        if (level == 0) {
-            if (inst) inst->onDisplayPower(false);
-            else __atomic_store_n(&gDisplayPowered, false, __ATOMIC_RELEASE);
-        } else {
-            __atomic_store_n(&gLastLit, level, __ATOMIC_RELEASE);
-            if (inst) inst->onDisplayPower(true);
-            else __atomic_store_n(&gDisplayPowered, true, __ATOMIC_RELEASE);
-        }
-    }
-    __atomic_store_n(&gLastReqLevel, level, __ATOMIC_RELEASE);
     native_backlight_request[0] = (int32_t)level;
-    __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)level << 16), __ATOMIC_RELEASE);
-    if (inst) {
-        inst->triggerRequest();
+    native_backlight_request[1] = 0;
+    if (gPanel && nuwa_panel_level && nuwa_panel_level(level) == 0) {
+        native_backlight_stats[2] = (int32_t)level;
     }
 }
