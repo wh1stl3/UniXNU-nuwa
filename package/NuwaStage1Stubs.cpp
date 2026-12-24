@@ -97,17 +97,9 @@ volatile uint32_t native_external_display_active = 0;
 // Stage 2B Wi-Fi MHI M3 hooks moved to WifiNet.cpp.
 
 #ifdef NUWA_IOS18_STAGE1
-// iOS 18.6.2 (22G100) Stage 1: linear GOP scanout (no DPU9/VBlank), deferred Audio/Video/VPU.
+// iOS 18.6.2 (22G100): linear GOP scanout (no DPU9), deferred Video/VPU.
 volatile int32_t native_dpu9_stats[8] = {0};
 volatile uint32_t native_dpu9_ubwc_mode = 0;
-int nuwa_adsp_mic_test(uint32_t, uint32_t *f, uint32_t *p, uint32_t *nz, int32_t *pk) {
-    if (f) *f = 0; if (p) *p = 0; if (nz) *nz = 0; if (pk) *pk = 0; return -1;
-}
-int nuwa_adsp_xm_scan(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; return 0; }
-volatile int nuwa_audio_stage = 0;
-volatile int nuwa_audio_status = -1;
-void nuwa_audio_status_row(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
-void nuwa_speaker_status_row(char *buf, size_t cap) { if (buf && cap) buf[0] = 0; }
 #ifndef NUWA_VBLANK
 void nuwa_vblank_get_stats(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
     if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0;

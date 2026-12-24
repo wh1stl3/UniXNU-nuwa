@@ -61,12 +61,10 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __att
 // [10] bus 0 engine (proto << 24 | clock config), [11] bus 1 engine, [12] last opcode received, [13] I2C failures,
 // [14] output starts | stops << 16, [15] ms from start to serving
 extern "C" {volatile int32_t native_audio_stats[16];}
-#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO
 extern "C" {
 volatile int nuwa_audio_stage = 0;
 volatile int nuwa_audio_status = 0;
 }
-#endif
 extern "C" {volatile uint32_t native_audio_smmu[16];}  // see setupSmmu() diagnostics below
 extern "C" {volatile uint32_t native_audio_i2c[16];}   // AudioI2cDiag.h: last failed transfer
 extern "C" {volatile uint32_t native_audio_i2c_amp[CS35_AMPS][24];} // one failure record per amp
@@ -1602,19 +1600,26 @@ extern "C" void sheng_audio_probe(void) {
     thread_deallocate(thread);
 }
 
-#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO
 extern "C" void nuwa_audio_status_row(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
     const int st = (int)native_audio_stats[0];
     const int rc = (int)native_audio_stats[1];
     __atomic_store_n(&nuwa_audio_stage, st, __ATOMIC_RELEASE);
     __atomic_store_n(&nuwa_audio_status, rc, __ATOMIC_RELEASE);
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO
     const int mic = gAudio.micReady ? 1 : (native_mic_capture[0] < 0 ? (int)native_mic_capture[0] : (int)native_mic_stats[0]);
+#else
+    const int mic = (int)native_mic_stats[0];
+#endif
     int ioa2Pub = 0;
     int ioa2Starts = 0;
     unsigned ioa2Vol = 0;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO
     unsigned peak = (unsigned)(native_audio_service[7] & 0xffff);
-#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+#else
+    unsigned peak = 0;
+#endif
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     if (gAudio.ioa2) {
         ioa2Pub = (int)__atomic_load_n(&gAudio.ioa2->published, __ATOMIC_ACQUIRE);
         ioa2Starts = (int)__atomic_load_n(&gAudio.ioa2->speaker_starts, __ATOMIC_RELAXED);
@@ -1640,6 +1645,7 @@ extern "C" void nuwa_speaker_status_row(char *buf, size_t cap) {
 
 extern "C" int nuwa_adsp_mic_test(uint32_t, uint32_t *outFrames, uint32_t *outPeriods,
                                   uint32_t *outNonZero, int32_t *outPeak) {
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO
     if (!gAudio.micReady) {
         if (outFrames) *outFrames = 0u;
         if (outPeriods) *outPeriods = 0u;
@@ -1655,10 +1661,16 @@ extern "C" int nuwa_adsp_mic_test(uint32_t, uint32_t *outFrames, uint32_t *outPe
     if (outNonZero) *outNonZero = nz;
     if (outPeak) *outPeak = (int32_t)native_mic_capture[5];
     return 0;
+#else
+    if (outFrames) *outFrames = 0u;
+    if (outPeriods) *outPeriods = 0u;
+    if (outNonZero) *outNonZero = 0u;
+    if (outPeak) *outPeak = 0;
+    return -19;
+#endif
 }
 
 extern "C" int nuwa_adsp_xm_scan(char *buf, size_t cap) {
     if (buf && cap > 0u) snprintf(buf, cap, "ADSP_XM n/a (ioa2)\r\n");
     return -19;
 }
-#endif

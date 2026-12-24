@@ -48,7 +48,7 @@ static const char lite_jobs[]=
  "com.apple.momentsd,com.apple.adprivacyd,com.apple.fitnesscoachingd,com.apple.metrickitd,com.apple.symptomsd-diag,com.apple.ASPCarryLog,"
  // Spam/crash storms observed on 22G100 (7f6cdd8 SHLOG001 & live syslog, a5bf52e SHLOG001): voicemaild (vmd) burned 70% CPU and spammed
  // ~200 syslog lines/sec, nearbyd and mobileassetd crash-loop every 10s, and lskdd/airplayd crashed 153 times in 2 minutes flooding msgbuf.
- "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.lskdd,com.apple.airplayd,"
+ "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.mobileassetd,com.apple.lskdd,com.apple.airplayd,"
  // Stage 2A thermal fix: disable cameracaptured (150 MB OOM loop + .nm_probe spam) until Stage 3 camera HAL.
  // Stage 2B enables patched 24A446 bluetoothd + QcaBTType0.dylib + BlueTool.
  // Stage 2C: SoftwareAES unblocks IOKit busy=0 -> en0 up; gamed (missing group container/fairplayd) and dasd (companion coreduetd/duetexpertd disabled) hit +[NSURL fileURLWithPath:nil] NSInvalidArgumentException.
@@ -75,7 +75,7 @@ static const char lite_jobs[]=
 // reads from it, and the board clock. The Metal plugin reads its own switches from kern.bootargs, so they stay on the command line.
 // NuwaDpu9Backend.cpp now detects nuwa's real 2-LM VIG0+VIG1 topology (720x3200/LM) and preserves the bootloader's QSEED4 scaler
 // for fullscreen linear BGRA while supporting 2-LM full reprogram for NV12/P010/UBWC. Pass dpu9=0 in boot-args to fall back.
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 dpu9=1 nuwa-panel-hz=120 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=256 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 gpu-dcvs-span=3 gpu-dcvs-display-top=1 gpu-dcvs-min=3 gpu-dcvs-active-min=5 gpu-dcvs-boost-ms=1000 fb-gpu=1 backlight=2 log=1 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 thermal-level=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1 banner=0 armcpu-psci-idle=2 edge-ep-bg-keep=1 edge-gold-spill-e=1 platform-sleep=1 adsp=2 battery=1 charge-auth=1 usb-sdp-ma=900 audio=5 wifi=5 bluetooth=1"
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 dpu9=1 nuwa-panel-hz=120 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=256 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 gpu-dcvs-span=3 gpu-dcvs-display-top=1 gpu-dcvs-min=3 gpu-dcvs-active-min=5 gpu-dcvs-boost-ms=1000 fb-gpu=1 backlight=2 log=1 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 thermal-level=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1 banner=0 armcpu-psci-idle=2 edge-ep-bg-keep=1 edge-gold-spill-e=1 platform-sleep=1 adsp=2 sensors=2 battery=1 charge-auth=1 usb-sdp-ma=900 audio=5 wifi=5 bluetooth=1"
 #if XNU_TARGET_OS_OSX
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0"
 #endif
