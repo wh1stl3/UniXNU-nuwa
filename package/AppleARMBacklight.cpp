@@ -25,6 +25,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "GeniI2c.h"
 #include "LidClamshell.h"
@@ -68,6 +69,49 @@ bool gPanel = false;
 volatile bool gDisplayPowered = true;
 volatile uint64_t gDisplayOnTs = 0;
 volatile uint32_t gLastLit = kPanelDefaultLevel;
+volatile uint32_t gPanelTarget = kPanelDefaultLevel;
+volatile uint32_t gPanelSeq = 0;
+volatile uint32_t gPanelWorkerStarted = 0;
+volatile uint64_t gLastPublishAbs = 0;
+
+void panelDsiWorker(void *, wait_result_t) {
+    uint32_t seenSeq = 0u;
+    uint32_t sentLevel = 0xffffffffu;
+    for (;;) {
+        const uint32_t curSeq = __atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE);
+        if (curSeq == seenSeq) {
+            assert_wait((event_t)&gPanelSeq, THREAD_UNINT);
+            if (__atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE) == seenSeq) {
+                thread_block(THREAD_CONTINUE_NULL);
+            } else {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            }
+            continue;
+        }
+        seenSeq = curSeq;
+        const uint32_t want = __atomic_load_n(&gPanelTarget, __ATOMIC_ACQUIRE);
+        if (want == sentLevel) continue;
+        if (nuwa_panel_level && nuwa_panel_level(want) == 0) {
+            sentLevel = want;
+            native_backlight_stats[2] = (int32_t)want;
+            native_backlight_stats[15] = native_backlight_stats[15] + 1;
+        } else {
+            native_backlight_stats[5] = native_backlight_stats[5] + 1;
+        }
+    }
+}
+
+void ensurePanelWorker() {
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&gPanelWorkerStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        thread_t th = nullptr;
+        if (kernel_thread_start(panelDsiWorker, nullptr, &th) == KERN_SUCCESS && th) {
+            thread_deallocate(th);
+        } else {
+            __atomic_store_n(&gPanelWorkerStarted, 0u, __ATOMIC_RELEASE);
+        }
+    }
+}
 
 uint32_t maxLevel() {return gPanel ? kPanelMaxLevel : kMaxLevel;}
 
@@ -324,13 +368,11 @@ class ShengBacklight : public IOService {
             const uint32_t clamped = (!target && !powered) ? 0u :
                 (target < kPanelMinLevel ? kPanelMinLevel : target > kPanelMaxLevel ? kPanelMaxLevel : target);
             if (clamped == lastSent) return;
-            if (nuwa_panel_level && nuwa_panel_level(clamped) == 0) {
-                lastSent = clamped;
-                native_backlight_stats[2] = (int32_t)clamped;
-                bump(15);
-            } else {
-                bump(5);
-            }
+            lastSent = clamped;
+            // Hand off to dedicated panelDsiWorker so IOWorkLoop never blocks on DSI0 TPG waits/IOSleep.
+            __atomic_store_n(&gPanelTarget, clamped, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&gPanelSeq, 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gPanelSeq);
             return;
         }
         kick(0); kick(1);
@@ -524,6 +566,7 @@ public:
         if (!registerSleepWakeInterest(&sleepWake, nullptr, nullptr)) IOLog("sheng backlight: no sleep/wake interest\n");
 #endif
         native_backlight_stats[0] = 2;
+        ensurePanelWorker();
         loop->runAction(&ShengBacklight::beginPanel, this);
         return true;
     }
@@ -653,7 +696,19 @@ public:
         // the interrupt source, carries it: int-278 signalled the interrupt source for 345 requests and wrote none.
         __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
         request->setTimeoutUS(1);
-        publish(goal);
+        // Throttle OSDictionary property rebuilds to >= 80 ms during rapid slider drags (always publish goal == 0).
+        bool doPublish = (goal == 0u);
+        if (!doPublish) {
+            const uint64_t nowAbs = now();
+            const uint64_t prevAbs = __atomic_load_n(&gLastPublishAbs, __ATOMIC_RELAXED);
+            uint64_t elapsedNs = 0;
+            if (prevAbs != 0 && nowAbs >= prevAbs) absolutetime_to_nanoseconds(nowAbs - prevAbs, &elapsedNs);
+            if (prevAbs == 0 || elapsedNs >= 80000000ull) {
+                __atomic_store_n(&gLastPublishAbs, nowAbs, __ATOMIC_RELAXED);
+                doPublish = true;
+            }
+        }
+        if (doPublish) publish(goal);
         return kIOReturnSuccess;
     }
 };

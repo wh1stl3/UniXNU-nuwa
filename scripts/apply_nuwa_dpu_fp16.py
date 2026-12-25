@@ -92,11 +92,65 @@ def _patch_latch_vblank_disarm(text: str) -> tuple[str, bool]:
     return text, changed
 
 
+def _patch_boot_handoff_nonblack(text: str) -> tuple[str, bool]:
+    """Skip initial all-black frames while leaving UEFI Apple logo (directBoot) until first lit frame."""
+    marker = 'bool bootHandoffDone=false;'
+    if marker in text:
+        return text, False
+    old_field = '    bool dpuScale=false,programmedScale=false,pendingScaled=false,shownScaled=false;\n'
+    new_field = (
+        '    bool dpuScale=false,programmedScale=false,pendingScaled=false,shownScaled=false;\n'
+        '    bool bootHandoffDone=false; uint64_t bootHandoffStartNs=0;\n'
+        '    bool slotHasLitPixel(IOMemoryDescriptor *mem,uint32_t stride,uint32_t w,uint32_t h) {\n'
+        '        if(bootHandoffDone)return true;\n'
+        '        uint64_t nowNs=0;absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);\n'
+        '        if(!bootHandoffStartNs)bootHandoffStartNs=nowNs;\n'
+        '        if(nowNs>=bootHandoffStartNs+15000000000ull){bootHandoffDone=true;return true;}\n'
+        '        if(!mem || !stride || !w || !h)return false;\n'
+        '        IOMemoryMap *m=mem->map(kIOMapReadOnly);if(!m)return true;\n'
+        '        const uint8_t *base=reinterpret_cast<const uint8_t *>(m->getVirtualAddress());\n'
+        '        const size_t len=m->getLength();bool lit=false;\n'
+        '        if(base && len>4u) {\n'
+        '            for(uint32_t sy=1;sy<=4 && !lit;++sy) {\n'
+        '                const uint32_t y=(h*sy)/5u;\n'
+        '                for(uint32_t sx=1;sx<=4 && !lit;++sx) {\n'
+        '                    const uint32_t x=(w*sx)/5u;\n'
+        '                    const size_t off=size_t(y)*stride+size_t(x)*4u;\n'
+        '                    if(off+3u<len && (base[off]|base[off+1u]|base[off+2u]))lit=true;\n'
+        '                }\n'
+        '            }\n'
+        '        } else {lit=true;}\n'
+        '        m->release();if(lit)bootHandoffDone=true;return lit;\n'
+        '    }\n'
+    )
+    text = _replace_exact(text, old_field, new_field, 'bootHandoff_field')
+    old_flip = (
+        '                if(dpuScaledLive) {\n'
+        '                    flipScaled(directSlots[slot].iova,uint32_t(sourceStride),width,height,&directSlots[slot],half);\n'
+        '                    native_legacy_direct[25]=native_legacy_direct[25]+1;\n'
+        '                } else {\n'
+        '                    flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot],half);\n'
+        '                }\n'
+        '                directBoot=false;\n'
+    )
+    new_flip = (
+        '                if(!bootHandoffDone && directBoot && !directSlots[slot].ubwc.active &&\n'
+        '                   !slotHasLitPixel(directSlots[slot].memory,uint32_t(sourceStride),width,height)) {\n'
+        '                    retireSwap(request,true,nowUs());transferred=false;return;\n'
+        '                }\n'
+        '                bootHandoffDone=true;\n'
+        + old_flip
+    )
+    text = _replace_exact(text, old_flip, new_flip, 'bootHandoff_flip_gate')
+    return text, True
+
+
 def patch_text(text: str) -> tuple[str, bool]:
     if MARKER in text:
         text, c1 = _patch_latch_backend_guard(text)
         text, c2 = _patch_latch_vblank_disarm(text)
-        return text, (c1 or c2)
+        text, c3 = _patch_boot_handoff_nonblack(text)
+        return text, (c1 or c2 or c3)
 
     # 1. Expand native_legacy_direct[14] -> [32] and define kScaleWords[]
     text = _replace_exact(
@@ -946,6 +1000,7 @@ def patch_text(text: str) -> tuple[str, bool]:
 
     text, _ = _patch_latch_backend_guard(text)
     text, _ = _patch_latch_vblank_disarm(text)
+    text, _ = _patch_boot_handoff_nonblack(text)
     return text, True
 
 

@@ -306,42 +306,51 @@ extern "C" int nuwa_panel_open(void) {
     return rc;
 }
 
+// Sync Samsung E6 1920Hz PWM / 16-pulse gamma state while holding gDsiLock.
+// DBV == 0 sends 0x51 00 00 and resets gEm16State = -1 so next wake always re-applies gamma.
+// Crossing/starting at <= 325 enables 16-pulse (BD 21 8F, 65 04); >= 332 restores 3-pulse (BD 21 82, 65 01).
+static int syncEm16Locked(volatile uint32_t *dsi, uint32_t clamped) {
+    const nuwa_panel::DcsCmd cmd = nuwa_panel::makeBrightnessCmd(clamped);
+    int rc = 0;
+    if (clamped == 0u) {
+        if (gLastLevel != 0u) {
+            rc = sendSequence(dsi, &cmd, 1) == 0 ? 0 : -3;
+            if (rc == 0) {
+                gLastLevel = 0u;
+                gEm16State = -1;
+                nuwa_panel_stats[26] = 0u;
+            }
+        }
+        return rc;
+    }
+    const int wantEm16 = (clamped <= 325u) ? 1 : 0;
+    if (wantEm16 != gEm16State) {
+        nuwa_panel::DcsCmd emCmds[12];
+        nuwa_panel::buildEm16PulseCmds(wantEm16 == 1, clamped, emCmds);
+        rc = sendSequence(dsi, emCmds, 12) == 0 ? 0 : -3;
+        if (rc == 0) {
+            gEm16State = wantEm16;
+            gLastLevel = clamped;
+            nuwa_panel_stats[26] = clamped;
+        }
+    } else if (clamped != gLastLevel) {
+        rc = sendSequence(dsi, &cmd, 1) == 0 ? 0 : -3;
+        if (rc == 0) {
+            gLastLevel = clamped;
+            nuwa_panel_stats[26] = clamped;
+        }
+    }
+    return rc;
+}
+
 extern "C" int nuwa_panel_level(uint32_t level) {
     const int err = ensureDsi();
     if (err != 0) return err;
     const uint32_t clamped = nuwa_panel::sanitizePanelDbv(level);
     const uint32_t mode = nuwa_panel_stats[1];
     volatile uint32_t *intf = (mode == 122u) ? ensureIntf() : nullptr;
-    const nuwa_panel::DcsCmd cmd = nuwa_panel::makeBrightnessCmd(clamped);
     IOLockLock(gDsiLock);
-    int rc = 0;
-    if (clamped != gLastLevel) {
-        if (clamped > 0u) {
-            const int wantEm16 = (clamped <= 325u) ? 1 : 0;
-            if (wantEm16 != gEm16State) {
-                nuwa_panel::DcsCmd emCmds[12];
-                nuwa_panel::buildEm16PulseCmds(wantEm16 == 1, clamped, emCmds);
-                rc = sendSequence(gDsi, emCmds, 12) == 0 ? 0 : -3;
-                if (rc == 0) {
-                    gEm16State = wantEm16;
-                    gLastLevel = clamped;
-                    nuwa_panel_stats[26] = clamped;
-                }
-            } else {
-                rc = sendSequence(gDsi, &cmd, 1) == 0 ? 0 : -3;
-                if (rc == 0) {
-                    gLastLevel = clamped;
-                    nuwa_panel_stats[26] = clamped;
-                }
-            }
-        } else {
-            rc = sendSequence(gDsi, &cmd, 1) == 0 ? 0 : -3;
-            if (rc == 0) {
-                gLastLevel = clamped;
-                nuwa_panel_stats[26] = clamped;
-            }
-        }
-    }
+    int rc = syncEm16Locked(gDsi, clamped);
     if (rc == 0 && mode == 122u) {
         const bool wantHigh = nuwa_panel::wantsPeakRefreshHyst(clamped, gPeakHigh);
         nuwa_panel_stats[27] = nuwa_panel::kPeakRefreshDbvThreshold;
@@ -470,6 +479,11 @@ extern "C" void sheng_dpu_probe(void) {
         if (rc == 0) {
             gPeakHigh = true;
             gLastSwitchAbs = 0;
+            // kManual120 / kAuto120 resets BD 21 to 3-pulse (0x82); sync software cache and re-apply 16-pulse if low DBV.
+            gEm16State = 0;
+            if (gLastLevel != 0xffffffffu && gLastLevel > 0u && gLastLevel <= 325u) {
+                (void)syncEm16Locked(dsi, gLastLevel);
+            }
         }
         IOLockUnlock(gDsiLock);
         if (rc != 0) {
@@ -675,6 +689,11 @@ extern "C" int nuwa_panel_set_mode(uint32_t newMode) {
         nuwa_panel_stats[25] = nuwa_panel_stats[25] + 1u;
         gPeakHigh = wantHigh;
         gLastSwitchAbs = mach_absolute_time();
+        // Refresh-rate DCS sequence resets BD 21 back to 3-pulse; resync software state and re-apply 16-pulse if low DBV.
+        gEm16State = 0;
+        if (gLastLevel != 0xffffffffu && gLastLevel > 0u && gLastLevel <= 325u) {
+            (void)syncEm16Locked(gDsi, gLastLevel);
+        }
         if (nuwa_panel_stats[2] == 1u && base) {
             const uint32_t updated = wantHigh ? nuwa_panel::halveVsyncCount(base) : base;
             if (updated && mmioRd(intf, nuwa_panel::kTearSyncCfgVsync) != updated) {
