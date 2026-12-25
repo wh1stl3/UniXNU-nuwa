@@ -23,7 +23,7 @@ extern "C" {
 #define SHENG_BATTMGR_OP_USB_SET 0x33u
 #define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_OP_BOARD_SET 0x51u
-#define SHENG_BATTMGR_XM_MTBF_CURRENT 0x5Du  /* 93: SM8550 Xiaomi XM_PROP_MTBF_CURRENT (mA) */
+#define SHENG_BATTMGR_XM_MTBF_CURRENT 0x62u  /* 98 (0x62): nuwa OS4.0.2.0 SM8550 Xiaomi XM_PROP_MTBF_CURRENT (mA), +1 offset vs LineageOS 22.2 */
 #define SHENG_BATTMGR_MTBF_KEEPALIVE_MS 15000u  /* ~15 s periodic keepalive matching iOS 16 NuwaAdsp */
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
