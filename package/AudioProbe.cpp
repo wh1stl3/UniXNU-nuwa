@@ -34,6 +34,7 @@ extern "C" {
 #ifdef NUWA_AUDIO_CS35L41
 #include "NuwaAudioI2cClock.h"
 #include "NuwaAudioPd.h"
+#include "NuwaAudioPolicy.h"
 #include "NuwaCs35Halo.h"
 #endif
 #include "TouchBoard.h"
@@ -882,8 +883,8 @@ bool submit(uint64_t n) {
             int16_t *ring = gAudio.ioa2->speaker_ring;
             for (uint32_t i = 0; i < take; ++i) {
                 const uint32_t idx = (uint32_t)((pos + i) % NATIVE_IOA2_RING_FRAMES) * kChannels;
-                period[2 * i]     = (int16_t)(((int32_t)ring[idx]     * (int32_t)q15) >> 16);
-                period[2 * i + 1] = (int16_t)(((int32_t)ring[idx + 1] * (int32_t)q15) >> 16);
+                period[2 * i]     = nuwa_audio_scale_sample(ring[idx],     (uint16_t)q15);
+                period[2 * i + 1] = nuwa_audio_scale_sample(ring[idx + 1], (uint16_t)q15);
                 ring[idx] = 0;
                 ring[idx + 1] = 0;
             }
@@ -982,7 +983,13 @@ void startOutput() {
     gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
     c->out_frames = 0;
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
-    gAudio.ioa2OutPos = 0;
+    if (gAudio.ioa2) {
+        gAudio.ioa2OutEpoch = __atomic_load_n(&gAudio.ioa2->output_epoch, __ATOMIC_ACQUIRE);
+        const uint64_t cpos = native_ioa2_client_output_pos(NATIVE_IOA2_ROUTE_SPEAKER);
+        gAudio.ioa2OutPos = (cpos >= kPeriodFrames) ? (cpos - kPeriodFrames) : 0;
+    } else {
+        gAudio.ioa2OutPos = 0;
+    }
     gAudio.ioa2DmaPos = 0;
 #endif
     gAudio.inFlight = 0;
@@ -1112,10 +1119,21 @@ void serve(uint32_t ms) {
         }
 #endif
         if (!ms) {
+            uint64_t pendingFrames = 0;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+            if (gAudio.ioa2 && gAudio.ioa2->speaker_ring) {
+                const uint64_t cpos = native_ioa2_client_output_pos(NATIVE_IOA2_ROUTE_SPEAKER);
+                if (cpos > gAudio.ioa2OutPos) pendingFrames = cpos - gAudio.ioa2OutPos;
+            }
+#endif
             // The path stays up kKeepMs after the plug-in stops: the amplifiers' power-up would cut the start of the next sound.
             if (want & ShengAudioOutputRunning) {gAudio.stopAsked = 0; if (!gAudio.running) startOutput();}
+            else if (pendingFrames > 0) {gAudio.stopAsked = 0;}
             else if (gAudio.running && !gAudio.stopAsked) gAudio.stopAsked = nowMs();
-            else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {gAudio.stopAsked = 0; stopOutput();}
+            else if (nuwa_audio_should_stop(0, gAudio.running ? 1 : 0, gAudio.stopAsked, nowMs(), kKeepMs, pendingFrames)) {
+                gAudio.stopAsked = 0;
+                stopOutput();
+            }
             if ((want & ShengAudioInputRunning) && !gAudio.capturing) startInput();
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }

@@ -6,6 +6,7 @@
  *   IRQ1_STATUS1=0x10010, IRQ1_STATUS3=0x10018,
  *   DSP1_CCM_CORE=0x2bc1000, SOFT_RESET=0x2b80010, MPU_LOCK=0x2bc3140. */
 #include "NuwaCs35Halo.h"
+#include "NuwaAudioPolicy.h"
 
 #define CS41_PWR_CTRL1       0x00002014u
 #define CS41_PWR_CTRL2       0x00002018u
@@ -335,11 +336,14 @@ int cs35_halo_resume(const Cs35HaloIo *io, Cs35HaloRuntime *r) {
         !update_word(io, CS41_DAC_PCM1_SRC, 0x7fu, CS41_DAC_SRC_DSP1) ||
         !update_word(io, CS41_NG_CONFIG, 0x3fffu, CS41_NG_SPEAKER) ||
         !update_word(io, CS41_PWR_CTRL2, 0x3700u, 0x3700u) ||
-        !update_word(io, CS41_PWR_CTRL1, 1u, 1u) ||
-        !write_word(io, HALO_MBOX, 0x0b000001u))
+        !update_word(io, CS41_PWR_CTRL1, 1u, 1u))
         return failed(io, r);
-    io->delay_ms(io->context, 2);
     (void)read_word(io, r->cspl_state, &cspl_st);
+    if (nuwa_audio_halo_needs_mbox(cspl_st)) {
+        if (!write_word(io, HALO_MBOX, 0x0b000001u)) return failed(io, r);
+        io->delay_ms(io->context, 2);
+        (void)read_word(io, r->cspl_state, &cspl_st);
+    }
     r->fault_value = cspl_st;
     return 1;
 }
