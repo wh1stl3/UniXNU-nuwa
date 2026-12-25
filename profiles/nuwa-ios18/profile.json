@@ -611,6 +611,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaAudioPolicy.h",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaAudioRetry.h",
           "kind": "source"
         },

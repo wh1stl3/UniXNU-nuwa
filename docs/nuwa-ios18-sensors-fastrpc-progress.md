@@ -43,6 +43,13 @@
 
 - **`sens17` 全栈回归**：`PANEL mode=120 peak=120Hz sw=1 te=16500->8190us dbv=336/328`、`VPU st=6 state=2 err=0 fw=0 rpmh=7 irq=2 | VTPV st=2/1 e=0(0:0)`、`AUDIO st=60 rc=0 ioa2=1/0`、`SPK amps=3 pll=0 err=0`、`UCSI st=9 ready=1 pd=5 chg=2 err=0`、`BAT pct=94% mv=4339 ma=-546`、`WIFI st=17`、`BT st=3`、`HAPTICS st=3`、`FLASH st=2`、`MEM 9198MB`、`DATA st=2 gib=210 er=0`、`THERM 47.9/45.9/46.1°C`；`softwareupdated` 出现 1 次 `sig11`（与 ADSP 无关）。
 - **主机单测**：`test_nuwa_sensors_host`（`-O2 -Wall -Wextra -Werror`）**PASS**。
+- **Wave 2 `q190=0` 专项审计与止损（2026-12-25）**：
+  - 实时核查 `UniXNU-sm8550-common/kits/Sm8550Platform/ipc/QcomQrtr.c`：已完整实现 `QCOM_QRTR_RESUME_TX`（`type = 7`，确认 `confirm` 字段回包）与 `QCOM_QRTR_NEW_SERVER`（`type = 4`）登记，不存在 `enuma` 早期缺失 `RESUME_TX` 的协议缺口。
+  - 实机遥测（`w1_2_wifi.img`）：
+    - `ADSP st=13 err=0 smp=0x6 items=0x30c qmp=0x1704 msg=4963/4860 ch=0x400f`
+    - `QRTR st=3 rx=19 tx=11 lr=7 la=7 bad=0 un=0`（7 次 locator 请求全部应答，`bad=0`，`un=0`）
+    - `SENS st=3 err=0 pers=1/325 wr=0 rpc=1718/1714 q190=0 fnd=0 str=0 ov=2 chip=lsm6dso_0,ak0991x_0_platform,bmp5_0_platform,bmp5_0,tcs3720`
+  - **止损结论**：`apps_std` 反向 RPC（1,718/1,714）与 QRTR 服务定位器（7/7）均已零错误通关，`q190=0` 属于 `sensor_pd` 完成注册表读取后尚未发布 `0x190`（待后续排查物理传感器供电轨/GPIO 或 `sns_reg` 后段初始化依赖）。按止损原则**严禁冒险改动 ADSP/FastRPC 主链**，完整保护 `ADSP st=13 err=0` 与 `AUDIO st=60 rc=0` 稳态基线。
 - **跨仓参考**：已只读 `git fetch` 拉取 `UniXNU-sm8550-common` `origin/main`（`69cbd21`），确认 `kits/Sm8550Platform/sensors/{QcomAlsHidCore.h,QcomQshAls.h,QcomQshPb.h}` 可直接供后续 Stage 3 复用。
 - **设备状态**：按 `BAT ma < 0` 策略与 2 轮止损收口要求，`fe5ed56e` 已安全停在 **`fastboot`**（`battery-voltage: 4362 mV`，`slot b`）。
 
