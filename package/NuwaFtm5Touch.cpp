@@ -523,7 +523,7 @@ void touchThread(void *, wait_result_t) {
         PE_parse_boot_argn("fb-logical-h", &lh, sizeof lh);
         PE_parse_boot_argn("dpu-letterbox", &lbox, sizeof lbox);
         if (lbox && lw == 1284u && lh == 2778u) {
-            nuwa_ftm5_set_letterbox(&st, 1284, 2778);
+            nuwa_ftm5_set_letterbox(&st, 1440, 3116);
         }
     }
     nanoseconds_to_absolutetime(16000000ULL, &gKeepalive.keepaliveIntervalAbs);

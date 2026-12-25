@@ -1002,7 +1002,7 @@ int apple80211(bool set, apple80211req &rq) {
       if (!known) { if (seenCount < 16) strlcpy(seen[seenCount++], key, sizeof seen[0]); log(6, "wifi-net: property %s set (accepted)", key); }
       return 0;
     }
-    case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    case 365: case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
     default: return EOPNOTSUPP;
     }
   }
@@ -1047,13 +1047,14 @@ int apple80211(bool set, apple80211req &rq) {
     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: {
-    // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
+    // While joined, hold scanned BSSIDs for 3600 s (match enuma ec62dd9) so cached scans still feed locationd.
     nw_bss_info &b = out.bss; const int count = nw_wifi_bss_count();
     unsigned &cur = scan_cursor_for_current();
+    const bool joined = (st.state == NW_STA_UP);
     do {
       if (cur >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(cur), &b)) { cur = 0; return EIO; }   // after the last record
       cur++;
-    } while (sheng_wifi_held_stale(b.age_ms));
+    } while (joined ? (b.age_ms > 3600000u) : sheng_wifi_held_stale(b.age_ms));
     fill_result(out.res, b, rq.req_len);
     if (gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", cur, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
     return copy_out(rq, &out.res, sizeof out.res); }
