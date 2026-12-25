@@ -196,6 +196,7 @@ unsigned &scan_cursor_for_current() {
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
+volatile uint64_t gLastDataTrafficMs;
 uint64_t gLastHwScanDoneMs;
 bool gHwScanActive;
 int32_t gLastRssiDbm = -95;
@@ -620,6 +621,7 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
   gRxTail = m; gRxPendingPackets++; gRxPendingBytes += static_cast<uint32_t>(length);
+  if (length >= 128) __atomic_store_n(&gLastDataTrafficMs, continuous_ms(), __ATOMIC_RELAXED);
   if (gRxPendingPackets >= 64) flush_rx();
 }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
@@ -640,7 +642,10 @@ errno_t if_output(ifnet_t, mbuf_t m) {
 #endif
     // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
     if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
-    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
+    else {
+      if (length >= 128) __atomic_store_n(&gLastDataTrafficMs, continuous_ms(), __ATOMIC_RELAXED);
+      ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;
+    }
   }
   mbuf_freem(m);
   return 0;
@@ -896,7 +901,8 @@ int apple80211(bool set, apple80211req &rq) {
       const uint64_t now = continuous_ms();
       if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
-      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
+      const uint64_t lastDataMs = __atomic_load_n(&gLastDataTrafficMs, __ATOMIC_RELAXED);
+      if (!sheng_wifi_scan_on_air_ex(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now, lastDataMs)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gHwScanActive = false; reset_scan_cursors(); gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
