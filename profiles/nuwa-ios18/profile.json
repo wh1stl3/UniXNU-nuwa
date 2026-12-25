@@ -635,6 +635,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaCamRegs.h",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaCamSensorProbe.cpp",
           "kind": "source"
         },
