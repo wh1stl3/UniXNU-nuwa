@@ -30,22 +30,38 @@
 
 ---
 
-## 三、分阶段实施路线图
+## 三、从 `nuwa` 原厂刷机包提取的精确硬件参数（已完成 Phase 0！）
 
-### Phase 0：原厂 DTBO 离线参数提取（前置门禁）
-1. 在 Recovery 或 Android 侧只读提取 `nuwa` 原厂 `dtbo`（绝不写入分区），反编译得到 `qcom,cam-sensor*` 节点。
-2. 逐镜头整理并固化到 `nuwa` 头文件（含出处注释）：
-   - `i2c-freq-mode`、TLMM SDA/SCL GPIO 编号；
-   - `mclk` GPIO 与频率（通常 24 MHz）、`reset` / `avdd` / `dvdd` / `vio` GPIO；
-   - RPMh/PMIC 电源轨名（`bobb*`/`ldob*`/`ldoc*`/`ldom*`）、精确 mV 电压与上电时序延迟；
-   - 预期 Chip ID 寄存器地址与值。
+来源（仅本地只读解包至 `.cache/nuwa-stock-dtbo/`，**零入 Git**）：  
+`D:\Androidphonestuff\nuwa-ota_full-OS4.0.2.0.XMBCNXM-user-17.0-181df98945\payload.bin` → `dtbo.img`（`16.00 MiB`，57 个 overlay）→ **`entry_44_id0_rev0.dts`**（`model = "Qualcomm Technologies, Inc. 8550 nuwa"`）。
+
+已固化至纯 C 头文件 [NuwaCamProbeCore.h](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/package/NuwaCamProbeCore.h)：
+
+| 镜头 (`cell-index`) | 型号 | CCI 总线/Master | `MCLK` GPIO (`19.2 MHz`) | `RESET` GPIO | `gpio-regulator` (固定电压) | `cam_vio` | `cam_vdig` | `cam_vana` | `cam_vaf` / `custom` | `cam_bob` |
+| --- | --- | --- | ---: | ---: | --- | --- | --- | --- | --- | --- |
+| **Wide** (`0`) | IMX989 | `cam_cci0` / `m1` | `102` | `118` | GPIO `69` (`2900 mV`), GPIO `66` (`1800 mV`), GPIO `6` (`5000 mV`, `wide_ois_vaf`) | `L5M` (`ldom5`) | `L2M` (`ldom2`) | GPIO `69` | `L14B` (`ldob14`) | `BOB2` (`2704/2720 mV`) |
+| **Front** (`1`) | OV32C | `cam_cci1` / `m1` | `104` | `120` | —（纯 PMIC，**Phase 1 首选**） | `L5M` (`ldom5`) | `L1M` (**`1104 mV`**) | `L3M` (`ldom3`) | — | — |
+| **Ultra** (`2`) | S5KJN1 | `cam_cci1` / `m0` | `101` | `117` | GPIO `91` (`2800 mV`) | `L5M` (`ldom5`) | `L1C` (`ldoc1`) | GPIO `91` | — | `BOB2` (`2704/2720 mV`) |
+| **Tele** (`3`) | S5KJN1 | `cam_cci0` / `m0` | `103` | `119` | GPIO `57` (`2800 mV`) | `L5M` (`ldom5`) | `L2C` (`ldoc2`) | GPIO `57` | `L16B` (`ldob16`) | `BOB2` (`2704/2720 mV`) |
+
+> **关键发现**：
+> - `nuwa` 4 颗摄像头的 `MCLK`/`RESET`/`AVDD` GPIO 与 `L1M=1104mV`、`BOB2=2704/2720mV` 及 `gpio-regulator@0..4` 电压均已 100% 实锤。
+> - `L2M`/`L3M`/`L5M`/`L1C`/`L2C`/`L14B`/`L16B` 的默认电压不在 DTBO 覆写，位于基础 `kalama` DTB（后续只需继续只读提取 `vendor_boot` 即可补齐，严禁猜测写入）。
+> - `nuwa` 使用直连 `gpio-regulator@0..4` 而非外部 `WL2866D` I2C PMIC。
+
+---
+
+## 四、分阶段实施路线图
+
+### Phase 0：原厂 DTBO 离线参数提取（已完成）
+- 已从 `OS4.0.2.0.XMBCNXM` `payload.bin` 提取 `dtbo.img` 并反编译 `entry_44_id0_rev0.dts`。
+- 剩余小项：从 `vendor_boot` 基础 `kalama` DTB 补齐 `ldom2/3/5`、`ldoc1/2`、`ldob14/16` 默认 mV。
 
 ### Phase 1：最小传感器 ID 探测（默认关闭门控 `nuwa-cam-probe=1`）
-- **文件规划**：`package/NuwaCamSensorProbe.cpp`（纯探测，默认关闭，不改 `BOOT_ARGS`）。
-- **安全机制**：
-  - 仅在显式传递 `nuwa-cam-probe=1` 时启动；
+- 头文件 [NuwaCamProbeCore.h](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/package/NuwaCamProbeCore.h) 已就绪并通过主机单测。
+- 补齐基础 DTB 电压后，新建 `package/NuwaCamSensorProbe.cpp`（默认关闭，仅显式传递 `nuwa-cam-probe=1` 时启动）：
   - 从最简单的单摄开始（优先前摄 `OV32C`），**逐路投票电源轨**；
-  - 共享电源轨一旦拉起永不关闭；
+  - 共享电源轨（`bobb2`/`ldom5`/`ldob14`/`ldob16`/`ldoc2`）一旦拉起永不关闭；
   - 使用 TLMM 开漏 I2C 读取传感器 Chip ID（无需提前点亮复杂 CCI/Titan 时钟）；
   - 导出 `CAM st=<stage> id=0x<chipid> err=<rc>` 到 `COM3 status`，确保零回归。
 
