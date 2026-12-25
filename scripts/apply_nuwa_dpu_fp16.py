@@ -104,7 +104,7 @@ def patch_text(text: str) -> tuple[str, bool]:
         'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}',
         'extern "C" {volatile uint32_t native_legacy_direct[32]; volatile uint64_t native_legacy_last_display_wait;}\n'
         '// DPU 9.0 QSEED3Lite words modified in scaled mode and restored on return to boot GOP.\n'
-        'static constexpr uint32_t kScaleWords[]={0x00,0x04,0x08,0x0c,0x38,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,\n'
+        'static constexpr uint32_t kScaleWords[]={0x00,0x08,0x0c,0x10,0x38,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,\n'
         '    0xa10,0xa14,0xa18,0xa1c,0xa20,0xa40,0xa44,0xa48,0xa90,0xa94,0xa98,0xa9c,0xa04};',
         'native_legacy_direct_32',
     )
@@ -500,10 +500,10 @@ def patch_text(text: str) -> tuple[str, bool]:
         '        const uint32_t size=pipeSize(srcW,srcH);\n'
         '        mdp[(vig+0x08)/4]=srcX;\n'
         '        mdp[(vig+0x00)/4]=size;\n'
-        '        mdp[(vig+0x04)/4]=size;\n'
-        '        mdp[(vig+0x0c)/4]=(outY<<16)|outX;\n'
-        '        mdp[(vig+0x38)/4]=bootOpVal;\n'
-        '        mdp[(vig+0xa04)/4]=0;\n'
+        '        mdp[(vig+0x0c)/4]=size;\n'
+        '        mdp[(vig+0x10)/4]=(outY<<16)|outX;\n'
+        '        mdp[(vig+0x38)/4]=bootOpVal&~(1u<<31);\n'
+        '        mdp[(vig+0xa04)/4]=0u;\n'
         '    }\n'
         '    void flipScaled(uint32_t iova,uint32_t stride,uint32_t canvasW,uint32_t canvasH,const DirectSlot *slot=nullptr,bool isFp16=false) {\n'
         '        const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};\n'
