@@ -35,6 +35,12 @@ def main() -> int:
         'NativeRamBlock.cpp',
         'persistent store initialised for this seed',
     )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/RamBlock',
+        BOARD_ROOT / 'patches/components/RamBlock-nuwa-readv8.patch',
+        'NativeRamBlock.cpp',
+        'kReadExtra = 7',
+    )
     sync_private_copy(UPSTREAM_ROOT / 'drivers/Adreno740', ctx.tree / 'drivers/Adreno740')
     am_link = ctx.tree / 'drivers/AdrenoMetal'
     if not am_link.exists() and not am_link.is_symlink():

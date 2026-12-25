@@ -107,12 +107,24 @@ def main() -> int:
         'NativeUfs.cpp',
         'gReadvBatches',
     )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/ShengUfs',
+        BOARD_ROOT / 'patches/components/ShengUfs-nuwa-readpipe8.patch',
+        'RootCommands.h',
+        'kReadPipe = 8',
+    )
     sync_private_copy(UPSTREAM_ROOT / 'drivers/RamBlock', ctx.tree / 'drivers/RamBlock')
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',
         BOARD_ROOT / 'patches/components/RamBlock-nuwa-auto-init.patch',
         'NativeRamBlock.cpp',
         'persistent store initialised for this seed',
+    )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/RamBlock',
+        BOARD_ROOT / 'patches/components/RamBlock-nuwa-readv8.patch',
+        'NativeRamBlock.cpp',
+        'kReadExtra = 7',
     )
     shutil.copy2(
         BOARD_ROOT / 'package/nuwa-ramblock/NuwaDataDelta.h',
