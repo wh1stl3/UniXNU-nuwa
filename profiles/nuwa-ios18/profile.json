@@ -178,7 +178,19 @@
           "kind": "patched-source"
         },
         {
+          "path": "patches/components/ShengUfs-nuwa-readv-stats.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/components/ShengUfs-nuwa-readpipe8.patch",
+          "kind": "patched-source"
+        },
+        {
           "path": "patches/components/RamBlock-nuwa-auto-init.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/components/RamBlock-nuwa-readv8.patch",
           "kind": "patched-source"
         },
         {

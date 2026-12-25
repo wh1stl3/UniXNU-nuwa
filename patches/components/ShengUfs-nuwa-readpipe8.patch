@@ -1,0 +1,11 @@
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -575,7 +575,7 @@
+ // that cannot go this way (larger than one command, no slot free, its issue or completion failed) is read on its own by hostRead4k, with
+ // that path's retries. Every run is checked before anything is issued.
+ struct UfsReadRun { uint64_t lba; uint32_t blocks; void *dst; };
+-static constexpr unsigned kReadPipe = 4;
++static constexpr unsigned kReadPipe = 8;
+ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned count)
+ {
+   if (!gHost.ready || (count && !runs)) return kIOReturnBadArgument;
