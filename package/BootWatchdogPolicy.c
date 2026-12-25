@@ -29,7 +29,7 @@ static const char policy_tail[]="</dict></plist>\n";
 // Pass nuwa-ids=0 to isolate identityservicesd explicitly if needed.
 static const char lite_ids_job[]="com.apple.identityservicesd";
 static const char lite_jobs[]=
- "com.apple.locationd,com.apple.CommCenter,"
+ "com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
@@ -110,6 +110,99 @@ static int append_job_state(const char **cursor,int disabled) {
   if(strlcat(policy,disabled?"</key><true/>":"</key><false/>",sizeof(policy))>=sizeof(policy))return EINVAL;
  }
  *cursor=*e?e+1:e;return 0;
+}
+
+static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
+ static const struct {
+  const char *path;
+  uid_t uid;
+  gid_t gid;
+  mode_t mode;
+ } dirs[]={
+  {"/private/var/root", 0, 0, 0755},
+  {"/private/var/root/Library", 0, 0, 0755},
+  {"/private/var/root/Library/Preferences", 0, 0, 0755},
+  {"/private/var/root/Library/Caches", 0, 0, 0755},
+  {"/private/var/root/Library/Caches/locationd", 0, 0, 0755},
+  {"/private/var/db/locationd", 0, 0, 0755},
+  {"/private/var/db/timed", 266, 266, 0755},
+  {"/private/var/db/timed/Library", 266, 266, 0755},
+  {"/private/var/db/timed/Library/Preferences", 266, 266, 0755},
+  {"/private/var/db/timezone", 0, 0, 0755},
+  {"/private/var/mobile/Library/locationd", 501, 501, 0755},
+ };
+ // Preserve cache-mount env slots at scratch+0x400, +0x500, +0x600: only use +0x000 and +0x100 (< +0x300).
+ for(unsigned i=0;i<sizeof(dirs)/sizeof(dirs[0]);++i) {
+  int32_t result=0;
+  if(copyout(dirs[i].path,scratch,strlen(dirs[i].path)+1)!=0)continue;
+  struct mkdir_args md={.path=scratch,.mode=dirs[i].mode};
+  int err=mkdir(p,&md,&result);
+  if(err!=0 && err!=EEXIST)continue;
+  struct open_args op={.path=scratch,.flags=O_RDONLY|O_DIRECTORY|O_NOFOLLOW,.mode=0};
+  if(open(p,&op,&result)==0) {
+   int dfd=result;
+   struct fchown_args ow={.fd=dfd,.uid=dirs[i].uid,.gid=dirs[i].gid};
+   struct fchmod_args md_arg={.fd=dfd,.mode=dirs[i].mode};
+   struct close_args cl={.fd=dfd};
+   (void)fchown(p,&ow,&result);
+   (void)fchmod(p,&md_arg,&result);
+   (void)sys_close(p,&cl,&result);
+  }
+ }
+ static const char timed_xml[]=
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+  "<plist version=\"1.0\"><dict>"
+  "<key>TMAutomaticTimeEnabled</key><true/>"
+  "<key>TMAutomaticTimeOnlyEnabled</key><true/>"
+  "<key>TMAutomaticTimeZoneEnabled</key><false/>"
+  "</dict></plist>\n";
+ static const char loc_xml[]=
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+  "<plist version=\"1.0\"><dict>"
+  "<key>LocationServicesEnabledIn8.0</key><true/>"
+  "</dict></plist>\n";
+ static const struct {
+  const char *path;
+  const char *xml;
+  size_t len;
+  uid_t uid;
+  gid_t gid;
+ } seeds[]={
+  {"/private/var/db/timed/Library/Preferences/com.apple.timed.plist", timed_xml, sizeof(timed_xml)-1, 266, 266},
+  {"/private/var/db/timed/com.apple.timed.plist", timed_xml, sizeof(timed_xml)-1, 266, 266},
+  {"/private/var/mobile/Library/Preferences/com.apple.timed.plist", timed_xml, sizeof(timed_xml)-1, 501, 501},
+  {"/private/var/mobile/Library/Preferences/com.apple.locationd.plist", loc_xml, sizeof(loc_xml)-1, 501, 501},
+  {"/private/var/root/Library/Preferences/com.apple.locationd.plist", loc_xml, sizeof(loc_xml)-1, 0, 0},
+ };
+ for(unsigned i=0;i<sizeof(seeds)/sizeof(seeds[0]);++i) {
+  int32_t result=0;
+  if(copyout(seeds[i].path,scratch,strlen(seeds[i].path)+1)!=0)continue;
+  struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,.mode=0644};
+  if(open(p,&op,&result)==0) {
+   int tfd=result;
+   if(copyout(seeds[i].xml,scratch+0x100,seeds[i].len)==0) {
+    struct write_args wr={.fd=tfd,.cbuf=scratch+0x100,.nbyte=seeds[i].len};
+    user_ssize_t written=0;
+    (void)write(p,&wr,&written);
+   }
+   struct fchown_args ow={.fd=tfd,.uid=seeds[i].uid,.gid=seeds[i].gid};
+   struct fchmod_args md_arg={.fd=tfd,.mode=0644};
+   struct close_args cl={.fd=tfd};
+   (void)fchown(p,&ow,&result);
+   (void)fchmod(p,&md_arg,&result);
+   (void)sys_close(p,&cl,&result);
+  }
+ }
+ static const char tz_target[]="/var/db/timezone/zoneinfo/Asia/Shanghai";
+ static const char tz_link[]="/private/var/db/timezone/localtime";
+ int32_t result=0;
+ if(copyout(tz_target,scratch,sizeof(tz_target))==0 &&
+    copyout(tz_link,scratch+0x100,sizeof(tz_link))==0) {
+  struct symlink_args sa={.path=scratch,.link=scratch+0x100};
+  (void)symlink(p,&sa,&result);
+ }
 }
 
 static int append_job(const char **cursor) {return append_job_state(cursor,1);}
@@ -201,6 +294,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
    else if(error==EEXIST)error=0;
   }
  }
+ if(!error)nuwa_seed_time_and_location(p,scratch);
  sheng_watchdog_policy_status=error;
  if(lite==2 && !error)printf("sheng launch policy: disabled com.apple.iconservices.iconservicesagent\n");
  printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
