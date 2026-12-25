@@ -631,6 +631,22 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaCamProbeCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCamSensorProbe.cpp",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCameraProbe.cpp",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCameraService.cpp",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaFtm5Core.h",
           "kind": "source"
         },

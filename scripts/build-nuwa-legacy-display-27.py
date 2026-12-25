@@ -483,6 +483,9 @@ compile_cpp(KITS / 'ThermalProbe.cpp', OUT / 'ThermalProbe.o', ('-I', str(KITS))
 compile_cpp(KITS / 'NuwaPanelProbe.cpp', OUT / 'NuwaPanelProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaHapticsProbe.cpp', OUT / 'NuwaHapticsProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaFlashProbe.cpp', OUT / 'NuwaFlashProbe.o', ('-I', str(KITS)))
+compile_cpp(KITS / 'NuwaCamSensorProbe.cpp', OUT / 'NuwaCamSensorProbe.o', ('-I', str(KITS)))
+compile_cpp(KITS / 'NuwaCameraProbe.cpp', OUT / 'NuwaCameraProbe.o', ('-I', str(KITS)))
+compile_cpp(KITS / 'NuwaCameraService.cpp', OUT / 'NuwaCameraService.o', ('-I', str(KITS)))
 dpu9_sources = []
 compile_cpp(KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS)))
 vblank_sources = [KITS / 'NuwaVblank.cpp']
@@ -1098,7 +1101,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'KeyStoreProbe.o', keyevents_late,
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
+     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaCamSensorProbe.o', OUT / 'NuwaCameraProbe.o', OUT / 'NuwaCameraService.o', OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
 
 if ENABLE_QCA_BT:
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
@@ -1165,6 +1168,10 @@ sources = [
     KITS / 'NuwaHapticsCore.h',
     KITS / 'NuwaFlashProbe.cpp',
     KITS / 'NuwaFlashCore.h',
+    KITS / 'NuwaCamSensorProbe.cpp',
+    KITS / 'NuwaCamProbeCore.h',
+    KITS / 'NuwaCameraProbe.cpp',
+    KITS / 'NuwaCameraService.cpp',
     KITS / 'GpuPowerProbe.cpp',
     KITS / 'GpuPowerBoard.h',
     KITS / 'NuwaStage1Stubs.cpp',
