@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # nuwa (iOS 18.6.2 22G100, Adreno 740): NativeAdrenoMetalV2 upgrade
-# 1. wallpaper-freeze=1: park redundant Poster/Wallpaper extension GPU commits after 8 frames
-#    (adapted from UniXNU-enuma patches/native-metal/0016-a650-wallpaper-freeze-ubwc-optin.diff, no A650 UBWC hunks).
-# 2. backboardd externalUpdate thread tracking: replace pthread_main_np() checks with tracked CA Render Server thread
+# (Wave 1: wallpaper-freeze 8-frame permanent park REVERTED to restore dynamic wallpaper transitions/color switch/picker.)
+# 1. backboardd externalUpdate thread tracking: replace pthread_main_np() checks with tracked CA Render Server thread
 #    so _rtSubmitExecutor offload activates on iOS backboardd
 #    (adapted from UniXNU-enuma patches/native-metal/0014-a650-perf-ws-offload-inline-sched-fast-prologue.diff).
-# 3. inline scheduledHandlers for WindowServer/backboardd when completionQueue == nil.
-# 4. Enable -flto=thin on C++/ObjC++ TUs in build-native-metal-ios18.py (Rust already uses fat LTO).
+# 2. inline scheduledHandlers for WindowServer/backboardd when completionQueue == nil.
+# 3. Enable -flto=thin on C++/ObjC++ TUs in build-native-metal-ios18.py (Rust already uses fat LTO).
 --- /Users/wh1stl3/ios18-rt/NativeAdrenoMetalV2-ios18.mm.bak-pre-t1	2026-12-24 19:56:29
 +++ /Users/wh1stl3/ios18-rt/NativeAdrenoMetalV2-ios18.mm	2026-12-25 14:00:55
 @@ -2900,11 +2900,39 @@
