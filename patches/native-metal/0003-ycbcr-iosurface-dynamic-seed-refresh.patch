@@ -1,0 +1,173 @@
+--- a/NativeAdrenoMetalV2-ios18.mm
++++ b/NativeAdrenoMetalV2-ios18.mm
+@@ -7370,9 +7370,21 @@
+             return nil;
+         }
+         if (activeHit) {
++            const BOOL actNonCoh = (activeHit->_res.coherency_mode != NM_COHERENCY_OWNED_COHERENT);
++            const uint32_t actSeed = actNonCoh ? IOSurfaceGetSeed(iosurface) : 0u;
++            const BOOL actNeedSync = actNonCoh && activeHit->_res.token_id != 0 &&
++                (actSeed != activeHit->_lastSyncedSeed || actSeed == 0u);
++            const NmV2ResourceInfo actRes = activeHit->_res;
+             activeHit->_refCount += 1u;
+             _diagIoSurfaceActiveHits += 1ULL;
+             [_ioSurfaceRootCond unlock];
++            if (actNeedSync) {
++                (void)nm_v2_resource_mark_cpu_written(
++                    _dev, actRes.token_id, actRes.token_generation, actRes.token_kind, actRes.token_flags);
++                [_ioSurfaceRootCond lock];
++                activeHit->_lastSyncedSeed = actSeed;
++                [_ioSurfaceRootCond unlock];
++            }
+             return activeHit;
+         }
+         if (needPurgeQueryForIdle) {
+@@ -10899,6 +10911,12 @@
+     NSUInteger _heapOffset;
+     uint64_t _heapAllocSize;
+     IOSurfaceRef _iosurface;
++    IOSurfaceRef _ycbcrIosurface;
++    uint32_t _ycbcrLastSeed;
++    BOOL _ycbcrFullRange;
++    uint8_t *_ycbcrScratch;
++    size_t _ycbcrScratchBytes;
++    os_unfair_lock _ycbcrLock;
+     NSUInteger _iosurfacePlane;
+     NSUInteger _rotation;
+     NSUInteger _bytesPerRow;
+@@ -15411,6 +15429,77 @@
+     if (_parentTexture) return [_parentTexture _effectiveIoSurface];
+     return nullptr;
+ }
++- (void)nmRefreshYCbCrFromIOSurfaceForced:(BOOL)forced {
++    IOSurfaceRef surf = _ycbcrIosurface;
++    if (!surf) return;
++    const uint32_t fastSeed = IOSurfaceGetSeed(surf);
++    if (!forced && fastSeed != 0u && fastSeed == _ycbcrLastSeed) return;
++    os_unfair_lock_lock(&_ycbcrLock);
++    const uint32_t curSeed = IOSurfaceGetSeed(surf);
++    if (!forced && curSeed != 0u && curSeed == _ycbcrLastSeed) {
++        os_unfair_lock_unlock(&_ycbcrLock);
++        return;
++    }
++    const size_t w = _desc ? _desc.width : 0;
++    const size_t h = _desc ? _desc.height : 0;
++    const size_t needBytes = w * h * 4u;
++    if (w > 0 && h > 0 && w <= 4096 && h <= 4096 && needBytes > 0) {
++        if (_ycbcrScratchBytes < needBytes) {
++            uint8_t *nb = (uint8_t *)realloc(_ycbcrScratch, needBytes);
++            if (nb) {
++                _ycbcrScratch = nb;
++                _ycbcrScratchBytes = needBytes;
++            }
++        }
++        if (_ycbcrScratch && IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
++            const uint8_t *yBase = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 0);
++            const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
++            const size_t yH = IOSurfaceGetHeightOfPlane(surf, 0);
++            const uint8_t *uvBase = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 1);
++            const size_t uvBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 1);
++            const size_t uvH = IOSurfaceGetHeightOfPlane(surf, 1);
++            const size_t uvW = IOSurfaceGetWidthOfPlane(surf, 1);
++            const BOOL fullRange = _ycbcrFullRange;
++            BOOL converted = NO;
++            if (yBase && uvBase && yBpr >= w && yH >= h && uvBpr >= ((w + 1u) / 2u) * 2u && uvH >= (h + 1u) / 2u && uvW > 0) {
++                for (size_t row = 0; row < h; ++row) {
++                    const uint8_t *yRow = yBase + row * yBpr;
++                    const uint8_t *uvRow = uvBase + (row >> 1) * uvBpr;
++                    uint8_t *dst = _ycbcrScratch + row * w * 4u;
++                    for (size_t col = 0; col < w; ++col) {
++                        const int Y = (int)yRow[col];
++                        const size_t uvc = (col >> 1) * 2u;
++                        const int Cb = (int)uvRow[uvc] - 128;
++                        const int Cr = (int)uvRow[uvc + 1u] - 128;
++                        int r, g, b;
++                        if (fullRange) {
++                            r = Y + ((403 * Cr) >> 8);
++                            g = Y - ((48 * Cb + 120 * Cr) >> 8);
++                            b = Y + ((475 * Cb) >> 8);
++                        } else {
++                            const int C = 298 * (Y - 16);
++                            r = (C + 459 * Cr + 128) >> 8;
++                            g = (C - 55 * Cb - 136 * Cr + 128) >> 8;
++                            b = (C + 541 * Cb + 128) >> 8;
++                        }
++                        dst[0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
++                        dst[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
++                        dst[2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
++                        dst[3] = 255u;
++                        dst += 4;
++                    }
++                }
++                converted = YES;
++            }
++            IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
++            if (converted) {
++                [self replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:_ycbcrScratch bytesPerRow:w * 4u];
++                _ycbcrLastSeed = curSeed;
++            }
++        }
++    }
++    os_unfair_lock_unlock(&_ycbcrLock);
++}
+ - (IOSurfaceRef)iosurface { return _iosurface; }
+ - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+ - (NSUInteger)bufferOffset { return _bufferOffset; }
+@@ -17569,6 +17658,15 @@
+     }
+     _iosurfaceShadowRoot = nil;
+     _plane1ShadowRoot = nil;
++    if (_ycbcrIosurface) {
++        CFRelease(_ycbcrIosurface);
++        _ycbcrIosurface = nullptr;
++    }
++    if (_ycbcrScratch) {
++        free(_ycbcrScratch);
++        _ycbcrScratch = nullptr;
++        _ycbcrScratchBytes = 0;
++    }
+     if (_iosurface) {
+         if (_iosurfaceUseCounted) {
+             IOSurfaceDecrementUseCount(_iosurface);
+@@ -33985,6 +34083,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrIosurface != nullptr, 0)) [t nmRefreshYCbCrFromIOSurfaceForced:NO];
+     if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
+         NMV2Texture *baseTex = t;
+         while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+@@ -36449,6 +36548,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrIosurface != nullptr, 0)) [t nmRefreshYCbCrFromIOSurfaceForced:NO];
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
+@@ -36633,6 +36733,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrIosurface != nullptr, 0)) [t nmRefreshYCbCrFromIOSurfaceForced:NO];
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
+@@ -41880,6 +41981,17 @@
+                 bd.storageMode = MTLStorageModeShared;
+                 id<MTLTexture> tex = [self newTextureWithDescriptor:bd];
+                 if (tex) {
++                    NMV2Texture *nt = nm_v2_as_texture(tex);
++                    if (nt) {
++                        nt->_ycbcrIosurface = (IOSurfaceRef)CFRetain(iosurface);
++                        nt->_ycbcrFullRange = fullRange;
++                        nt->_ycbcrLock = OS_UNFAIR_LOCK_INIT;
++                        nt->_ycbcrScratch = bgra;
++                        nt->_ycbcrScratchBytes = w * h * 4u;
++                        nt->_ycbcrLastSeed = IOSurfaceGetSeed(iosurface);
++                        [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bgra bytesPerRow:w * 4u];
++                        return tex;
++                    }
+                     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bgra bytesPerRow:w * 4u];
+                     free(bgra);
+                     return tex;

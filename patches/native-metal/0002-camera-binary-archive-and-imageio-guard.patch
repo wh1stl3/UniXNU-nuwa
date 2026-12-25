@@ -1,0 +1,54 @@
+From: nuwa iOS 18.6.2 (22G100) camera bring-up
+Subject: [PATCH] NativeAdrenoMetalV2: scoped empty NMV2BinaryArchive fallback for Camera/CameraUI & ImageIO HDR guard
+
+Source attribution: adapted from pubglite55-UniXNU-nuwa
+  patches/adrenometal/0006-binary-archive-empty-fallback.patch
+  patches/adrenometal/0007-imageio-hdr-library-reject.patch
+License: BSD-2-Clause-Patent
+
+Fixes Camera.app (CameraUI) immediate SIGABRT (NSInvalidArgumentException) when
+ShutterLiquid.metallib is loaded via -[MTLDevice newBinaryArchiveWithDescriptor:error:]
+and placed directly into @[archive] without a nil check, while leaving QuartzCore /
+backboardd behavior untouched, and lets ImageIO's HDRMetalContext fall back cleanly
+to its SIMD CPU converter for HEIC/JPEG capture & viewing.
+
+--- a/NativeAdrenoMetalV2-ios18.mm
++++ b/NativeAdrenoMetalV2-ios18.mm
+@@ -43677,6 +43677,11 @@
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
+     if (!filepath || filepath.length == 0) {
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib filepath is empty");
+         return nil;
+     }
++    // AdrenoMetal has no MTLArgumentEncoder: let ImageIO HDRMetalContext fall back to SIMD CPU.
++    if ([filepath containsString:@"/ImageIO.framework/"]) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ImageIO HDR Metal disabled");
++        return nil;
++    }
+     NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
+@@ -47953,9 +47958,21 @@
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                  error:(NSError **)error {
+-    (void)descriptor;
+-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
++    NSString *path = descriptor.url ? descriptor.url.path : nil;
++    if (path && [path containsString:@"/ImageIO.framework/"]) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ImageIO HDR Metal disabled");
++        return nil;
++    }
++    // Only return an empty NMV2BinaryArchive for CameraUI / Camera.app (ShutterLiquid.metallib),
++    // which inserts the archive into @[archive] without a nil check. Do NOT alter QuartzCore/backboardd.
++    NSString *proc = [NSProcessInfo processInfo].processName;
++    if (descriptor.url && descriptor.url.isFileURL &&
++        ((path && ([path containsString:@"CameraUI"] || [path containsString:@"ShutterLiquid"])) ||
++         (proc && [proc isEqualToString:@"Camera"]))) {
++        NMV2BinaryArchive *arch = [[NMV2BinaryArchive alloc] init];
++        arch->_device = self;
++        if (error) *error = nil;
++        return (id<MTLBinaryArchive>)arch;
++    }
+     if (error) {
+         *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+     }
+     return nil;
+ }

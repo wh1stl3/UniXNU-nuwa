@@ -87,6 +87,10 @@ text_fixups = [
   "MobilePhone,5f58c,9f6a2b71,9fa22c71",
   "InCallService,460d8,9f6a2b71,9fa22c71",
   "InCallService,461ac,9f6a2b71,9fa22c71",
+  # D64AP (22G100) CameraUI: align capabilities with Path B1 still-photo HAL (Iris=0, CTM=0, QualityPrioritization=Speed=1)
+  "dyld_shared_cache_arm64e.31,69c5228,f403801a,14008052",
+  "dyld_shared_cache_arm64e.31,69c5244,f80300aa,180080d2",
+  "dyld_shared_cache_arm64e.31,6a54140,e20300aa,220080d2",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []
@@ -147,6 +151,13 @@ skip_setup = true
 wallpapers = []
 gpu_addon = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+
+# 来源: pubglite55-UniXNU-nuwa/board.toml (BSD-2-Clause-Patent)
+# CoreImage in cameracaptured (PrewarmThreadSafeSBPs -> PortraitFilters) fails with CI Metal enabled on 22G100;
+# disable CI Metal & SDOF prewarming for cameracaptured only, keeping Metal for Camera/backboardd.
+[payload.runtime.launchd_job_environment."com.apple.cameracaptured"]
+"CI_ENABLE_METAL_GPU" = "0"
+"CI_SKIP_PREWARMING_SDOF_RENDERING" = "1"
 
 [userdata]
 # Read-only GPT dump of the userdata entry (sda32, LUN 0) taken from the running device in recovery on 2026-11-07;

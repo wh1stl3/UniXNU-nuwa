@@ -1,5 +1,10 @@
-Third-party app bundle validation fallback, csops XML entitlements fallback, and
-ShengAudioUserClient kobject map grant (nuwa iOS 18.6.2 22G100).
+Third-party app bundle validation fallback, csops XML entitlements fallback,
+ShengAudioUserClient kobject map grant, and NuwaCameraUserClient sandbox/kobject grant
+(nuwa iOS 18.6.2 22G100).
+Camera UserClient grant adapted from Kerfand-UniXNU-fuxi:
+  patches/xnu/fuxi-adreno-sandbox.patch
+  patches/xnu/fuxi-vt-kobj-grant.patch
+License: BSD-2-Clause-Patent
 Behavioral additions guarded with #if DEVELOPMENT || DEBUG for XnuPrelink RELEASE parity.
 
 diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
@@ -43,16 +48,54 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index e8556b2..e9e0b4d 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4380,7 +4380,8 @@ extern "C" boolean_t
+@@ -4380,7 +4380,17 @@ extern "C" boolean_t
  native_adreno_connect_granted(io_object_t obj)
  {
  	IOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);
 -	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient");
 +	return client && (0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient") ||
-+	    0 == strcmp(client->getMetaClass()->getClassName(), "ShengAudioUserClient"));
++	    0 == strcmp(client->getMetaClass()->getClassName(), "ShengAudioUserClient") ||
++	    0 == strcmp(client->getMetaClass()->getClassName(), "NuwaCameraUserClient"));
++}
++
++extern "C" boolean_t native_camera_connect_granted(io_object_t obj);
++extern "C" boolean_t
++native_camera_connect_granted(io_object_t obj)
++{
++	IOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);
++	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "NuwaCameraUserClient");
  }
  
  kern_return_t
+diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
+index ef76ea4..7a91c22 100644
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -132,19 +132,22 @@ iokit_lookup_connect_port(
+ 
+ /* io_connect_map_memory_into_task (2863) and io_connect_unmap_memory_from_task (2864) on the native GPU driver's user client:
+  * allowed past the sandbox's kobject filter (ipc_kobject_server_internal). Any other routine or object: false. */
+ extern boolean_t native_adreno_connect_granted(io_object_t obj);
++extern boolean_t native_camera_connect_granted(io_object_t obj);
+ boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
+ boolean_t
+ native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id)
+ {
+-	if ((msgh_id != 2863 && msgh_id != 2864) || !IP_VALID(port) || ip_kotype(port) != IKOT_IOKIT_CONNECT) {
++	if (!IP_VALID(port) || ip_kotype(port) != IKOT_IOKIT_CONNECT) {
+ 		return FALSE;
+ 	}
+ 	io_object_t obj = iokit_lookup_connect_port(port);
+ 	if (!obj) {
+ 		return FALSE;
+ 	}
+-	boolean_t granted = native_adreno_connect_granted(obj);
++	/* nuwa (adapted from fuxi-vt-kobj-grant.patch): allow all IKOT_IOKIT_CONNECT routines on NuwaCameraUserClient. */
++	boolean_t granted = native_camera_connect_granted(obj) ||
++	    ((msgh_id == 2863 || msgh_id == 2864) && native_adreno_connect_granted(obj));
+ 	iokit_remove_connect_reference(obj);
+ 	return granted;
+ }
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 index f356cc7..71222e4 100644
 --- a/security/mac_vfs.c
