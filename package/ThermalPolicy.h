@@ -76,8 +76,8 @@ static inline uint32_t sheng_cpufreq_mem_tier(
  * - Board safety overrides always win: SLEEPING (4) -> E floor / P 50%; TRAPPING (3) -> E floor / P 65%.
  * - E-cluster (d0, 3xA510) sheds power FIRST (72/76/80 C domain or 78/82/86 C p_hot), freeing SoC thermal
  *   budget for Gold (d1) and Prime X3 (d2) before chassis skin/battery temperatures climb past ~37 C.
- * - Gold (d1) stays 100% below 78 C and ramps smoothly 100% -> 60% across 78..88 C (HW LMh regulates sub-ms).
- * - Prime (d2) stays 100% below 80 C and ramps smoothly 100% -> 60% across 80..90 C.
+ * - Gold (d1) stays 100% below 76 C and ramps smoothly 100% -> 45% across 76..86 C (HW LMh regulates sub-ms).
+ * - Prime (d2) stays 100% below 78 C and ramps smoothly 100% -> 45% across 78..88 C.
  * - DDR mem-thermal active (>= 80 C, clears < 75 C) bounds d1/d2 to <= 80% and d0 to <= 66%. */
 static inline uint32_t sheng_thermal_domain_cap_pct(
     unsigned domain,
@@ -115,14 +115,14 @@ static inline uint32_t sheng_thermal_domain_cap_pct(
     }
 
     if (domain == 1u) {
+        if (domain_mc != THERMAL_NONE && domain_mc >= 76000) {
+            if (domain_mc >= 86000) pct = 45u;
+            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 76000) * 55ull) / 10000ull);
+        }
+    } else {
         if (domain_mc != THERMAL_NONE && domain_mc >= 78000) {
             if (domain_mc >= 88000) pct = 45u;
             else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 78000) * 55ull) / 10000ull);
-        }
-    } else {
-        if (domain_mc != THERMAL_NONE && domain_mc >= 80000) {
-            if (domain_mc >= 90000) pct = 45u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 80000) * 55ull) / 10000ull);
         }
     }
 

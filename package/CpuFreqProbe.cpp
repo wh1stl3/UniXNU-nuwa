@@ -44,6 +44,7 @@ bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 extern volatile uint32_t armcpu_cpu_init_completed;
 extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
+extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
@@ -916,7 +917,7 @@ void governorThread(void *, wait_result_t) {
                 const uint32_t polFloor = nuwa_cpufreq_domain_floor_pct(
                     d, heavyFraming ? 1 : 0, boost ? 1 : 0, displayOn ? 1 : 0, quietNs[d]);
                 if (polFloor > 0u) {
-                    const uint32_t effFloor = boost ? (polFloor < 85u ? 85u : polFloor) : polFloor;
+                    const uint32_t effFloor = boost ? (polFloor < NUWA_CPUFREQ_TOUCH_FLOOR_PCT ? NUWA_CPUFREQ_TOUCH_FLOOR_PCT : polFloor) : polFloor;
                     while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * effFloor) ++want;
                 }
             } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
@@ -1017,6 +1018,14 @@ void governorThread(void *, wait_result_t) {
         else if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
         snapshotL3();
         snapshotMemBcm();
+        if (&sheng_sched_low_power) {
+            const uint32_t pLevel = capSnap ? capSnap->pressure_level : 0u;
+            const bool wantLp = (pHotMc != kThermalNone && pHotMc >= 78000) || pLevel >= 2u;
+            const bool clearLp = (pHotMc == kThermalNone || pHotMc < 74000) && pLevel < 2u;
+            const uint32_t curLp = __atomic_load_n(&sheng_sched_low_power, __ATOMIC_RELAXED);
+            if (wantLp && !curLp) __atomic_store_n(&sheng_sched_low_power, 1u, __ATOMIC_RELEASE);
+            else if (clearLp && curLp) __atomic_store_n(&sheng_sched_low_power, 0u, __ATOMIC_RELEASE);
+        }
         IOLockUnlock(gLock);
         if (wantRecMask != curRecMask && armInitDone) {
             sched_perfcontrol_update_recommended_cores(wantRecMask);
@@ -1191,8 +1200,8 @@ extern "C" void nuwa_cpufreq_wake(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 400, frameMs = 100, framePct = 100, primeFramePct = 100, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 82, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 400, frameMs = 100, framePct = 76, primeFramePct = 90, hidBoost = 1;
+    unsigned boostEn = 0, boostMaxC = 78, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
