@@ -486,6 +486,8 @@ compile_cpp(KITS / 'NuwaFlashProbe.cpp', OUT / 'NuwaFlashProbe.o', ('-I', str(KI
 compile_cpp(KITS / 'NuwaCamSensorProbe.cpp', OUT / 'NuwaCamSensorProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaCameraProbe.cpp', OUT / 'NuwaCameraProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaCameraService.cpp', OUT / 'NuwaCameraService.o', ('-I', str(KITS)))
+camera_late = OUT / 'NuwaCameraService.late.o'
+_late_transform_macho(OUT / 'NuwaCameraService.o', camera_late, '__GLOBAL__sub_I_NuwaCameraService.cpp')
 dpu9_sources = []
 compile_cpp(KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS)))
 vblank_sources = [KITS / 'NuwaVblank.cpp']
@@ -723,12 +725,7 @@ if BUILD == '22G100' and (ROOT / 'scripts/build-qcom-iris.py').is_file():
     for directory in ('include', 'kernel', 'shim', 'src'):
         video_sources += sorted((iris / directory).glob('*.h'))
 
-    # Camera Phase 1 (iOS 18.6.2 22G100 / D64AP): AppleH13CamIn IOKit service for H13ISP.mediacapture.
-    compile_cpp(KITS / 'NuwaCameraProbe.cpp', OUT / 'NuwaCameraProbe.o', ('-I', str(KITS)))
-    compile_cpp(KITS / 'NuwaCameraService.cpp', OUT / 'NuwaCameraService.o', ('-I', str(KITS)))
-    camera_late = OUT / 'NuwaCameraService.late.o'
-    _late_transform_macho(OUT / 'NuwaCameraService.o', camera_late, '__GLOBAL__sub_I_NuwaCameraService.cpp')
-    video_objects += [OUT / 'NuwaCameraProbe.o', camera_late]
+    # Camera Phase 1 (iOS 18.6.2 22G100 / D64AP): AppleH13CamIn IOKit service already compiled & late-transformed above.
     video_sources += [KITS / 'NuwaCameraProbe.cpp', KITS / 'NuwaCameraService.cpp',
                       ROOT / 'scripts/build-camera-hal.py', ROOT / 'scripts/sanitize-camera-d64.py',
                       DEVICE / 'camera/NuwaIspCapture.m', DEVICE / 'camera/NuwaCameraFill.h',
@@ -1101,7 +1098,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'KeyStoreProbe.o', keyevents_late,
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaCamSensorProbe.o', OUT / 'NuwaCameraProbe.o', OUT / 'NuwaCameraService.o', OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
+     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaCamSensorProbe.o', OUT / 'NuwaCameraProbe.o', camera_late, OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
 
 if ENABLE_QCA_BT:
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
@@ -1170,6 +1167,7 @@ sources = [
     KITS / 'NuwaFlashCore.h',
     KITS / 'NuwaCamSensorProbe.cpp',
     KITS / 'NuwaCamProbeCore.h',
+    KITS / 'NuwaCamRegs.h',
     KITS / 'NuwaCameraProbe.cpp',
     KITS / 'NuwaCameraService.cpp',
     KITS / 'GpuPowerProbe.cpp',

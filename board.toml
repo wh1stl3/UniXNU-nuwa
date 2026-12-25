@@ -125,6 +125,7 @@ kernel_args = [
   # so they must stay on the command line. Total BOOT_ARGS = 524 B (<= 540 B target, < 608 B limit).
   "ca-triple-buffer=1",
   "ca-free-wakeup=1",
+  "camera=1",
 ]
 # Boot-menu Tools entry (id = "tools", action = "tools") for reading the firmware's exported log.
 tools = true
