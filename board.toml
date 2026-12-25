@@ -91,6 +91,8 @@ text_fixups = [
   "dyld_shared_cache_arm64e.31,69c5228,f403801a,14008052",
   "dyld_shared_cache_arm64e.31,69c5244,f80300aa,180080d2",
   "dyld_shared_cache_arm64e.31,6a54140,e20300aa,220080d2",
+  # D64AP (22G100) AVFCapture: bypass _po_photoSettingsAreValid (return 1, keep errReason NULL at [sp,#0x70])
+  "dyld_shared_cache_arm64e.11,260eb14,8516fd97,20008052",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []

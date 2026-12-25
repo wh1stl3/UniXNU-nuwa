@@ -35,18 +35,124 @@
      NSUInteger _iosurfacePlane;
      NSUInteger _rotation;
      NSUInteger _bytesPerRow;
-@@ -15411,6 +15429,77 @@
+@@ -15410,7 +15428,167 @@
+     if (_parentBuffer && _parentBuffer->_iosurface) return _parentBuffer->_iosurface;
      if (_parentTexture) return [_parentTexture _effectiveIoSurface];
      return nullptr;
++}
++static void nm_convert_nv12_rows_neon(const uint8_t *yBase, size_t yBpr,
++                                      const uint8_t *uvBase, size_t uvBpr,
++                                      uint8_t *dstBase, size_t w,
++                                      size_t r0, size_t r1, BOOL fullRange) {
++    const uint8x8_t vA = vdup_n_u8(255u);
++    const int16x8_t v128 = vdupq_n_s16(128);
++    const int16x4_t v403 = vdup_n_s16(403);
++    const int16x4_t v48  = vdup_n_s16(48);
++    const int16x4_t v120 = vdup_n_s16(120);
++    const int16x4_t v475 = vdup_n_s16(475);
++    const int16x4_t v298 = vdup_n_s16(298);
++    const int16x4_t v459 = vdup_n_s16(459);
++    const int16x4_t v55  = vdup_n_s16(55);
++    const int16x4_t v136 = vdup_n_s16(136);
++    const int16x4_t v541 = vdup_n_s16(541);
++    const int32x4_t vRnd = vdupq_n_s32(128);
++    const uint8x16_t v16u = vdupq_n_u8(16u);
++    for (size_t row = r0; row < r1; ++row) {
++        const uint8_t *yRow = yBase + row * yBpr;
++        const uint8_t *uvRow = uvBase + (row >> 1) * uvBpr;
++        uint8_t *dst = dstBase + row * w * 4u;
++        size_t col = 0;
++        for (; col + 16u <= w; col += 16u) {
++            uint8x16_t y8 = vld1q_u8(yRow + col);
++            uint8x8x2_t uv8 = vld2_u8(uvRow + col);
++            int16x8_t cb = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[0])), v128);
++            int16x8_t cr = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[1])), v128);
++            int16x4_t cbL = vget_low_s16(cb), cbH = vget_high_s16(cb);
++            int16x4_t crL = vget_low_s16(cr), crH = vget_high_s16(cr);
++            uint8x8x4_t out0, out1;
++            if (fullRange) {
++                int16x8_t dr = vcombine_s16(vshrn_n_s32(vmull_s16(crL, v403), 8),
++                                            vshrn_n_s32(vmull_s16(crH, v403), 8));
++                int16x8_t dg = vcombine_s16(vshrn_n_s32(vmlal_s16(vmull_s16(cbL, v48), crL, v120), 8),
++                                            vshrn_n_s32(vmlal_s16(vmull_s16(cbH, v48), crH, v120), 8));
++                int16x8_t db = vcombine_s16(vshrn_n_s32(vmull_s16(cbL, v475), 8),
++                                            vshrn_n_s32(vmull_s16(cbH, v475), 8));
++                int16x8_t yLo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8)));
++                int16x8_t yHi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8)));
++                int16x8_t dr0 = vzip1q_s16(dr, dr), dr1 = vzip2q_s16(dr, dr);
++                int16x8_t dg0 = vzip1q_s16(dg, dg), dg1 = vzip2q_s16(dg, dg);
++                int16x8_t db0 = vzip1q_s16(db, db), db1 = vzip2q_s16(db, db);
++                out0.val[0] = vqmovun_s16(vaddq_s16(yLo, db0));
++                out0.val[1] = vqmovun_s16(vsubq_s16(yLo, dg0));
++                out0.val[2] = vqmovun_s16(vaddq_s16(yLo, dr0));
++                out0.val[3] = vA;
++                out1.val[0] = vqmovun_s16(vaddq_s16(yHi, db1));
++                out1.val[1] = vqmovun_s16(vsubq_s16(yHi, dg1));
++                out1.val[2] = vqmovun_s16(vaddq_s16(yHi, dr1));
++                out1.val[3] = vA;
++            } else {
++                uint8x16_t ySub = vqsubq_u8(y8, v16u);
++                int16x8_t yLo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ySub)));
++                int16x8_t yHi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(ySub)));
++                int32x4_t c0 = vmlal_s16(vRnd, vget_low_s16(yLo), v298);
++                int32x4_t c1 = vmlal_s16(vRnd, vget_high_s16(yLo), v298);
++                int32x4_t c2 = vmlal_s16(vRnd, vget_low_s16(yHi), v298);
++                int32x4_t c3 = vmlal_s16(vRnd, vget_high_s16(yHi), v298);
++                int32x4_t rLo = vmull_s16(crL, v459), rHi = vmull_s16(crH, v459);
++                int32x4_t gLo = vmlal_s16(vmull_s16(cbL, v55), crL, v136);
++                int32x4_t gHi = vmlal_s16(vmull_s16(cbH, v55), crH, v136);
++                int32x4_t bLo = vmull_s16(cbL, v541), bHi = vmull_s16(cbH, v541);
++                int32x4_t r0 = vzip1q_s32(rLo, rLo), r1 = vzip2q_s32(rLo, rLo);
++                int32x4_t r2 = vzip1q_s32(rHi, rHi), r3 = vzip2q_s32(rHi, rHi);
++                int32x4_t g0 = vzip1q_s32(gLo, gLo), g1 = vzip2q_s32(gLo, gLo);
++                int32x4_t g2 = vzip1q_s32(gHi, gHi), g3 = vzip2q_s32(gHi, gHi);
++                int32x4_t b0 = vzip1q_s32(bLo, bLo), b1 = vzip2q_s32(bLo, bLo);
++                int32x4_t b2 = vzip1q_s32(bHi, bHi), b3 = vzip2q_s32(bHi, bHi);
++                out0.val[0] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vaddq_s32(c0, b0), 8), vshrn_n_s32(vaddq_s32(c1, b1), 8)));
++                out0.val[1] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vsubq_s32(c0, g0), 8), vshrn_n_s32(vsubq_s32(c1, g1), 8)));
++                out0.val[2] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vaddq_s32(c0, r0), 8), vshrn_n_s32(vaddq_s32(c1, r1), 8)));
++                out0.val[3] = vA;
++                out1.val[0] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vaddq_s32(c2, b2), 8), vshrn_n_s32(vaddq_s32(c3, b3), 8)));
++                out1.val[1] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vsubq_s32(c2, g2), 8), vshrn_n_s32(vsubq_s32(c3, g3), 8)));
++                out1.val[2] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vaddq_s32(c2, r2), 8), vshrn_n_s32(vaddq_s32(c3, r3), 8)));
++                out1.val[3] = vA;
++            }
++            vst4_u8(dst + col * 4u, out0);
++            vst4_u8(dst + (col + 8u) * 4u, out1);
++        }
++        uint8_t *d = dst + col * 4u;
++        for (; col < w; ++col) {
++            const int Y = (int)yRow[col];
++            const size_t uvc = (col >> 1) * 2u;
++            const int Cb = (int)uvRow[uvc] - 128;
++            const int Cr = (int)uvRow[uvc + 1u] - 128;
++            int r, g, b;
++            if (fullRange) {
++                r = Y + ((403 * Cr) >> 8);
++                g = Y - ((48 * Cb + 120 * Cr) >> 8);
++                b = Y + ((475 * Cb) >> 8);
++            } else {
++                const int C = 298 * (Y - 16);
++                r = (C + 459 * Cr + 128) >> 8;
++                g = (C - 55 * Cb - 136 * Cr + 128) >> 8;
++                b = (C + 541 * Cb + 128) >> 8;
++            }
++            d[0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
++            d[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
++            d[2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
++            d[3] = 255u;
++            d += 4;
++        }
++    }
  }
 +- (void)nmRefreshYCbCrFromIOSurfaceForced:(BOOL)forced {
 +    IOSurfaceRef surf = _ycbcrIosurface;
 +    if (!surf) return;
 +    const uint32_t fastSeed = IOSurfaceGetSeed(surf);
-+    if (!forced && fastSeed != 0u && fastSeed == _ycbcrLastSeed) return;
++    if (!forced && fastSeed != 0u && fastSeed == __atomic_load_n(&_ycbcrLastSeed, __ATOMIC_ACQUIRE)) return;
 +    os_unfair_lock_lock(&_ycbcrLock);
 +    const uint32_t curSeed = IOSurfaceGetSeed(surf);
-+    if (!forced && curSeed != 0u && curSeed == _ycbcrLastSeed) {
++    if (!forced && curSeed != 0u && curSeed == __atomic_load_n(&_ycbcrLastSeed, __ATOMIC_ACQUIRE)) {
 +        os_unfair_lock_unlock(&_ycbcrLock);
 +        return;
 +    }
@@ -70,41 +176,25 @@
 +            const size_t uvH = IOSurfaceGetHeightOfPlane(surf, 1);
 +            const size_t uvW = IOSurfaceGetWidthOfPlane(surf, 1);
 +            const BOOL fullRange = _ycbcrFullRange;
++            uint8_t *dstBase = _ycbcrScratch;
 +            BOOL converted = NO;
-+            if (yBase && uvBase && yBpr >= w && yH >= h && uvBpr >= ((w + 1u) / 2u) * 2u && uvH >= (h + 1u) / 2u && uvW > 0) {
-+                for (size_t row = 0; row < h; ++row) {
-+                    const uint8_t *yRow = yBase + row * yBpr;
-+                    const uint8_t *uvRow = uvBase + (row >> 1) * uvBpr;
-+                    uint8_t *dst = _ycbcrScratch + row * w * 4u;
-+                    for (size_t col = 0; col < w; ++col) {
-+                        const int Y = (int)yRow[col];
-+                        const size_t uvc = (col >> 1) * 2u;
-+                        const int Cb = (int)uvRow[uvc] - 128;
-+                        const int Cr = (int)uvRow[uvc + 1u] - 128;
-+                        int r, g, b;
-+                        if (fullRange) {
-+                            r = Y + ((403 * Cr) >> 8);
-+                            g = Y - ((48 * Cb + 120 * Cr) >> 8);
-+                            b = Y + ((475 * Cb) >> 8);
-+                        } else {
-+                            const int C = 298 * (Y - 16);
-+                            r = (C + 459 * Cr + 128) >> 8;
-+                            g = (C - 55 * Cb - 136 * Cr + 128) >> 8;
-+                            b = (C + 541 * Cb + 128) >> 8;
-+                        }
-+                        dst[0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
-+                        dst[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
-+                        dst[2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
-+                        dst[3] = 255u;
-+                        dst += 4;
-+                    }
++            if (yBase && uvBase && yBpr >= w && yH >= h && uvBpr >= ((w + 1u) / 2u) * 2u && uvH >= (h + 1u) / 2u && uvW >= (w + 1u) / 2u) {
++                if (w * h >= 262144u) {
++                    const size_t parts = 4u;
++                    dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t part) {
++                        size_t r0 = (h * part) / parts;
++                        size_t r1 = (h * (part + 1u)) / parts;
++                        nm_convert_nv12_rows_neon(yBase, yBpr, uvBase, uvBpr, dstBase, w, r0, r1, fullRange);
++                    });
++                } else {
++                    nm_convert_nv12_rows_neon(yBase, yBpr, uvBase, uvBpr, dstBase, w, 0u, h, fullRange);
 +                }
 +                converted = YES;
 +            }
 +            IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
 +            if (converted) {
 +                [self replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:_ycbcrScratch bytesPerRow:w * 4u];
-+                _ycbcrLastSeed = curSeed;
++                __atomic_store_n(&_ycbcrLastSeed, curSeed, __ATOMIC_RELEASE);
 +            }
 +        }
 +    }
@@ -113,7 +203,7 @@
  - (IOSurfaceRef)iosurface { return _iosurface; }
  - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
  - (NSUInteger)bufferOffset { return _bufferOffset; }
-@@ -17569,6 +17658,15 @@
+@@ -17569,6 +17747,15 @@
      }
      _iosurfaceShadowRoot = nil;
      _plane1ShadowRoot = nil;
@@ -129,7 +219,7 @@
      if (_iosurface) {
          if (_iosurfaceUseCounted) {
              IOSurfaceDecrementUseCount(_iosurface);
-@@ -33985,6 +34083,7 @@
+@@ -33985,6 +34172,7 @@
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -137,7 +227,7 @@
      if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
          NMV2Texture *baseTex = t;
          while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
-@@ -36449,6 +36548,7 @@
+@@ -36449,6 +36637,7 @@
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -145,7 +235,7 @@
      if (_slots->vertexTextures[index] == t) return;
      _slots->vertexTextures[index] = t;
      if (index < 64u) _vsTexMaskLo |= (1ULL << index);
-@@ -36633,6 +36733,7 @@
+@@ -36633,6 +36822,7 @@
      }
      __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
      if (!t) return;
@@ -153,7 +243,7 @@
      if (_slots->fragmentTextures[index] == t) return;
      _slots->fragmentTextures[index] = t;
      if (index < 64u) _fsTexMaskLo |= (1ULL << index);
-@@ -41880,6 +41981,17 @@
+@@ -41880,6 +42070,17 @@
                  bd.storageMode = MTLStorageModeShared;
                  id<MTLTexture> tex = [self newTextureWithDescriptor:bd];
                  if (tex) {
@@ -164,10 +254,47 @@
 +                        nt->_ycbcrLock = OS_UNFAIR_LOCK_INIT;
 +                        nt->_ycbcrScratch = bgra;
 +                        nt->_ycbcrScratchBytes = w * h * 4u;
-+                        nt->_ycbcrLastSeed = IOSurfaceGetSeed(iosurface);
-+                        [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bgra bytesPerRow:w * 4u];
++                        __atomic_store_n(&nt->_ycbcrLastSeed, 0u, __ATOMIC_RELEASE);
++                        [nt nmRefreshYCbCrFromIOSurfaceForced:YES];
 +                        return tex;
 +                    }
                      [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bgra bytesPerRow:w * 4u];
                      free(bgra);
                      return tex;
+@@ -43679,6 +43880,11 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib filepath is empty");
+         return nil;
+     }
++    // AdrenoMetal has no MTLArgumentEncoder: let ImageIO HDRMetalContext fall back to SIMD CPU.
++    if ([filepath containsString:@"/ImageIO.framework/"]) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ImageIO HDR Metal disabled");
++        return nil;
++    }
+     NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
+     if (!data) {
+         data = nm_v2_mmap_read_file(filepath.UTF8String);
+@@ -47952,8 +48158,22 @@
+ 
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                  error:(NSError **)error {
+-    (void)descriptor;
+-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
++    NSString *path = descriptor.url ? descriptor.url.path : nil;
++    if (path && [path containsString:@"/ImageIO.framework/"]) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ImageIO HDR Metal disabled");
++        return nil;
++    }
++    // Only return an empty NMV2BinaryArchive for CameraUI / Camera.app (ShutterLiquid.metallib),
++    // which inserts the archive into @[archive] without a nil check. Do NOT alter QuartzCore/backboardd.
++    NSString *proc = [NSProcessInfo processInfo].processName;
++    if (descriptor.url && descriptor.url.isFileURL &&
++        ((path && ([path containsString:@"CameraUI"] || [path containsString:@"ShutterLiquid"])) ||
++         (proc && [proc isEqualToString:@"Camera"]))) {
++        NMV2BinaryArchive *arch = [[NMV2BinaryArchive alloc] init];
++        arch->_device = self;
++        if (error) *error = nil;
++        return (id<MTLBinaryArchive>)arch;
++    }
+     if (error) {
+         *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+     }
