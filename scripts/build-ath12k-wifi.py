@@ -13,8 +13,22 @@ out.mkdir(parents=True, exist_ok=True)
 (out / 'build-report.json').unlink(missing_ok=True)
 raw = out / 'raw'
 raw.mkdir(exist_ok=True)
-subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True, stdout=subprocess.DEVNULL)
-subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=subprocess.DEVNULL)
+shim_bin = out / 'bin'
+shim_bin.mkdir(parents=True, exist_ok=True)
+patch_shim = shim_bin / 'patch'
+patch_shim.write_text(
+    '#!/usr/bin/env bash\n'
+    'set -euo pipefail\n'
+    'patch_file=""\n'
+    'while [[ $# -gt 0 ]]; do\n'
+    '  if [[ "$1" == "-i" ]]; then patch_file="$2"; shift 2; else shift; fi\n'
+    'done\n'
+    'exec git apply --unsafe-paths -p1 "$patch_file"\n'
+)
+patch_shim.chmod(0o755)
+no_pyc_env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'PATH': f'{shim_bin}:{os.environ.get("PATH", "")}'}
+subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True, stdout=subprocess.DEVNULL, env=no_pyc_env)
+subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=subprocess.DEVNULL, env=no_pyc_env)
 clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
 resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
 is_ios18 = IOS_VERSION.split('.')[0] == '18' or os.environ.get('UNIXNU_IPSW_BUILD') == '22G100'
