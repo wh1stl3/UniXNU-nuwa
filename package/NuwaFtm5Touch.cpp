@@ -518,7 +518,7 @@ void touchThread(void *, wait_result_t) {
     nuwa_ftm5_state st;
     nuwa_ftm5_init(&st, static_cast<int>(superRes), static_cast<int>(flipX), static_cast<int>(flipY));
     {
-        unsigned lw = 0, lh = 0, lbox = 1;
+        unsigned lw = 0, lh = 0, lbox = 0;
         PE_parse_boot_argn("fb-logical-w", &lw, sizeof lw);
         PE_parse_boot_argn("fb-logical-h", &lh, sizeof lh);
         PE_parse_boot_argn("dpu-letterbox", &lbox, sizeof lbox);
