@@ -1,0 +1,416 @@
+{
+  "schema_version": 1,
+  "format": "NGPUADD2",
+  "flags": 0,
+  "subsystems": [
+    "camera",
+    "gpu-nativemetal",
+    "system",
+    "video",
+    "wireless"
+  ],
+  "entries": [
+    {
+      "subsystem": "gpu-nativemetal",
+      "source": "addons/NativeAdrenoMetal.bundle/Info.plist",
+      "target": "addons/NativeAdrenoMetal.bundle/Info.plist",
+      "mode": 420,
+      "size": 622,
+      "sha256": "826d9cd33b776048fa1b061f7363c380b450555e4fc0a27fcdf7c02831a832d9",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "gpu-nativemetal",
+      "source": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+      "target": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+      "mode": 493,
+      "size": 16079264,
+      "sha256": "faf8e8dbd825fc2683cfd8b6dd593b4cbcd3006cb501aba9e8bb99f0e33c8a19",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "e3cd186b83faa22ef22511d54a0edd336adc6aca"
+    },
+    {
+      "subsystem": "gpu-nativemetal",
+      "source": "addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
+      "target": "addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
+      "mode": 420,
+      "size": 2020,
+      "sha256": "d57a9f63d486ffe9be38b1a96d86c2c1f825f0eb1543ece1d295b163aa8a0297",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "gpu-nativemetal",
+      "source": "addons/NativeAdrenoMetal.bundle/gpu-build.json",
+      "target": "addons/NativeAdrenoMetal.bundle/gpu-build.json",
+      "mode": 420,
+      "size": 1047,
+      "sha256": "073a0f2702feb57f3a1fc05531ebb9906dbb0301080ca1c3ad414aab903e9463",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "gpu-nativemetal",
+      "source": "addons/NativeAdrenoMetal.publish",
+      "target": "addons/NativeAdrenoMetal.publish",
+      "mode": 420,
+      "size": 2,
+      "sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "gpu-nativemetal",
+      "source": "addons/NativeAdrenoMetal.bundle/NuwaBacklightMode.dylib",
+      "target": "addons/NativeAdrenoMetal.bundle/NuwaBacklightMode.dylib",
+      "mode": 493,
+      "size": 110160,
+      "sha256": "1031c8b75773121220efcdd7b80b1ed78eb843179ea252ca0743952b5345281f",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "8f9f4f9f30b3bcf56d164de7f60f7501742f9397"
+    },
+    {
+      "subsystem": "system",
+      "source": "bluetooth-lib/libNuwaAppleID.dylib",
+      "target": "bluetooth-lib/libNuwaAppleID.dylib",
+      "mode": 493,
+      "size": 175633,
+      "sha256": "cc8d0aa9efe8d73ce8052d56586ac0bb83f72c9218e74b058db14fcb0c847ed7",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "7a285cd3373b49c4512bc496764319498fa77bd0"
+    },
+    {
+      "subsystem": "system",
+      "source": "wifi-bin/redwood_anisetted",
+      "target": "wifi-bin/redwood_anisetted",
+      "mode": 493,
+      "size": 824864,
+      "sha256": "fc4c3c12722e5840b12e7e4bca407981617290d3646900dc96d69f0eb4cbe156",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "450cd4f35ef1807a75d21a7bd2e1a65fe4719bce"
+    },
+    {
+      "subsystem": "system",
+      "source": "wifi-bin/redwood_fpdec",
+      "target": "wifi-bin/redwood_fpdec",
+      "mode": 493,
+      "size": 109584,
+      "sha256": "cf8477f097a3da0e5f1ef6396763b76d131cc7fe224663c3c6bcc883c75f9996",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "71a35baa6e772864927c469d5d2260413783154c"
+    },
+    {
+      "subsystem": "system",
+      "source": "wifi-bin/nuwa-ldid",
+      "target": "wifi-bin/nuwa-ldid",
+      "mode": 493,
+      "size": 69056,
+      "sha256": "3cc649f2790bd4339c7d57a84f42d6e81183161209830fd46698514df1a3d45d",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "cdc52c3f3c7744a931ba53610ec298b04353ad96"
+    },
+    {
+      "subsystem": "system",
+      "source": "xpc/launchd.plist",
+      "target": "xpc/launchd.plist",
+      "mode": 420,
+      "size": 1111578,
+      "sha256": "481d2789c594663ec7e01e2e775b669ac05728663ae11c9a5d41cb798f360df3",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "system",
+      "source": "xpc/launchd.plist.sig",
+      "target": "xpc/launchd.plist.sig",
+      "mode": 420,
+      "size": 8938,
+      "sha256": "aac9c31644eb790483311e67666e2c23f042ef72ed7a98880d4d81ca1d620919",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "video",
+      "source": "firmware/qcom/sm8550/sheng/vpu30_4v.mbn",
+      "target": "firmware/qcom/sm8550/sheng/vpu30_4v.mbn",
+      "mode": 420,
+      "size": 2306664,
+      "sha256": "56c41b7b28694d261af67db40fa64a6f7076709171876fcc3abf0ce411506edb",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "wireless",
+      "source": "firmware/ath12k/WCN7850/hw2.0/amss.bin",
+      "target": "firmware/ath12k/WCN7850/hw2.0/amss.bin",
+      "mode": 420,
+      "size": 6090816,
+      "sha256": "43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "wireless",
+      "source": "firmware/ath12k/WCN7850/hw2.0/m3.bin",
+      "target": "firmware/ath12k/WCN7850/hw2.0/m3.bin",
+      "mode": 420,
+      "size": 299660,
+      "sha256": "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "wireless",
+      "source": "firmware/ath12k/WCN7850/hw2.0/board-2.bin",
+      "target": "firmware/ath12k/WCN7850/hw2.0/board-2.bin",
+      "mode": 420,
+      "size": 2431968,
+      "sha256": "6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "wireless",
+      "source": "firmware/qca/hmtbtfw20.tlv",
+      "target": "firmware/qca/hmtbtfw20.tlv",
+      "mode": 420,
+      "size": 231484,
+      "sha256": "e757354efe4af4260b47ca98da9023e8d90120f3652e836dfb2b72c5d9fb2720",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "wireless",
+      "source": "firmware/qca/hmtnv20.bin",
+      "target": "firmware/qca/hmtnv20.bin",
+      "mode": 420,
+      "size": 9036,
+      "sha256": "8c54ce84da45b71d8d5ec4063cd3d508a4083e0dd0dfb9e11fb7baed383a51e4",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "wireless",
+      "source": "wifi-bin/unixnu-wpa_supplicant",
+      "target": "wifi-bin/unixnu-wpa_supplicant",
+      "mode": 493,
+      "size": 913392,
+      "sha256": "eac54c92f211a45925f103fc2f87e8ff44da22a9a88f68189c247554d80a7446",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "b8e9d9321058bcecc0bb36b7afc392ca1420278a"
+    },
+    {
+      "subsystem": "wireless",
+      "source": "etc/wifi/wpa_supplicant.conf",
+      "target": "etc/wifi/wpa_supplicant.conf",
+      "mode": 420,
+      "size": 67,
+      "sha256": "c18936105445cf6a6ab1a5b2078a248dcd1874a96d7b2b43bf332a99f1fa7036",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "wireless",
+      "source": "bluetooth-bin/BlueTool",
+      "target": "bluetooth-bin/BlueTool",
+      "mode": 493,
+      "size": 70592,
+      "sha256": "f5adbd5c7b7c94bfa7aae75cc83af0c8a0c77b0537be405ab6e9e4550fca2aa2",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "d69fe85b6b15e91569e5d75843874d1c9cf4a83c"
+    },
+    {
+      "subsystem": "wireless",
+      "source": "bluetooth-bin/bluetoothd",
+      "target": "bluetooth-bin/bluetoothd",
+      "mode": 493,
+      "size": 11052448,
+      "sha256": "6425017554d7725ce1f014e653c2484a03269e66e6b898bb647ae22a2247a84a",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "c70154c5cc3ca88aa9a7de9cbc44a7a8569d33f0"
+    },
+    {
+      "subsystem": "wireless",
+      "source": "bluetooth-lib/QcaBTType0.dylib",
+      "target": "bluetooth-lib/QcaBTType0.dylib",
+      "mode": 493,
+      "size": 68704,
+      "sha256": "d1b6d1732b3ee6caa6ac5c077c938d0c2c8295a3daecdadaa1d6b9cdd7b744d2",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "0378a04b42bf9d4c5c7d51b67ffbb42299e4776b"
+    },
+    {
+      "subsystem": "wireless",
+      "source": "bluetooth-bin/QcaBluetooth.runtime",
+      "target": "bluetooth-bin/QcaBluetooth.runtime",
+      "mode": 420,
+      "size": 365,
+      "sha256": "a8179268235fceb99e04b6dce0ef85cdda571de1a2f9f26cc94fdd51c8df88ec",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "system",
+      "source": "bluetooth-lib/libNuwaLocationdShim.dylib",
+      "target": "bluetooth-lib/libNuwaLocationdShim.dylib",
+      "mode": 493,
+      "size": 86720,
+      "sha256": "3feaedca4de1872c47ce84c86b4cc6423b8357ad95e3ed6024bc7ec720797a4b",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "5245fa7af61961a0d746eb1ad2c1bf8e8bd1467d"
+    },
+    {
+      "subsystem": "gpu-nativemetal",
+      "source": "addons/NativeAdrenoMetal.bundle/air-cache.nmpack",
+      "target": "addons/NativeAdrenoMetal.bundle/air-cache.nmpack",
+      "mode": 420,
+      "size": 28424232,
+      "sha256": "d3d572558fb98d28cc12624822b7ab2a8cb928fa156ea523b11938e5ddfd9017",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/MediaCapture/H13ISP.mediacapture",
+      "target": "camera/MediaCapture/H13ISP.mediacapture",
+      "mode": 420,
+      "size": 14,
+      "sha256": "d8a95502223f878df6e98c5aae55bb6ee36c3f8f41d67c11248aceb2ee07d416",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/MediaCapture/H16ISP.mediacapture",
+      "target": "camera/MediaCapture/H16ISP.mediacapture",
+      "mode": 493,
+      "size": 243632,
+      "sha256": "453ed6ba332a8f081c8c5d9fbd2c40205b12715a815e87b7caaa832be69f1c3f",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "e9dc4d262b7a24abfbbe911306d66ec8b1d98a37"
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/MediaCapture/vcp_hevc.cfg",
+      "target": "camera/MediaCapture/vcp_hevc.cfg",
+      "mode": 420,
+      "size": 327,
+      "sha256": "81acbc9a22c1e635e46e81590e48be0cdd4a8981d065a84553c78261364e5c9f",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/AVCaptureSession.plist",
+      "target": "camera/D64/AVCaptureSession.plist",
+      "mode": 420,
+      "size": 18176,
+      "sha256": "e5e9bb5847a4aac3fb24458bbb72ca61c3b22b5882ada7de579a02b50c0caed0",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/BackSuperWide-IQTuning.plist",
+      "target": "camera/D64/BackSuperWide-IQTuning.plist",
+      "mode": 420,
+      "size": 91749,
+      "sha256": "5691aacf053735b902845cbf58cb275300db288493d87fd6d26c7f2064aa91f1",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/BackSuperWide-ModuleConfig.plist",
+      "target": "camera/D64/BackSuperWide-ModuleConfig.plist",
+      "mode": 420,
+      "size": 237703,
+      "sha256": "bd37fea875ef665846c2c77834f36ba39e9b68b813ee41286c35897920c5297f",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/BackTele-IQTuning.plist",
+      "target": "camera/D64/BackTele-IQTuning.plist",
+      "mode": 420,
+      "size": 93231,
+      "sha256": "f9b962e0a113741f0e58f7afb3ce361247760004b5cb49121fd4df9959eaf5fc",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/BackTele-ModuleConfig.plist",
+      "target": "camera/D64/BackTele-ModuleConfig.plist",
+      "mode": 420,
+      "size": 102976,
+      "sha256": "5153f0e0dbf45766240e74435cfbc8e87b044f2ace9f57b05a36e9fa06313536",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/BackWide-IQTuning.plist",
+      "target": "camera/D64/BackWide-IQTuning.plist",
+      "mode": 420,
+      "size": 101183,
+      "sha256": "bfaa77fb26c941470f603596ae2a4e0141daba6cc0cdd6d8e61bcd8b6b691fa2",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/BackWide-ModuleConfig.plist",
+      "target": "camera/D64/BackWide-ModuleConfig.plist",
+      "mode": 420,
+      "size": 156320,
+      "sha256": "fe0f1cee946a7f1d5ac6af96a8cdb761b4761e41dad60da08e87d4612b851377",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/CameraSetup.plist",
+      "target": "camera/D64/CameraSetup.plist",
+      "mode": 420,
+      "size": 49342,
+      "sha256": "6b7424b89ef5faa95c0b25d6307524b8e5a4bcbee568ca5703fe202e5072d864",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/Front-IQTuning.plist",
+      "target": "camera/D64/Front-IQTuning.plist",
+      "mode": 420,
+      "size": 93265,
+      "sha256": "2e00e9dd15ac08e03bbd180d279f9fb1ef0dcbf03afb0c05638aab10463a9fd9",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "camera",
+      "source": "camera/D64/Front-ModuleConfig.plist",
+      "target": "camera/D64/Front-ModuleConfig.plist",
+      "mode": 420,
+      "size": 125669,
+      "sha256": "1e2f1564c3e5711b9ae9936fb4c737da393e98d17679aa11a39b5736ef6e85d9",
+      "required": true,
+      "sign_cdhash": false
+    }
+  ]
+}
