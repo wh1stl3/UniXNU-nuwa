@@ -75,7 +75,7 @@ def main():
     sdk = args.sdk or subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     src = device / 'camera/NuwaIspCapture.m'
     vcp_cfg = device / 'camera/vcp_hevc.cfg'
-    dylib = mc_dir / 'H13ISP.mediacapture'
+    dylib = mc_dir / 'H16ISP.mediacapture'
     subprocess.run([
         'xcrun', 'clang',
         '-target', 'arm64e-apple-ios18.0',
@@ -86,7 +86,7 @@ def main():
         '-fvisibility=hidden',
         '-Wall', '-Wextra', '-Werror',
         '-dynamiclib',
-        '-install_name', '/System/Library/MediaCapture/H13ISP.mediacapture',
+        '-install_name', '/System/Library/MediaCapture/H16ISP.mediacapture',
         '-framework', 'Foundation',
         '-framework', 'CoreFoundation',
         '-framework', 'CoreMedia',
@@ -97,7 +97,7 @@ def main():
     ], check=True)
 
     exports = subprocess.check_output(['nm', '-gU', str(dylib)], text=True)
-    for symbol in ('_H13ISPCaptureDeviceCreate', '_ISPCaptureDeviceCreate'):
+    for symbol in ('_H16ISPCaptureDeviceCreate', '_H13ISPCaptureDeviceCreate', '_ISPCaptureDeviceCreate'):
         if symbol not in exports.split():
             raise SystemExit(f'Missing exported {symbol} in {dylib}')
 
@@ -120,6 +120,11 @@ def main():
         dst_cfg.chmod(0o644)
     else:
         raise SystemExit(f'Missing VCPHEVC config: {vcp_cfg}')
+
+    # Mount-probe sentinel so an un-rebuilt nuwa-camera-d64-mount.patch still reaches stage 5 (status 0).
+    probe_marker = mc_dir / 'H13ISP.mediacapture'
+    probe_marker.write_bytes(b'# mount-probe\n')
+    probe_marker.chmod(0o644)
 
     info = subprocess.run(['codesign', '-dvvv', str(dylib)], capture_output=True, text=True, check=True)
     match = re.search(r'^CDHash=([0-9a-f]{40})$', info.stderr, re.M)

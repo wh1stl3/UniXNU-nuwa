@@ -311,14 +311,27 @@ unsigned applyRegs(Bus &b, uint8_t slave, const CamReg16 *regs, size_t n) {
 }
 
 // ---------- Phase 3 live DMA state ----------
+static constexpr size_t kCamSlotStride = 0x800000u; // 8 MiB per ping-pong slot (4080*1836 = 7.49 MiB)
+static constexpr size_t kCamCtrlOffset = 0xFF0000u;
+static constexpr uint32_t kCamCtrlMagic = 0x4E574332u; // "NWC2"
+struct NuwaCamDmaCtrl {
+    volatile uint32_t magic;
+    volatile uint32_t latestReadySlot;
+    volatile uint32_t frameSeq;
+    volatile uint32_t reserved;
+};
 IOLock *gStreamLock = nullptr;
 IOBufferMemoryDescriptor *gCamDmaBuf = nullptr;
+IOMemoryMap *gCamDmaUncachedMap = nullptr;
+uint8_t *gCamDmaUncachedVa = nullptr;
 uint64_t gCamDmaPa = 0;
+uint32_t gWriteSlot = 0;
 uint8_t *gCmdDbCache = nullptr;
 int32_t gStreamActive = 0, gWorkerRunning = 0;
 uint32_t gActiveSensor = 0xffffffffu, gActiveMode = 0xffffffffu;
 uint32_t gActiveW = 3264u, gActiveH = 1836u, gActiveStride = 4080u;
 uint32_t gAecExp = 0x0520u, gAecGain = 0x0100u;
+uint32_t gAecAvg = 0, gAecMax = 0;
 Region gLiveGcc{}, gLiveTlmm{}, gLiveCamcc{}, gLivePhy{}, gLiveCsid{}, gLiveVfe{};
 
 struct StreamGuard {
@@ -358,6 +371,11 @@ bool ensureCamDmaReady() {
     }
     gCamDmaPa = gCamDmaBuf->getPhysicalAddress();
     if (!gCamDmaPa) return false;
+    gCamDmaUncachedMap = gCamDmaBuf->createMappingInTask(
+        kernel_task, 0, static_cast<IOOptionBits>(kIOMapAnywhere) | static_cast<IOOptionBits>(kIOMapInhibitCache));
+    gCamDmaUncachedVa = gCamDmaUncachedMap
+        ? reinterpret_cast<uint8_t *>(gCamDmaUncachedMap->getVirtualAddress())
+        : static_cast<uint8_t *>(gCamDmaBuf->getBytesNoCopy());
 
     auto smmuRd = [](void *ctx, unsigned o) -> uint32_t { return rd32(reinterpret_cast<uintptr_t>(ctx), o); };
     auto smmuWr = [](void *ctx, unsigned o, uint32_t v) { wr32(reinterpret_cast<uintptr_t>(ctx), o, v); };
@@ -422,37 +440,63 @@ void configureWriter(unsigned phyId, bool cphy, unsigned stride, unsigned h) {
     wr32(gLiveCsid.va, 0x18u, (1u << 4) | (1u << 20));
 }
 
-void aecStep() {
-    if (!gCamDmaBuf || !gLiveTlmm.va || gActiveSensor != 1u) return;
-    const uint8_t *src = static_cast<const uint8_t *>(gCamDmaBuf->getBytesNoCopy());
-    if (!src) return;
-    uint32_t sum = 0, cnt = 0;
-    const uint32_t y0 = gActiveH / 4u, y1 = (gActiveH * 3u) / 4u;
-    const uint32_t x0 = gActiveW / 4u, x1 = (gActiveW * 3u) / 4u;
+void logFront510(const char *tag) {
+    if (!gLiveTlmm.va) return;
+    gTlmm = gLiveTlmm.va;
+    const NuwaCamSensorSpec &s = kNuwaCamSensors[1];
+    Bus bus = {s.sda_gpio, s.scl_gpio, 0};
+    uint8_t st = 0, lines[3] = {}, analog[2] = {}, vts[2] = {};
+    bool ok = read16(bus, s.i2c_slave_7bit, 0x0100u, &st, 1u);
+    ok &= read16(bus, s.i2c_slave_7bit, 0x3500u, lines, 3u);
+    ok &= read16(bus, s.i2c_slave_7bit, 0x3508u, analog, 2u);
+    ok &= read16(bus, s.i2c_slave_7bit, 0x380eu, vts, 2u);
+    IOLog("[nuwa-cam] %s rd=%u st=%x exp=%x gain=%x vts=%x avg=%u max=%u\n",
+          tag, static_cast<unsigned>(ok), static_cast<unsigned>(st),
+          static_cast<unsigned>((lines[0] << 16) | (lines[1] << 8) | lines[2]),
+          static_cast<unsigned>((analog[0] << 8) | analog[1]),
+          static_cast<unsigned>((vts[0] << 8) | vts[1]), gAecAvg, gAecMax);
+}
+
+void aecStep(uint32_t slot) {
+    if (!gCamDmaUncachedVa || !gLiveTlmm.va || gActiveSensor != 1u) return;
+    gTlmm = gLiveTlmm.va;
+    const uint8_t *src = gCamDmaUncachedVa + static_cast<size_t>(slot & 1u) * kCamSlotStride;
+    uint32_t sum = 0, cnt = 0, mx = 0;
+    const uint32_t y0 = (gActiveH * 3u) / 8u, y1 = (gActiveH * 5u) / 8u;
+    const uint32_t x0 = (gActiveW * 3u) / 8u, x1 = (gActiveW * 5u) / 8u;
     const uint32_t ys = (y1 - y0) / 8u ? (y1 - y0) / 8u : 1u;
     const uint32_t xs = (x1 - x0) / 8u ? (x1 - x0) / 8u : 1u;
     for (uint32_t y = y0; y < y1; y += ys) {
         const size_t row = static_cast<size_t>(y) * static_cast<size_t>(gActiveStride);
         for (uint32_t x = x0; x < x1; x += xs) {
-            sum += src[row + ((static_cast<size_t>(x >> 2)) * 5u) + (x & 3u)];
+            const uint32_t v = src[row + ((static_cast<size_t>(x >> 2)) * 5u) + (x & 3u)];
+            sum += v;
+            if (v > mx) mx = v;
             ++cnt;
         }
     }
     const uint32_t avg = cnt ? (sum / cnt) : 16u;
+    gAecAvg = avg;
+    gAecMax = mx;
     const uint32_t maxExp = 0x0a20u; // OV32C <= VTS 0x0a36
+    const uint32_t maxGain = 0x1f00u; // OV32C 0x3508[4:0] supports up to 31x
     uint32_t exp = gAecExp, gain = gAecGain;
-    if (avg < 56u) {
+    if (avg < 96u) {
         if (exp < maxExp) exp = (exp * 5u) / 4u + 16u;
-        else if (gain < 0x0f00u) gain = (gain * 5u) / 4u + 16u;
+        else if (gain < maxGain) gain = (gain * 5u) / 4u + 16u;
         if (exp > maxExp) exp = maxExp;
-        if (gain > 0x0f00u) gain = 0x0f00u;
-    } else if (avg > 96u) {
+        if (gain > maxGain) gain = maxGain;
+    } else if (avg > 136u) {
         if (gain > 0x0100u) gain = (gain * 4u) / 5u;
         else if (exp > 0x0020u) exp = (exp * 4u) / 5u;
         if (gain < 0x0100u) gain = 0x0100u;
         if (exp < 0x0020u) exp = 0x0020u;
     } else {
         return;
+    }
+    if (gAecExp == maxExp && gAecGain == maxGain) {
+        static unsigned readCount510 = 0;
+        if ((readCount510++ % 32u) == 0u) logFront510("FRONT510");
     }
     if (exp == gAecExp && gain == gAecGain) return;
     const NuwaCamSensorSpec &s = kNuwaCamSensors[1];
@@ -474,6 +518,9 @@ void liveStreamLoop(void *, wait_result_t) {
     const uint64_t start = mach_absolute_time();
     uint64_t lastAec = 0, lastReport = 0;
     unsigned rxSeen = 0, rdiSeen = 0, bufSeen = 0;
+    auto *ctrl = gCamDmaUncachedVa
+        ? reinterpret_cast<NuwaCamDmaCtrl *>(gCamDmaUncachedVa + kCamCtrlOffset)
+        : nullptr;
     while (__atomic_load_n(&gStreamActive, __ATOMIC_ACQUIRE)) {
         const uintptr_t c = gLiveCsid.va;
         const unsigned top = rd32(c, 0x7cu), rx = rd32(c, 0x9cu);
@@ -485,27 +532,41 @@ void liveStreamLoop(void *, wait_result_t) {
         wr32(c, 0x94u, buf);
         wr32(c, 0xf4u, rdi);
         rxSeen |= rx; rdiSeen |= rdi; bufSeen |= buf;
-        if (buf & 2u) ++done;
-        if ((buf & 2u) || !(tick % 4u)) {
-            wr32(gLiveVfe.va, 0x404u, static_cast<uint32_t>(gCamDmaPa >> 8));
+        if (buf & 2u) {
+            const uint32_t completedSlot = gWriteSlot & 1u;
+            ++done;
+            if (elapsed - lastAec >= 128000000ULL) {
+                lastAec = elapsed;
+                aecStep(completedSlot);
+            }
+            if (ctrl) {
+                __atomic_store_n(&ctrl->latestReadySlot, completedSlot, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&ctrl->frameSeq, 1u, __ATOMIC_RELEASE);
+            }
+            gWriteSlot = completedSlot ^ 1u;
+            wr32(gLiveVfe.va, 0x404u, static_cast<uint32_t>((gCamDmaPa + static_cast<uint64_t>(gWriteSlot) * kCamSlotStride) >> 8));
+            wr32(c, 0x18u, (1u << 4) | (1u << 20));
+        } else if (!(tick % 4u)) {
+            wr32(gLiveVfe.va, 0x404u, static_cast<uint32_t>((gCamDmaPa + static_cast<uint64_t>(gWriteSlot & 1u) * kCamSlotStride) >> 8));
             wr32(c, 0x18u, (1u << 4) | (1u << 20));
         }
         wr32(c, 0x14u, 1u);
-        if (done && elapsed - lastAec >= 128000000ULL) {
-            lastAec = elapsed;
-            aecStep();
-        }
         if (tick < 4u || elapsed - lastReport >= 500000000ULL) {
             lastReport = elapsed;
-            uint32_t w0 = 0;
-            if (gCamDmaBuf) {
-                const uint8_t *va = static_cast<const uint8_t *>(gCamDmaBuf->getBytesNoCopy());
-                if (va) w0 = *reinterpret_cast<const uint32_t *>(va);
+            uint32_t w0 = 0, wmid = 0;
+            if (gCamDmaUncachedVa) {
+                const uint32_t rslot = ctrl ? (__atomic_load_n(&ctrl->latestReadySlot, __ATOMIC_ACQUIRE) & 1u) : 0u;
+                const uint8_t *rva = gCamDmaUncachedVa + static_cast<size_t>(rslot) * kCamSlotStride;
+                memcpy(&w0, rva, 4u);
+                const size_t midOff = static_cast<size_t>(gActiveH / 2u) * static_cast<size_t>(gActiveStride) +
+                                      (static_cast<size_t>(gActiveW / 2u) >> 2) * 5u;
+                memcpy(&wmid, rva + midOff, 4u);
             }
             snprintf(native_cam_probe_text, sizeof(native_cam_probe_text),
-                     "CAM live s=%u done=%u rx=%x rdi=%x buf=%x w0=%x exp=%x",
-                     gActiveSensor, done, rxSeen, rdiSeen, bufSeen, w0, gAecExp);
+                     "CAM live s=%u done=%u w0=%x wmid=%x avg=%u max=%u exp=%x gain=%x",
+                     gActiveSensor, done, w0, wmid, gAecAvg, gAecMax, gAecExp, gAecGain);
             rxSeen = rdiSeen = bufSeen = 0;
+            (void)rxSeen; (void)rdiSeen; (void)bufSeen;
         }
         ++tick;
         IOSleep(3);
@@ -708,7 +769,10 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     StreamGuard guard;
     // Phase 3 supports Front OV32C (sensorId == 1, csiphy=4).
     // Rear Wide IMX989 (sensorId == 0) will be added in Phase 4.
-    if (sensorId != 1u) return -4;
+    if (sensorId != 1u) {
+        snprintf(native_cam_probe_text, sizeof(native_cam_probe_text), "CAM skip s=%u", sensorId);
+        return -4;
+    }
 
     const uint32_t w = 3264u, h = 1836u, stride = 4080u;
     if (outW) *outW = w;
@@ -718,7 +782,11 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     if (gStreamActive && gActiveSensor == sensorId && gActiveMode == modeId) return 0;
     if (gStreamActive) stopStreamLocked();
 
-    if (!ensureCmdDbCopy() || !ensureCamDmaReady()) return -5;
+    snprintf(native_cam_probe_text, sizeof(native_cam_probe_text), "CAM starting s=%u", sensorId);
+    if (!ensureCmdDbCopy() || !ensureCamDmaReady()) {
+        snprintf(native_cam_probe_text, sizeof(native_cam_probe_text), "CAM err=-5 dma_smmu s=%u", sensorId);
+        return -5;
+    }
 
     const uint32_t phyId = kPhyIdx[sensorId]; // front OV32C -> 4
     const uint64_t phyPa = 0x0ace4000ULL + static_cast<uint64_t>(phyId) * 0x2000ULL;
@@ -727,6 +795,7 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
         !mapRegion(0x0acca000ULL, 0x2000u, gLiveCsid) || !mapRegion(0x0accb000ULL, 0x1800u, gLiveVfe)) {
         unmapRegion(gLiveVfe); unmapRegion(gLiveCsid); unmapRegion(gLivePhy);
         unmapRegion(gLiveCamcc); unmapRegion(gLiveTlmm); unmapRegion(gLiveGcc);
+        snprintf(native_cam_probe_text, sizeof(native_cam_probe_text), "CAM err=-2 map s=%u", sensorId);
         return -2;
     }
     gTlmm = gLiveTlmm.va;
@@ -736,6 +805,7 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     if (voteSensorRails(gCmdDbCache, s, 1) != 0) {
         unmapRegion(gLiveVfe); unmapRegion(gLiveCsid); unmapRegion(gLivePhy);
         unmapRegion(gLiveCamcc); unmapRegion(gLiveTlmm); unmapRegion(gLiveGcc);
+        snprintf(native_cam_probe_text, sizeof(native_cam_probe_text), "CAM err=-6 rail s=%u", sensorId);
         return -6;
     }
     // Shared CSIPHY analog rails (verified in nuwa base_03.dts: ldoe1=880mV, ldoe3=1200mV; NEVER turned off).
@@ -804,8 +874,16 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     wrOk += applyRegs(b, s.i2c_slave_7bit, kOv32cMode2, sizeof(kOv32cMode2) / sizeof(CamReg16));
     (void)write16(b, s.i2c_slave_7bit, 0x0100u, 0x01u);
 
-    uint8_t *dmaVa = static_cast<uint8_t *>(gCamDmaBuf->getBytesNoCopy());
-    if (dmaVa) memset(dmaVa, 0x5A, 4096);
+    if (gCamDmaUncachedVa) {
+        memset(gCamDmaUncachedVa, 0x5A, 4096);
+        memset(gCamDmaUncachedVa + kCamSlotStride, 0x5A, 4096);
+        auto *ctrl = reinterpret_cast<NuwaCamDmaCtrl *>(gCamDmaUncachedVa + kCamCtrlOffset);
+        ctrl->magic = kCamCtrlMagic;
+        ctrl->latestReadySlot = 0u;
+        ctrl->frameSeq = 0u;
+        ctrl->reserved = 0u;
+    }
+    gWriteSlot = 0u;
     gActiveSensor = sensorId;
     gActiveMode = modeId;
     gActiveW = w;
@@ -813,6 +891,8 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     gActiveStride = stride;
     gAecExp = 0x0520u;
     gAecGain = 0x0100u;
+    gAecAvg = 0u;
+    gAecMax = 0u;
     __atomic_store_n(&gStreamActive, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gWorkerRunning, 1, __ATOMIC_RELEASE);
     thread_t th = nullptr;
@@ -823,6 +903,7 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     }
     thread_deallocate(th);
     IOSleep(120);
+    logFront510("FRONT510_START");
     IOLog("[nuwa-cam] live %s started phy=%u wr=%u rx=0x%x rdi0=0x%x pa=0x%llx\n",
           s.name, phyId, wrOk, rd32(gLiveCsid.va, 0x9cu), rd32(gLiveCsid.va, 0xecu), gCamDmaPa);
     return 0;

@@ -44,15 +44,73 @@ static uint32_t gLiveConn = 0;
 static const uint8_t *gLiveRawBuf = NULL;
 static size_t gLiveRawSize = 0;
 static uint32_t gLiveSensor = UINT32_MAX, gLiveMode = UINT32_MAX;
+static uint32_t gLiveFailedSensor = UINT32_MAX;
 static uint32_t gLiveW = 3264u, gLiveH = 1836u, gLiveStride = 4080u;
 typedef int (*fn_live_call_t)(uint32_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
 static fn_live_call_t gLiveCall = NULL;
+
+static void nuwa_hal_trace(uint64_t code, uint64_t arg) {
+    static uint32_t sSvc = 0;
+    static uint32_t sTraceConn = 0;
+    static fn_live_call_t sTraceCall = NULL;
+    typedef CFMutableDictionaryRef (*fn_match)(const char *);
+    typedef uint32_t (*fn_getsvc)(uint32_t, CFDictionaryRef);
+    typedef int (*fn_open)(uint32_t, uint32_t, uint32_t, uint32_t *);
+    static fn_open sOpen = NULL;
+    if (!sSvc || !sOpen) {
+        void *h = RTLD_DEFAULT;
+        if (!dlsym(h, "IOServiceOpen")) h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (!h) return;
+        fn_match pMatch = (fn_match)dlsym(h, "IOServiceMatching");
+        fn_getsvc pGet = (fn_getsvc)dlsym(h, "IOServiceGetMatchingService");
+        sOpen = (fn_open)dlsym(h, "IOServiceOpen");
+        sTraceCall = (fn_live_call_t)dlsym(h, "IOConnectCallScalarMethod");
+        if (!pMatch || !pGet || !sOpen) return;
+        sSvc = pGet(0, pMatch("AppleH16CamIn"));
+        if (!sSvc) return;
+    }
+    uint32_t dummyConn = 0;
+    (void)sOpen(sSvc, mach_task_self(), 0x4E000000u | ((uint32_t)code & 0xFFFFu), &dummyConn);
+    if (!sTraceConn && sTraceCall) {
+        uint32_t conn = 0;
+        if (sOpen(sSvc, mach_task_self(), 0, &conn) == 0 && conn) sTraceConn = conn;
+    }
+    if (sTraceConn && sTraceCall) {
+        uint64_t inArgs[2] = { code, arg };
+        int rc = sTraceCall(sTraceConn, 99, inArgs, 2, NULL, NULL);
+        if (rc != 0) {
+            uint32_t errConn = 0;
+            (void)sOpen(sSvc, mach_task_self(), 0x4E008000u | ((uint32_t)rc & 0x7FFFu), &errConn);
+        }
+    }
+}
+
+static uint32_t gDiagSent = 0;
+static inline uint64_t nuwa_pack8(const char *s) {
+    uint64_t v = 0;
+    if (!s) return 0;
+    for (int i = 0; i < 8 && s[i]; ++i) v = (v << 8) | (uint8_t)s[i];
+    return v;
+}
+static inline void nuwa_hal_trace_once(uint32_t code, uint64_t arg) {
+    if (code < 32u) {
+        uint32_t bit = 1u << code;
+        if (__atomic_fetch_or(&gDiagSent, bit, __ATOMIC_RELAXED) & bit) return;
+    }
+    nuwa_hal_trace(code, arg);
+}
+
+__attribute__((constructor))
+static void nuwa_hal_ctor(void) {
+    nuwa_hal_trace(1, 0);
+}
 
 static bool nuwa_live_ensure_started(const void *owner, uint32_t sensorId, uint32_t modeId) {
     if (gLiveRawBuf && gLiveSensor == sensorId && gLiveMode == modeId) {
         gLiveOwner = owner;
         return true;
     }
+    if (gLiveFailedSensor == sensorId) return false;
     if (!gLiveConn) {
         void *h = RTLD_DEFAULT;
         if (!dlsym(h, "IOServiceOpen")) {
@@ -70,11 +128,11 @@ static bool nuwa_live_ensure_started(const void *owner, uint32_t sensorId, uint3
         fn_map pMap = (fn_map)dlsym(h, "IOConnectMapMemory");
         gLiveCall = (fn_live_call_t)dlsym(h, "IOConnectCallScalarMethod");
         if (!pMatch || !pGet || !pOpen || !pMap || !gLiveCall) { nuwa_cam_log("live: missing symbols"); return false; }
-        uint32_t svc = pGet(0, pMatch("AppleH13CamIn"));
-        if (!svc) { nuwa_cam_log("live: no AppleH13CamIn"); return false; }
+        uint32_t svc = pGet(0, pMatch("AppleH16CamIn"));
+        if (!svc) { nuwa_cam_log("live: no AppleH16CamIn"); return false; }
         uint32_t conn = 0;
         int err = pOpen(svc, mach_task_self(), 0, &conn);
-        if (err || !conn) { nuwa_cam_log("live: open err=0x%x", err); return false; }
+        if (err || !conn) { nuwa_hal_trace(11, (uint64_t)(uint32_t)err); nuwa_cam_log("live: open err=0x%x", err); return false; }
         gLiveConn = conn;
         uintptr_t addr = 0;
         size_t sz = 0;
@@ -82,9 +140,10 @@ static bool nuwa_live_ensure_started(const void *owner, uint32_t sensorId, uint3
         uint64_t outArgs[3] = {0, 0, 0};
         uint32_t outCnt = 3;
         err = gLiveCall(gLiveConn, 0, inArgs, 2, outArgs, &outCnt);
-        if (err) { nuwa_cam_log("live: start s=%u err=0x%x", sensorId, err); return false; }
+        if (err) { gLiveFailedSensor = sensorId; nuwa_hal_trace(12, (uint64_t)(uint32_t)err); nuwa_cam_log("live: start s=%u err=0x%x", sensorId, err); return false; }
         err = pMap(conn, 0, mach_task_self(), &addr, &sz, 1 /* kIOMapAnywhere */);
         if (err || !addr || sz < (size_t)outArgs[2] * (size_t)outArgs[1]) {
+            nuwa_hal_trace(13, (uint64_t)(uint32_t)err);
             nuwa_cam_log("live: map err=0x%x sz=%zu", err, sz);
             gLiveCall(gLiveConn, 1, NULL, 0, NULL, NULL);
             return false;
@@ -106,7 +165,8 @@ static bool nuwa_live_ensure_started(const void *owner, uint32_t sensorId, uint3
     uint64_t outArgs[3] = {0, 0, 0};
     uint32_t outCnt = 3;
     int err = gLiveCall(gLiveConn, 0, inArgs, 2, outArgs, &outCnt);
-    if (err) { return false; }
+    if (err) { gLiveFailedSensor = sensorId; return false; }
+    gLiveFailedSensor = UINT32_MAX;
     if (!gLiveRawBuf) {
         void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
         typedef int (*fn_map)(uint32_t, uint32_t, uint32_t, uintptr_t *, size_t *, uint32_t);
@@ -138,8 +198,23 @@ static void nuwa_live_stop_if_owner(const void *owner) {
     os_unfair_lock_unlock(&gLiveLock);
 }
 
-static inline uint8_t nuwa_raw10_8(const uint8_t *src, uint32_t x, uint32_t y) {
-    return src[(size_t)y * (size_t)gLiveStride + ((size_t)(x >> 2) * 5u) + (x & 3u)];
+static inline uint8_t nuwa_raw10_row(const uint8_t *row, uint32_t x) {
+    return row[((size_t)(x >> 2) * 5u) + (x & 3u)];
+}
+static inline const uint8_t *nuwa_live_latest_src(void) {
+    if (!gLiveRawBuf) return NULL;
+    if (gLiveRawSize >= 0xFF0010u) {
+        const uint32_t *ctrl = (const uint32_t *)(gLiveRawBuf + 0xFF0000u);
+        if (ctrl[0] == 0x4E574332u) {
+            uint32_t slot = __atomic_load_n(&ctrl[1], __ATOMIC_ACQUIRE) & 1u;
+            return gLiveRawBuf + (size_t)slot * 0x800000u;
+        }
+    }
+    return gLiveRawBuf;
+}
+static inline uint32_t nuwa_cell509(uint32_t start, uint32_t span, uint32_t pos, uint32_t size) {
+    uint32_t i = (uint32_t)((uint64_t)pos * span / size);
+    return (start + (span - 1u - i)) * 2u; // 180-deg flip preserving even BGGR alignment
 }
 static inline uint8_t nuwa_clamp8(int v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
 static inline uint8_t nuwa_gamma8(int v) {
@@ -166,62 +241,134 @@ static NuwaCrop nuwa_center_crop(uint32_t w, uint32_t h) {
 }
 static inline void nuwa_bayer_rgb(int a, int c, int d, int e, int *ob, int *og, int *or_) {
     int b = a - 16, g = ((c + d) >> 1) - 16, r = e - 16;
-    *ob = nuwa_gamma8(b * 128 / 16);
-    *og = nuwa_gamma8(g * 96 / 16);
-    *or_ = nuwa_gamma8(r * 128 / 16);
+    if (b < 0) b = 0;
+    if (g < 0) g = 0;
+    if (r < 0) r = 0;
+    // Calibrated OV32C Q4 WB/gain matching measured G/R~2.05, G/B~1.86
+    *ob = nuwa_gamma8(b * 176 / 16);
+    *og = nuwa_gamma8(g * 104 / 16);
+    *or_ = nuwa_gamma8(r * 208 / 16);
 }
 static void nuwa_live_fill_nv12(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride, uint32_t w, uint32_t h) {
-    const uint8_t *src = gLiveRawBuf;
+    const uint8_t *src = nuwa_live_latest_src();
+    const uint32_t srcStride = gLiveStride;
+    if (!src || srcStride == 0u || srcStride > 8192u) return;
     const NuwaCrop crop = nuwa_center_crop(w, h);
-    for (uint32_t oy = 0; oy + 2u <= h; oy += 2u) {
-        uint32_t sy = (crop.y + (uint32_t)((uint64_t)oy * crop.height / h)) * 2u;
-        uint8_t *y0 = yPlane + (size_t)oy * yStride;
-        uint8_t *uv0 = uvPlane + (size_t)(oy >> 1) * uvStride;
-        for (uint32_t ox = 0; ox + 2u <= w; ox += 2u) {
-            uint32_t sx = (crop.x + (uint32_t)((uint64_t)ox * crop.width / w)) * 2u;
-            int b, g, r;
-            nuwa_bayer_rgb(nuwa_raw10_8(src, sx, sy), nuwa_raw10_8(src, sx + 1u, sy),
-                           nuwa_raw10_8(src, sx, sy + 1u), nuwa_raw10_8(src, sx + 1u, sy + 1u), &b, &g, &r);
-            uint8_t yv = nuwa_clamp8((77 * r + 150 * g + 29 * b) >> 8);
-            uint8_t u8 = nuwa_clamp8(((-43 * r - 85 * g + 128 * b) >> 8) + 128);
-            uint8_t v8 = nuwa_clamp8(((128 * r - 107 * g - 21 * b) >> 8) + 128);
-            y0[ox] = yv; y0[ox + 1u] = yv;
-            y0[yStride + ox] = yv; y0[yStride + ox + 1u] = yv;
-            uv0[ox] = u8; uv0[ox + 1u] = v8;
-        }
+    uint32_t xOffsets[4096];
+    uint32_t *xMap = (w <= 4096u) ? xOffsets : (uint32_t *)malloc(sizeof(uint32_t) * w);
+    if (!xMap) return;
+    for (uint32_t ox = 0; ox + 2u <= w; ox += 2u) {
+        uint32_t sx = nuwa_cell509(crop.x, crop.width, ox, w);
+        xMap[ox] = (sx >> 2) * 5u + (sx & 3u);
     }
-}
-static void nuwa_live_fill_nv12_10bit(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride, uint32_t w, uint32_t h) {
-    const uint8_t *src = gLiveRawBuf;
-    const NuwaCrop crop = nuwa_center_crop(w, h);
-    for (uint32_t oy = 0; oy < h; ++oy) {
-        uint32_t sy = (crop.y + (uint32_t)((uint64_t)oy * crop.height / h)) * 2u;
-        uint16_t *yRow = (uint16_t *)(yPlane + (size_t)oy * yStride);
-        uint16_t *uvRow = (oy & 1u) == 0 ? (uint16_t *)(uvPlane + (size_t)(oy >> 1) * uvStride) : NULL;
-        for (uint32_t ox = 0; ox < w; ++ox) {
-            uint32_t sx = (crop.x + (uint32_t)((uint64_t)ox * crop.width / w)) * 2u;
-            int b, g, r;
-            nuwa_bayer_rgb(nuwa_raw10_8(src, sx, sy), nuwa_raw10_8(src, sx + 1u, sy),
-                           nuwa_raw10_8(src, sx, sy + 1u), nuwa_raw10_8(src, sx + 1u, sy + 1u), &b, &g, &r);
-            yRow[ox] = (uint16_t)(nuwa_clamp8((77 * r + 150 * g + 29 * b) >> 8) << 8);
-            if (uvRow && (ox & 1u) == 0) {
-                uvRow[ox] = (uint16_t)(nuwa_clamp8(((-43 * r - 85 * g + 128 * b) >> 8) + 128) << 8);
-                uvRow[ox + 1u] = (uint16_t)(nuwa_clamp8(((128 * r - 107 * g - 21 * b) >> 8) + 128) << 8);
+    const uint32_t pairs = h >> 1;
+    const size_t parts = (h >= 480u) ? 4u : 1u;
+    dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t part) {
+        uint8_t rowTop[8192];
+        uint8_t rowBot[8192];
+        uint32_t lastSy = UINT32_MAX;
+        uint32_t p0 = (uint32_t)((size_t)pairs * part / parts);
+        uint32_t p1 = (uint32_t)((size_t)pairs * (part + 1u) / parts);
+        for (uint32_t p = p0; p < p1; ++p) {
+            uint32_t oy = p << 1;
+            uint32_t sy = nuwa_cell509(crop.y, crop.height, oy, h);
+            if (sy != lastSy) {
+                memcpy(rowTop, src + (size_t)sy * srcStride, srcStride);
+                memcpy(rowBot, src + (size_t)(sy + 1u) * srcStride, srcStride);
+                lastSy = sy;
+            }
+            uint8_t *y0 = yPlane + (size_t)oy * yStride;
+            uint8_t *uv0 = uvPlane + (size_t)p * uvStride;
+            for (uint32_t ox = 0; ox + 2u <= w; ox += 2u) {
+                uint32_t off = xMap[ox];
+                int a = rowTop[off], c = rowTop[off + 1u], d = rowBot[off], e = rowBot[off + 1u];
+                int b, g, r;
+                nuwa_bayer_rgb(a, c, d, e, &b, &g, &r);
+                // BT.709 full-range base luma + per-subpixel detail (180-deg subpixel placement)
+                int baseY = (54 * r + 183 * g + 19 * b) >> 8;
+                int g01 = nuwa_gamma8(((c > 16 ? c - 16 : 0) * 104) / 16);
+                int g10 = nuwa_gamma8(((d > 16 ? d - 16 : 0) * 104) / 16);
+                int b00 = nuwa_gamma8(((a > 16 ? a - 16 : 0) * 176) / 16);
+                int r11 = nuwa_gamma8(((e > 16 ? e - 16 : 0) * 208) / 16);
+                uint8_t y11 = nuwa_clamp8(baseY + ((r11 - r) >> 1));
+                uint8_t y01 = nuwa_clamp8(baseY + (g01 - g));
+                uint8_t y10 = nuwa_clamp8(baseY + (g10 - g));
+                uint8_t y00 = nuwa_clamp8(baseY + ((b00 - b) >> 1));
+                y0[ox] = y11;
+                y0[ox + 1u] = y01;
+                y0[yStride + ox] = y10;
+                y0[yStride + ox + 1u] = y00;
+                // BT.709 full-range chroma matching NativeAdrenoMetalV2 decoder
+                uv0[ox] = nuwa_clamp8(((-29 * r - 99 * g + 128 * b) >> 8) + 128);
+                uv0[ox + 1u] = nuwa_clamp8(((128 * r - 116 * g - 12 * b) >> 8) + 128);
             }
         }
+    });
+    if (xMap != xOffsets) free(xMap);
+}
+static void nuwa_live_fill_nv12_10bit(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride, uint32_t w, uint32_t h) {
+    const uint8_t *src = nuwa_live_latest_src();
+    const uint32_t srcStride = gLiveStride;
+    if (!src || srcStride == 0u || srcStride > 8192u) return;
+    const NuwaCrop crop = nuwa_center_crop(w, h);
+    uint32_t xOffsets[4096];
+    uint32_t *xMap = (w <= 4096u) ? xOffsets : (uint32_t *)malloc(sizeof(uint32_t) * w);
+    if (!xMap) return;
+    for (uint32_t ox = 0; ox < w; ++ox) {
+        uint32_t sx = nuwa_cell509(crop.x, crop.width, ox, w);
+        xMap[ox] = (sx >> 2) * 5u + (sx & 3u);
     }
+    const size_t parts = (h >= 480u) ? 4u : 1u;
+    dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t part) {
+        uint8_t rowTop[8192];
+        uint8_t rowBot[8192];
+        uint32_t lastSy = UINT32_MAX;
+        uint32_t y0 = (uint32_t)((size_t)h * part / parts);
+        uint32_t y1 = (uint32_t)((size_t)h * (part + 1u) / parts);
+        for (uint32_t oy = y0; oy < y1; ++oy) {
+            uint32_t sy = nuwa_cell509(crop.y, crop.height, oy, h);
+            if (sy != lastSy) {
+                memcpy(rowTop, src + (size_t)sy * srcStride, srcStride);
+                memcpy(rowBot, src + (size_t)(sy + 1u) * srcStride, srcStride);
+                lastSy = sy;
+            }
+            uint16_t *yRow = (uint16_t *)(yPlane + (size_t)oy * yStride);
+            uint16_t *uvRow = (oy & 1u) == 0 ? (uint16_t *)(uvPlane + (size_t)(oy >> 1) * uvStride) : NULL;
+            for (uint32_t ox = 0; ox < w; ++ox) {
+                uint32_t off = xMap[ox];
+                int b, g, r;
+                nuwa_bayer_rgb(rowTop[off], rowTop[off + 1u], rowBot[off], rowBot[off + 1u], &b, &g, &r);
+                yRow[ox] = (uint16_t)(nuwa_clamp8((54 * r + 183 * g + 19 * b) >> 8) << 8);
+                if (uvRow && (ox & 1u) == 0) {
+                    uvRow[ox] = (uint16_t)(nuwa_clamp8(((-29 * r - 99 * g + 128 * b) >> 8) + 128) << 8);
+                    uvRow[ox + 1u] = (uint16_t)(nuwa_clamp8(((128 * r - 116 * g - 12 * b) >> 8) + 128) << 8);
+                }
+            }
+        }
+    });
+    if (xMap != xOffsets) free(xMap);
 }
 static void nuwa_live_fill_bgra(uint8_t *base, size_t stride, uint32_t w, uint32_t h) {
-    const uint8_t *src = gLiveRawBuf;
+    const uint8_t *src = nuwa_live_latest_src();
+    const uint32_t srcStride = gLiveStride;
+    if (!src || srcStride == 0u || srcStride > 8192u) return;
     const NuwaCrop crop = nuwa_center_crop(w, h);
+    uint8_t rowTop[8192];
+    uint8_t rowBot[8192];
+    uint32_t lastSy = UINT32_MAX;
     for (uint32_t oy = 0; oy < h; ++oy) {
-        uint32_t sy = (crop.y + (uint32_t)((uint64_t)oy * crop.height / h)) * 2u;
+        uint32_t sy = nuwa_cell509(crop.y, crop.height, oy, h);
+        if (sy != lastSy) {
+            memcpy(rowTop, src + (size_t)sy * srcStride, srcStride);
+            memcpy(rowBot, src + (size_t)(sy + 1u) * srcStride, srcStride);
+            lastSy = sy;
+        }
         uint8_t *row = base + (size_t)oy * stride;
         for (uint32_t ox = 0; ox < w; ++ox) {
-            uint32_t sx = (crop.x + (uint32_t)((uint64_t)ox * crop.width / w)) * 2u;
+            uint32_t sx = nuwa_cell509(crop.x, crop.width, ox, w);
             int b, g, r;
-            nuwa_bayer_rgb(nuwa_raw10_8(src, sx, sy), nuwa_raw10_8(src, sx + 1u, sy),
-                           nuwa_raw10_8(src, sx, sy + 1u), nuwa_raw10_8(src, sx + 1u, sy + 1u), &b, &g, &r);
+            nuwa_bayer_rgb(nuwa_raw10_row(rowTop, sx), nuwa_raw10_row(rowTop, sx + 1u),
+                           nuwa_raw10_row(rowBot, sx), nuwa_raw10_row(rowBot, sx + 1u), &b, &g, &r);
             row[ox * 4u + 0u] = nuwa_clamp8(b);
             row[ox * 4u + 1u] = nuwa_clamp8(g);
             row[ox * 4u + 2u] = nuwa_clamp8(r);
@@ -487,14 +634,9 @@ static NSDictionary *nuwa_make_format_entry(const NuwaStreamFormatSpec *spec, bo
     OSStatus err = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, NUWA_PIXFMT_420F, outW, outH, NULL, &desc);
     if (err != noErr || !desc) return nil;
 
-    NSArray<NSNumber *> *videoPixfmts = @[
-        @(NUWA_PIXFMT_420F),
-        @(NUWA_PIXFMT_420V),
-        @(NUWA_PIXFMT_X420),
-        @(NUWA_PIXFMT_XF20),
-        @(NUWA_PIXFMT_X422),
-        @(NUWA_PIXFMT_BGRA),
-    ];
+    NSArray<NSNumber *> *videoPixfmts = (!isFront && spec != kNuwaBackFormats && spec->maxFps <= 60)
+        ? @[ @(NUWA_PIXFMT_420F), @(NUWA_PIXFMT_420V), @(NUWA_PIXFMT_X420), @(NUWA_PIXFMT_BGRA) ]
+        : @[ @(NUWA_PIXFMT_420F), @(NUWA_PIXFMT_420V), @(NUWA_PIXFMT_BGRA) ];
     NSArray<NSNumber *> *rawPixfmts = @[
         @(NUWA_PIXFMT_BXC8),
         @(NUWA_PIXFMT_BGG4),
@@ -521,12 +663,12 @@ static NSDictionary *nuwa_make_format_entry(const NuwaStreamFormatSpec *spec, bo
             @"width": @(outW),
             @"height": @(outH),
         },
-        @"MinScaleFactor": @1.0,
+        @"MinScaleFactor": @0.0625,
         @"MaxScaleFactor": @16.0,
         @"MaxDownscaleFactor": @16.0,
         @"SupportedPixelFormats": videoPixfmts,
-        @"StabilizationSupported": @YES,
-        @"GeometricDistortionCorrectionSupported": @YES,
+        @"StabilizationSupported": @NO,
+        @"GeometricDistortionCorrectionSupported": @NO,
         @"StyleEngineSupported": @NO,
         @"CompressedStillImageCaptureSupported": @YES,
         @"FaceTrackingSupported": @YES,
@@ -689,7 +831,7 @@ static NSDictionary *nuwa_stream_supported_properties(void) {
  * sourceNodeWillEmitVideoSampleBuffer:drivesCameraControls:deliversStills:]
  * (0x1b04e72dc -> 0x1b04e7368) mutates MetadataDictionary in-place via
  * setObject:forKeyedSubscript:. */
-static NSMutableDictionary *nuwa_make_frame_metadata(bool isFront, int32_t fmtIdx, double maxFps, CMTime pts, uint64_t frameNum) {
+static NSMutableDictionary *nuwa_make_frame_metadata(bool isFront, int32_t fmtIdx, double maxFps, CMTime pts, uint64_t frameNum, CVPixelBufferRef pb) {
     const NuwaStreamFormatSpec *table = isFront ? kNuwaFrontFormats : kNuwaBackFormats;
     const size_t count = isFront ? (sizeof(kNuwaFrontFormats) / sizeof(kNuwaFrontFormats[0]))
                                  : (sizeof(kNuwaBackFormats) / sizeof(kNuwaBackFormats[0]));
@@ -697,6 +839,9 @@ static NSMutableDictionary *nuwa_make_frame_metadata(bool isFront, int32_t fmtId
     const NuwaStreamFormatSpec *spec = &table[idx];
     int64_t tsNs = (pts.timescale > 0) ? (int64_t)(((__int128)pts.value * 1000000000LL) / pts.timescale) : 0;
     NSDictionary *unitRect = @{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 };
+    const size_t outW = pb ? CVPixelBufferGetWidth(pb) : (size_t)((spec->fesW > 0) ? spec->fesW : spec->sensorW);
+    const size_t outH = pb ? CVPixelBufferGetHeight(pb) : (size_t)((spec->fesH > 0) ? spec->fesH : spec->sensorH);
+    NSDictionary *validRect = @{ @"X": @0.0, @"Y": @0.0, @"Width": @((double)outW), @"Height": @((double)outH) };
     return [NSMutableDictionary dictionaryWithDictionary:@{
         @"PortType": isFront ? @"PortTypeFront" : @"PortTypeBack",
         @"SensorID": isFront ? @0x0514 : @0x0703,
@@ -705,7 +850,7 @@ static NSMutableDictionary *nuwa_make_frame_metadata(bool isFront, int32_t fmtId
         @"QuadraBinningFactor": @1,
         @"FinalCropRect": [NSMutableDictionary dictionaryWithDictionary:unitRect],
         @"TotalSensorCropRect": [NSMutableDictionary dictionaryWithDictionary:unitRect],
-        @"ValidBufferRect": [NSMutableDictionary dictionaryWithDictionary:unitRect],
+        @"ValidBufferRect": [NSMutableDictionary dictionaryWithDictionary:validRect],
         @"ExposureTime": @(1.0 / 30.0),
         @"CurrentFrameRate": @(maxFps > 0.0 ? maxFps : 30.0),
         @"Gain": @1.0,
@@ -910,6 +1055,7 @@ static CVPixelBufferRef nuwa_create_filled_pixel_buffer(NuwaStreamStorage *st,
             cr = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
                 kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)aux, &pb);
             if (cr != kCVReturnSuccess || !pb) {
+                nuwa_hal_trace_once(20, (uint64_t)(uint32_t)cr);
                 uint64_t drops = __atomic_add_fetch(&st->poolDrops, 1ULL, __ATOMIC_RELAXED);
                 if (drops == 1ULL || (drops % 300ULL) == 0ULL) {
                     nuwa_cam_log("stream(%s) preview pool backpressure drop #%llu out=%s cr=%d maxBufs=%lu",
@@ -922,6 +1068,7 @@ static CVPixelBufferRef nuwa_create_filled_pixel_buffer(NuwaStreamStorage *st,
             }
         }
     } else if (!stillOnly) {
+        nuwa_hal_trace_once(19, nuwa_pack8(outputID ? outputID.UTF8String : "nil"));
         uint64_t drops = __atomic_add_fetch(&st->noPoolDrops, 1ULL, __ATOMIC_RELAXED);
         if (drops == 1ULL || (drops % 300ULL) == 0ULL) {
             nuwa_cam_log("stream(%s) preview waiting for graph BufferPool (skip #%llu out=%s)",
@@ -946,6 +1093,7 @@ static CVPixelBufferRef nuwa_create_filled_pixel_buffer(NuwaStreamStorage *st,
         }
     }
     if (cr != kCVReturnSuccess || !pb) return NULL;
+    if (!stillOnly) nuwa_hal_trace_once(24, ((uint64_t)CVPixelBufferGetWidth(pb) << 16) | (uint64_t)CVPixelBufferGetHeight(pb));
 
     const OSType actualFmt = CVPixelBufferGetPixelFormatType(pb);
     const uint32_t actualW = (uint32_t)CVPixelBufferGetWidth(pb);
@@ -1089,6 +1237,16 @@ static void nuwa_deliver_frame(NuwaStreamStorage *st, bool stillOnly, NSDictiona
 
     CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
     bool delivered = false;
+    if (!stillOnly) {
+        nuwa_hal_trace_once(16, (((uint64_t)(handlers ? handlers.count : 0)) << 16) |
+                                (((uint64_t)(enabled ? enabled.count : 0)) << 8) |
+                                ((uint64_t)(pools ? pools.count : 0)));
+        if (!handlers || handlers.count == 0) {
+            nuwa_hal_trace_once(17, 0);
+        }
+    }
+    bool anyPassedFilter = false;
+    uint32_t rejectMask = 0;
     if (handlers && handlers.count > 0) {
         for (NSString *outID in handlers) {
             if (stillOnly) {
@@ -1097,19 +1255,30 @@ static void nuwa_deliver_frame(NuwaStreamStorage *st, bool stillOnly, NSDictiona
                 if (![outID isEqualToString:@"PrimaryScaler"] &&
                     ![outID isEqualToString:@"SecondaryScaler"] &&
                     ![outID isEqualToString:@"IntermediateTap"]) {
+                    rejectMask |= 1u;
                     continue;
                 }
             }
             if (!stillOnly && enabled && enabled.count > 0) {
                 id enObj = enabled[outID];
-                if (!enObj || ([enObj respondsToSelector:@selector(boolValue)] && ![enObj boolValue])) continue;
+                if (!enObj || ([enObj respondsToSelector:@selector(boolValue)] && ![enObj boolValue])) {
+                    rejectMask |= 2u;
+                    continue;
+                }
             }
 
             NSDictionary *outHandlers = handlers[outID];
-            if (![outHandlers isKindOfClass:NSDictionary.class]) continue;
+            if (![outHandlers isKindOfClass:NSDictionary.class]) {
+                rejectMask |= 4u;
+                continue;
+            }
             id pbBlockObj = outHandlers[@"PixelBufferHandler"];
             id sbBlockObj = outHandlers[@"SampleBufferHandler"] ?: outHandlers[@"DataBufferHandler"];
-            if (!pbBlockObj && !sbBlockObj) continue;
+            if (!pbBlockObj && !sbBlockObj) {
+                rejectMask |= 8u;
+                continue;
+            }
+            anyPassedFilter = true;
 
             NSDictionary *cfg = [configs isKindOfClass:NSDictionary.class] ? configs[outID] : nil;
             CVPixelBufferPoolRef pool = NULL;
@@ -1140,7 +1309,7 @@ static void nuwa_deliver_frame(NuwaStreamStorage *st, bool stillOnly, NSDictiona
             }
 
             uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED) + 1ULL;
-            NSMutableDictionary *meta = nuwa_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
+            NSMutableDictionary *meta = nuwa_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq, pb);
             if (stillOnly && [stillOpts isKindOfClass:NSDictionary.class]) {
                 for (NSString *sk in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) {
                     if (stillOpts[sk]) meta[sk] = stillOpts[sk];
@@ -1186,6 +1355,8 @@ static void nuwa_deliver_frame(NuwaStreamStorage *st, bool stillOnly, NSDictiona
                 uint64_t n = __atomic_add_fetch(&st->framesSent, 1ULL, __ATOMIC_RELAXED);
                 uint64_t sn = stillOnly ? 0ULL : __atomic_add_fetch(&st->startFramesSent, 1ULL, __ATOMIC_RELAXED);
                 if (stillOnly || sn == 1ULL || sn == 15ULL || (sn % 300ULL) == 0ULL) {
+                    if (sn == 1ULL) nuwa_hal_trace(st->isFront ? 9 : 10, 1);
+                    if (stillOnly) nuwa_hal_trace(28, ((uint64_t)pbW << 16) | (uint64_t)pbH);
                     uint8_t b0 = (uint8_t)((pbFmt >> 24) & 0xffu);
                     uint8_t b1 = (uint8_t)((pbFmt >> 16) & 0xffu);
                     uint8_t b2 = (uint8_t)((pbFmt >> 8) & 0xffu);
@@ -1207,13 +1378,48 @@ static void nuwa_deliver_frame(NuwaStreamStorage *st, bool stillOnly, NSDictiona
             }
         }
     }
+    if (!stillOnly && handlers && handlers.count > 0 && !anyPassedFilter) {
+        NSArray *hKeys = handlers.allKeys;
+        NSString *firstKey = hKeys.count > 0 ? hKeys[0] : @"";
+        NSString *secondKey = hKeys.count > 1 ? hKeys[1] : @"";
+        NSArray *eKeys = (enabled && enabled.count > 0) ? enabled.allKeys : @[];
+        NSString *eFirst = eKeys.count > 0 ? eKeys[0] : @"";
+        id psVal = handlers[@"PrimaryScaler"];
+        uint64_t psKind = psVal ? ([psVal isKindOfClass:NSDictionary.class] ? 1u : 2u) : 0u;
+        uint64_t enPs = (enabled && enabled[@"PrimaryScaler"]) ? (uint64_t)([enabled[@"PrimaryScaler"] intValue] & 0xFF) : 0xFFu;
+        uint64_t packed28 = (enPs << 16) | (psKind << 8) | (uint64_t)(handlers.count & 0xFFu);
+        uint64_t d29 = 0, d30 = 0;
+        if ([psVal isKindOfClass:NSDictionary.class]) {
+            NSArray *pk = ((NSDictionary *)psVal).allKeys;
+            d29 = nuwa_pack8(pk.count > 0 ? [pk[0] description].UTF8String : "");
+            d30 = nuwa_pack8(pk.count > 1 ? [pk[1] description].UTF8String : "");
+        } else if (psVal) {
+            d29 = nuwa_pack8(object_getClassName(psVal));
+        } else if (hKeys.count > 0) {
+            id hv = handlers[hKeys[0]];
+            if ([hv isKindOfClass:NSDictionary.class]) {
+                NSArray *hk = ((NSDictionary *)hv).allKeys;
+                d30 = nuwa_pack8(hk.count > 0 ? [hk[0] description].UTF8String : "");
+            } else if (hv) {
+                d30 = nuwa_pack8(object_getClassName(hv));
+            }
+        }
+        nuwa_hal_trace_once(18, nuwa_pack8(firstKey.UTF8String));
+        nuwa_hal_trace_once(25, nuwa_pack8(firstKey.UTF8String));
+        nuwa_hal_trace_once(26, nuwa_pack8(secondKey.UTF8String));
+        nuwa_hal_trace_once(27, nuwa_pack8(eFirst.UTF8String));
+        nuwa_hal_trace_once(28, packed28);
+        nuwa_hal_trace_once(29, d29);
+        nuwa_hal_trace_once(30, d30);
+        nuwa_hal_trace_once(31, rejectMask);
+    }
 
     if (stillOnly && stillQ) {
         if (!delivered) {
             CVPixelBufferRef pb = nuwa_create_filled_pixel_buffer(st, @"StillImage", nil, NULL, true);
             if (pb) {
                 uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED) + 1ULL;
-                NSMutableDictionary *meta = nuwa_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
+                NSMutableDictionary *meta = nuwa_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq, pb);
                 if ([stillOpts isKindOfClass:NSDictionary.class]) {
                     for (NSString *sk in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) {
                         if (stillOpts[sk]) meta[sk] = stillOpts[sk];
@@ -1233,6 +1439,7 @@ static void nuwa_deliver_frame(NuwaStreamStorage *st, bool stillOnly, NSDictiona
                         CMSetAttachment(sbuf, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
                                         kCMAttachmentMode_ShouldPropagate);
                         (void)CMBufferQueueEnqueue(stillQ, sbuf);
+                        nuwa_hal_trace(28, ((uint64_t)CVPixelBufferGetWidth(pb) << 16) | (uint64_t)CVPixelBufferGetHeight(pb));
                         CFRelease(sbuf);
                         nuwa_cam_log("stream(%s) enqueued still frame into StillImageBufferQueue",
                                      st->isFront ? "Front-WHITE" : "Back-BLUE");
@@ -1743,6 +1950,7 @@ static OSStatus nuwa_stream_set_property(NuwaBaseObjectRef obj, CFStringRef key,
         }
     } else if ([k isEqualToString:@"VideoOutputsEnabled"]) {
         nuwa_cf_replace(&st->outputsEnabled, value);
+        nuwa_hal_trace_once(23, (value && [(__bridge id)value isKindOfClass:NSDictionary.class]) ? [(__bridge NSDictionary *)value count] : 0);
         nuwa_cam_log("stream(%s) VideoOutputsEnabled=%s",
                      st->isFront ? "Front" : "Back",
                      value ? [(__bridge id)value description].UTF8String : "(null)");
@@ -1770,6 +1978,7 @@ static OSStatus nuwa_stream_set_property(NuwaBaseObjectRef obj, CFStringRef key,
                     uint8_t b3 = (uint8_t)(pf & 0xffu);
                     id bpObj = cfg[@"BufferPool"];
                     int hasPool = (bpObj && CFGetTypeID((__bridge CFTypeRef)bpObj) == CVPixelBufferPoolGetTypeID()) ? 1 : 0;
+                    if (hasPool) nuwa_hal_trace_once(22, 1);
                     [summary appendFormat:@"%s=%c%c%c%c/%dx%d(pool=%d) ",
                                           outID.UTF8String,
                                           (b0 >= 32 && b0 < 127) ? (char)b0 : '?',
@@ -1783,25 +1992,70 @@ static OSStatus nuwa_stream_set_property(NuwaBaseObjectRef obj, CFStringRef key,
                          st->isFront ? "Front" : "Back", summary.UTF8String);
         }
     } else if ([k isEqualToString:@"VideoOutputHandlers"]) {
-        nuwa_cf_replace(&st->outputHandlers, value);
-        if (value && [(__bridge id)value isKindOfClass:NSDictionary.class]) {
-            NSDictionary *d = (__bridge NSDictionary *)value;
-            id ps = d[@"PrimaryScaler"];
-            NSString *psKeys = [ps isKindOfClass:NSDictionary.class]
-                                   ? [[((NSDictionary *)ps).allKeys componentsJoinedByString:@","] copy]
-                                   : @"-";
-            nuwa_cam_log("stream(%s) VideoOutputHandlers outputs=[%s] PrimaryScaler=[%s]",
-                         st->isFront ? "Front" : "Back",
-                         [[d.allKeys componentsJoinedByString:@","] UTF8String],
-                         psKeys.UTF8String);
+        NSMutableDictionary *merged = (st->outputHandlers && [(__bridge id)st->outputHandlers isKindOfClass:NSDictionary.class])
+            ? [(__bridge NSDictionary *)st->outputHandlers mutableCopy]
+            : [NSMutableDictionary dictionary];
+        if (!value) {
+            [merged removeAllObjects];
+        } else if ([(__bridge id)value isKindOfClass:NSDictionary.class]) {
+            NSDictionary *incoming = (__bridge NSDictionary *)value;
+            static uint32_t sHCalls = 0;
+            if (__atomic_fetch_add(&sHCalls, 1u, __ATOMIC_RELAXED) < 8u) {
+                NSString *fk = incoming.allKeys.firstObject ?: @"empty";
+                nuwa_hal_trace(21, nuwa_pack8(fk.UTF8String));
+            }
+            for (id rawOutID in incoming) {
+                if (![rawOutID isKindOfClass:NSString.class]) continue;
+                NSString *outID = (NSString *)rawOutID;
+                id newVal = incoming[outID];
+                if (newVal == [NSNull null]) {
+                    [merged removeObjectForKey:outID];
+                } else if ([newVal isKindOfClass:NSDictionary.class]) {
+                    NSMutableDictionary *sub = [merged[outID] isKindOfClass:NSDictionary.class]
+                        ? [merged[outID] mutableCopy]
+                        : [NSMutableDictionary dictionary];
+                    NSDictionary *inSub = (NSDictionary *)newVal;
+                    for (id rawSubK in inSub) {
+                        id sv = inSub[rawSubK];
+                        if (sv == [NSNull null]) [sub removeObjectForKey:rawSubK];
+                        else sub[rawSubK] = sv;
+                    }
+                    if (sub.count > 0) merged[outID] = [sub copy];
+                    else [merged removeObjectForKey:outID];
+                } else {
+                    merged[outID] = newVal;
+                }
+            }
         }
+        if (st->outputHandlers) CFRelease(st->outputHandlers);
+        st->outputHandlers = CFBridgingRetain([merged copy]);
+        nuwa_cam_log("stream(%s) VideoOutputHandlers merged=[%s]",
+                     st->isFront ? "Front" : "Back",
+                     [[merged.allKeys componentsJoinedByString:@","] UTF8String]);
     } else if ([k isEqualToString:@"BufferPoolsByOutput"]) {
-        nuwa_cf_replace(&st->bufferPools, value);
+        NSMutableDictionary *merged = (st->bufferPools && [(__bridge id)st->bufferPools isKindOfClass:NSDictionary.class])
+            ? [(__bridge NSDictionary *)st->bufferPools mutableCopy]
+            : [NSMutableDictionary dictionary];
+        if (!value) {
+            [merged removeAllObjects];
+        } else if ([(__bridge id)value isKindOfClass:NSDictionary.class]) {
+            NSDictionary *incoming = (__bridge NSDictionary *)value;
+            for (id rawOutID in incoming) {
+                if (![rawOutID isKindOfClass:NSString.class]) continue;
+                id newVal = incoming[rawOutID];
+                if (newVal == [NSNull null]) [merged removeObjectForKey:rawOutID];
+                else merged[rawOutID] = newVal;
+            }
+        }
+        if (st->bufferPools) CFRelease(st->bufferPools);
+        st->bufferPools = CFBridgingRetain([merged copy]);
+        nuwa_hal_trace_once(22, 2);
     } else if ([k isEqualToString:@"StillImageBufferQueue"]) {
         nuwa_cf_replace(&st->stillBufferQueue, value);
     } else if ([k isEqualToString:@"StillImageCaptureNow"] ||
                [k isEqualToString:@"StillImageCaptureNowAfterAutofocusTimeout"]) {
         triggerStill = true;
+        nuwa_hal_trace(27, st->isFront ? 1 : 0);
         if (value && [(__bridge id)value isKindOfClass:NSDictionary.class]) {
             stillOpts = [(__bridge NSDictionary *)value copy];
         }
@@ -1847,6 +2101,13 @@ static OSStatus nuwa_stream_set_property(NuwaBaseObjectRef obj, CFStringRef key,
             }
         }
     } else {
+        if ([k containsString:@"Handler"] || [k containsString:@"Queue"] ||
+            [k containsString:@"Output"] || [k containsString:@"Pool"]) {
+            static uint32_t sUnkCalls = 0;
+            if (__atomic_fetch_add(&sUnkCalls, 1u, __ATOMIC_RELAXED) < 8u) {
+                nuwa_hal_trace(26, nuwa_pack8(k.UTF8String));
+            }
+        }
         if (!st->extraProps) {
             st->extraProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                        &kCFTypeDictionaryKeyCallBacks,
@@ -1909,6 +2170,7 @@ static OSStatus nuwa_stream_start(NuwaBaseObjectRef obj) {
     dispatch_resume(timer);
     os_unfair_lock_unlock(&st->lock);
 
+    nuwa_hal_trace(st->isFront ? 7 : 8, (uint64_t)(uint32_t)fps);
     nuwa_cam_log("stream(%s) START fps=%.1f", st->isFront ? "Front-WHITE" : "Back-BLUE", fps);
     if (gCMNotifCenter && gCMNotifPost) {
         gCMNotifPost(gCMNotifCenter(), CFSTR("StreamStarted"), obj, NULL);
@@ -1993,7 +2255,8 @@ static OSStatus nuwa_stream_add_attachments(NuwaBaseObjectRef obj, CMSampleBuffe
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
         if (!CMTIME_IS_VALID(pts)) pts = CMClockGetTime(CMClockGetHostTimeClock());
         uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED);
-        NSMutableDictionary *meta = nuwa_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
+        NSMutableDictionary *meta = nuwa_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq,
+                                                             CMSampleBufferGetImageBuffer(sampleBuffer));
         CMSetAttachment(sampleBuffer, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
                         kCMAttachmentMode_ShouldPropagate);
     }
@@ -2207,6 +2470,13 @@ static OSStatus nuwa_device_set_property(NuwaBaseObjectRef obj, CFStringRef key,
             st->clientPriority = [(__bridge NSNumber *)value intValue];
         }
     } else {
+        if ([k containsString:@"Handler"] || [k containsString:@"Queue"] ||
+            [k containsString:@"Output"] || [k containsString:@"Pool"]) {
+            static uint32_t sUnkCalls = 0;
+            if (__atomic_fetch_add(&sUnkCalls, 1u, __ATOMIC_RELAXED) < 8u) {
+                nuwa_hal_trace(26, nuwa_pack8(k.UTF8String));
+            }
+        }
         if (!st->extraProps) {
             st->extraProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                        &kCFTypeDictionaryKeyCallBacks,
@@ -2654,10 +2924,69 @@ static void nuwa_uncaught_exception_handler(NSException *ex) {
                  top.UTF8String ?: "?");
 }
 
+static IMP gNuwaFormatOrig = NULL;
+static uint32_t nuwa_fmt500_pixel_format(id obj, SEL sel) {
+    uint32_t fmt = ((uint32_t (*)(id, SEL))gNuwaFormatOrig)(obj, sel);
+    if (fmt == 0x7c787630u) {
+        static unsigned sSeen = 0;
+        if (__atomic_fetch_add(&sSeen, 1u, __ATOMIC_RELAXED) < 5u) nuwa_cam_log("FMT500 fallback x420");
+        static _Thread_local int sBusy = 0;
+        if (!sBusy) {
+            sBusy = 1;
+            ((void (*)(id, SEL, uint32_t))objc_msgSend)(obj, sel_registerName("setPixelFormat:"), NUWA_PIXFMT_X420);
+            sBusy = 0;
+        }
+        return ((uint32_t (*)(id, SEL))gNuwaFormatOrig)(obj, sel);
+    }
+    return fmt;
+}
+static IMP gNuwaPoolOrig = NULL;
+static void *nuwa_reuse502_new_pixel_buffer(id obj, SEL sel) {
+    static char sPoolKey;
+    if (((uint32_t (*)(id, SEL))objc_msgSend)(obj, sel_registerName("pixelFormat")) == NUWA_PIXFMT_X420) {
+        id pool = objc_getAssociatedObject(obj, &sPoolKey);
+        if (!pool) {
+            void *orig = ((void *(*)(id, SEL))gNuwaPoolOrig)(obj, sel);
+            if (orig) return orig;
+            id vf = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("videoFormat"));
+            CMVideoDimensions d = ((CMVideoDimensions (*)(id, SEL))objc_msgSend)(vf, sel_registerName("dimensions"));
+            if (d.width <= 0 || d.width > 4096 || d.height <= 0 || d.height > 3072) return NULL;
+            NSDictionary *attrs = @{
+                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+                (__bridge NSString *)kCVPixelBufferWidthKey: @(d.width),
+                (__bridge NSString *)kCVPixelBufferHeightKey: @(d.height),
+                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(NUWA_PIXFMT_X420),
+            };
+            CVPixelBufferPoolRef ref = NULL;
+            if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attrs, &ref) != kCVReturnSuccess || !ref) return NULL;
+            pool = CFBridgingRelease(ref);
+            objc_setAssociatedObject(obj, &sPoolKey, pool, OBJC_ASSOCIATION_RETAIN);
+        }
+        CVPixelBufferRef pb = NULL;
+        (void)CVPixelBufferPoolCreatePixelBuffer(NULL, (__bridge CVPixelBufferPoolRef)pool, &pb);
+        return pb;
+    }
+    return ((void *(*)(id, SEL))gNuwaPoolOrig)(obj, sel);
+}
+
 static void nuwa_install_path_b1_hooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSSetUncaughtExceptionHandler(&nuwa_uncaught_exception_handler);
+
+        Class bwVf = objc_getClass("BWVideoFormat");
+        SEL pfSel = sel_registerName("pixelFormat");
+        Method pfM = bwVf ? class_getInstanceMethod(bwVf, pfSel) : NULL;
+        if (pfM && method_getTypeEncoding(pfM) && !strcmp(method_getTypeEncoding(pfM), "I16@0:8")) {
+            gNuwaFormatOrig = method_getImplementation(pfM);
+            class_replaceMethod(bwVf, pfSel, (IMP)nuwa_fmt500_pixel_format, method_getTypeEncoding(pfM));
+        }
+        Class bwPool = objc_getClass("BWPixelBufferPool");
+        Method npbM = bwPool ? class_getInstanceMethod(bwPool, sel_registerName("newPixelBuffer")) : NULL;
+        if (npbM && method_getTypeEncoding(npbM) && method_getTypeEncoding(npbM)[0] == '^' && method_getNumberOfArguments(npbM) == 2) {
+            gNuwaPoolOrig = method_getImplementation(npbM);
+            method_setImplementation(npbM, (IMP)nuwa_reuse502_new_pixel_buffer);
+        }
 
         /* Without Apple's hardware AppleM2ScalerCSCDriver, +[FigM2MController queryCapabilities]
          * leaves maxUpscale/maxDownscale as {0, 0}, causing BWPixelTransferNode.m:1788
@@ -2771,6 +3100,7 @@ static void nuwa_install_path_b1_hooks(void) {
                             id inNode = inObj ? ((id (*)(id, SEL))objc_msgSend)(inObj, sel_registerName("node")) : nil;
                             id outReq = outObj ? ((id (*)(id, SEL))objc_msgSend)(outObj, sel_registerName("formatRequirements")) : nil;
                             id inReq = inObj ? ((id (*)(id, SEL))objc_msgSend)(inObj, sel_registerName("formatRequirements")) : nil;
+                            nuwa_hal_trace(15, (uint64_t)sFailCnt);
                             nuwa_cam_log("BWNodeConnection resolveCommonBufferFormat FAILED: %s -> %s | outReq=%s | inReq=%s",
                                          outNode ? object_getClassName(outNode) : "nil",
                                          inNode ? object_getClassName(inNode) : "nil",
@@ -2797,6 +3127,7 @@ static void nuwa_install_path_b1_hooks(void) {
                             static unsigned sCommitFail = 0;
                             if (sCommitFail++ < 16) {
                                 NSError *e = errOut ? *errOut : nil;
+                                nuwa_hal_trace(14, (uint64_t)(e ? e.code : 0));
                                 nuwa_cam_log("BWGraph commitConfigurationWithID:%lld FAILED err=%ld %s",
                                              (long long)cfgID,
                                              e ? (long)e.code : 0L,
@@ -2829,15 +3160,18 @@ static void nuwa_install_path_b1_hooks(void) {
 __attribute__((visibility("default")))
 OSStatus H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef options, CFTypeRef *deviceOut) {
     (void)options;
+    nuwa_hal_trace(2, 0);
     if (!deviceOut) return kNuwaErrParam;
     *deviceOut = NULL;
-    if (!nuwa_resolve_symbols()) return kNuwaErrNotSupported;
+    if (!nuwa_resolve_symbols()) { nuwa_hal_trace(3, 0); return kNuwaErrNotSupported; }
+    nuwa_hal_trace(4, 0);
     nuwa_install_path_b1_hooks();
 
     @autoreleasepool {
         NuwaBaseObjectRef dev = NULL;
         OSStatus err = gCMDerivedObjectCreate(allocator, &kNuwaDeviceVTable, gDeviceClassID(), &dev);
         if (err != noErr || !dev) {
+            nuwa_hal_trace(5, (uint64_t)(uint32_t)err);
             nuwa_cam_log("H13ISPCaptureDeviceCreate CMDerivedObjectCreate(device) failed err=%d", (int)err);
             return err ? err : kNuwaErrParam;
         }
@@ -2854,6 +3188,7 @@ OSStatus H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opt
             if (front) CFRelease(front);
             if (back) CFRelease(back);
             CFRelease(dev);
+            nuwa_hal_trace(5, (uint64_t)(uint32_t)err);
             nuwa_cam_log("H13ISPCaptureDeviceCreate stream creation failed err=%d", (int)err);
             return err ? err : kNuwaErrParam;
         }
@@ -2863,9 +3198,17 @@ OSStatus H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opt
         CFRelease(back);
 
         *deviceOut = dev;
+        nuwa_hal_trace(6, 0);
         nuwa_cam_log("H13ISPCaptureDeviceCreate OK dev=%p streams=2 (Front=WHITE, Back=BLUE)", dev);
         return noErr;
     }
+}
+
+/* Entry point matched by 22G100 ProbeCameraDriverService entry 0 ("AppleH16CamIn" ->
+ * "/System/Library/MediaCapture/H16ISP.mediacapture", NOT in dyld_shared_cache). */
+__attribute__((visibility("default")))
+OSStatus H16ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef options, CFTypeRef *deviceOut) {
+    return H13ISPCaptureDeviceCreate(allocator, options, deviceOut);
 }
 
 /* Compatibility alias for tools that still resolve the generic entry name. */
