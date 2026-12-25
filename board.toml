@@ -78,6 +78,15 @@ text_fixups = [
   "VirtualAudio,312884,40120035,1f2003d5",
   "VirtualAudio,3128c4,c8180034,1f2003d5",
   "VirtualAudio,271700,81bf0054,1f2003d5",
+  # D64AP (22G100) 20:9 logical canvas 1284x2856 (428x952 pt @3x) — surgical UI geometry fixups (no global _UIScreenType table mutation):
+  "dyld_shared_cache_arm64e.03,4d3afc,f313881a,f303082a",
+  "dyld_shared_cache_arm64e.21,15bd430,0000000000f08c40,0000000000c08d40",
+  "dyld_shared_cache_arm64e.21,158d4c4,9f6a2b71,9fa22c71",
+  "dyld_shared_cache_arm64e.21,158d544,9f6a2b71,9fa22c71",
+  "MobilePhone,5f4b8,9f6a2b71,9fa22c71",
+  "MobilePhone,5f58c,9f6a2b71,9fa22c71",
+  "InCallService,460d8,9f6a2b71,9fa22c71",
+  "InCallService,461ac,9f6a2b71,9fa22c71",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []
@@ -109,7 +118,7 @@ kernel_args = [
   "vsync=120",
   "vsync-fixed=1",
   "fb-logical-w=1284",
-  "fb-logical-h=2778",
+  "fb-logical-h=2856",
   "dpu-scanout=2",
   "wallpaper-freeze=1",
   # NativeAdrenoMetalV2.mm (userspace) reads these via sysctlbyname("kern.bootargs"),
