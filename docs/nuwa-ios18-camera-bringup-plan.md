@@ -1,8 +1,8 @@
 # nuwa (SM8550) iOS 18.6.2 (`22G100`) 摄像头分阶段实施方案
 
 - **设备**：Xiaomi 13 Pro（`nuwa`，SM8550 / Adreno 740，`iPhone14,3` / `D64AP` / iOS 18.6.2 `22G100`）
-- **状态**：Phase 0 / 0B / 1b 实机验收通过（前摄 `OV32C 0x563243` + 主摄 `IMX989 0x0989` 真实 Chip ID 已读通）；Phase 2/3 镜像（`1cd7ebf`）已实机启动通过（`cameracaptured` 运行、`crashes=0`）；当前因 **`fe5ed56e` 电量 `33% < 35%`** 安全停测停回 `fastboot` 待充电。
-- **日期**：2026-12-25
+- **状态**：Phase 0 / 0B / 1b 实机验收通过（前摄 `OV32C 0x563243` + 主摄 `IMX989 0x0989` 真实 Chip ID 已读通）；**Phase 3 前摄 `OV32C` 实时预览 + 前后摄 `4032×3024` 拍照保存至 `Photos.app` 已实机验收通过（`875f64e` + `9eaa56e`，`crashes=0`）**；剩余取景框缩框/前摄帧率画质调优/后摄 `IMX989` 实流切换已统一记为待办（详见 [nuwa-ios18-camera-verification.md](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/docs/nuwa-ios18-camera-verification.md)）。
+- **日期**：2026-12-26
 
 ---
 
