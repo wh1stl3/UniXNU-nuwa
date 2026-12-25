@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# nuwa (iOS 18.6.2 22G100, Adreno 740): NativeAdrenoMetalV2 upgrade
+# 1. wallpaper-freeze=1: park redundant Poster/Wallpaper extension GPU commits after 8 frames
+#    (adapted from UniXNU-enuma patches/native-metal/0016-a650-wallpaper-freeze-ubwc-optin.diff, no A650 UBWC hunks).
+# 2. backboardd externalUpdate thread tracking: replace pthread_main_np() checks with tracked CA Render Server thread
+#    so _rtSubmitExecutor offload activates on iOS backboardd
+#    (adapted from UniXNU-enuma patches/native-metal/0014-a650-perf-ws-offload-inline-sched-fast-prologue.diff).
+# 3. inline scheduledHandlers for WindowServer/backboardd when completionQueue == nil.
+# 4. Enable -flto=thin on C++/ObjC++ TUs in build-native-metal-ios18.py (Rust already uses fat LTO).
+--- /Users/wh1stl3/ios18-rt/NativeAdrenoMetalV2-ios18.mm.bak-pre-t1	2026-12-24 19:56:29
++++ /Users/wh1stl3/ios18-rt/NativeAdrenoMetalV2-ios18.mm	2026-12-25 14:00:55
+@@ -2900,11 +2900,39 @@
+     gNmCaFreeWakeupDisabled.store(disableFree, std::memory_order_relaxed);
+ }
+ 
++// nuwa(ios18): Adapted from UniXNU-enuma patches/native-metal/0016 (BSD-2-Clause-Patent).
++// Park redundant GPU commits from Poster/Wallpaper extension processes after initial frames
++// when wallpaper-freeze=1 is present in kern.bootargs, avoiding dynamic-wallpaper flicker & heat.
++static inline BOOL nm_v2_wallpaper_freeze_on(void) {
++    static BOOL sEnabled = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *prog = getprogname();
++        sEnabled = (prog != nullptr &&
++                    (strstr(prog, "Poster") != nullptr || strstr(prog, "Wallpaper") != nullptr) &&
++                    strcmp(prog, "PosterBoard") != 0 &&
++                    nm_v2_bootarg_set("wallpaper-freeze=1")) ? YES : NO;
++    });
++    return sEnabled;
++}
++static std::atomic<uint32_t> gNmWallpaperAllowedFrames{0};
++static std::atomic<uint32_t> gNmWallpaperParkedCommits{0};
++
+ static std::atomic<bool> gNmWsFinishHooked{false};
+ static std::atomic<bool> gNmWsInExternalUpdate{false};
+ static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
++// nuwa(ios18): Adapted from UniXNU-enuma patches/native-metal/0014 (BSD-2-Clause-Patent).
++// Track the actual CoreAnimation Render Server thread (not main thread) so iOS backboardd
++// gets _rtSubmitExecutor offload during beginExternalUpdate..finishExternalUpdate.
++static std::atomic<bool> gNmWsExtTidValid{false};
++static pthread_t gNmWsExternalUpdateTid;
++static inline BOOL nm_v2_is_ws_update_thread(void) {
++    if (pthread_main_np() != 0) return YES;
++    return (gNmWsExtTidValid.load(std::memory_order_acquire) &&
++            pthread_equal(pthread_self(), gNmWsExternalUpdateTid)) ? YES : NO;
++}
+ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+-    if (pthread_main_np() == 0 ||
++    if (!nm_v2_is_ws_update_thread() ||
+         !gNmWsFinishHooked.load(std::memory_order_acquire) ||
+         !gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+         return NO;
+@@ -2958,6 +2986,8 @@
+             const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
+             gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
+                                      std::memory_order_relaxed);
++            gNmWsExternalUpdateTid = pthread_self();
++            gNmWsExtTidValid.store(true, std::memory_order_release);
+             gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+             gNmWsInExternalUpdate.store(true, std::memory_order_release);
+             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+@@ -25233,6 +25263,9 @@
+     }
+ }
+ - (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ {
++    [self _runScheduledDrainerOnQueue:cbQ inlineNow:NO];
++}
++- (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ inlineNow:(BOOL)inlineNow {
+     void (^runBlock)(void) = ^{
+         NMV2ThreadPtrScope qScope(&tNMV2ActiveCallbackQueue, cbQ ? (__bridge const void *)cbQ : tNMV2ActiveCallbackQueue);
+         NMV2ThreadPtrScope cbScope(&tNMV2ActiveScheduledCB, (__bridge const void *)self);
+@@ -25263,7 +25296,7 @@
+             [self _startCompletedDeliveryOnQueue:cbQ];
+         }
+     };
+-    if (cbQ) {
++    if (cbQ && !inlineNow) {
+         [self _dispatchHandlerBlock:runBlock onQueue:cbQ];
+     } else {
+         runBlock();
+@@ -27524,7 +27557,8 @@
+     }
+     if (needSchedDrainer) {
+         [self _markSubmitDoneWithQueue:cbQ];
+-        [self _runScheduledDrainerOnQueue:cbQ];
++        const BOOL wsInlineSched = nm_v2_is_window_server_proc() && (!_queue || [_queue completionQueue] == nil);
++        [self _runScheduledDrainerOnQueue:cbQ inlineNow:wsInlineSched];
+     } else {
+         // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
+         [self _markScheduledHandlersDoneWithQueue:cbQ];
+@@ -28411,6 +28445,38 @@
+ }
+ - (void)commit {
+     [self _waitForActiveEncodersBeforeCommit];
++    if (nm_v2_wallpaper_freeze_on()) {
++        const uint32_t prev = gNmWallpaperAllowedFrames.fetch_add(1u, std::memory_order_relaxed);
++        if (prev >= 8u && _hasGpuCommands) {
++            const uint32_t parked = gNmWallpaperParkedCommits.fetch_add(1u, std::memory_order_relaxed) + 1u;
++            if (parked == 1u) {
++                os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: wallpaper-freeze=1 parked Poster/Wallpaper GPU commits after %u frames", prev);
++            }
++            dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
++            BOOL runSched = NO;
++            NMV2_LOCK(self) {
++                _resolvedCallbackQueue = cbQ;
++                _status = MTLCommandBufferStatusCompleted;
++                _committedFlag = YES;
++                if (_scheduledHandlers.count == 0) {
++                    _schedHandlersSealed = YES;
++                } else {
++                    _schedDrainerActive = YES;
++                    _schedDispatchInFlight = YES;
++                    runSched = YES;
++                }
++            }
++            [self _markSubmitDoneWithQueue:cbQ];
++            if (runSched) {
++                [self _runScheduledDrainerOnQueue:cbQ inlineNow:YES];
++            } else {
++                [self _markScheduledHandlersDoneWithQueue:cbQ];
++            }
++            [self _startCompletedDeliveryOnQueue:cbQ];
++            [self _markCompletionStatePublished];
++            return;
++        }
++    }
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -28509,7 +28575,7 @@
+         }();
+         const BOOL isWs = nm_v2_is_window_server_proc();
+         BOOL wsInExtUpdate = NO;
+-        if (isWs && pthread_main_np() != 0 &&
++        if (isWs && nm_v2_is_ws_update_thread() &&
+             gNmWsFinishHooked.load(std::memory_order_acquire) &&
+             gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+@@ -28582,7 +28648,7 @@
+     // Rust plan + PM4 emit + kernel SubmitManifestFlex with main-thread encoding of the next CB
+     // (saving ~1.5-2.0 ms/frame on Thread 0), while `finishExternalUpdate` drains all pending
+     // submissions strictly before handing the frame to DPU scanout (zero race).
+-    if (_queue && isWs && !sWsSyncCaw && pthread_main_np() != 0 &&
++    if (_queue && isWs && !sWsSyncCaw && nm_v2_is_ws_update_thread() &&
+         _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands &&
+         gNmWsFinishHooked.load(std::memory_order_acquire) &&
+         gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+--- /Users/wh1stl3/ios18-rt/build-native-metal-ios18.py.bak-pre-t1	2026-12-24 00:45:46
++++ /Users/wh1stl3/ios18-rt/build-native-metal-ios18.py	2026-12-25 14:01:06
+@@ -303,7 +303,7 @@
+     ]
+     cxx_flags = [
+         *base,
+-        '-O3', '-DNDEBUG',
++        '-O3', '-flto=thin', '-DNDEBUG',
+         '-fno-exceptions', '-fno-cxx-exceptions',
+         '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
+         '-fno-rtti', '-fno-stack-protector',
