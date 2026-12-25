@@ -92,7 +92,8 @@
 
 
 ["adt"."product"."bytes"]
-"display-corner-radius" = "a000000003000000"
+# Aligned with board.toml: Xiaomi 13 Pro (nuwa) physical corner radius (~125px @ 1284px -> 42 pt).
+"display-corner-radius" = "2a00000001000000"
 "product-id" = "e187b2b2dfa8f91c42089c199b6af4f1c633ae9e"
 
 
