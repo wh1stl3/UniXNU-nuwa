@@ -68,9 +68,6 @@ volatile uint32_t native_video_fw_errors = 0;
 char native_video_fw_text[1][100] = {{0}};
 volatile uint32_t native_video_fw_lines = 0;
 #endif
-#ifndef NUWA_CAMERA
-void nuwa_camera_probe(void) {}
-#endif
 
 // Stage 1 strong definitions for deferred arm64e weak_import hooks.
 void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}

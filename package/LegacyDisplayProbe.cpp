@@ -786,6 +786,7 @@ extern void sheng_audio_probe(void);
 extern void nuwa_haptics_probe(void);
 extern "C" void nuwa_flash_probe(void) __attribute__((weak_import));
 extern "C" void nuwa_camera_probe(void) __attribute__((weak_import));
+extern "C" void nuwa_cam_sensor_probe(void) __attribute__((weak_import));
 extern void sheng_buttons_probe(void);
 extern void sheng_backlight_probe(void);
 extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
@@ -896,6 +897,7 @@ void native_legacy_display_late_probe(void) {
     nuwa_haptics_probe();
     if (nuwa_flash_probe) nuwa_flash_probe();
     if (nuwa_camera_probe) nuwa_camera_probe();
+    if (nuwa_cam_sensor_probe) nuwa_cam_sensor_probe();
     sheng_buttons_probe();
     sheng_backlight_probe();
     if (sheng_keyboard_probe) sheng_keyboard_probe();

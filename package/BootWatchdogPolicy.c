@@ -49,10 +49,10 @@ static const char lite_jobs[]=
  // Spam/crash storms observed on 22G100 (7f6cdd8 SHLOG001 & live syslog, a5bf52e SHLOG001): voicemaild (vmd) burned 70% CPU and spammed
  // ~200 syslog lines/sec, nearbyd and mobileassetd crash-loop every 10s, and lskdd/airplayd crashed 153 times in 2 minutes flooding msgbuf.
  "com.apple.voicemail.vmd,com.apple.nearbyd,com.apple.mobileassetd,com.apple.lskdd,com.apple.airplayd,"
- // Stage 2A thermal fix: disable cameracaptured (150 MB OOM loop + .nm_probe spam) until Stage 3 camera HAL.
+ // Stage 2A thermal fix: disable cameracaptured (150 MB OOM loop + .nm_probe spam) until camera=1 enables Phase 2/3 camera HAL.
  // Stage 2B enables patched 24A446 bluetoothd + QcaBTType0.dylib + BlueTool.
  // Stage 2C: SoftwareAES unblocks IOKit busy=0 -> en0 up; gamed (missing group container/fairplayd) and dasd (companion coreduetd/duetexpertd disabled) hit +[NSURL fileURLWithPath:nil] NSInvalidArgumentException.
- "com.apple.cameracaptured,com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed,"
+ "com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed,"
  // Task 3.3 background noise & telemetry cleanup (observed running in procs_t3_1.txt; spotlightknowledged SIGTRAP).
  "com.apple.spotlightknowledged,com.apple.suggestd,com.apple.mlhostd,com.apple.analyticsd,com.apple.osanalyticshelper,"
  "com.apple.rtcreportingd,com.apple.diagnosticspushd,com.apple.CloudTelemetryService,com.apple.promotedcontentd,"
@@ -250,6 +250,12 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   if(ids==0) {
    const char *label=lite_ids_job;
    if((error=append_job(&label)))return error;
+  }
+  int cam=0;
+  PE_parse_boot_argn("camera",&cam,sizeof(cam));
+  if(cam!=1) {
+   const char *cam_job="com.apple.cameracaptured";
+   if((error=append_job(&cam_job)))return error;
   }
   for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
  }

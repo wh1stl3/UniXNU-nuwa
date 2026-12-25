@@ -91,6 +91,7 @@ extern volatile int32_t nuwa_sensor_gyro[3] __attribute__((weak_import));
 extern volatile uint32_t nuwa_sensor_als __attribute__((weak_import));
 extern char nuwa_sensor_chip[64] __attribute__((weak_import));
 extern char nuwa_sensor_frpc_trace[2048] __attribute__((weak_import));
+void nuwa_cam_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern char native_gpu_coherence_row[120];
 extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
@@ -1542,7 +1543,17 @@ static void dumpStatusToUsb() {
 				logRingPush("\r\n", 2);
 			}
 		}
-		logRingPush("CAM n/a\r\n", 9);
+		if (&nuwa_cam_status_row != nullptr) {
+			char crow[256];
+			crow[0] = '\0';
+			nuwa_cam_status_row(crow, sizeof(crow));
+			if (crow[0]) {
+				logRingPush(crow, strlen(crow));
+				logRingPush("\r\n", 2);
+			}
+		} else {
+			logRingPush("CAM n/a\r\n", 9);
+		}
 		logRingPush("BB n/a\r\n", 8);
 		logRingPush("GPU_DIAG n/a\r\n", 14);
 		{
