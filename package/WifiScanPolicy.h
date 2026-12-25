@@ -19,7 +19,8 @@
 
 #define SHENG_WIFI_HELD_MS 60000u
 #define SHENG_WIFI_LINK_SETTLE_MS 15000u
-#define SHENG_WIFI_RESCAN_MS 20000u
+#define SHENG_WIFI_RESCAN_MS 30000u
+#define SHENG_WIFI_DATA_QUIET_MS 5000u
 #define SHENG_WIFI_AIR_CHANNELS 64u
 
 // When each channel was last scanned on the air, in ms of a clock that starts above 0; 0: not yet. Zero-initialised.
@@ -58,13 +59,18 @@ static inline bool sheng_wifi_air_recent(uint64_t at_ms, uint64_t now_ms)
     return at_ms && now_ms >= at_ms && now_ms - at_ms < SHENG_WIFI_RESCAN_MS;
 }
 
-// Whether a scan request goes on the air. link_ms: how long the link has been up; held: there are held networks to answer with;
-// mhz, count: the channels asked for (count 0: every channel).
-static inline bool sheng_wifi_scan_on_air(const struct sheng_wifi_air *air, enum sheng_wifi_link link, uint64_t link_ms, bool held,
-                                          const uint32_t *mhz, size_t count, uint64_t now_ms)
+static inline bool sheng_wifi_data_active(uint64_t last_data_ms, uint64_t now_ms)
+{
+    return last_data_ms && now_ms >= last_data_ms && (now_ms - last_data_ms) < SHENG_WIFI_DATA_QUIET_MS;
+}
+
+// Whether a scan request goes on the air, also suppressing off-channel scans while bulk data is active.
+static inline bool sheng_wifi_scan_on_air_ex(const struct sheng_wifi_air *air, enum sheng_wifi_link link, uint64_t link_ms, bool held,
+                                             const uint32_t *mhz, size_t count, uint64_t now_ms, uint64_t last_data_ms)
 {
     if (link == ShengWifiLinkNone || !held) return true;
     if (link == ShengWifiLinkJoining || link_ms < SHENG_WIFI_LINK_SETTLE_MS) return false;
+    if (link == ShengWifiLinkUp && sheng_wifi_data_active(last_data_ms, now_ms)) return false;
     if (sheng_wifi_air_recent(air->every_ms, now_ms)) return false;
     if (!count) return true;
     for (size_t i = 0; i < count; ++i) {
@@ -73,5 +79,13 @@ static inline bool sheng_wifi_scan_on_air(const struct sheng_wifi_air *air, enum
         if (slot == SHENG_WIFI_AIR_CHANNELS || !sheng_wifi_air_recent(air->at_ms[slot], now_ms)) return true;
     }
     return false;
+}
+
+// Whether a scan request goes on the air. link_ms: how long the link has been up; held: there are held networks to answer with;
+// mhz, count: the channels asked for (count 0: every channel).
+static inline bool sheng_wifi_scan_on_air(const struct sheng_wifi_air *air, enum sheng_wifi_link link, uint64_t link_ms, bool held,
+                                          const uint32_t *mhz, size_t count, uint64_t now_ms)
+{
+    return sheng_wifi_scan_on_air_ex(air, link, link_ms, held, mhz, count, now_ms, 0u);
 }
 #endif
