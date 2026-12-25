@@ -479,14 +479,14 @@ void aecStep(uint32_t slot) {
     gAecAvg = avg;
     gAecMax = mx;
     const uint32_t maxExp = 0x0a20u; // OV32C <= VTS 0x0a36
-    const uint32_t maxGain = 0x1f00u; // OV32C 0x3508[4:0] supports up to 31x
+    const uint32_t maxGain = 0x0c00u; // OV32C 2x2 binned analog PGA safe cap (12.0x <= 15.5x hw ceiling)
     uint32_t exp = gAecExp, gain = gAecGain;
-    if (avg < 96u) {
+    if (avg < 48u) {
         if (exp < maxExp) exp = (exp * 5u) / 4u + 16u;
         else if (gain < maxGain) gain = (gain * 5u) / 4u + 16u;
         if (exp > maxExp) exp = maxExp;
         if (gain > maxGain) gain = maxGain;
-    } else if (avg > 136u) {
+    } else if (avg > 80u) {
         if (gain > 0x0100u) gain = (gain * 4u) / 5u;
         else if (exp > 0x0020u) exp = (exp * 4u) / 5u;
         if (gain < 0x0100u) gain = 0x0100u;

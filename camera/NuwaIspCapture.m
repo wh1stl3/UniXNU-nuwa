@@ -198,8 +198,14 @@ static void nuwa_live_stop_if_owner(const void *owner) {
     os_unfair_lock_unlock(&gLiveLock);
 }
 
-static inline uint8_t nuwa_raw10_row(const uint8_t *row, uint32_t x) {
-    return row[((size_t)(x >> 2) * 5u) + (x & 3u)];
+static inline void nuwa_unpack_raw10_row(uint16_t *dst, const uint8_t *src, uint32_t width) {
+    for (uint32_t x = 0, g = 0; x + 4u <= width; x += 4u, g += 5u) {
+        uint8_t lsb = src[g + 4u];
+        dst[x + 0u] = (uint16_t)(((uint16_t)src[g + 0u] << 2) | (lsb & 3u));
+        dst[x + 1u] = (uint16_t)(((uint16_t)src[g + 1u] << 2) | ((lsb >> 2) & 3u));
+        dst[x + 2u] = (uint16_t)(((uint16_t)src[g + 2u] << 2) | ((lsb >> 4) & 3u));
+        dst[x + 3u] = (uint16_t)(((uint16_t)src[g + 3u] << 2) | ((lsb >> 6) & 3u));
+    }
 }
 static inline const uint8_t *nuwa_live_latest_src(void) {
     if (!gLiveRawBuf) return NULL;
@@ -217,20 +223,20 @@ static inline uint32_t nuwa_cell509(uint32_t start, uint32_t span, uint32_t pos,
     return (start + (span - 1u - i)) * 2u; // 180-deg flip preserving even BGGR alignment
 }
 static inline uint8_t nuwa_clamp8(int v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
-static inline uint8_t nuwa_gamma8(int v) {
+static inline uint8_t nuwa_gamma10(int v) {
+    static uint8_t lut[1024];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (int i = 0; i < 1024; ++i) {
+            double norm = (double)i / 959.0;
+            if (norm > 1.0) norm = 1.0;
+            int out = (int)(pow(norm, 0.45) * 255.0 + 0.5);
+            lut[i] = (uint8_t)(out < 0 ? 0 : (out > 255 ? 255 : out));
+        }
+    });
     if (v <= 0) return 0;
-    if (v >= 255) return 255;
-    static const uint8_t g[256] = {
-        0,15,22,27,31,35,39,42,45,47,50,52,55,57,59,61,63,65,67,69,71,73,74,76,78,79,81,82,84,85,87,88,
-        90,91,93,94,95,97,98,99,100,102,103,104,105,107,108,109,110,111,112,114,115,116,117,118,119,120,121,122,123,124,125,126,
-        127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,141,142,143,144,145,146,147,148,148,149,150,151,152,153,153,154,155,
-        156,157,158,158,159,160,161,162,162,163,164,165,165,166,167,168,168,169,170,171,171,172,173,174,174,175,176,177,177,178,179,179,
-        180,181,182,182,183,184,184,185,186,186,187,188,188,189,190,190,191,192,192,193,194,194,195,196,196,197,198,198,199,200,200,201,
-        201,202,203,203,204,205,205,206,206,207,208,208,209,210,210,211,211,212,213,213,214,214,215,216,216,217,217,218,218,219,220,220,
-        221,221,222,222,223,224,224,225,225,226,226,227,228,228,229,229,230,230,231,231,232,233,233,234,234,235,235,236,236,237,237,238,
-        238,239,240,240,241,241,242,242,243,243,244,244,245,245,246,246,247,247,248,248,249,249,250,250,251,251,252,252,253,253,254,255
-    };
-    return g[v];
+    if (v >= 1023) return 255;
+    return lut[v];
 }
 typedef struct { uint32_t x, y, width, height; } NuwaCrop;
 static NuwaCrop nuwa_center_crop(uint32_t w, uint32_t h) {
@@ -239,33 +245,39 @@ static NuwaCrop nuwa_center_crop(uint32_t w, uint32_t h) {
     else ch = (uint32_t)((uint64_t)cols * h / w);
     return (NuwaCrop){(cols - cw) / 2u, (rows - ch) / 2u, cw, ch};
 }
-static inline void nuwa_bayer_rgb(int a, int c, int d, int e, int *ob, int *og, int *or_) {
-    int b = a - 16, g = ((c + d) >> 1) - 16, r = e - 16;
-    if (b < 0) b = 0;
-    if (g < 0) g = 0;
-    if (r < 0) r = 0;
-    // Calibrated OV32C Q4 WB/gain matching measured G/R~2.05, G/B~1.86
-    *ob = nuwa_gamma8(b * 176 / 16);
-    *og = nuwa_gamma8(g * 104 / 16);
-    *or_ = nuwa_gamma8(r * 208 / 16);
+static inline int nuwa_bl10(int v) {
+    int d = (v > 64) ? (v - 64) : 0;
+    if (d < 6) d >>= 1; // soft dark-noise coring
+    return d;
+}
+static inline void nuwa_bayer10_rgb(int a, int c, int d, int e, int *ob, int *og, int *or_) {
+    int b = nuwa_bl10(a);
+    int g = nuwa_bl10((c + d) >> 1);
+    int r = nuwa_bl10(e);
+    // Balanced non-clipping 10-bit OV32C WB gains: G=1.60x, B=2.71x, R=3.20x
+    *ob = nuwa_gamma10((b * 693) >> 8);
+    *og = nuwa_gamma10((g * 410) >> 8);
+    *or_ = nuwa_gamma10((r * 819) >> 8);
 }
 static void nuwa_live_fill_nv12(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride, uint32_t w, uint32_t h) {
     const uint8_t *src = nuwa_live_latest_src();
     const uint32_t srcStride = gLiveStride;
-    if (!src || srcStride == 0u || srcStride > 8192u) return;
+    const uint32_t srcW = gLiveW;
+    if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u) return;
     const NuwaCrop crop = nuwa_center_crop(w, h);
-    uint32_t xOffsets[4096];
-    uint32_t *xMap = (w <= 4096u) ? xOffsets : (uint32_t *)malloc(sizeof(uint32_t) * w);
-    if (!xMap) return;
+    const bool boxX = (crop.width * 2u > w);
+    uint32_t xIdxStack[4096];
+    uint32_t *xIdx = (w <= 4096u) ? xIdxStack : (uint32_t *)malloc(sizeof(uint32_t) * w);
+    if (!xIdx) return;
     for (uint32_t ox = 0; ox + 2u <= w; ox += 2u) {
-        uint32_t sx = nuwa_cell509(crop.x, crop.width, ox, w);
-        xMap[ox] = (sx >> 2) * 5u + (sx & 3u);
+        xIdx[ox] = nuwa_cell509(crop.x, crop.width, ox, w);
     }
     const uint32_t pairs = h >> 1;
     const size_t parts = (h >= 480u) ? 4u : 1u;
     dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t part) {
-        uint8_t rowTop[8192];
-        uint8_t rowBot[8192];
+        uint8_t byteRow[8192];
+        uint16_t rawTop[4096];
+        uint16_t rawBot[4096];
         uint32_t lastSy = UINT32_MAX;
         uint32_t p0 = (uint32_t)((size_t)pairs * part / parts);
         uint32_t p1 = (uint32_t)((size_t)pairs * (part + 1u) / parts);
@@ -273,71 +285,79 @@ static void nuwa_live_fill_nv12(uint8_t *yPlane, size_t yStride, uint8_t *uvPlan
             uint32_t oy = p << 1;
             uint32_t sy = nuwa_cell509(crop.y, crop.height, oy, h);
             if (sy != lastSy) {
-                memcpy(rowTop, src + (size_t)sy * srcStride, srcStride);
-                memcpy(rowBot, src + (size_t)(sy + 1u) * srcStride, srcStride);
+                memcpy(byteRow, src + (size_t)sy * srcStride, srcStride);
+                nuwa_unpack_raw10_row(rawTop, byteRow, srcW);
+                memcpy(byteRow, src + (size_t)(sy + 1u) * srcStride, srcStride);
+                nuwa_unpack_raw10_row(rawBot, byteRow, srcW);
                 lastSy = sy;
             }
             uint8_t *y0 = yPlane + (size_t)oy * yStride;
             uint8_t *uv0 = uvPlane + (size_t)p * uvStride;
             for (uint32_t ox = 0; ox + 2u <= w; ox += 2u) {
-                uint32_t off = xMap[ox];
-                int a = rowTop[off], c = rowTop[off + 1u], d = rowBot[off], e = rowBot[off + 1u];
+                uint32_t sx = xIdx[ox];
+                int a, c, d, e;
+                if (boxX && sx >= 2u) {
+                    a = (rawTop[sx] + rawTop[sx - 2u]) >> 1;
+                    c = (rawTop[sx + 1u] + rawTop[sx - 1u]) >> 1;
+                    d = (rawBot[sx] + rawBot[sx - 2u]) >> 1;
+                    e = (rawBot[sx + 1u] + rawBot[sx - 1u]) >> 1;
+                } else {
+                    a = rawTop[sx];
+                    c = rawTop[sx + 1u];
+                    d = rawBot[sx];
+                    e = rawBot[sx + 1u];
+                }
                 int b, g, r;
-                nuwa_bayer_rgb(a, c, d, e, &b, &g, &r);
-                // BT.709 full-range base luma + per-subpixel detail (180-deg subpixel placement)
-                int baseY = (54 * r + 183 * g + 19 * b) >> 8;
-                int g01 = nuwa_gamma8(((c > 16 ? c - 16 : 0) * 104) / 16);
-                int g10 = nuwa_gamma8(((d > 16 ? d - 16 : 0) * 104) / 16);
-                int b00 = nuwa_gamma8(((a > 16 ? a - 16 : 0) * 176) / 16);
-                int r11 = nuwa_gamma8(((e > 16 ? e - 16 : 0) * 208) / 16);
-                uint8_t y11 = nuwa_clamp8(baseY + ((r11 - r) >> 1));
-                uint8_t y01 = nuwa_clamp8(baseY + (g01 - g));
-                uint8_t y10 = nuwa_clamp8(baseY + (g10 - g));
-                uint8_t y00 = nuwa_clamp8(baseY + ((b00 - b) >> 1));
-                y0[ox] = y11;
-                y0[ox + 1u] = y01;
-                y0[yStride + ox] = y10;
-                y0[yStride + ox + 1u] = y00;
+                nuwa_bayer10_rgb(a, c, d, e, &b, &g, &r);
+                // Smooth BT.709 full-range luma (eliminates diagonal Gb-Gr shot-noise checkerboard)
+                uint8_t yv = nuwa_clamp8((54 * r + 183 * g + 19 * b) >> 8);
+                y0[ox] = yv;
+                y0[ox + 1u] = yv;
+                y0[yStride + ox] = yv;
+                y0[yStride + ox + 1u] = yv;
                 // BT.709 full-range chroma matching NativeAdrenoMetalV2 decoder
                 uv0[ox] = nuwa_clamp8(((-29 * r - 99 * g + 128 * b) >> 8) + 128);
                 uv0[ox + 1u] = nuwa_clamp8(((128 * r - 116 * g - 12 * b) >> 8) + 128);
             }
         }
     });
-    if (xMap != xOffsets) free(xMap);
+    if (xIdx != xIdxStack) free(xIdx);
 }
 static void nuwa_live_fill_nv12_10bit(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride, uint32_t w, uint32_t h) {
     const uint8_t *src = nuwa_live_latest_src();
     const uint32_t srcStride = gLiveStride;
-    if (!src || srcStride == 0u || srcStride > 8192u) return;
+    const uint32_t srcW = gLiveW;
+    if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u) return;
     const NuwaCrop crop = nuwa_center_crop(w, h);
-    uint32_t xOffsets[4096];
-    uint32_t *xMap = (w <= 4096u) ? xOffsets : (uint32_t *)malloc(sizeof(uint32_t) * w);
-    if (!xMap) return;
+    uint32_t xIdxStack[4096];
+    uint32_t *xIdx = (w <= 4096u) ? xIdxStack : (uint32_t *)malloc(sizeof(uint32_t) * w);
+    if (!xIdx) return;
     for (uint32_t ox = 0; ox < w; ++ox) {
-        uint32_t sx = nuwa_cell509(crop.x, crop.width, ox, w);
-        xMap[ox] = (sx >> 2) * 5u + (sx & 3u);
+        xIdx[ox] = nuwa_cell509(crop.x, crop.width, ox, w);
     }
     const size_t parts = (h >= 480u) ? 4u : 1u;
     dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t part) {
-        uint8_t rowTop[8192];
-        uint8_t rowBot[8192];
+        uint8_t byteRow[8192];
+        uint16_t rawTop[4096];
+        uint16_t rawBot[4096];
         uint32_t lastSy = UINT32_MAX;
         uint32_t y0 = (uint32_t)((size_t)h * part / parts);
         uint32_t y1 = (uint32_t)((size_t)h * (part + 1u) / parts);
         for (uint32_t oy = y0; oy < y1; ++oy) {
             uint32_t sy = nuwa_cell509(crop.y, crop.height, oy, h);
             if (sy != lastSy) {
-                memcpy(rowTop, src + (size_t)sy * srcStride, srcStride);
-                memcpy(rowBot, src + (size_t)(sy + 1u) * srcStride, srcStride);
+                memcpy(byteRow, src + (size_t)sy * srcStride, srcStride);
+                nuwa_unpack_raw10_row(rawTop, byteRow, srcW);
+                memcpy(byteRow, src + (size_t)(sy + 1u) * srcStride, srcStride);
+                nuwa_unpack_raw10_row(rawBot, byteRow, srcW);
                 lastSy = sy;
             }
             uint16_t *yRow = (uint16_t *)(yPlane + (size_t)oy * yStride);
             uint16_t *uvRow = (oy & 1u) == 0 ? (uint16_t *)(uvPlane + (size_t)(oy >> 1) * uvStride) : NULL;
             for (uint32_t ox = 0; ox < w; ++ox) {
-                uint32_t off = xMap[ox];
+                uint32_t sx = xIdx[ox];
                 int b, g, r;
-                nuwa_bayer_rgb(rowTop[off], rowTop[off + 1u], rowBot[off], rowBot[off + 1u], &b, &g, &r);
+                nuwa_bayer10_rgb(rawTop[sx], rawTop[sx + 1u], rawBot[sx], rawBot[sx + 1u], &b, &g, &r);
                 yRow[ox] = (uint16_t)(nuwa_clamp8((54 * r + 183 * g + 19 * b) >> 8) << 8);
                 if (uvRow && (ox & 1u) == 0) {
                     uvRow[ox] = (uint16_t)(nuwa_clamp8(((-29 * r - 99 * g + 128 * b) >> 8) + 128) << 8);
@@ -346,29 +366,32 @@ static void nuwa_live_fill_nv12_10bit(uint8_t *yPlane, size_t yStride, uint8_t *
             }
         }
     });
-    if (xMap != xOffsets) free(xMap);
+    if (xIdx != xIdxStack) free(xIdx);
 }
 static void nuwa_live_fill_bgra(uint8_t *base, size_t stride, uint32_t w, uint32_t h) {
     const uint8_t *src = nuwa_live_latest_src();
     const uint32_t srcStride = gLiveStride;
-    if (!src || srcStride == 0u || srcStride > 8192u) return;
+    const uint32_t srcW = gLiveW;
+    if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u) return;
     const NuwaCrop crop = nuwa_center_crop(w, h);
-    uint8_t rowTop[8192];
-    uint8_t rowBot[8192];
+    uint8_t byteRow[8192];
+    uint16_t rawTop[4096];
+    uint16_t rawBot[4096];
     uint32_t lastSy = UINT32_MAX;
     for (uint32_t oy = 0; oy < h; ++oy) {
         uint32_t sy = nuwa_cell509(crop.y, crop.height, oy, h);
         if (sy != lastSy) {
-            memcpy(rowTop, src + (size_t)sy * srcStride, srcStride);
-            memcpy(rowBot, src + (size_t)(sy + 1u) * srcStride, srcStride);
+            memcpy(byteRow, src + (size_t)sy * srcStride, srcStride);
+            nuwa_unpack_raw10_row(rawTop, byteRow, srcW);
+            memcpy(byteRow, src + (size_t)(sy + 1u) * srcStride, srcStride);
+            nuwa_unpack_raw10_row(rawBot, byteRow, srcW);
             lastSy = sy;
         }
         uint8_t *row = base + (size_t)oy * stride;
         for (uint32_t ox = 0; ox < w; ++ox) {
             uint32_t sx = nuwa_cell509(crop.x, crop.width, ox, w);
             int b, g, r;
-            nuwa_bayer_rgb(nuwa_raw10_row(rowTop, sx), nuwa_raw10_row(rowTop, sx + 1u),
-                           nuwa_raw10_row(rowBot, sx), nuwa_raw10_row(rowBot, sx + 1u), &b, &g, &r);
+            nuwa_bayer10_rgb(rawTop[sx], rawTop[sx + 1u], rawBot[sx], rawBot[sx + 1u], &b, &g, &r);
             row[ox * 4u + 0u] = nuwa_clamp8(b);
             row[ox * 4u + 1u] = nuwa_clamp8(g);
             row[ox * 4u + 2u] = nuwa_clamp8(r);
@@ -663,7 +686,7 @@ static NSDictionary *nuwa_make_format_entry(const NuwaStreamFormatSpec *spec, bo
             @"width": @(outW),
             @"height": @(outH),
         },
-        @"MinScaleFactor": @0.0625,
+        @"MinScaleFactor": @0.35,
         @"MaxScaleFactor": @16.0,
         @"MaxDownscaleFactor": @16.0,
         @"SupportedPixelFormats": videoPixfmts,
@@ -739,12 +762,21 @@ static NSDictionary *nuwa_make_format_entry(const NuwaStreamFormatSpec *spec, bo
         @"SIFREnabled": spec->sifr ? @YES : @NO,
         @"OptimizedForMidFrameSynchronization": @NO,
         @"SensorSigningEnabled": @NO,
+        @"GeometricDistortionCorrectionStrength": @1.0,
         @"SupportedOutputs": @{
             @"PrimaryScaler": outCaps,
             @"SecondaryScaler": outCaps,
             @"IntermediateTap": outCaps,
-            @"StillImage": outCaps,
-            @"StillImageIntermediateTap": outCaps,
+            @"StillImage": ({
+                NSMutableDictionary *sc = [outCaps mutableCopy];
+                sc[@"MinScaleFactor"] = @1.0;
+                [sc copy];
+            }),
+            @"StillImageIntermediateTap": ({
+                NSMutableDictionary *sc = [outCaps mutableCopy];
+                sc[@"MinScaleFactor"] = @1.0;
+                [sc copy];
+            }),
             @"StillImageRaw": rawCaps,
             @"Raw": rawCaps,
             @"ProResRaw": rawCaps,
@@ -1314,6 +1346,13 @@ static void nuwa_deliver_frame(NuwaStreamStorage *st, bool stillOnly, NSDictiona
                 for (NSString *sk in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) {
                     if (stillOpts[sk]) meta[sk] = stillOpts[sk];
                 }
+                if (!meta[@"SettingsID"] && stillOpts[@"StillImageSettings"]) {
+                    id sis = stillOpts[@"StillImageSettings"];
+                    if ([sis respondsToSelector:@selector(settingsID)]) {
+                        id sid = [sis valueForKey:@"settingsID"];
+                        if (sid) meta[@"SettingsID"] = sid;
+                    }
+                }
             }
             CVBufferSetAttachment(pb, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
                                   kCVAttachmentMode_ShouldPropagate);
@@ -1423,6 +1462,13 @@ static void nuwa_deliver_frame(NuwaStreamStorage *st, bool stillOnly, NSDictiona
                 if ([stillOpts isKindOfClass:NSDictionary.class]) {
                     for (NSString *sk in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) {
                         if (stillOpts[sk]) meta[sk] = stillOpts[sk];
+                    }
+                    if (!meta[@"SettingsID"] && stillOpts[@"StillImageSettings"]) {
+                        id sis = stillOpts[@"StillImageSettings"];
+                        if ([sis respondsToSelector:@selector(settingsID)]) {
+                            id sid = [sis valueForKey:@"settingsID"];
+                            if (sid) meta[@"SettingsID"] = sid;
+                        }
                     }
                 }
                 CVBufferSetAttachment(pb, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
@@ -1593,18 +1639,6 @@ static OSStatus nuwa_stream_copy_property(NuwaBaseObjectRef obj, CFStringRef key
         size_t idx = (st->formatIndex >= 0 && (size_t)st->formatIndex < count) ? (size_t)st->formatIndex : 0u;
         int32_t outW = (table[idx].fesW > 0) ? table[idx].fesW : table[idx].sensorW;
         int32_t outH = (table[idx].fesH > 0) ? table[idx].fesH : table[idx].sensorH;
-        if (st->outputConfigs && [(__bridge id)st->outputConfigs isKindOfClass:NSDictionary.class]) {
-            id psRaw = ((__bridge NSDictionary *)st->outputConfigs)[@"PrimaryScaler"];
-            if ([psRaw isKindOfClass:NSDictionary.class]) {
-                NSDictionary *ps = (NSDictionary *)psRaw;
-                int32_t cfgW = [ps[@"Width"] respondsToSelector:@selector(intValue)] ? [ps[@"Width"] intValue] : 0;
-                int32_t cfgH = [ps[@"Height"] respondsToSelector:@selector(intValue)] ? [ps[@"Height"] intValue] : 0;
-                if (cfgW > 0 && cfgH > 0) {
-                    outW = cfgW;
-                    outH = cfgH;
-                }
-            }
-        }
         NSDictionary *rect = @{
             @"X": @0.0,
             @"Y": @0.0,
