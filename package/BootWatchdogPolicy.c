@@ -52,7 +52,12 @@ static const char lite_jobs[]=
  // Stage 2A thermal fix: disable cameracaptured (150 MB OOM loop + .nm_probe spam) until Stage 3 camera HAL.
  // Stage 2B enables patched 24A446 bluetoothd + QcaBTType0.dylib + BlueTool.
  // Stage 2C: SoftwareAES unblocks IOKit busy=0 -> en0 up; gamed (missing group container/fairplayd) and dasd (companion coreduetd/duetexpertd disabled) hit +[NSURL fileURLWithPath:nil] NSInvalidArgumentException.
- "com.apple.cameracaptured,com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed";
+ "com.apple.cameracaptured,com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed,"
+ // Task 3.3 background noise & telemetry cleanup (observed running in procs_t3_1.txt; spotlightknowledged SIGTRAP).
+ "com.apple.spotlightknowledged,com.apple.suggestd,com.apple.mlhostd,com.apple.analyticsd,com.apple.osanalyticshelper,"
+ "com.apple.rtcreportingd,com.apple.diagnosticspushd,com.apple.CloudTelemetryService,com.apple.promotedcontentd,"
+ "com.apple.triald,com.apple.OTACrashCopier,com.apple.parsec-fbf,com.apple.UsageTrackingAgent,"
+ "com.apple.PerfPowerTelemetryClientRegistrationService";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon enabled for the
@@ -80,7 +85,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0"
 #endif
     ;
-static char policy[4096],jobs[200],enable_jobs[200];
+static char policy[6144],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
 // setup=1 or data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
