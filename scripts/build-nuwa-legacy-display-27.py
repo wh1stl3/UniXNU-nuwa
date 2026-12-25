@@ -1011,7 +1011,15 @@ else:
     (USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
 
     usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS), '-DNUWA_USB2_ONLY=1')
-    compile_cpp(USB / 'QcomDwc3.cpp', USB_OUT / 'QcomDwc3.o', usb_flags)
+    dwc3_src = (USB / 'QcomDwc3.cpp').read_text()
+    dwc3_target = '    uint32_t XDCI_DESIRED_POWER() override {return gDeviceStackAllowed ? AppleUSBXDCI::XDCI_DESIRED_POWER() : 0;}'
+    if dwc3_target in dwc3_src and '#ifdef XDCI_DESIRED_POWER' not in dwc3_src:
+        dwc3_src = dwc3_src.replace(dwc3_target, f'#ifdef XDCI_DESIRED_POWER\n{dwc3_target}\n#endif', 1)
+    else:
+        require('#ifdef XDCI_DESIRED_POWER' in dwc3_src, 'QcomDwc3.cpp XDCI_DESIRED_POWER guard anchor')
+    dwc3_gen = USB_OUT / 'QcomDwc3.cpp'
+    dwc3_gen.write_text(dwc3_src)
+    compile_cpp(dwc3_gen, USB_OUT / 'QcomDwc3.o', usb_flags)
     compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
     usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
     usb_found = object_symbols(usb_raw)
