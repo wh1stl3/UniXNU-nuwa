@@ -1,7 +1,7 @@
 # nuwa (SM8550) iOS 18.6.2 (`22G100`) 摄像头分阶段实施方案
 
 - **设备**：Xiaomi 13 Pro（`nuwa`，SM8550 / Adreno 740，`iPhone14,3` / `D64AP` / iOS 18.6.2 `22G100`）
-- **状态**：离线架构对齐完成；Phase 1 探测保持**默认关闭门控**（`nuwa-cam-probe=1` 显式开启，零默认 `BOOT_ARGS` 变动）
+- **状态**：Phase 0 / 0B / 1b 实机验收通过（前摄 `OV32C 0x563243` + 主摄 `IMX989 0x0989` 真实 Chip ID 已读通）；Phase 2/3 镜像（`1cd7ebf`）已实机启动通过（`cameracaptured` 运行、`crashes=0`）；当前因 **`fe5ed56e` 电量 `33% < 35%`** 安全停测停回 `fastboot` 待充电。
 - **日期**：2026-12-25
 
 ---
@@ -62,19 +62,22 @@
 - 已从 `OS4.0.2.0.XMBCNXM` `payload.bin` 提取 `dtbo.img` 并反编译 `entry_44_id0_rev0.dts`。
 - 剩余小项：从 `vendor_boot` 基础 `kalama` DTB 补齐 `ldom2/3/5`、`ldoc1/2`、`ldob14/16` 默认 mV。
 
-### Phase 1：最小传感器 ID 探测（默认关闭门控 `nuwa-cam-probe=1`）
-- 头文件 [NuwaCamProbeCore.h](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/package/NuwaCamProbeCore.h) 已就绪并通过主机单测。
-- 补齐基础 DTB 电压后，新建 `package/NuwaCamSensorProbe.cpp`（默认关闭，仅显式传递 `nuwa-cam-probe=1` 时启动）：
-  - 从最简单的单摄开始（优先前摄 `OV32C`），**逐路投票电源轨**；
-  - 共享电源轨（`bobb2`/`ldom5`/`ldob14`/`ldob16`/`ldoc2`）一旦拉起永不关闭；
-  - 使用 TLMM 开漏 I2C 读取传感器 Chip ID（无需提前点亮复杂 CCI/Titan 时钟）；
-  - 导出 `CAM st=<stage> id=0x<chipid> err=<rc>` 到 `COM3 status`，确保零回归。
+### Phase 1：最小传感器 ID 探测（**已实机验收通过，`3d935e9`**）
+- [NuwaCamProbeCore.h](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/package/NuwaCamProbeCore.h) + [NuwaCamSensorProbe.cpp](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/package/NuwaCamSensorProbe.cpp) 已修复 3 项 SM8550 关键细节：`branchOn` 硬件门控 bit 1、`pinCtl` eGPIO bit 11/12、`voteCamRail` 原子 `[mv, mode, 1]` 投票。
+- 实机验证（`.cache/vendor_boot_ios18_cam_p1.img`，SHA-256 `089cc6d7…fd89`）：
+  - `CAM_DONE_AT=49.6s`
+  - `CAM st=2 f:11111/1=563243[] w:11111/1=989[] u:11111/0=0[] t:11111/0=0[]`
+  - 前摄 **OV32C (`0x563243`)** 与主摄 **IMX989 (`0x0989`)** 均上电并读回真实硬件 Chip ID，`ADDN files=38 wr=12 same=26 fail=0`，`crashes=0`，全栈外设零回归。
+  - 超广角/长焦 `S5KJN1` 总线空闲但 `0x2d` 未应答（不阻塞 Phase 2/3/4 前/主摄打通，后续排查）。
 
-### Phase 2：`AppleH13CamIn` + `H13ISP.mediacapture` 管线
-- 移植 `AppleH13CamIn` IOKit 服务（默认关闭，仅 `camera=1` 开启），在 `IODeviceTree:/arm-io/isp` 发布 `camera-front=1` / `camera-rear=1`。
-- 将 `NuwaIspCapture.m` 编译为 `H13ISP.mediacapture`（4 KiB 签名并写入 `owner-trust.bundle` 与 `gpuaddon.bin`）。
-- 先验 Mock 管线（`PortTypeFront` 纯白 / `PortTypeBack` 纯蓝 `30 fps` `IOSurface` NV12/BGRA），再接入真实传感器 CSIPHY/IFE/ICP 帧流。
-- 注意：`BootWatchdogPolicy.c` 当前为控温已禁用 `com.apple.cameracaptured`，进入 Phase 2 时按 `camera=1` 动态放开。
+### Phase 2 / 3：`AppleH13CamIn` + `H13ISP.mediacapture` + `OV32C` 实流 DMA（**已构建并首启通过，`1cd7ebf`**）
+- 修复 [build-nuwa-legacy-display-27.py](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/scripts/build-nuwa-legacy-display-27.py) 中 `NuwaCameraService.late.o` 未做 `_late_transform_macho` 转换导致的双重 `OSMetaClass` 注册挂死（已核实 `contains __mod_init_func: False`）。
+- 已生成 [NuwaCamRegs.h](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/package/NuwaCamRegs.h)（`kCsiphySm8550[100]`、`kOv32cInit[1614]`、`kOv32cMode2[71]`），合入 SM8550 `CAMPLL0`/`CSIPHY4`/`CSID-Lite780`/`VFE-Lite0` + `SmmuBypass`（`0x800/0x820`）+ `16 MiB` DMA + `OV32C` 自动曝光线程，及 [NuwaIspCapture.m](file:///d:/Code/PortingiOS/nuwa/UniXNU-nuwa/camera/NuwaIspCapture.m) live DMA 桥接与 Bayer RAW10 → NV12/NV12-10bit/BGRA 去马赛克。
+- `macos-vm` 零警告编出并 4 KiB 签名新版 `H13ISP.mediacapture`（`205488 B`，`cdhash=1cbd0618e6c77f1e1a93cc61b6ddf191033338ba`），更新本地 `gpuaddon.bin`（38 项）与 `owner-trust.bundle`（19 modules）。
+- 实机首启验证（`.cache/vendor_boot_ios18_cam_p3_live.img`，SHA-256 `69ca34cd…abd9`）：
+  - `COM3_UP=24.9s`、**`59 cameracaptured` 正常运行**、`ADDN files=38 wr=1 same=37 fail=0`
+  - `AUDIO st=60 rc=0`、`SPK amps=3 err=0`、`WIFI st=17 sta=6`（`192.168.1.6`）、`BT st=2`、`VPU st=6 state=2`、`DATA st=2 gib=210 er=0`、`IOKIT busy=0`、`crashes=0`
+  - 因启动后 **`BAT pct=33% mv=3693 ma=-1990`（< 35% 硬红线）**，已安全停回 `fastboot`（`slot b`），待充电恢复后立即完成 `Camera.app` 实时预览与拍照落盘 `Photos` 验收及 Phase 4（后摄 `IMX989` 切换）。
 
 ### Phase 3：CameraUI / CoreImage 与 ISP 调优
 - 验证系统相机 App（`Camera.app`）预览、前后摄切换、拍照保存至 `Photos`、录像对接 `QcomIris` VPU30 硬编/硬解。
