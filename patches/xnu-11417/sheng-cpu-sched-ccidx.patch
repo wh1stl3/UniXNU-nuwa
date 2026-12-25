@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Adapted from UniXNU-sheng/patches/xnu-12377/{sheng-cpu-sched-ccidx.patch,sheng-edge-prime-cpu.patch}
+# for Xiaomi 13 Pro (nuwa, SM8550 3+4+1: cpu0-2 A510, cpu3-4 A715, cpu5-6 A710, cpu7 X3) on xnu-11417.140.69.
+
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -278,17 +278,187 @@
+ #define         MAX_POLL_QUANTA                 2
+ TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
+ TUNABLE(int, sheng_edge_prime_cpu, "edge-prime-cpu", 7);
++TUNABLE(int, sheng_edge_gpu_render_boost, "edge-gpu-render-boost", 1);
++
++extern volatile uint32_t sheng_sched_low_power;
++volatile uint32_t sheng_sched_low_power = 0;
++
++#define SHENG_GPU_RENDER_SLOTS 8
++struct sheng_gpu_render_slot {
++	uint32_t seq;
++	uint64_t tid;
++	uint64_t expire_abs;
++};
++static struct sheng_gpu_render_slot sheng_gpu_render_slots[SHENG_GPU_RENDER_SLOTS];
++static uint32_t sheng_gpu_render_wlock;
++static uint64_t sheng_gpu_render_lease_abs;
++static uint64_t sheng_gpu_render_max_expire;
++
++void sheng_sched_note_gpu_client_thread(void);
++bool sheng_sched_has_active_gpu_render(void);
++
++void
++sheng_sched_note_gpu_client_thread(void)
++{
++	if (!sheng_edge_gpu_render_boost) {
++		return;
++	}
++	thread_t self = current_thread();
++	if (self == THREAD_NULL) {
++		return;
++	}
++	const uint64_t tid = thread_tid(self);
++	if (tid == 0) {
++		return;
++	}
++	uint64_t lease = os_atomic_load(&sheng_gpu_render_lease_abs, relaxed);
++	if (lease == 0) {
++		nanoseconds_to_absolutetime(250ULL * NSEC_PER_MSEC, &lease);
++		os_atomic_store(&sheng_gpu_render_lease_abs, lease, relaxed);
++	}
++	const uint64_t now = mach_absolute_time();
++	const uint64_t expire = now + lease;
++	disable_preemption();
++	if (!os_atomic_cmpxchg(&sheng_gpu_render_wlock, 0u, 1u, acquire)) {
++		enable_preemption();
++		return;
++	}
++	int target = -1;
++	int expired_slot = -1;
++	uint64_t oldest_exp = UINT64_MAX;
++	int oldest_slot = 0;
++	for (int i = 0; i < SHENG_GPU_RENDER_SLOTS; ++i) {
++		const uint64_t stid = sheng_gpu_render_slots[i].tid;
++		const uint64_t sexp = sheng_gpu_render_slots[i].expire_abs;
++		if (stid == tid) {
++			target = i;
++			break;
++		}
++		if (stid == 0 || sexp <= now) {
++			if (expired_slot < 0) {
++				expired_slot = i;
++			}
++		}
++		if (sexp < oldest_exp) {
++			oldest_exp = sexp;
++			oldest_slot = i;
++		}
++	}
++	if (target < 0) {
++		target = expired_slot >= 0 ? expired_slot : oldest_slot;
++	}
++	struct sheng_gpu_render_slot *s = &sheng_gpu_render_slots[target];
++	if (s->tid == tid) {
++		os_atomic_store(&s->expire_abs, expire, release);
++	} else {
++		const uint32_t seq = os_atomic_load(&s->seq, relaxed);
++		os_atomic_store(&s->seq, seq + 1u, relaxed);
++		os_atomic_thread_fence(release);
++		os_atomic_store(&s->tid, tid, relaxed);
++		os_atomic_store(&s->expire_abs, expire, relaxed);
++		os_atomic_store(&s->seq, seq + 2u, release);
++	}
++	if (expire > os_atomic_load(&sheng_gpu_render_max_expire, relaxed)) {
++		os_atomic_store(&sheng_gpu_render_max_expire, expire, release);
++	}
++	os_atomic_store(&sheng_gpu_render_wlock, 0u, release);
++	enable_preemption();
++}
++
++static inline bool
++sheng_sched_tid_is_gpu_render(uint64_t tid, uint64_t now)
++{
++	if (!sheng_edge_gpu_render_boost || tid == 0) {
++		return false;
++	}
++	if (os_atomic_load(&sheng_gpu_render_max_expire, acquire) <= now) {
++		return false;
++	}
++	for (int i = 0; i < SHENG_GPU_RENDER_SLOTS; ++i) {
++		const struct sheng_gpu_render_slot *s = &sheng_gpu_render_slots[i];
++		const uint32_t s1 = os_atomic_load(&s->seq, acquire);
++		if ((s1 & 1u) != 0u) {
++			continue;
++		}
++		const uint64_t stid = os_atomic_load(&s->tid, relaxed);
++		const uint64_t sexp = os_atomic_load(&s->expire_abs, relaxed);
++		os_atomic_thread_fence(acquire);
++		const uint32_t s2 = os_atomic_load(&s->seq, relaxed);
++		if (s1 == s2 && stid == tid && sexp > now) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool
++sheng_sched_has_active_gpu_render(void)
++{
++	if (!sheng_edge_gpu_render_boost) {
++		return false;
++	}
++	const uint64_t max_exp = os_atomic_load(&sheng_gpu_render_max_expire, acquire);
++	return max_exp != 0 && mach_absolute_time() < max_exp;
++}
++
++static inline uint32_t
++sheng_sched_thread_prime_role(thread_t thread)
++{
++	if (thread == THREAD_NULL || (thread->state & TH_IDLE) != 0) {
++		return 0u;
++	}
++	if (sheng_edge_gpu_render_boost &&
++	    os_atomic_load(&sheng_gpu_render_max_expire, relaxed) != 0 &&
++	    sheng_sched_tid_is_gpu_render(thread_tid(thread), mach_absolute_time())) {
++		return 3u;
++	}
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg = thread_group_get(thread);
++	if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0u) {
++		return 2u;
++	}
++#endif
++	if (thread->sched_pri >= BASEPRI_FOREGROUND) {
++		return 1u;
++	}
++	return 0u;
++}
+ 
+ static inline int
+-sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next)
++sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next, thread_t thread)
+ {
+ #if __AMP__
+-	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
+-	    (map & (1ULL << sheng_edge_prime_cpu)) != 0) {
+-		return sheng_edge_prime_cpu;
++	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
++		const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
++		const uint32_t role = sheng_sched_thread_prime_role(thread);
++		const bool prime_reserved = (role < 3u) &&
++		    ((pset->recommended_bitmask & ~prime_bit) != 0) &&
++		    sheng_sched_has_active_gpu_render();
++		const bool low_power = os_atomic_load(&sheng_sched_low_power, relaxed) != 0 &&
++		    thread != THREAD_NULL && thread->sched_pri <= BASEPRI_DEFAULT;
++		const bool avoid_prime = (role == 0u) || low_power || prime_reserved;
++		if (!avoid_prime) {
++			if ((map & prime_bit) != 0) {
++				return sheng_edge_prime_cpu;
++			}
++		} else if ((map & ~prime_bit) != 0) {
++			map &= ~prime_bit;
++			if (role == 2u) {
++				const uint64_t a715_map = map & ((1ULL << 3) | (1ULL << 4));
++				if (a715_map != 0) {
++					map = a715_map;
++				}
++			} else if (low_power) {
++				const uint64_t a710_map = map & ((1ULL << 5) | (1ULL << 6));
++				if (a710_map != 0) {
++					map = a710_map;
++				}
++			}
++		}
+ 	}
+ #else
+ 	(void)pset;
++	(void)thread;
+ #endif
+ 	if (use_next) {
+ 		int cpuid = lsb_next(map, last_chosen);
+@@ -619,6 +789,8 @@
+ 	if (PE_parse_boot_argn("direct_handoff", &direct_handoff, sizeof(direct_handoff))) {
+ 		allow_direct_handoff = direct_handoff;
+ 	}
++	extern int sched_avoid_cpu0;
++	(void)PE_parse_boot_argn("sched_rt_avoid_cpu0", &sched_avoid_cpu0, sizeof(sched_avoid_cpu0));
+ 
+ #if DEVELOPMENT || DEBUG
+ 	if (PE_parse_boot_argn("enable_skstsct", &enable_task_set_cluster_type, sizeof(enable_task_set_cluster_type))) {
+@@ -2251,11 +2422,8 @@
+ 	simple_unlock(&sched_vm_group_list_lock);
+ }
+ 
+-#if defined(__x86_64__)
++/* nuwa/sheng: default avoid cpu0 for RT so boot core stays clear of RT contention. */
+ #define SCHED_AVOID_CPU0 1
+-#else
+-#define SCHED_AVOID_CPU0 0
+-#endif
+ 
+ int sched_allow_rt_smt = 1;
+ int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
+@@ -6006,7 +6174,7 @@
+ 		/*
+ 		 * Look at the preferred cores first.
+ 		 */
+-		int cpuid = sched_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
++		int cpuid = sched_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true, thread);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			pset->cpu_preferred_last_chosen = cpuid;
+@@ -6018,7 +6186,7 @@
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+-			cpuid = sched_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
++			cpuid = sched_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true, thread);
+ 			if (cpuid >= 0) {
+ 				processor = processor_array[cpuid];
+ 				pset->cpu_preferred_last_chosen = cpuid;
+@@ -6029,7 +6197,7 @@
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
+-		cpuid = sched_pick_idle_cpu(pset, idle_map, -1, false);
++		cpuid = sched_pick_idle_cpu(pset, idle_map, -1, false, thread);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+@@ -10101,11 +10269,9 @@
+ processor_is_fast_track_candidate_for_realtime_thread(processor_set_t pset, processor_t processor)
+ {
+ 	int cpuid = processor->cpu_id;
+-#if defined(__x86_64__)
+ 	if (sched_avoid_cpu0 && (cpuid == 0)) {
+ 		return false;
+ 	}
+-#endif
+ 
+ 	cpumap_t fasttrack_map = pset_available_cpumap(pset) & ~pset->pending_AST_URGENT_cpu_mask & ~pset->realtime_map;
+ 
+@@ -10242,6 +10408,23 @@
+ 	return PROCESSOR_NULL;
+ }
+ #else /* CONFIG_SCHED_SMT*/
++#if __AMP__
++static inline int
++sheng_rt_pick_p_cpu(cpumap_t map)
++{
++	if (map == 0) {
++		return -1;
++	}
++	if (bit_test(map, 7)) {
++		return 7;
++	}
++	if ((map & 0x18ULL) != 0) {
++		return lsb_first(map & 0x18ULL);
++	}
++	return lsb_first(map);
++}
++#endif /* __AMP__ */
++
+ /* pset is locked */
+ static processor_t
+ choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip_processor, bool skip_spills)
+@@ -10253,8 +10436,15 @@
+ 	if (skip_spills) {
+ 		cpu_map &= ~pset->rt_pending_spill_cpu_mask;
+ 	}
++	if (sched_avoid_cpu0 && bit_test(cpu_map, 0) && (cpu_map & ~1ULL) != 0) {
++		bit_clear(cpu_map, 0);
++	}
+ 
++#if __AMP__
++	int rotid = (pset->pset_type == PSET_AMP_P) ? sheng_rt_pick_p_cpu(cpu_map) : lsb_first(cpu_map);
++#else
+ 	int rotid = lsb_first(cpu_map);
++#endif
+ 	if (rotid >= 0) {
+ 		return processor_array[rotid];
+ 	}
+@@ -10268,8 +10458,15 @@
+ 	cpumap_t non_realtime_map = pset_available_cpumap(pset) & ~pset->realtime_map;
+ 	if (bit_count(non_realtime_map) > rt_runq_count(pset)) {
+ 		cpu_map = non_realtime_map;
++		if (sched_avoid_cpu0 && bit_test(cpu_map, 0) && (cpu_map & ~1ULL) != 0) {
++			bit_clear(cpu_map, 0);
++		}
+ 		assert(cpu_map != 0);
++#if __AMP__
++		int cpuid = (pset->pset_type == PSET_AMP_P) ? sheng_rt_pick_p_cpu(cpu_map) : bit_first(cpu_map);
++#else
+ 		int cpuid = bit_first(cpu_map);
++#endif
+ 		assert(cpuid >= 0);
+ 		return processor_array[cpuid];
+ 	}

@@ -121,3 +121,4 @@ nuwa-iig-member-function-pac.patch
 nuwa-block-descriptor-pac.patch
 nuwa-metal-cache-access.patch
 sheng-psci-idle.patch
+sheng-cpu-sched-ccidx.patch
