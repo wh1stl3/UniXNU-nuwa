@@ -104,7 +104,7 @@ def patch_text(text: str) -> tuple[str, bool]:
         'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}',
         'extern "C" {volatile uint32_t native_legacy_direct[32]; volatile uint64_t native_legacy_last_display_wait;}\n'
         '// DPU 9.0 QSEED3Lite words modified in scaled mode and restored on return to boot GOP.\n'
-        'static constexpr uint32_t kScaleWords[]={0x00,0x08,0x38,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,\n'
+        'static constexpr uint32_t kScaleWords[]={0x00,0x04,0x08,0x0c,0x38,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,\n'
         '    0xa10,0xa14,0xa18,0xa1c,0xa20,0xa40,0xa44,0xa48,0xa90,0xa94,0xa98,0xa9c,0xa04};',
         'native_legacy_direct_32',
     )
@@ -496,9 +496,20 @@ def patch_text(text: str) -> tuple[str, bool]:
         '        const bool alpha=(mdp[(vig+0x30)/4]&(1u<<8))!=0;\n'
         '        mdp[(sc+0x04)/4]=(1u<<31)|(3u<<16)|(1u<<14)|1u|(alpha?((1u<<29)|(1u<<10)):0);\n'
         '    }\n'
+        '    void letterboxPipe(uint32_t vig,uint32_t bootOpVal,uint32_t srcX,uint32_t srcW,uint32_t srcH,uint32_t outX,uint32_t outY) {\n'
+        '        const uint32_t size=pipeSize(srcW,srcH);\n'
+        '        mdp[(vig+0x08)/4]=srcX;\n'
+        '        mdp[(vig+0x00)/4]=size;\n'
+        '        mdp[(vig+0x04)/4]=size;\n'
+        '        mdp[(vig+0x0c)/4]=(outY<<16)|outX;\n'
+        '        mdp[(vig+0x38)/4]=bootOpVal;\n'
+        '        mdp[(vig+0xa04)/4]=0;\n'
+        '    }\n'
         '    void flipScaled(uint32_t iova,uint32_t stride,uint32_t canvasW,uint32_t canvasH,const DirectSlot *slot=nullptr,bool isFp16=false) {\n'
         '        const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};\n'
         '        const uint32_t effStride=ubwc.active?ubwc.pixelPitch:stride;\n'
+        '        const uint32_t padX=(dpuPanelW>canvasW)?(dpuPanelW-canvasW)/2u:0u;\n'
+        '        const uint32_t padY=(dpuPanelH>canvasH)?(dpuPanelH-canvasH)/2u:0u;\n'
         '        if(backendActive && !isFp16 && ubwc.active) {\n'
         '            if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {\n'
         '                if(ops->present) {\n'
@@ -508,7 +519,7 @@ def patch_text(text: str) -> tuple[str, bool]:
         '                    layer.format=native_dpu::kFmtBgra8;\n'
         '                    layer.stride=effStride;\n'
         '                    layer.iova=iova;\n'
-        '                    layer.geom={0,0,canvasW,canvasH,0,0,canvasW,canvasH};\n'
+        '                    layer.geom={0,0,canvasW,canvasH,padX,padY,canvasW,canvasH};\n'
         '                    layer.ubwc=ubwc;\n'
         '                    if(slot)layer.surface={slot->physical,slot->midPhysical,slot->lastPhysical,slot->iova,slot->pages,0u};\n'
         '                    const auto fl=native_dpu::FetchLayout::fromLayers(&layer,1u);\n'
@@ -536,7 +547,7 @@ def patch_text(text: str) -> tuple[str, bool]:
         '        for(unsigned k=0;k<2;++k) {\n'
         '            const uint32_t vig=kVig[k];\n'
         '            mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=(bootStrideArr[k]&0xffff0000u)|(stride&0xffffu);\n'
-        '            if(reprogram)scalePipe(vig,bootOp[k],k?canvasW/2:0,canvasW/2,canvasH,dpuPanelW/2,dpuPanelH);\n'
+        '            if(reprogram)letterboxPipe(vig,bootOp[k],k?canvasW/2u:0u,canvasW/2u,canvasH,k?0u:padX,padY);\n'
         '        }\n'
         '        programmedScale=true;prevScaledFp16=isFp16;flushPipes();\n'
         '    }\n',
