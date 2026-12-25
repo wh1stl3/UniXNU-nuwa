@@ -196,9 +196,11 @@ int sheng_battmgr_mtbf_eligible(const ShengBattmgr *b)
 {
     if (!b || !b->mtbf_target_ma) return 0;
     if (!((b->valid >> BmUsbOnline) & 1u) || !b->value[BmUsbOnline]) return 0;
-    if (mtbf_port_of(b) != 1) return 0;
-    if (!((b->valid >> BmUsbVoltage) & 1u) || b->value[BmUsbVoltage] < 4600000) return 0;
-    return 1;
+    if (!((b->valid >> BmUsbVoltage) & 1u) || b->value[BmUsbVoltage] < 4500000) return 0;
+    const int port = mtbf_port_of(b);
+    if (port == 1 || port == 0) return 1; /* SDP or UNKNOWN/FLOAT */
+    if (port == 3 && ((b->valid >> BmUsbLimit) & 1u) && b->value[BmUsbLimit] < 1000000) return 1; /* CDP clamped < 1 A */
+    return 0;
 }
 
 void sheng_battmgr_mtbf_tick(ShengBattmgr *b, uint64_t now_ms, int awake)
@@ -332,7 +334,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
                 (b->mtbf_now_ms >= b->mtbf_last_set_ms &&
                  (b->mtbf_now_ms - b->mtbf_last_set_ms) >= SHENG_BATTMGR_MTBF_KEEPALIVE_MS);
             if (b->mtbf_awake && sheng_battmgr_mtbf_eligible(b) && b->mtbf_fail_streak < 3 &&
-                (value != b->mtbf_target_ma || due_by_age)) {
+                due_by_age) {
                 b->mtbf_due = b->mtbf_target_ma;
             }
         }

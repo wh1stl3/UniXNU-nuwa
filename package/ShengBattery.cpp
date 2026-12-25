@@ -563,7 +563,7 @@ extern "C" void nuwa_battery_diag_row(char *buf, size_t cap) {
     const uint32_t ign = ((uint32_t)native_battery_stats[14]) >> 16;
     const uint32_t limSets = ((uint32_t)native_charger_stats[14]) & 0xffu;
     snprintf(buf, cap,
-             "BAT cyc=%d rsp=%d ntf=%d to=%u err=%u ign=%u port=%d lim=%u/%d mtbf=%u/%u/%d/%umA usb=%d/%dmV",
+             "BAT cyc=%d rsp=%d ntf=%d to=%u err=%u ign=%u port=%d lim=%u/%d mtbf=%u/%u/%d/%umA usb=%d/%dmV icl=%d/%dmA",
              (int)native_battery_stats[6],
              (int)native_battery_stats[7],
              (int)native_battery_stats[9],
@@ -578,5 +578,7 @@ extern "C" void nuwa_battery_diag_row(char *buf, size_t cap) {
              (int)__atomic_load_n(&gBattmgrMtbfResult, __ATOMIC_RELAXED),
              (unsigned)__atomic_load_n(&gBattmgrMtbfVal, __ATOMIC_RELAXED),
              (int)native_charger_stats[2],
-             (int)native_charger_stats[6]);
+             (int)native_charger_stats[6],
+             (int)native_charger_stats[4],
+             (int)native_charger_stats[7]);
 }
