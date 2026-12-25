@@ -44,9 +44,14 @@
 | **Ultra** (`2`) | S5KJN1 | `cam_cci1` / `m0` | `101` | `117` | GPIO `91` (`2800 mV`) | `L5M` (`ldom5`) | `L1C` (`ldoc1`) | GPIO `91` | — | `BOB2` (`2704/2720 mV`) |
 | **Tele** (`3`) | S5KJN1 | `cam_cci0` / `m0` | `103` | `119` | GPIO `57` (`2800 mV`) | `L5M` (`ldom5`) | `L2C` (`ldoc2`) | GPIO `57` | `L16B` (`ldob16`) | `BOB2` (`2704/2720 mV`) |
 
-> **关键发现**：
-> - `nuwa` 4 颗摄像头的 `MCLK`/`RESET`/`AVDD` GPIO 与 `L1M=1104mV`、`BOB2=2704/2720mV` 及 `gpio-regulator@0..4` 电压均已 100% 实锤。
-> - `L2M`/`L3M`/`L5M`/`L1C`/`L2C`/`L14B`/`L16B` 的默认电压不在 DTBO 覆写，位于基础 `kalama` DTB（后续只需继续只读提取 `vendor_boot` 即可补齐，严禁猜测写入）。
+> **Phase 0B 全量核实（2026-12-25，`vendor_boot_b.img` 基础 `kalama` DTB `base_03.dts` + `entry_44_id0_rev0.dts`）**：
+> - `nuwa` 4 颗摄像头的 `MCLK`/`RESET`/`AVDD` GPIO、CCI I2C SDA/SCL、CSIPHY 索引、SMMU SID 与全部 PMIC 默认电压已 **100% 实锤**：
+>   - `BOB2 (bobb2)` = `2720 mV`（共享）、`L14B (ldob14)` = `3200 mV`（共享）、`L16B (ldob16)` = `2800 mV`（共享）
+>   - `L1M (ldom1)` = **`1104 mV`**（DTBO 覆写）、`L2M (ldom2)` = `1056 mV`、`L3M (ldom3)` = `2800 mV`、`L5M (ldom5)` = `1800 mV`（共享）
+>   - `L1C (ldoc1)` = `1056 mV`、`L2C (ldoc2)` = `1056 mV`（共享）、`L1E (ldoe1)` = `880 mV`（共享）、`L3E (ldoe3)` = `1200 mV`（共享）
+> - **`csiphy-sd-index` 与 `fuxi` 不同（严禁照搬）**：`wide(IMX989)=2`、`front(OV32C)=4`、`ultra(S5KJN1)=5`、`tele(S5KJN1)=3`。
+> - **CCI I2C 引脚**：`CCI0(0xac15000)` m1=`112/113`(wide)、m0=`114/115`(tele)；`CCI1(0xac16000)` m1=`208/209`(front)、m0=`110/111`(ultra)。
+> - **SMMU / IFE-Lite0 / CSID-Lite0**：`msm_cam_smmu_ife iommus=<0x3e 0x800 0x20>`（SID `0x800`/`0x820`），`csid-lite0@0x0acca000`，`ife-lite0@0x0accb000`，`cam_cc@0x0ade0000`（`titan_top_gdsc@0xadf4058`）。
 > - `nuwa` 使用直连 `gpio-regulator@0..4` 而非外部 `WL2866D` I2C PMIC。
 
 ---
