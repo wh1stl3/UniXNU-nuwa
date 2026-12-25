@@ -163,6 +163,12 @@ static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
   "<plist version=\"1.0\"><dict>"
   "<key>LocationServicesEnabledIn8.0</key><true/>"
   "</dict></plist>\n";
+ static const char dt_xml[]=
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+  "<plist version=\"1.0\"><dict>"
+  "<key>timezoneset</key><true/>"
+  "</dict></plist>\n";
  static const struct {
   const char *path;
   const char *xml;
@@ -175,6 +181,7 @@ static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
   {"/private/var/mobile/Library/Preferences/com.apple.timed.plist", timed_xml, sizeof(timed_xml)-1, 501, 501},
   {"/private/var/mobile/Library/Preferences/com.apple.locationd.plist", loc_xml, sizeof(loc_xml)-1, 501, 501},
   {"/private/var/root/Library/Preferences/com.apple.locationd.plist", loc_xml, sizeof(loc_xml)-1, 0, 0},
+  {"/private/var/mobile/Library/Preferences/com.apple.preferences.datetime.plist", dt_xml, sizeof(dt_xml)-1, 501, 501},
  };
  for(unsigned i=0;i<sizeof(seeds)/sizeof(seeds[0]);++i) {
   int32_t result=0;
