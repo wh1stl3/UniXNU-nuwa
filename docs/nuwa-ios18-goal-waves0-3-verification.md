@@ -143,8 +143,11 @@
   - `package/NuwaCameraService.cpp`（`-20` 净删）：删除临时诊断，保留 `type != 0` 与 `selector 99` 静默兼容；
   - `package/WifiNet.cpp`（`-1` 净删）：静默 `dhcp` 与 10s `log_traffic`；
   - `package/WifiProbe.cpp`（`-1` 净删）：静默 30s `MSIs` 打印。
-- **新发现可复现问题**：在控制中心子页面（Boot 1 音乐页、Boot 2 连接页）内上滑两次导致 `fe5ed56e` 回落 `fastboot`（次启 `LAST_HANG none` / `PREV_LOG none`），记入后续待办。
-- **设备状态**：`fe5ed56e` 当前开机运行 `vendor_boot_ios18_rework_final.img`，稳态净补电 **`+336 ~ +784 mA`**（实测 `85% → 86% → 87%`），满足保电规则；全外设（Wi-Fi `st=17` / BT `st=2` / ADSP `st=13` / 音频 `vol=75` / Halo DSP / VPU `st=6` / DATA `gib=210 er=0` / `IOKIT busy=0`）零回归。
+- **SPI 115 电平中断风暴根治（commit `69cbdea`，镜像 `.cache/vendor_boot_ios18_vblank_fix.img`，SHA-256 `4a21041961a47f4044d9674795b67df4cfbeef6abee2003caa89c5ef5b5bb321`）**：
+  - **根因**：`1d9fe23` 中 `NuwaPanelProbe.cpp` `sendPacket()` 恢复了 `savedInt`（重新打开 UEFI 遗留的 DSI0 中断使能位），且 `NuwaVblank.cpp` 移除了非 MDP 挂起位拒挂保护与伪中断熔断。控制中心调亮度高频发 DCS 时 DSI0 拉起 `BIT(4)`，`SPI 115` 无限重入锁死 Core 0 → 触摸失灵、USB `Error 43`、30s Gunyah 看门狗直接复位进 `fastboot`（绕过 `panic_screen`，故 `LAST_HANG none`）。
+  - **修复**：`NuwaPanelProbe.cpp` 在 `ensureDsi()` 与 `sendPacket()` 前后均写 `kDsiIntStatusBits`（`0x55115501u`）清 W1C 状态且保持使能位为 `0`；`NuwaVblank.cpp` 恢复无条件伪中断熔断并在 `ensureVblankInit()` 预清 DSI0 `kDsiIntCtrl` 后复检 `MDSS_HW_INTR_STATUS`（仍有非 MDP 位则拒挂 `SPI 115`）。
+  - **验证**：`TEST_VBLANK_STORM_GUARD PASS`；实机 `COM_UP=23.44s / LOCKSCREEN_READY=90.63s`、`ADDN files=39 wr=0 fail=0`、`VB en=1 arm=1 irq=41 sp=0 flt=0`；控制中心 + 亮度条 4×（`req=1→583`）+ 音乐页/连接页往返 + 静置 35s（> 30s 看门狗）后 **`VB en=1 irq=2095 sp=0 flt=0`、`HID ok=494 err=0`、`AUDIO vol=75`、`BTN irq=0`、`BAT pct=98% ma=+195mA`、`THERM 55.8°C cap=100%/L8`、`IOKIT busy=0`**，零断联零复位。
+- **设备状态**：`fe5ed56e` 当前开机运行 `vendor_boot_ios18_vblank_fix.img`，稳态净补电（`98%` / `+195 mA`），满足保电规则；全外设零回归。
 
 ---
 
