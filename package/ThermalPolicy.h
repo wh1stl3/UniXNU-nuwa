@@ -403,16 +403,19 @@ static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
     if (sum_ns && (sum_busy * 100ull > sum_ns * 85ull || run_ns >= 32000000ull || display_bound)) {
         out.want = top_level;
         out.reason = 1u;
+        out.down = 0u;
     } else {
         const unsigned need_lvl = sheng_gpu_level_for_mhz(mhz_table, top_level, (need * 115ull) / 100ull);
         if (need_lvl > cur) {
             out.want = need_lvl;
             out.reason = 2u;
+            out.down = 0u;
         } else if (light_active || span_active) {
             const unsigned min_active = light_active ? active_floor : floor;
             if (cur < min_active) {
                 out.want = min_active;
                 out.reason = 2u;
+                out.down = 0u;
             } else if (cur > min_active && peak * 100ull <= (uint64_t)mhz_table[cur - 1u] * 85ull) {
                 out.down = down + 1u;
                 if (out.down >= 4u + hold) {
@@ -427,23 +430,27 @@ static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
                 out.want = floor;
                 out.reason = 4u;
                 out.rested = 1;
+                out.down = 0u;
             }
         }
     }
     if (touch_boost) {
         out.want = top_level;
         out.reason = 5u;
+        out.down = 0u;
     } else if (wake_boost) {
         const uint64_t wake_mhz = (uint64_t)mhz_table[cur] * 2ull > 578ull ? (uint64_t)mhz_table[cur] * 2ull : 578ull;
         const unsigned wake = sheng_gpu_level_for_mhz(mhz_table, top_level, wake_mhz);
         if (out.want < wake) {
             out.want = wake;
             out.reason = 6u;
+            out.down = 0u;
         }
     }
     if (out.want < floor) {
         out.want = floor;
         out.reason = 7u;
+        out.down = 0u;
     }
     if (thermal_cap >= 1u && out.want > thermal_cap) {
         out.want = thermal_cap;

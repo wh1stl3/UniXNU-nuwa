@@ -25,11 +25,11 @@
       "source": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
       "target": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
       "mode": 493,
-      "size": 16079264,
-      "sha256": "45ed5bc15975283f9455608e10e6a57efeb69a3cb8637f1b4131ae72cf63345b",
+      "size": 16079376,
+      "sha256": "ddc57da2628d4909bdb1a9ce48e85b5499507b9e2476c2a432d43d11f4016347",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "2935b2394db4f7fb2b79c5672b0ad78d43e7eddb"
+      "cdhash": "9cc888b33885d3ccdb90967e97d345242d43620b"
     },
     {
       "subsystem": "gpu-nativemetal",
@@ -37,7 +37,7 @@
       "target": "addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
       "mode": 420,
       "size": 2020,
-      "sha256": "d57a9f63d486ffe9be38b1a96d86c2c1f825f0eb1543ece1d295b163aa8a0297",
+      "sha256": "1c8430df024de865cb75bc11d4319450b5e7788b990581ae12c96b3aaa489a8d",
       "required": true,
       "sign_cdhash": false
     },
@@ -47,7 +47,7 @@
       "target": "addons/NativeAdrenoMetal.bundle/gpu-build.json",
       "mode": 420,
       "size": 1047,
-      "sha256": "073a0f2702feb57f3a1fc05531ebb9906dbb0301080ca1c3ad414aab903e9463",
+      "sha256": "692b39ef52343e0db18bffc812f8e497958fdfec7b2b6ed54397969b9aaa1914",
       "required": true,
       "sign_cdhash": false
     },
