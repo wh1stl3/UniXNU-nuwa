@@ -353,7 +353,7 @@ extern "C" void nuwa_spmi_unlock(void) {
 extern "C" IOReturn nuwa_hid_send_buttons(uint8_t mask) {
     void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
     if (!sink) return kIOReturnNotReady;
-    sink(gSinkContext, static_cast<uint32_t>(mask & 0x0eu));
+    sink(gSinkContext, static_cast<uint32_t>(mask & 0x0fu));
     native_buttons_stats[2] = native_buttons_stats[2] + 1;
     return kIOReturnSuccess;
 }

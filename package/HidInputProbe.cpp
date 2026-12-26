@@ -169,11 +169,9 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
         if(device->getProperty("Built-In") && (publishedFor!=driver || !hasDigitizerPair(driver))) {
             publishedFor=driver;
             publishDigitizer(driver);
+            appendProperty(driver,"Built-In","BI",props);
+            appendProperty(driver,"PrimaryUsagePage","PP",props);appendProperty(driver,"PrimaryUsage","PU",props);
         }
-        // The Digitizer/DebugState dumps (appendProperty) are not read on hardware runs without a photograph and walk
-        // driver-internal state from a foreign thread; only the cheap Built-In readback stays.
-        appendProperty(driver,"Built-In","BI",props);
-        appendProperty(driver,"PrimaryUsagePage","PP",props);appendProperty(driver,"PrimaryUsage","PU",props);
     }
     __asm__ volatile("" ::: "memory");
 }

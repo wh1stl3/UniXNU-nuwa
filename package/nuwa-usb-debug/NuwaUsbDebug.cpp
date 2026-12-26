@@ -167,6 +167,11 @@ extern void nuwa_backlight_force(uint32_t level);
 extern IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y, uint8_t contact_id, uint8_t count);
 extern IOReturn nuwa_hid_send_buttons(uint8_t mask);
 extern volatile uint32_t nuwa_hid_stage;
+extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+extern volatile int native_hid_input_results[8] __attribute__((weak_import));
+extern volatile uint32_t native_touch_frames __attribute__((weak_import));
+extern volatile uint32_t native_touch_contacts __attribute__((weak_import));
+extern volatile uint32_t native_touch_hid_reports __attribute__((weak_import));
 extern void native_legacy_direct_snapshot_sync(void);
 extern void nuwa_boot_progress_copy_crashes(char *out, size_t cap);
 extern void nuwa_aes_install(void);
@@ -1463,14 +1468,21 @@ static void dumpStatusToUsb() {
 			logRingPush("\r\n", 2);
 		}
 		if (1) {
-			char hrow[96];
+			char hrow[160];
 			snprintf(hrow, sizeof(hrow),
-			         "HID  st=%u ok=%u err=%u off=%u last=%x\r\n",
+			         "HID  st=%u ok=%u err=%u off=%u last=%x ev=%u/%u res=%x/%x tf=%u tc=%u thr=%u\r\n",
 			         __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED),
 			         (1) ? __atomic_load_n(&nuwa_hid_rpt_ok, __ATOMIC_RELAXED) : 0u,
 			         (1) ? __atomic_load_n(&nuwa_hid_rpt_err, __ATOMIC_RELAXED) : 0u,
 			         (1) ? __atomic_load_n(&nuwa_hid_rpt_offline, __ATOMIC_RELAXED) : 0u,
-			         (1) ? static_cast<unsigned>(__atomic_load_n(&nuwa_hid_rpt_last_err, __ATOMIC_RELAXED)) : 0u);
+			         (1) ? static_cast<unsigned>(__atomic_load_n(&nuwa_hid_rpt_last_err, __ATOMIC_RELAXED)) : 0u,
+			         &native_hid_input_events ? native_hid_input_events[4] : 0u,
+			         &native_hid_input_events ? native_hid_input_events[6] : 0u,
+			         &native_hid_input_results ? static_cast<unsigned>(native_hid_input_results[4]) : 0u,
+			         &native_hid_input_results ? static_cast<unsigned>(native_hid_input_results[6]) : 0u,
+			         &native_touch_frames ? native_touch_frames : 0u,
+			         &native_touch_contacts ? native_touch_contacts : 0u,
+			         &native_touch_hid_reports ? native_touch_hid_reports : 0u);
 			logRingPush(hrow, strlen(hrow));
 		}
 		if (&native_flash_stats[0] != nullptr) {
@@ -1880,9 +1892,9 @@ static void handleBulkCmd(const char *cmd) {
 			if (trow[0]) { logRingPush(trow, strlen(trow)); logRingPush("\r\n", 2); }
 		}
 	} else if (strcmp(cmd, "wifi-log") == 0) {
-		static char wlog[2048];
+		static char wlog[4096];
 		wlog[0] = '\0';
-		if (&nuwa_wifi_dump_notes != nullptr) nuwa_wifi_dump_notes(wlog, sizeof(wlog), 20u);
+		if (&nuwa_wifi_dump_notes != nullptr) nuwa_wifi_dump_notes(wlog, sizeof(wlog), 48u);
 		logRingPush(wlog[0] ? wlog : "WIFI_LOG unavailable\r\n", wlog[0] ? strlen(wlog) : 22u);
 	} else if (strcmp(cmd, "wifi-scan") == 0) {
 		static char sbuf[1536];

@@ -561,6 +561,7 @@ int boot_progress_prepare_scanout(void) {
   }
   boot_progress_display_owned=1;
   __atomic_store_n(&last_scanout_at,seconds(),__ATOMIC_RELAXED);
+  if (enabled == 3 && display.bound) bp_bar_erase(&display);
   display.bound=0;
   bp_pulse_close(&pulse);
   bp_pulse_leave(&pulse);
@@ -574,6 +575,7 @@ void boot_progress_handoff_complete(void) {
     __asm__ volatile("yield" ::: "memory");
   }
   boot_progress_display_owned=1;
+  if (enabled == 3 && display.bound) bp_bar_erase(&display);
   display.bound=0;
   __atomic_store_n(&last_scanout_at,seconds(),__ATOMIC_RELAXED);
   __atomic_store_n(&render_busy,0,__ATOMIC_RELEASE);
@@ -620,9 +622,13 @@ void boot_progress_bind(uintptr_t base,unsigned w,unsigned h,unsigned rb,unsigne
     if(!__atomic_load_n(&pulse.ready,__ATOMIC_ACQUIRE))
       bp_panic_bind(&boot_progress_panic_vinfo,base,w,h,rb);
     if (enabled == 3) {
-      display.bar_drawn_px = ~0U;
-      display.bar_permille = 0u;
-      bp_bar_step(&display, 80u);
+      static unsigned bar_init_done;
+      if (!bar_init_done) {
+        bar_init_done = 1u;
+        display.bar_drawn_px = ~0U;
+        display.bar_permille = 0u;
+        bp_bar_step(&display, 80u);
+      }
     } else {
       bp_clear(&display);
       draw(seconds());
@@ -1358,6 +1364,14 @@ void nuwa_boot_progress_copy_crashes(char *out, size_t cap) {
   for (unsigned i = 0; i < show && at + 1 < cap; ++i) {
     unsigned idx = (total - 1u - i) % 3u;
     n = snprintf(out + at, cap - at, "CRASH[%u] %.240s\n", i, exit_records.crash[idx]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (exit_records.reason[0] && at + 1 < cap) {
+    n = snprintf(out + at, cap - at, "REASON %.330s\n", exit_records.reason);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (exit_records.thrown[0] && at + 1 < cap) {
+    n = snprintf(out + at, cap - at, "THROW %.240s\n", exit_records.thrown);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
 }

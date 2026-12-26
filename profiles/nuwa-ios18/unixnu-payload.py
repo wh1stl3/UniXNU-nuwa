@@ -106,7 +106,7 @@ def stage_payload(args):
         if spec.get('panic_screen') or spec.get('entry_probe_reset_delay'):
             probe = (['--reset-delay', str(int(spec['entry_probe_reset_delay']))]
                      if spec.get('entry_probe_reset_delay') else ['--no-reset'])
-            screen = ['--panic-screen'] if spec.get('panic_screen') else []
+            screen = ['--panic-screen', '--no-stage-squares'] if spec.get('panic_screen') else []
             run_cmd(
                 ['python3', ctx.tree / 'scripts/patch-xnu-entry-probe.py', staged_kernel, *screen, *probe],
                 cwd=ctx.tree, env=host_env, log_file=ctx.logs / 'bk-payload-patch.log',

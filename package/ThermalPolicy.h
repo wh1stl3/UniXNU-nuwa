@@ -344,7 +344,7 @@ static inline unsigned sheng_gpu_thermal_cap_level(
     unsigned cap = top_level < 1u ? 1u : top_level;
     if (thermal_enabled && st) {
         static const int32_t kTrips[3] SHENG_THERMAL_RO_CONST = {72000, 76000, 80000};
-        static const uint8_t kTierCap[4] SHENG_THERMAL_RO_CONST = {8u, 7u, 6u, 4u};
+        static const uint8_t kTierCap[4] SHENG_THERMAL_RO_CONST = {8u, 7u, 6u, 5u};
         static const int32_t kHyst = 2000;
         unsigned tier = 0u;
         if (gpu_mc != THERMAL_NONE) {

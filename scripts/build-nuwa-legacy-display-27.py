@@ -472,7 +472,25 @@ if not (mac_kernel_hdrs / 'HIDDriverKit/IOHIDDevice.h').exists():
 hid_src = ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp'
 if not hid_src.is_file():
     hid_src = DEVICE / 'drivers/ShengHidInput/NativeHidInput.cpp'
-compile_cpp(hid_src, OUT / 'NativeHidInput.o',
+# Stage minimal nuwa fixes (allow Home bit 0 + re-detect driver after submitReport error) without dirtying submodule.
+hid_staged_dir = OUT / 'hid-staged'
+hid_staged_dir.mkdir(parents=True, exist_ok=True)
+hid_staged = hid_staged_dir / 'NativeHidInput.cpp'
+hid_text = hid_src.read_text()
+_hid_repls = [
+    ('self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xe);',
+     'self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xf);'),
+    ('IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;\n        OSSafeReleaseNULL(buffer);\n        native_hid_input_observed(6,result);',
+     'IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;\n        if(result!=kIOReturnSuccess)self->eventDriverFound=false;\n        OSSafeReleaseNULL(buffer);\n        native_hid_input_observed(6,result);'),
+    ('IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;\n        OSSafeReleaseNULL(buffer);\n        native_hid_input_observed(4,result);',
+     'IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;\n        if(result!=kIOReturnSuccess)self->eventDriverFound=false;\n        OSSafeReleaseNULL(buffer);\n        native_hid_input_observed(4,result);'),
+]
+for _old, _new in _hid_repls:
+    if _old not in hid_text:
+        raise SystemExit(f'NativeHidInput staging anchor missing: {_old[:60]!r}')
+    hid_text = hid_text.replace(_old, _new, 1)
+hid_staged.write_text(hid_text)
+compile_cpp(hid_staged, OUT / 'NativeHidInput.o',
             extra=('-DNATIVE_HID_SOURCE_API=1',),
             includes=('-I', str(hid_inc), '-idirafter', str(mac_kernel_hdrs)))
 compile_cpp(KITS / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o')

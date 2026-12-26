@@ -440,6 +440,7 @@ def main():
     parser.add_argument('--reset-before', action='store_true', help='reset at the call site before invoking SYMBOL (requires --reset-after)')
     parser.add_argument('--panic-screen', action='store_true', help='draw panic() messages on the screen')
     parser.add_argument('--no-reset', action='store_true', help='no reset probe at all')
+    parser.add_argument('--no-stage-squares', action='store_true', help='do not paint bottom-right blue/magenta stage squares')
     parser.add_argument('--watchdog-wait', action='store_true', help='wait at kernel entry for the firmware watchdog, with a timed PSCI fallback')
     parser.add_argument('--occurrence', type=int, default=1, help='which call to SYMBOL (1 = first)')
     parser.add_argument('--in', dest='function', default='_arm_init', help='function that makes the call (default _arm_init)')
@@ -503,8 +504,10 @@ _start:
             raise SystemExit(f'Padding at {va:#x} is not empty')
 
     # (site, cave stage, symbols the cave is linked with)
-    sites = [(ENTRY_VA, 1, {'target': START_FIRST_CPU}),
-             (MMU_ENABLE_VA, 2, {'target': MMU_ENABLE_VA + 4})]
+    sites = [] if args.no_stage_squares else [
+        (ENTRY_VA, 1, {'target': START_FIRST_CPU}),
+        (MMU_ENABLE_VA, 2, {'target': MMU_ENABLE_VA + 4}),
+    ]
     if args.no_reset:
         description = 'no reset probe'
     elif args.reset_after:
@@ -527,7 +530,7 @@ _start:
         struct.pack_into('<I', data, file_offset(site), branch(site, CAVES[stage]))
     if args.panic_screen:
         # Right after the last probe cave in use, so the padding is shared as tightly as possible.
-        PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
+        PANIC_CAVE = (max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE) if sites else CAVES[1]
         cave_end = PANIC_CAVE_END
         seg_end = next((base + min(vmsize, filesize) for base, vmsize, _, filesize in SEGMENTS
                         if base <= PANIC_CAVE < base + min(vmsize, filesize)), PANIC_CAVE_END)
@@ -555,7 +558,8 @@ _start:
         struct.pack_into('<I', data, file_offset(common), branch(common, common_entry))
         description += f', panic screen ({len(code):#x} bytes at {entry:#x}; common funnel at {common:#x})'
     args.kernel.write_bytes(data)
-    print(f'patched {args.kernel.name}: stage 1 blue bar, stage 2 magenta bar, {description}')
+    sq_desc = 'no stage squares' if args.no_stage_squares else 'stage 1 blue bar, stage 2 magenta bar'
+    print(f'patched {args.kernel.name}: {sq_desc}, {description}')
 
 if __name__ == '__main__':
     main()

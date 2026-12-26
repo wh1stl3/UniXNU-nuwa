@@ -387,9 +387,10 @@ void trackStrokes(unsigned count, const int *ids, const int *xs, const int *ys) 
 
 static struct {
     uint32_t keepalives;
-    uint64_t lastPublishAbs, keepaliveIntervalAbs;
+    uint64_t lastPublishAbs, keepaliveIntervalAbs, lastHwEventAbs, stuckTimeoutAbs;
     uint8_t ditherPhase;
 } gKeepalive;
+static volatile uint32_t gSyntheticTouchActive = 0u;
 
 void publishContacts(unsigned count, const int *ids, const int *xs, const int *ys, bool dither = false) {
     IOLock *lk = ensureTouchPublishLock();
@@ -423,7 +424,8 @@ void publishContacts(unsigned count, const int *ids, const int *xs, const int *y
 // Toggle X by 1 HID unit (~0.035 px, zero cumulative drift) at ~60 Hz while contacts stay held stationary
 // so IOHIDElementPrivate / AppleUserHIDEventDriver keep dispatching continuous reports to SpringBoard.
 void maybeKeepalive(const nuwa_ftm5_state &st) {
-    if (!native_touch_contacts || !gKeepalive.keepaliveIntervalAbs) return;
+    if (!st.active_mask || !native_touch_contacts || !gKeepalive.keepaliveIntervalAbs) return;
+    if (__atomic_load_n(&gSyntheticTouchActive, __ATOMIC_ACQUIRE)) return;
     if (mach_absolute_time() - gKeepalive.lastPublishAbs < gKeepalive.keepaliveIntervalAbs) return;
     int ids[NUWA_FTM5_MAX_SLOTS], xs[NUWA_FTM5_MAX_SLOTS], ys[NUWA_FTM5_MAX_SLOTS];
     const unsigned n = nuwa_ftm5_pack(&st, ids, xs, ys, NUWA_FTM5_MAX_SLOTS);
@@ -527,6 +529,8 @@ void touchThread(void *, wait_result_t) {
         }
     }
     nanoseconds_to_absolutetime(16000000ULL, &gKeepalive.keepaliveIntervalAbs);
+    nanoseconds_to_absolutetime(5000000000ULL, &gKeepalive.stuckTimeoutAbs);
+    gKeepalive.lastHwEventAbs = mach_absolute_time();
     uint8_t fifo[NUWA_FTM5_MAX_EVENTS * 8];
     int ids[NUWA_FTM5_MAX_SLOTS], xs[NUWA_FTM5_MAX_SLOTS], ys[NUWA_FTM5_MAX_SLOTS];
     unsigned idleTicks = 0, enterLogs = 0, miscLogs = 0;
@@ -561,6 +565,9 @@ void touchThread(void *, wait_result_t) {
                         IOLog("NuwaFtm5Touch: enter#%u [%02x %02x %02x %02x %02x %02x %02x %02x]\n",
                               enterLogs, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
                     }
+                    if (hi == 0x10u || hi == 0x20u || hi == 0x30u) {
+                        gKeepalive.lastHwEventAbs = mach_absolute_time();
+                    }
                     if (nuwa_ftm5_process_event(&st, e, &needReset)) {
                         dirty = 1;
                         native_touch_valid = native_touch_valid + 1u;
@@ -576,6 +583,12 @@ void touchThread(void *, wait_result_t) {
                 }
                 native_touch_cost[5] = native_touch_cost[5] + 1u;
                 native_touch_cost[8] = native_touch_cost[8] + static_cast<uint32_t>(boot_mach_us(mach_absolute_time() - procAt));
+            } else if (st.active_mask != 0u && gKeepalive.stuckTimeoutAbs &&
+                       (mach_absolute_time() - gKeepalive.lastHwEventAbs) >= gKeepalive.stuckTimeoutAbs) {
+                /* Auto-release stuck contacts if FTM5 FIFO goes empty for >5s without a lift event. */
+                st.active_mask = 0u;
+                gKeepalive.lastHwEventAbs = mach_absolute_time();
+                publishContacts(0u, ids, xs, ys);
             }
         }
         maybeKeepalive(st);
@@ -598,7 +611,9 @@ extern "C" IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y, uint
     int ids[1] = {static_cast<int>(contact_id)};
     int xs[1] = {tx};
     int ys[1] = {ty};
-    publishContacts((tip && count) ? 1u : 0u, ids, xs, ys, false);
+    const bool active = (tip && count);
+    __atomic_store_n(&gSyntheticTouchActive, active ? 1u : 0u, __ATOMIC_RELEASE);
+    publishContacts(active ? 1u : 0u, ids, xs, ys, false);
     __atomic_fetch_add(&nuwa_hid_rpt_ok, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&nuwa_hid_rpt_last_err, kIOReturnSuccess, __ATOMIC_RELAXED);
     return kIOReturnSuccess;

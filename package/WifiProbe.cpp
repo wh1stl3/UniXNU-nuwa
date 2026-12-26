@@ -632,7 +632,7 @@ void endpointLinkSetup(uint64_t sinkAddress) {
 // ---- Stage 6: the WiFi module (Ath12kWifi) on this board. It does its own chip power-up, MHI boot, QRTR/QMI and driver start; the board provides
 // register access, configuration space, DMA memory from the endpoint's SMMU window, Data firmware files, a clock and a log.
 // The block table is allocated once, at the first start (a static table would sit in the kernel's __DATA).
-constexpr unsigned kArenaBlocks = 16384;
+constexpr unsigned kArenaBlocks = 32768;
 struct Arena {uint8_t *va; uint64_t iova; size_t bytes; struct Block {uint32_t off, size; bool used;} *blocks; unsigned count; size_t used, peak; unsigned failures;} gArena;
 bool arenaInit() {
     if (&native_ufs_extra_va == nullptr || !native_ufs_extra_va || !native_ufs_extra_bytes) return false;
@@ -712,9 +712,10 @@ uint64_t pNowNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_ti
 uint64_t pBootNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns;}
 void pBusyDelayUs(unsigned int us) { IODelay(us); }
 uint64_t pNow() {return pNowNs() / 1000000;}
-void pSleep(unsigned ms) {IOSleep(ms);}
 volatile uint32_t gMsiPending;
 bool gMsiAttached;
+void msiWait(unsigned ms);
+void pSleep(unsigned ms) {if (gMsiAttached && ms > 0) msiWait(ms); else IOSleep(ms);}
 void pPoll() {
     nw_wifi_irq_mode(gMsiAttached);
     const uint32_t pending = __atomic_exchange_n(&gMsiPending, 0u, __ATOMIC_ACQ_REL);
@@ -1220,6 +1221,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     board.bar = const_cast<uint32_t *>(m); board.bar_len = barBytes; board.device_id = (uint16_t)(gCfg[0] >> 16); board.msi_cap = (uint16_t)gMsiCap; board.irq_base = 1000;
     board.cfg_read = pCfgRead; board.cfg_write = pCfgWrite; board.msi_target = pMsiTarget; board.map_phys = nullptr;
     board.diagnostics = diagnostics;   // log-wifi=1: the module also asks the firmware for its receive statistics ("wifi: fw stats" lines)
+    { uint32_t mrrs = 128; PE_parse_boot_argn("wifi-mrrs", &mrrs, sizeof mrrs); board.pci_mrrs = static_cast<uint16_t>(mrrs); }
     // the board's address window for the endpoint to reach sleep clock and sibling blocks is already set up by the earlier stages
     st[0] = 20;
     Fw firmware{};

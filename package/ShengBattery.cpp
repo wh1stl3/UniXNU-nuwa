@@ -100,7 +100,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengChargeAuth auth;
     struct NuwaFcGuard fcGuard;
     bool chargeAuthEnabled = true;
-    bool cableKnown = false, usbDisconnected = false;
+    bool cableKnown = false, cableConnected = false, usbDisconnected = false;
     uint32_t cableGeneration = 0;
     IOTimerEventSource *authTimer = nullptr;
     uint32_t sdpLimit = 0;
@@ -119,13 +119,21 @@ class ShengBattery : public IOPMPowerSource {
         uint32_t generation = 0, status = 0;
         if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
         const uint64_t now = chargeNowMs();
-        if (!cableKnown || generation != cableGeneration) {
-            cableKnown = true; cableGeneration = generation; usbDisconnected = false;
+        const int connected = ((status >> 19) & 1) && !usbDisconnected;
+        if (!cableKnown || connected != (int)cableConnected) {
+            cableKnown = true;
+            cableConnected = (connected != 0);
+            cableGeneration = generation;
+            if (!connected) usbDisconnected = false;
             sheng_charge_auth_reconnect(&auth, now);
             authTimer->cancelTimeout();
             sheng_battmgr_refresh(&bm, 1);
+        } else if (generation != cableGeneration) {
+            /* Benign UCSI status/PDO churn while cable remains attached: refresh battmgr without
+             * resetting ShengChargeAuth or cancelling authTimer mid-handshake. */
+            cableGeneration = generation;
+            sheng_battmgr_refresh(&bm, 1);
         }
-        const int connected = ((status >> 19) & 1) && !usbDisconnected;
         const int ucsi_pd = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
         const int bm_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
         const int pd_sink = ucsi_pd || (bm_type >= 6 && bm_type <= 8);

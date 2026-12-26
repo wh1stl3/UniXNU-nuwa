@@ -11,9 +11,22 @@ from stage_hid_patch import prepare_sheng_hid_input  # noqa: E402
 
 
 def patch_nuwa_ioa2_speaker_inputs(src: Path) -> None:
-    """Add D64AP 22G100 (AID8004) VirtualAudio required 4ch Telemetry + 2ch Tap silence input streams to Speaker."""
+    """Add D64AP 22G100 (AID8004) VirtualAudio required 4ch Telemetry + 2ch Tap silence input streams to Speaker,
+    and omit hardware 'vlme' IOAudio2 control on Speaker (let VirtualAudio own volume without first-startIO clobber)."""
     text = src.read_text()
+    ctrl_old = (
+        '        if (!isActuator) {\n'
+        '            if (OSArray *controls = isInput ? makeMicControlsArray(selectorValue)\n'
+        '                                            : makeVolumeControlsArray(volumeValue)) {'
+    )
+    ctrl_new = (
+        '        if (isInput) {\n'
+        '            if (OSArray *controls = makeMicControlsArray(selectorValue)) {'
+    )
+    if ctrl_old in text:
+        text = text.replace(ctrl_old, ctrl_new, 1)
     if 'kTelemetryStreamID' in text:
+        src.write_text(text)
         return
     replacements = [
         (

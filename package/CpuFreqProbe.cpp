@@ -37,7 +37,8 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
-extern volatile uint32_t native_adreno_method_stats[20][4];
+extern volatile uint32_t native_adreno_method_stats[22][4];
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8];
 extern volatile int32_t native_thermal_now[8];
 volatile uint32_t nuwa_therm_cpu_cap_pct = 100u;
@@ -689,7 +690,9 @@ void governorThread(void *, wait_result_t) {
         return count;
     };
     auto gpuSubmitCount = [&]() -> uint32_t {
-        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
+        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] +
+               native_adreno_method_stats[21][0] +
+               (&native_legacy_swapstat ? native_legacy_swapstat[9] : 0u);
     };
     uint32_t hidCount = hidActivity();
     uint64_t frameAbs = 0, frameEnd = 0;

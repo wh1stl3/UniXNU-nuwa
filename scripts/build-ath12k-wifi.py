@@ -48,13 +48,79 @@ trees.update({name: ['-I', str(module / 'out' / name)] for name in ('mac80211', 
 trees['generated'] = trees['cfg80211']
 trees['crypto'] = ['-I', str(module / 'shim/crypto'), '-I', str(module / 'out/crypto')]
 
+# Stage minimal nuwa runtime fixes in out/staged without modifying drivers/Ath12kWifi submodule.
+staged_dir = out / 'staged'
+if staged_dir.exists():
+    shutil.rmtree(staged_dir)
+staged_dir.mkdir(parents=True, exist_ok=True)
+staged_overrides = {}
+
+def _stage_replace(rel_src, src_path, replacements, key=None):
+    text = src_path.read_text()
+    for old, new in replacements:
+        if old not in text:
+            raise SystemExit(f'ath12k staging anchor missing in {rel_src}: {old[:60]!r}')
+        text = text.replace(old, new, 1)
+    dst = staged_dir / rel_src
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(text)
+    staged_overrides[key or rel_src] = dst
+
+_hw_src = module / 'out/ath12k-src/wifi7/hw.c'
+_hw_text = _hw_src.read_text()
+_wcn_pos = _hw_text.find('"wcn7850 hw2.0"')
+if _wcn_pos < 0:
+    raise SystemExit('ath12k staging: wcn7850 hw2.0 not found in wifi7/hw.c')
+_idle_pos = _hw_text.find('.idle_ps = true,', _wcn_pos)
+if _idle_pos < 0 or _idle_pos - _wcn_pos > 4000:
+    raise SystemExit('ath12k staging: wcn7850 .idle_ps = true not found')
+_hw_text = _hw_text[:_idle_pos] + '.idle_ps = false,' + _hw_text[_idle_pos + len('.idle_ps = true,'):]
+for _field_old, _field_new in (
+    ('.supports_sta_ps = true,', '.supports_sta_ps = false,'),
+    ('.supports_aspm = true,', '.supports_aspm = false,'),
+):
+    _fpos = _hw_text.find(_field_old, _wcn_pos)
+    if _fpos < 0 or _fpos - _wcn_pos > 5000:
+        raise SystemExit(f'ath12k staging: wcn7850 {_field_old} not found')
+    _hw_text = _hw_text[:_fpos] + _field_new + _hw_text[_fpos + len(_field_old):]
+import re as _re
+_hw_dir = _hw_src.parent
+_hw_text = _re.sub(
+    r'#include\s+"([^"]+)"',
+    lambda m: f'#include "{os.path.normpath(os.path.join(str(_hw_dir), m.group(1)))}"',
+    _hw_text,
+)
+_hw_dst = staged_dir / 'ath12k/wifi7/hw.c'
+_hw_dst.parent.mkdir(parents=True, exist_ok=True)
+_hw_dst.write_text(_hw_text)
+staged_overrides['ath12k:wifi7/hw.c'] = _hw_dst
+
+_stage_replace(
+    'src/nw_cfg80211_control.c',
+    module / 'src/nw_cfg80211_control.c',
+    [('    dev_close(primary); rtnl_unlock();\n  }\n}',
+      '    dev_close(primary); rtnl_unlock();\n    lx_pump();\n    rcu_barrier();\n  }\n}'),
+     ('  int result = radio_enabled ? dev_open(primary, NULL) : 0;',
+      '  int result = (radio_enabled && request->header.operation != NW_CONTROL_INFO) ? dev_open(primary, NULL) : 0;')],
+    key='src/nw_cfg80211_control.c',
+)
+_stage_replace(
+    'src/nw_wifi.c',
+    module / 'src/nw_wifi.c',
+    [('  lx_log(3, "stuck: asking for the RAM dump: %d", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));',
+      '  if (ath12k_pci_priv(ab)->mhi_ctrl->rddm_image)\n    lx_log(3, "stuck: asking for the RAM dump: %d", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));\n  else\n    lx_log(3, "stuck: rddm_image absent, skipping forced MHI_STATE_SYS_ERR");')],
+    key='src/nw_wifi.c',
+)
+
 jobs = []
 for line in (module / 'tools/sources.txt').read_text().splitlines():
     line = line.strip()
     if not line or line.startswith('#'):
         continue
     tree, _, name = line.partition(':') if ':' in line else ('', '', line)
-    if tree == 'ath12k':
+    if line in staged_overrides:
+        src = staged_overrides[line]
+    elif tree == 'ath12k':
         src = module / 'out/ath12k-src' / name
     elif tree == 'mhi':
         src = module / 'out/mhi-src' / name

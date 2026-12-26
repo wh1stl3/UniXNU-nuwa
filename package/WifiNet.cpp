@@ -303,7 +303,10 @@ int drain_disconnect() {
   // Do not replace its one-slot DISCONNECT request with CONNECT before teardown.
   for (unsigned waited = 0; waited < 2000; waited += 10) {
     nw_wifi_status current; nw_wifi_status_get(&current);
-    if (current.state < NW_STA_AUTH) return 0;
+    if (current.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) {
+      gLinkSuppressed = false;
+      return 0;
+    }
     IOSleep(10);
   }
   log(4, "wifi-net: disconnect did not drain within 2000 ms");
@@ -1572,8 +1575,8 @@ extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
 // Called from WifiProbe.cpp controlConnect() when unixnu-wpa_supplicant attaches to org.unixnu.wifi.control:
 // if en0 is already up, re-emit kEvPowerChanged so wifid retries auto-join after boot race.
 extern "C" void nuwa_wifi_net_on_control_attached(void) {
-  __atomic_store_n(&gCtlAttached, 1u, __ATOMIC_RELEASE);
-  if (gIf && gPower && !gLinkSuppressed) {
+  const uint32_t prev = __atomic_exchange_n(&gCtlAttached, 1u, __ATOMIC_ACQ_REL);
+  if (prev == 0u && gIf && gPower && !gLinkSuppressed) {
     log(6, "wifi-net: supplicant attached, posting power event for auto-join");
     post_event(kEvPowerChanged, nullptr, 0);
   }

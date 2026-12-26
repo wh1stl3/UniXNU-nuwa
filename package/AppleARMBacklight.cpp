@@ -40,6 +40,7 @@
 // GeniI2c.h error, or a setup code), [10] interrupts from engine a, [11] from engine b, [12] interrupt mode (0 polling, 1 attached, else
 // the attach result), [13] transfer timeouts, [14] attach tries, [15] transfers done
 extern "C" {extern volatile int32_t native_backlight_stats[16];}
+extern "C" {extern volatile uint32_t native_legacy_panel_off;}
 // The last brightness asked for: [0] level, [1] fade in milliseconds; [2] request timer runs, [3] fades begun from a request; [4] interrupts
 // with no status bit set, [5] the last status an interrupt saw.
 extern "C" {volatile int32_t native_backlight_request[6];}
@@ -49,6 +50,8 @@ extern "C" int nuwa_panel_level(uint32_t) __attribute__((weak_import));
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
+extern "C" void nuwa_sleep_on_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_vblank_set_suspended(bool suspended) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 
@@ -355,8 +358,11 @@ class ShengBacklight : public IOService {
     // Delayed display-off downclock (1500 ms after blanking) so lock/wake transitions never starve SpringBoard.
     static void sleepPowerFired(OSObject *, IOTimerEventSource *) {
         if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE);
             nuwa_cpufreq_display_power(false);
             nuwa_gpu_display_power(false);
+            if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(true);
+            if (&nuwa_sleep_on_display_power) nuwa_sleep_on_display_power(false);
         }
     }
     void setLevel(uint32_t value) {
@@ -680,11 +686,14 @@ public:
             } else {
                 __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
                 if (!__atomic_exchange_n(&gDisplayPowered, true, __ATOMIC_ACQ_REL)) {
+                    __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
                     nuwa_cpufreq_display_power(true);
                     nuwa_gpu_display_power(true);
+                    if (&nuwa_sleep_on_display_power) nuwa_sleep_on_display_power(true);
                     const uint64_t wakeTs = mach_continuous_time();
                     __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
                     setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
+                    if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);
                 }
             }
         }

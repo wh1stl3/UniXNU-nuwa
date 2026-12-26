@@ -48,16 +48,17 @@ static void bp_bar_step(struct bp_display *d, unsigned permille) {
   const unsigned barY = (d->height * 58u) / 100u;
   if (barX + barW > d->width || barY + barH > d->height) return;
 
+  const unsigned clearW = d->stride / 4u;
   if (d->bar_drawn_px == ~0U) {
-    /* Wipe residual UEFI FrameBufferSerialPortLib / early console white text in top margin once;
-     * never touches the centered Apple logo (~44%..54%). */
-    const unsigned clearH = (d->height * 22u) / 100u;
+    /* Wipe the full framebuffer once (clears residual UEFI ExitBootServices/DBI/App Log Flush text
+     * at y≈25%..33% and any bottom-right RGB dots/stride padding) before drawing the centered progress bar track. */
+    const unsigned clearH = d->height;
     for (unsigned y = 0; y < clearH; ++y) {
       if (__atomic_load_n(&d->yield_requested, __ATOMIC_ACQUIRE)) return;
       uintptr_t row = d->frame + (uintptr_t)y * d->stride;
       volatile uint32_t *px = (volatile uint32_t *)row;
-      for (unsigned x = 0; x < d->width; ++x) px[x] = 0xff000000u;
-      bp_clean_dcache_range(row, (size_t)d->width * 4u);
+      for (unsigned x = 0; x < clearW; ++x) px[x] = 0xff000000u;
+      bp_clean_dcache_range(row, (size_t)d->stride);
     }
     const uint32_t track = 0xff2c2c2eu;
     for (unsigned ly = 0; ly < barH; ++ly) {
@@ -75,6 +76,17 @@ static void bp_bar_step(struct bp_display *d, unsigned permille) {
 
   if (permille <= d->bar_permille) return;
   d->bar_permille = permille;
+  /* Wipe bottom-right 96x96 corner on milestone advance so any late RGB/magenta marker is cleared (<0.05 ms). */
+  const unsigned cornerX = d->width > 96u ? d->width - 96u : 0u;
+  const unsigned cornerY = d->height > 96u ? d->height - 96u : 0u;
+  const unsigned cornerW = clearW - cornerX;
+  for (unsigned y = cornerY; y < d->height; ++y) {
+    if (__atomic_load_n(&d->yield_requested, __ATOMIC_ACQUIRE)) return;
+    uintptr_t row = d->frame + (uintptr_t)y * d->stride + (uintptr_t)cornerX * 4u;
+    volatile uint32_t *px = (volatile uint32_t *)row;
+    for (unsigned lx = 0; lx < cornerW; ++lx) px[lx] = 0xff000000u;
+    bp_clean_dcache_range(row, (size_t)cornerW * 4u);
+  }
   const unsigned fill_px = (barW * permille) / 1000u;
   const unsigned old_px = d->bar_drawn_px;
   if (fill_px <= old_px) return;
@@ -90,6 +102,25 @@ static void bp_bar_step(struct bp_display *d, unsigned permille) {
     bp_clean_dcache_range(row, (size_t)dirty_w * 4u);
   }
   d->bar_drawn_px = fill_px;
+}
+/* Erase only the 10-row progress bar rect to pure black immediately before handing the GOP framebuffer
+ * over to the OS compositor, preventing any progress-bar flash between Apple logo and Lockscreen. */
+static void bp_bar_erase(struct bp_display *d) {
+  if (!d || !d->bound || d->bar_drawn_px == ~0U) return;
+  if (d->width < 200u || d->height < 200u || d->stride < d->width * 4u) return;
+  const unsigned barW = (d->width * 32u) / 100u;
+  const unsigned barH = 10u;
+  const unsigned barX = (d->width - barW) / 2u;
+  const unsigned barY = (d->height * 58u) / 100u;
+  if (barX + barW > d->width || barY + barH > d->height) return;
+  for (unsigned ly = 0; ly < barH; ++ly) {
+    uintptr_t row = d->frame + (uintptr_t)(barY + ly) * d->stride + (uintptr_t)barX * 4u;
+    volatile uint32_t *px = (volatile uint32_t *)row;
+    for (unsigned lx = 0; lx < barW; ++lx) px[lx] = 0xff000000u;
+    bp_clean_dcache_range(row, (size_t)barW * 4u);
+  }
+  d->bar_drawn_px = ~0U;
+  d->bar_permille = 0u;
 }
 static void bp_clear(struct bp_display *d) {
   if (!d->bound) return;

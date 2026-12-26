@@ -3,6 +3,7 @@
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
 #include "gpu/GpuLlcc.h"
+extern "C" int nprocs;
 // Default-off, staged read-only observation of the Adreno power and clock state. `gpu-power=<n>`:
 //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
 //      showed its prerequisite on (GpuPowerBoard.h); no register is written
@@ -1427,19 +1428,12 @@ void publishMetal() {
 // D o<opened>/<busy>/<closed> p<property reads> <latest reader>><latest opener>   R<plugin report>
 // Is the launchd job's process alive? proc_iterate over every process, looking for the daemon by name (12 characters, "adrenoprobed").
 volatile uint32_t gProcTotal, gDaemonSeen, gDaemonAlive, gDaemonPid;
-int scanProcess(void *proc, void *) {
-    gProcTotal = gProcTotal + 1;
-    const char *name = proc_name_address(proc);
-    if (name && !strncmp(name, "adrenoprobed", 12)) {gDaemonAlive = 1; gDaemonSeen = 1; gDaemonPid = gDaemonPid + 1;}   // pid not read: the header's proc_pid prototype differs
-    return 0;   // PROC_RETURNED: keep iterating
-}
 void metalRows() {
     if (!gMetalStage && !native_gpu_addon_stage) return;
     char row[64];
     const NativeAdrenoMetalDiagView &d = native_adreno_metal_diag;
-    gProcTotal = 0;
+    gProcTotal = static_cast<uint32_t>(nprocs);
     gDaemonAlive = 0;
-    proc_iterate(1 /* PROC_ALLPROCLIST */, scanProcess, nullptr, nullptr, nullptr);
     // Row 6: both overlay mounts (stage.status; 5 = mounted and our own file visible), IOGPUFamily load, publication stage, plugin opens
     // granted/refused/closed, MetalPluginName reads, and the daemon process: d<ever seen><alive now>:<pid> of <process count>.
     snprintf(row, sizeof row, "M a%d.%x/%d.%x k%x s%u/%x r%u o%u/%u/%u n%u d%u%u:%u/%u", native_gpu_addon_stage,
@@ -1928,6 +1922,7 @@ volatile uint32_t native_gpu_dcvs_reasons[9];
 // 191 s), so some window in every 80 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
 volatile uint32_t native_gpu_dcvs_windows[8];
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_last_display_wait;
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 }
@@ -2078,8 +2073,20 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint64_t dispWait = __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED);
         uint64_t dispAgeNs = UINT64_MAX;
         if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
+        static uint32_t prevFlips = 0;
+        static uint64_t lastFlipAbs = 0;
+        if (&native_legacy_swapstat) {
+            const uint32_t curFlips = native_legacy_swapstat[9];
+            if (curFlips != prevFlips) {
+                prevFlips = curFlips;
+                lastFlipAbs = t;
+            }
+        }
+        uint64_t flipAgeNs = UINT64_MAX;
+        if (lastFlipAbs && t >= lastFlipAbs) absolutetime_to_nanoseconds(t - lastFlipAbs, &flipAgeNs);
+        const uint64_t bestDispAgeNs = dispAgeNs < flipAgeNs ? dispAgeNs : flipAgeNs;
         const bool lightActive = dispOn && (sumBusy * 100 >= sumNs * 5);
-        const bool displayBound = displayTop && lightActive && dispAgeNs <= 250000000ull;
+        const bool displayBound = displayTop && lightActive && bestDispAgeNs <= 250000000ull;
         const unsigned activeFloor = floor > activeMin ? floor : activeMin;
         uint64_t quiet = 0;
         if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);

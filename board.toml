@@ -78,6 +78,7 @@ text_fixups = [
   "VirtualAudio,312884,40120035,1f2003d5",
   "VirtualAudio,3128c4,c8180034,1f2003d5",
   "VirtualAudio,271700,81bf0054,1f2003d5",
+  "VirtualAudio,21e0b0,fdee0994,000080d2",
   # D64AP (22G100) 20:9 logical canvas 1284x2856 (428x952 pt @3x) — surgical UI geometry fixups (no global _UIScreenType table mutation):
   "dyld_shared_cache_arm64e.03,4d3afc,f313881a,f303082a",
   "dyld_shared_cache_arm64e.21,15bd430,0000000000f08c40,0000000000c08d40",
@@ -87,6 +88,10 @@ text_fixups = [
   "MobilePhone,5f58c,9f6a2b71,9fa22c71",
   "InCallService,460d8,9f6a2b71,9fa22c71",
   "InCallService,461ac,9f6a2b71,9fa22c71",
+  # D64AP (22G100) SpringBoardHome!SBHDisplayCornerRadiusForScreenType table[19]: 53.33 pt -> 42.0 pt
+  "dyld_shared_cache_arm64e.27,5e914b8,0ad7a3703daa4a40,0000000000004540",
+  # D64AP (22G100) SpringBoard!SBAppSwitcherSettings._spacingBetweenLeadingEdgeAndIcon[19]: 36.0 pt -> 24.0 pt
+  "dyld_shared_cache_arm64e.29,af9bb0,0000000000004240,0000000000003840",
   # D64AP (22G100) CameraUI: align capabilities with Path B1 still-photo HAL (Iris=0, CTM=0, QualityPrioritization=Speed=1)
   "dyld_shared_cache_arm64e.31,69c5228,f403801a,14008052",
   "dyld_shared_cache_arm64e.31,69c5244,f80300aa,180080d2",
@@ -203,7 +208,7 @@ persistent_data = true
 "ui-pip" = 1
 
 [adt.product.bytes]
-# Xiaomi 13 Pro (nuwa) physical rounded corner radius: 140px @ 1440px width -> ~125px @ 1284px -> 42 pt (42/1).
+# Xiaomi 13 Pro (nuwa) physical rounded corner radius: 42.0 pt (42/1) synced with SpringBoardHome table[19].
 "display-corner-radius" = "2a00000001000000"
 
 [adt.product.audio.u32]
