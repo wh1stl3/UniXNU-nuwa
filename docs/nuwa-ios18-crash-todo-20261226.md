@@ -41,3 +41,15 @@ REASON terminating due to uncaught exception of type NSException
 2. 还原 `softwareupdated` `objc_release` 野指针调用链（image 23 对应框架）与 `App Store` 启动/自动更新检查的相关性。
 3. 记录可复现路径并评估是否影响 Apple ID / iCloud 登录态保持；与 Apple ID 主线解耦，作为独立专项处理。
 4. 修复后回归 `crashes=0` 并复核 `ADDN files=39 wr=0 same=39 fail=0`、`THERM`、`BAT` 等基线。
+5. 触摸断流专项（见下方修正）：定位 `FTS → HID` 触摸报告通路在 `aid2/aid3/aid4/aid8` 会话期间失效的原因，区分用户态 hook 阻塞（`Preferences`/`akd` 主线程）与内核/IOHID 触摸事件丢失；修复后复核 `HID`/`FTS` 计数语义并更新 `NuwaUsbDebug` 状态行。
+
+## 修正（2026-12-26 晚，用户现场观察）
+
+- 现象重定义：多次所谓「卡死/系统冻结」**不是画面或驱动冻结**——用户明确观察到**屏幕内容/输入光标仍在闪烁，硬按键仍能（较慢地）熄屏/亮屏，但触摸完全无响应**。即属于**触摸输入事件断流**，而非 `backboardd`/`SpringBoard` 画面挂死。
+- 因此以下判读作废/降级：
+  - `DISP flips` 停止增长只是无触摸输入后 UI 静止的副产物，不能单独作为「合成器冻结」证据；
+  - `aid4` 追踪日志（`docs` 记录）：`Preferences`/`accountsd` 进程存活、hook 正常返回；`akurlsess` 回调「未立即到达」后仍在约 158 s 后返回 `ok=1`，无死锁证据；`aid2/aid3` 的「进设置/系统卡死」均应优先归因到触摸断流。
+  - 与 `softwareupdated` `SIGBUS`、`backboardd` `SIGABRT` 无已证实因果关系。
+- 触摸链路当前可见状态（`COM3 status`，冻结点与正常点近同）：`FTS active id=36:40 hwfw=17:00 fw=0017 cfg=0020`；`HID st=5 ok=0 err=0 off=0 last=0`（内核计数 `nuwa_hid_stage/nuwa_hid_rpt_ok/err/offline`，见 `package/nuwa-usb-debug/NuwaUsbDebug.cpp` 状态打印）。`ok/err/offline` 在触摸可用时也为 0，其计数语义须先核实，再作为触摸健康指标。
+- 关联 Apple ID 主线的独立结论（同期通过 `aid7`→`aid9` 实测）：`redwood_anisetted`（nx789j `apple-auth 0.1.3` 版）的 ADI 端点为 `GET /v1/headers`（或 `/`），**没有 `/anisette`**；`/reprovision` 需 18 s 级超时才不截断现场 provisioning；响应为无 `ok` 字段的纯字典（以 `X-Apple-I-MD`/`X-Apple-I-MD-M` 非空判定）。`aid7` 起 `akd` 已能取得 ADI（`ani sync ok`）。
+
