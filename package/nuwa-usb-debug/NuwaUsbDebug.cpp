@@ -158,6 +158,7 @@ int nuwa_adsp_mic_test(uint32_t durationMs, uint32_t *outFrames, uint32_t *outPe
                        uint32_t *outNonZero, int32_t *outPeak);
 extern volatile uint32_t nuwa_therm_cpu_cap_pct;
 extern volatile uint32_t nuwa_therm_gpu_max_lvl;
+extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern volatile int32_t native_backlight_stats[16];
 extern volatile int32_t native_battery_stats[16];
@@ -1503,6 +1504,16 @@ static void dumpStatusToUsb() {
 				logRingPush(urow, strlen(urow));
 				logRingPush("\r\n", 2);
 			}
+		}
+		if (&native_gpu_llcc[0] != nullptr) {
+			char lrow[192];
+			snprintf(lrow, sizeof(lrow),
+			         "LLCC en=%u gpu=%u htw=%u rep=%u ver=0x%x banks=%u r0=0x%x r1=0x%x st=%x>%x/%x>%x fail=%u:0x%x:0x%x\r\n",
+			         native_gpu_llcc[0], native_gpu_llcc[1], native_gpu_llcc[2], native_gpu_llcc[3],
+			         native_gpu_llcc[4], native_gpu_llcc[5], native_gpu_llcc[6], native_gpu_llcc[7],
+			         native_gpu_llcc[8], native_gpu_llcc[9], native_gpu_llcc[10], native_gpu_llcc[11],
+			         native_gpu_llcc[12], native_gpu_llcc[13], native_gpu_llcc[14]);
+			logRingPush(lrow, strlen(lrow));
 		}
 		if (1) {
 			char brow[192];
