@@ -1247,32 +1247,3 @@ void boot_user_stack_here(struct boot_user_stack *out) {
   out->images[images].base=hit.base;memcpy(out->images[images].uuid,hit.uuid,16);++images;
  }
 }
-
-// exit-trace=NAME[,NAME...] (default WindowServer,loginwindow): the user frames of a listed process's exit() call, on the kernel log, with
-// the shared cache slide (subtract it, then symbolize against the cache). macOS run37: WindowServer called exit(0) 19 s after it started
-// with nothing in its own log that said why. The kernel's exit() calls this (macos-droidvm-k27-parity.patch) before exit1.
-void native_exit_trace(int pid,const char *name,int status) {
- static char list[128];static int state;
- if(!state){state=PE_parse_boot_arg_str("exit-trace",list,sizeof(list))?2:1;if(state==1)strlcpy(list,"WindowServer,loginwindow",sizeof(list));}
- if(!name||!*name)return;
- const size_t length=strlen(name);bool listed=false;
- for(const char *at=list;*at;){
-  const char *end=strchr(at,',');const size_t n=end?(size_t)(end-at):strlen(at);
-  if(n==length && !strncmp(at,name,n)){listed=true;break;}
-  if(!end)break;at=end+1;
- }
- if(!listed)return;
- thread_t thread=current_thread();arm_saved_state_t *saved=thread->machine.upcb;
- if(!saved || !is_saved_state64(saved))return;
- struct bt_entry e;memset(&e,0,sizeof(e));
- e.pc=BT_STRIP_USER_PC((uint64_t)get_saved_state_pc(saved));e.lr=BT_STRIP_USER_PC((uint64_t)get_saved_state_lr(saved));
- e.fp=(uint64_t)get_saved_state_fp(saved);
- uint64_t frames[18]={e.pc,e.lr};
- vm_map_t map=current_map();
- bt_walk_n(&e,read_user,map,&frames[2],16);
- const unsigned slide=(unsigned)current_task()->task_shared_region_slide;
- printf("exit-trace: pid %d %s status %d cache+%x frames %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",pid,name,status,slide,
-  frames[0],frames[1],frames[2],frames[3],frames[4],frames[5],frames[6],frames[7],frames[8]);
- printf("exit-trace: pid %d more %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",pid,frames[9],frames[10],frames[11],frames[12],frames[13],
-  frames[14],frames[15],frames[16],frames[17]);
-}
