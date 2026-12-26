@@ -69,3 +69,24 @@
 | `s6_swipe10x` | 104.18 / 54.61 / 71 / 2 | **105.42 / 54.70 / 48** / 3 | `j16 -32.4%` |
 
 - **外设与健康零回归**：`VB en=1 arm=1 irq=3518 sp=0 flt=0`、`ADDN files=39 wr=0 same=39 fail=0`、`MEM max=9198MB`、`UFS rv=365/1376`、`PANEL mode=120 peak=120Hz dbv=8/328`、`ADSP st=13`、`SPK amps=3 pll=3 err=0 halo=1/10101/0/0`、`AUDIO st=60 rc=0`、`WIFI st=17 sta=1`、`BT st=2`、`HID st=5 ok=887 err=0 tf=12`、`VPU st=6 state=2`、`IOKIT busy=0 (quiet)`。
+
+---
+
+## 3. Wave A Batch 2 + Wave B 离线构建与单测（待 `<nuwa-serial>` 恢复 `fastboot` 后上机验收）
+
+- **镜像产物**：`.cache/vendor_boot_ios18_waveab.img`（`100,663,296 B` / `96 MiB`，ramdisk `54,084,680 B`，SHA-256 `6d2c4ccf1dfb9969459709b90a94a4071c38ed99653964e1ed44b77ddfd0d200`）
+- **内核瘦身（`-Os`/`-Oz`）**：
+  - `kernel-link-0.bin`：`26,872,152 B` → **`25,409,408 B`（-1.46 MiB）**
+  - `kernel.waveab.macho`：`94,797,824 B` → **`93,339,648 B`（-1.46 MiB）**
+- **Prelink 与 overlay**：`mapping_complete=True`、`missing={}`、`gpuaddon air-cache.nmpack: 28107310 B (39 entries)`。
+  - 修复 `_nuwa_trace_event` 导出符号（`nuwa_trace_event_export()`，将 `NUWABIN1 cat=4` 直接埋入 `NativeLegacyDisplay::latchTick()`）；
+  - 补充 `_gIOPropertyMatchKey`（`0xfffffff00a692ca8`）固定映射至 `scripts/fileset-22G100-d64ap-symbols.json`。
+- **关键合入项**：
+  - Wave A2（安全版）：`nuwa-panel-sleep` 默认保持 `0u`（规避 `DCS 0x28/0x10` 引发的 TE 停摆），保留 `INTF_TEAR_AUTOREFRESH_CONFIG` `120→60→30Hz` 静帧降刷、`BluetoothProbe` 休眠门控、GPU 熄屏 HFI 30 `bw=0`、`psci_mode=2` 亮屏静置；
+  - Wave B #6：`nuwa-bindfs-vol-uuid.patch`（稳定 `f_fsid`/`ATTR_VOL_UUID` + `/private/var/ngpu/ls-store-v2` marker）+ `ShengUfs-nuwa-wait-tune.patch`（`kUfsAdaptiveSpinBusySlots 6→16` + `UTRLDBR 0x58` 复检）；
+  - Wave B #7：`window-memory-excluded-ranges.patch` + `memwired-booter-size-accounting.patch` + `nuwa-4k-zone-va-budget.patch` + `board.toml` `owned_memory_size="0x280000000"` / `owned_memory_excluded_ranges=32`；
+  - Wave B #8：`NuwaFtm5Core.h` / `NuwaFtm5Touch.cpp` 4 级自愈与看门狗 + `ShengHidInput-nuwa-edge.patch` seqlock 重试 + `NuwaUsbDebug.cpp` `HID` 遥测语义增强。
+- **离线门禁**：
+  - 4 组主机单测（`-O2 -Wall -Wextra -Werror -fsanitize=undefined`）：`TEST_BOOT_RESET_REASON PASS`、`TEST_FTM5_WATCHDOG PASS`、`NuwaEdgeFilter`（8 组）`PASS`、`NuwaAutotestCore.c` 编译通过；
+  - `bk check inputs --deny-history`：全部本地输入 `OK`，零新增 `-Wno-*`。
+- **当前阻塞**：`<nuwa-serial>`（`COM3` / `USB\VID_1209&PID_316D\<nuwa-serial>`）仍处于上一轮 `wavea2_fix` 导致的挂死状态（`COM3 Open` 报错、`fastboot devices` 为空），需人工长按「电源键 + 音量下」强制进入 `fastboot` 后继续实机验收。

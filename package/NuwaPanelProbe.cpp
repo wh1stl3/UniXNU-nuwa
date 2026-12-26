@@ -18,6 +18,7 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <stdint.h>
 #include "NuwaPanelCore.h"
 
@@ -306,6 +307,89 @@ extern "C" int nuwa_panel_open(void) {
     if (err != 0) return err;
     IOLockLock(gDsiLock);
     const int rc = sendSequence(gDsi, &nuwa_panel::kWrctrldOn, 1) == 0 ? 0 : -3;
+    IOLockUnlock(gDsiLock);
+    return rc;
+}
+
+static volatile bool gPanelSleeping = false;
+static volatile uint32_t gPanelArDiv = 1u;
+static int gSysctlPanelHz = 121;
+SYSCTL_INT(_hw, OID_AUTO, unixnu_panel_hz, CTLFLAG_RD, &gSysctlPanelHz, 0, "nuwa panel refresh Hz");
+
+/* Fast (< 1 us) INTF_TEAR_AUTOREFRESH_CONFIG divider helper for 120 -> 60 -> 30 Hz static idle drop. */
+extern "C" void nuwa_panel_set_ar_div(uint32_t div) {
+    static int sDropEn = -1;
+    if (sDropEn < 0) {
+        unsigned v = 1u;
+        PE_parse_boot_argn("nuwa-dpu-idle-drop", &v, sizeof v);
+        sDropEn = v ? 1 : 0;
+    }
+    if (!sDropEn) return;
+    if (div != 1u && div != 2u && div != 4u) div = 1u;
+    if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) == div) return;
+    volatile uint32_t *intf = __atomic_load_n(&gIntf, __ATOMIC_ACQUIRE);
+    if (!intf) return;
+    const uint32_t cur = mmioRd(intf, nuwa_panel::kTearAutorefresh);
+    if (!(cur & (1u << 31))) return; /* only modulate when autorefresh is already enabled */
+    const uint32_t next = (cur & ~0xffffu) | div;
+    mmioWr(intf, nuwa_panel::kTearAutorefresh, next);
+    __atomic_store_n(&gPanelArDiv, div, __ATOMIC_RELEASE);
+}
+
+extern "C" void nuwa_panel_touch_wake(void) {
+    if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) != 1u) {
+        nuwa_panel_set_ar_div(1u);
+    }
+}
+
+/* Samsung E6 command-mode Display OFF/Sleep IN (keep rails alive, avoid 339-cmd reinit). */
+extern "C" int nuwa_panel_sleep(bool sleep) {
+    unsigned en = 0u;
+    PE_parse_boot_argn("nuwa-panel-sleep", &en, sizeof en);
+    if (!en) return 0;
+    const int err = ensureDsi();
+    if (err != 0) return err;
+    IOLockLock(gDsiLock);
+    volatile uint32_t *dsi = gDsi;
+    int rc = 0;
+    if (sleep) {
+        if (!gPanelSleeping) {
+            static const nuwa_panel::DcsCmd cmdOff = {0x05u, 1u, {0x28u}};
+            static const nuwa_panel::DcsCmd cmdSlpIn = {0x05u, 1u, {0x10u}};
+            rc = sendSequence(dsi, &cmdOff, 1u);
+            if (rc == 0) {
+                IOSleep(20);
+                rc = sendSequence(dsi, &cmdSlpIn, 1u);
+            }
+            if (rc == 0) {
+                IOSleep(10);
+                gPanelSleeping = true;
+                gEm16State = -1;
+            }
+        }
+    } else {
+        if (gPanelSleeping) {
+            static const nuwa_panel::DcsCmd cmdSlpOut = {0x05u, 1u, {0x11u}};
+            static const nuwa_panel::DcsCmd cmdOn = {0x05u, 1u, {0x29u}};
+            rc = sendSequence(dsi, &cmdSlpOut, 1u);
+            if (rc == 0) {
+                IOSleep(120);
+                rc = sendSequence(dsi, &cmdOn, 1u);
+            }
+            if (rc == 0) {
+                IOSleep(5);
+                gPanelSleeping = false;
+                volatile uint32_t *intf = __atomic_load_n(&gIntf, __ATOMIC_ACQUIRE);
+                if (intf) {
+                    const uint32_t cur = mmioRd(intf, nuwa_panel::kTearAutorefresh);
+                    if (cur & (1u << 31)) {
+                        mmioWr(intf, nuwa_panel::kTearAutorefresh, (cur & ~0xffffu) | 1u);
+                        __atomic_store_n(&gPanelArDiv, 1u, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+    }
     IOLockUnlock(gDsiLock);
     return rc;
 }
@@ -882,7 +966,9 @@ static void mdpBoostThread(void *, wait_result_t) {
                     const uint32_t scaled = ((cnt * 6u + 2u) / 5u) & 0x7ffffu;
                     nuwa_panel_stats[15] = (orig & ~0x7ffffu) | scaled;
                 }
-                (void)nuwa_panel_set_mode(120u);
+                const uint32_t wantMode = (nuwa_panel_stats[1] == 121u || nuwa_panel_stats[1] == 122u)
+                    ? nuwa_panel_stats[1] : 120u;
+                (void)nuwa_panel_set_mode(wantMode);
                 IOSleep(50);
                 volatile uint32_t *intf = ensureIntf();
                 if (intf) nuwa_panel_stats[12] = measureTePeriodUs(intf);

@@ -52,6 +52,8 @@ extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));   /
 extern "C" int32_t nuwa_usb_vbus_state(void) __attribute__((weak_import));     // NuwaUsbDebug.cpp
 extern "C" void nuwa_wifi_sleep_radio(int sleeping) __attribute__((weak_import)); // WifiNet.cpp
 extern "C" volatile uint32_t nuwa_wifi_sleep_stats[4] __attribute__((weak_import));
+extern "C" void sheng_bt_sleep_quiesce(void) __attribute__((weak_import)); // BluetoothProbe.cpp
+extern "C" void sheng_bt_sleep_resume(void) __attribute__((weak_import));  // BluetoothProbe.cpp
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -229,7 +231,8 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
             const bool usbConnected = (&nuwa_usb_vbus_state != nullptr) && (nuwa_usb_vbus_state() > 0);
             if (nuwa_sleep_policy_enter(&gPolicy, usbConnected, t)) {
                 IOLockUnlock(lock);
-                if (&nuwa_wifi_sleep_radio != nullptr) {
+                if (&sheng_bt_sleep_quiesce != nullptr) sheng_bt_sleep_quiesce();
+                if (&nuwa_wifi_sleep_radio != nullptr && gPolicy.enabled == 2u) {
                     nuwa_wifi_sleep_radio(1);
                 }
                 IOLockLock(lock);
@@ -238,7 +241,6 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
                 }
                 IOLog("nuwa-sleep: screen-off sleep enter #%u usb=%d wifi_m3=%u\n",
                       gPolicy.entries, usbConnected ? 1 : 0, gPolicy.wifi_m3_entries);
-                // If a wake arrived while Wi-Fi M3 was entering, wake Wi-Fi right back up.
                 if (__atomic_load_n(&gWantedDisplayOn, __ATOMIC_ACQUIRE) != 0u) {
                     __atomic_store_n(&gSleepWorkPending, 1u, __ATOMIC_RELEASE);
                 }
@@ -246,9 +248,10 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
         } else {
             if (nuwa_sleep_policy_wake(&gPolicy, true, t)) {
                 IOLockUnlock(lock);
-                if (&nuwa_wifi_sleep_radio != nullptr) {
+                if (&nuwa_wifi_sleep_radio != nullptr && gPolicy.enabled == 2u) {
                     nuwa_wifi_sleep_radio(0);
                 }
+                if (&sheng_bt_sleep_resume != nullptr) sheng_bt_sleep_resume();
                 IOLockLock(lock);
                 IOLog("nuwa-sleep: wake #%u total_asleep_ms=%llu\n",
                       gPolicy.pwr_wakes, static_cast<unsigned long long>(gPolicy.total_asleep_ms));
@@ -273,13 +276,25 @@ extern "C" void nuwa_sleep_on_display_power(bool on) {
 
 extern "C" void sheng_sleep_probe(void) {
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("platform-sleep", &enabled, sizeof enabled) || enabled != 1 || sheng_sleep_stats[0]) {
-        if (!sheng_sleep_stats[0]) nuwa_sleep_policy_init(&gPolicy, 0u);
+    unsigned screenSleep = 1u;
+    PE_parse_boot_argn("nuwa-screen-sleep", &screenSleep, sizeof screenSleep);
+    const bool hasPlatformSleep = PE_parse_boot_argn("platform-sleep", &enabled, sizeof enabled) && enabled == 1;
+    if (sheng_sleep_stats[0]) return;
+    if (!hasPlatformSleep && !screenSleep) {
+        nuwa_sleep_policy_init(&gPolicy, 0u);
         return;
     }
-    nuwa_sleep_policy_init(&gPolicy, 1u);
+    nuwa_sleep_policy_init(&gPolicy, hasPlatformSleep ? 2u : 1u);
     IOLock *lock = IOLockAlloc();
     __atomic_store_n(&gSleepLock, lock, __ATOMIC_RELEASE);
+    thread_t pth = nullptr;
+    if (lock && kernel_thread_start(sleepPowerWorkerThread, nullptr, &pth) == KERN_SUCCESS && pth) {
+        thread_deallocate(pth);
+    }
+    if (!hasPlatformSleep) {
+        sheng_sleep_stats[0] = 1;
+        return;
+    }
     sheng_sleep_stats[0] = 1;
     if (!armcpu_sleep_register) {sheng_sleep_stats[0] = -1; return;}
     IODeviceMemory *memory = IODeviceMemory::withRange(TB_TLMM_BASE, static_cast<IOByteCount>(SHENG_SLEEP_GPIO_COUNT) * TB_GPIO_STRIDE);
@@ -290,10 +305,6 @@ extern "C" void sheng_sleep_probe(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(sleepThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else sheng_sleep_stats[0] = -5;
-    thread_t pth = nullptr;
-    if (lock && kernel_thread_start(sleepPowerWorkerThread, nullptr, &pth) == KERN_SUCCESS && pth) {
-        thread_deallocate(pth);
-    }
 }
 
 extern "C" void nuwa_sleep_status_row(char *buf, size_t cap) {

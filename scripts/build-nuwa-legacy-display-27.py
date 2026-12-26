@@ -345,8 +345,11 @@ def compile_cpp(src, dst, extra=(), includes=()):
         elif not value.startswith(('-W', '-DXNU_BOOT_PROGRESS=')):
             cmd.append(value)
         i += 1
+    _hot = {'NuwaVblank.cpp', 'NuwaFtm5Touch.cpp', 'NuwaCamSensorProbe.cpp'}
+    _opt = ['-Oz'] if Path(src).name not in _hot else []
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-mgeneral-regs-only',
+            *_opt,
             '-I', str(ROOT / '.cache/xnu-work/osfmk'),
             '-I', str(ROOT / 'kits/Sm8550Platform/bus'),
             '-I', str(ROOT / 'kits/Sm8550Platform/ipc'),

@@ -63,6 +63,7 @@ void nuwa_trace_stop(void);
 void nuwa_trace_emit_ts(uint64_t ts_ticks, uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1);
 uint32_t nuwa_trace_count(void);
 uint32_t nuwa_trace_copy_out(struct nuwa_trace_entry *dst, uint32_t max_entries);
+void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1);
 
 /* Hot-path inline gate: single relaxed load, predicted not-taken when disabled. */
 #if defined(NUWA_HOST_TEST)

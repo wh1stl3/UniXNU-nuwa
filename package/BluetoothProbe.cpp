@@ -67,7 +67,8 @@ struct Bluetooth {
     uint32_t pending,rx_wake,power_request,started;
     unsigned log,baud;
     uint8_t address[6];
-    bool resources,dma_attached,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
+    bool resources,dma_attached,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback,sleep_quiesced,sleep_gated_by_us;
+    uint32_t sleep_seq,sleep_acked;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -519,7 +520,22 @@ void worker(void *,wait_result_t) {
             }
         }
         uint64_t t=nowNs(nullptr);
-        if(t>=health) {
+        const bool wantSleep = (__atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE) != 0u);
+        if (wantSleep && !bt.sleep_quiesced) {
+            if (bt.powered && !bt.gated) {
+                if (clockVote(nullptr, false) == 0) {
+                    bt.sleep_gated_by_us = true;
+                }
+            }
+            bt.sleep_quiesced = true;
+        } else if (!wantSleep && bt.sleep_quiesced) {
+            bt.sleep_quiesced = false;
+            if (bt.powered && bt.sleep_gated_by_us) {
+                bt.sleep_gated_by_us = false;
+                if (bt.gated) (void)clockVote(nullptr, true);
+            }
+        }
+        if(t>=health && !bt.sleep_quiesced) {
             struct qbt_stats stats;qbt_get_stats(bt.core,&stats);
             native_bluetooth_stats[2]=bt.baud;native_bluetooth_stats[3]=stats.tx_bytes;native_bluetooth_stats[4]=stats.rx_bytes;
             native_bluetooth_stats[5]=bt.geni.stats.interrupts;native_bluetooth_stats[6]=stats.timeouts;native_bluetooth_stats[7]=stats.clock_sleeps;
@@ -544,13 +560,23 @@ void worker(void *,wait_result_t) {
             native_bluetooth_discovery[17]=stats.discovery.le_extended_reports;
             health=t+1000000000ULL;
         }
-        uint64_t deadline=bt.powered?qbt_deadline(bt.core):UINT64_MAX;
-        uint64_t geni=bt.powered && !bt.gated?qbt_geni_deadline(&bt.geni):UINT64_MAX;
-        if(geni<deadline)deadline=geni;if(health<deadline)deadline=health;if(closeAt && closeAt<deadline)deadline=closeAt;
+        uint64_t deadline=bt.sleep_quiesced?UINT64_MAX:(bt.powered?qbt_deadline(bt.core):UINT64_MAX);
+        uint64_t geni=(!bt.sleep_quiesced && bt.powered && !bt.gated)?qbt_geni_deadline(&bt.geni):UINT64_MAX;
+        if(geni<deadline)deadline=geni;if(!bt.sleep_quiesced && health<deadline)deadline=health;if(!bt.sleep_quiesced && closeAt && closeAt<deadline)deadline=closeAt;
         if(!deadline){thread_yield_to_preemption();continue;}
         waitUntil(nullptr,deadline);
     }
 }
+}
+extern "C" void sheng_bt_sleep_quiesce(void) {
+    if (!__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&bt.sleep_seq, 1u, __ATOMIC_RELEASE);
+    wake(nullptr);
+}
+extern "C" void sheng_bt_sleep_resume(void) {
+    if (!__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&bt.sleep_seq, 0u, __ATOMIC_RELEASE);
+    wake(nullptr);
 }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);

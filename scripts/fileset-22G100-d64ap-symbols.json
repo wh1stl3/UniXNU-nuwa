@@ -995,6 +995,12 @@
       "native_symbol": "_gIODTAAPLInterruptsKey",
       "addend": 0,
       "evidence": "+0x48 from _gIODTNameKey (0xfffffff00a690a48); exact LTO reference offset match."
+    },
+    {
+      "original": "0xfffffff00a692ca8",
+      "native_symbol": "_gIOPropertyMatchKey",
+      "addend": 0,
+      "evidence": "22G100 __DATA,__common _gIOPropertyMatchKey (matched via users in non-Os wavea2_safe.map.json; required by apfs and IOAccessoryManager under XNU -Os)."
     }
   ],
   "sites": [

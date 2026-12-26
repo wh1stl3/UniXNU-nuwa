@@ -47,6 +47,7 @@ extern "C" {volatile int32_t native_backlight_request[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int nuwa_panel_open(void) __attribute__((weak_import));
 extern "C" int nuwa_panel_level(uint32_t) __attribute__((weak_import));
+extern "C" int nuwa_panel_sleep(bool sleep) __attribute__((weak_import));
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
@@ -96,7 +97,11 @@ void panelDsiWorker(void *, wait_result_t) {
         seenSeq = curSeq;
         const uint32_t want = __atomic_load_n(&gPanelTarget, __ATOMIC_ACQUIRE);
         if (want == sentLevel) continue;
+        if (want > 0u && &nuwa_panel_sleep) (void)nuwa_panel_sleep(false);
         if (nuwa_panel_level && nuwa_panel_level(want) == 0) {
+            if (want == 0u && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && &nuwa_panel_sleep) {
+                (void)nuwa_panel_sleep(true);
+            }
             sentLevel = want;
             native_backlight_stats[2] = (int32_t)want;
             native_backlight_stats[15] = native_backlight_stats[15] + 1;

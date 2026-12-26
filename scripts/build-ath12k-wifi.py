@@ -32,13 +32,13 @@ subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=su
 clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
 resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
 is_ios18 = IOS_VERSION.split('.')[0] == '18' or os.environ.get('UNIXNU_IPSW_BUILD') == '22G100'
-flags = ['-target', TRIPLE, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
+flags = ['-target', TRIPLE, '-mkernel', '-Oz', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
          '-fno-stack-protector', '-Wno-incompatible-pointer-types', '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer', '-std=gnu11', '-w',
          '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
          '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
          '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
          '-I', str(module / 'shim/include'), '-I', str(module / 'include'), '-I', str(module / 'out/pinned'), '-I', str(module / 'src')]
-flags.append('-DCONFIG_ATH12K_DEBUG')
+# Keep ATH12K debug macros enabled only where required (nw_debug.c / core.c) to slim the kernel image.
 if is_ios18:
     flags.append(f'-fmacro-prefix-map={module}=ath12k')
 flags += ['-I', str(module / 'out')]
@@ -139,6 +139,8 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
     if name == 'src/nw_crypto_mac80211.c': extra = trees['crypto'] + trees['mac80211']
     if tree == 'crypto' and name == 'aes-siv.c':
         extra = [*extra, '-Daes_siv_encrypt=nw_aes_siv_encrypt', '-Daes_siv_decrypt=nw_aes_siv_decrypt']
+    if name == 'src/nw_debug.c' or name == 'core.c':
+        extra = [*extra, '-DCONFIG_ATH12K_DEBUG']
     jobs.append((src, obj, extra))
 
 def build(job):

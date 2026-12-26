@@ -1,0 +1,409 @@
+Port of Kerfand-UniXNU-fuxi fuxi-bindfs-vol-uuid.patch to XNU 11417.140.69 (nuwa iOS 18.6.2),
+plus /private/var/ngpu/ls-store-v2 marker in native_ls_store_drop() so LaunchServices persists
+its .csstore across reboots once deterministic bindfs f_fsid and ATTR_VOL_UUID are active.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 682971d..f69f809 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7899,8 +7899,15 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 	 * Status: removed * 1000 + data containers looked at. */
+ 	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
+ 		                              "/private/var/containers/Data/System", "/private/var/containers/Shared/SystemGroup"};
++	static const char marker[] = "/private/var/ngpu/ls-store-v2";
+ 	static const char prefix[] = "com.apple.LaunchServices-";
+ 	vfs_context_t ctx = vfs_context_current();
++	vnode_t mvp = NULLVP;
++	if (!vnode_lookup(marker, 0, &mvp, ctx)) {
++		vnode_put(mvp);
++		native_ls_store_status = -2;
++		return;
++	}
+ 	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
+ 	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
+ 	char *path = kalloc_data(256, Z_WAITOK);
+@@ -7932,6 +7939,12 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 		}
+ 	}
+ 	native_ls_store_status = removed * 1000 + looked;
++	if (looked > 0) {
++		vnode_t cvp = NULLVP;
++		if (!vnode_open(marker, O_CREAT | O_WRONLY, 0644, 0, &cvp, ctx)) {
++			vnode_close(cvp, FWRITE, ctx);
++		}
++	}
+ done:
+ 	if (containers) {
+ 		kfree_data(containers, 128 * 64);
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index f37c973..40eb905 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -78,6 +78,90 @@
+ 
+ #include "bindfs.h"
+ 
++static uint32_t
++bindfs_fnv1a32_update(uint32_t h, const void *data, size_t len)
++{
++	const uint8_t *p = (const uint8_t *)data;
++	for (size_t i = 0; i < len; ++i) {
++		h ^= p[i];
++		h *= 16777619U;
++	}
++	return h;
++}
++
++static uint64_t
++bindfs_fnv1a64_update(uint64_t h, const void *data, size_t len)
++{
++	const uint8_t *p = (const uint8_t *)data;
++	for (size_t i = 0; i < len; ++i) {
++		h ^= p[i];
++		h *= 1099511628211ULL;
++	}
++	return h;
++}
++
++static uint32_t
++bindfs_stable_minor_seed(const char *mnton, const char *mntfrom)
++{
++	uint32_t h = 2166136261U;
++	const uint8_t sep = 0;
++	h = bindfs_fnv1a32_update(h, mnton, strlen(mnton));
++	h = bindfs_fnv1a32_update(h, &sep, 1);
++	h = bindfs_fnv1a32_update(h, mntfrom, strlen(mntfrom));
++	return 0x100000U | (h & 0x0fffffU);
++}
++
++static void
++bindfs_derive_vol_uuid(const uuid_t lower_uuid, const char *mnton, const char *mntfrom, uint32_t fsid0, uuid_t out)
++{
++	static const char preboot_domain[] = "nuwa.bindfs.preboot.v1";
++	static const char mount_domain[] = "nuwa.bindfs.mount.v1";
++	const uint8_t sep = 0;
++	const uint8_t fsid_le[4] = {
++		(uint8_t)(fsid0 & 0xffU),
++		(uint8_t)((fsid0 >> 8) & 0xffU),
++		(uint8_t)((fsid0 >> 16) & 0xffU),
++		(uint8_t)((fsid0 >> 24) & 0xffU),
++	};
++	uint64_t lo = 14695981039346656037ULL;
++	uint64_t hi = 0x9e3779b97f4a7c15ULL ^ 14695981039346656037ULL;
++
++	if (strcmp(mnton, "/private/preboot") == 0 || strncmp(mnton, "/private/preboot/Cryptexes/", 27) == 0) {
++		lo = bindfs_fnv1a64_update(lo, preboot_domain, sizeof(preboot_domain));
++		lo = bindfs_fnv1a64_update(lo, "/private/preboot", 16);
++		hi = bindfs_fnv1a64_update(hi, "/private/preboot", 16);
++		hi = bindfs_fnv1a64_update(hi, preboot_domain, sizeof(preboot_domain));
++	} else {
++		lo = bindfs_fnv1a64_update(lo, mount_domain, sizeof(mount_domain));
++		lo = bindfs_fnv1a64_update(lo, lower_uuid, sizeof(uuid_t));
++		lo = bindfs_fnv1a64_update(lo, mnton, strlen(mnton));
++		lo = bindfs_fnv1a64_update(lo, &sep, 1);
++		lo = bindfs_fnv1a64_update(lo, mntfrom, strlen(mntfrom));
++		lo = bindfs_fnv1a64_update(lo, fsid_le, sizeof(fsid_le));
++
++		hi = bindfs_fnv1a64_update(hi, lower_uuid, sizeof(uuid_t));
++		hi = bindfs_fnv1a64_update(hi, mntfrom, strlen(mntfrom));
++		hi = bindfs_fnv1a64_update(hi, &sep, 1);
++		hi = bindfs_fnv1a64_update(hi, mnton, strlen(mnton));
++		hi = bindfs_fnv1a64_update(hi, fsid_le, sizeof(fsid_le));
++		hi = bindfs_fnv1a64_update(hi, mount_domain, sizeof(mount_domain));
++	}
++
++	lo ^= lo >> 30; lo *= 0xbf58476d1ce4e5b9ULL;
++	lo ^= lo >> 27; lo *= 0x94d049bb133111ebULL;
++	lo ^= lo >> 31;
++	hi ^= hi >> 30; hi *= 0xbf58476d1ce4e5b9ULL;
++	hi ^= hi >> 27; hi *= 0x94d049bb133111ebULL;
++	hi ^= hi >> 31;
++
++	for (int i = 0; i < 8; ++i) {
++		out[i] = (uint8_t)(lo >> (56 - i * 8));
++		out[8 + i] = (uint8_t)(hi >> (56 - i * 8));
++	}
++	out[6] = (uint8_t)((out[6] & 0x0fU) | 0x50U);
++	out[8] = (uint8_t)((out[8] & 0x3fU) | 0x80U);
++}
++
+ volatile int native_bindfs_boot_mount = 0;
+ 
+ #define BINDFS_ENTITLEMENT "com.apple.private.bindfs-allow"
+@@ -99,6 +183,7 @@ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	VFSATTR_WANTED(vfap, f_files);
+ 	VFSATTR_WANTED(vfap, f_ffree);
+ 	VFSATTR_WANTED(vfap, f_capabilities);
++	VFSATTR_WANTED(vfap, f_uuid);
+ 
+ 	return vfs_getattr(mp, vfap, ctx);
+ }
+@@ -235,6 +320,20 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	sp->f_flags = flags;
+ 
+ 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
++	if (sp->f_mntonname[0] == '/') {
++		uint32_t major_bits = (uint32_t)sp->f_fsid.val[0] & 0xff000000U;
++		uint32_t base_minor = bindfs_stable_minor_seed(sp->f_mntonname, sp->f_mntfromname);
++		for (uint32_t probe = 0; probe < 256; ++probe) {
++			uint32_t minor = 0x100000U | ((base_minor + probe) & 0x0fffffU);
++			fsid_t cand;
++			cand.val[0] = (int32_t)(major_bits | minor);
++			cand.val[1] = sp->f_fsid.val[1];
++			if (vfs_getvfs(&cand) == NULL) {
++				sp->f_fsid = cand;
++				break;
++			}
++		}
++	}
+ 	if (native_bindfs_boot_mount) {
+ 		xmp->bindm_flags |= BINDM_FORCE_ROOT;
+ 	}
+@@ -415,7 +514,14 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 	capabilities.valid[VOL_CAPABILITIES_FORMAT]        = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 
++	bool lower_uuid = false;
++	uuid_t uuid = {0};
+ 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
++		if (VFSATTR_IS_SUPPORTED(&vfa, f_uuid)) {
++			bindfs_derive_vol_uuid(vfa.f_uuid, sp->f_mntonname, sp->f_mntfromname,
++			    (uint32_t)sp->f_fsid.val[0], uuid);
++			lower_uuid = true;
++		}
+ 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
+ 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
+ 			/* File IDs are the lower file system's and bindfs_vget resolves them, so its persistent object IDs and paths
+@@ -496,13 +602,13 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 		vol_attributes_attr_t * volattr = &vfap->f_attributes;
+ 
+ 		volattr->validattr.commonattr = 0;
+-		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | (lower_uuid ? ATTR_VOL_UUID : 0);
+ 		volattr->validattr.dirattr    = 0;
+ 		volattr->validattr.fileattr   = 0;
+ 		volattr->validattr.forkattr   = 0;
+ 
+ 		volattr->nativeattr.commonattr = 0;
+-		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | (lower_uuid ? ATTR_VOL_UUID : 0);
+ 		volattr->nativeattr.dirattr    = 0;
+ 		volattr->nativeattr.fileattr   = 0;
+ 		volattr->nativeattr.forkattr   = 0;
+@@ -510,6 +616,11 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 		VFSATTR_SET_SUPPORTED(vfap, f_attributes);
+ 	}
+ 
++	if (VFSATTR_IS_ACTIVE(vfap, f_uuid) && lower_uuid) {
++		memcpy(vfap->f_uuid, uuid, sizeof(uuid));
++		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
++	}
++
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_vol_name)) {
+ 		/* The name of the volume is the same as the directory we mounted on */
+ 		coveredvp = vfs_vnodecovered(mp);
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+index 0c659c7..8125e37 100644
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -85,6 +85,8 @@
+ 
+ vop_t * bindfs_vnodeop_p = NULL;
+ 
++fsid_t native_reported_fsid(mount_t mp);
++
+ static int
+ bindfs_default(__unused struct vnop_generic_args * args)
+ {
+@@ -115,11 +117,11 @@ bindfs_getattr(struct vnop_getattr_args * args)
+ 			}
+ 			if (VATTR_IS_ACTIVE(args->a_vap, va_fsid)) {
+ 				/* fix up fsid so it doesn't say the underlying fs*/
+-				VATTR_RETURN(args->a_vap, va_fsid, vfs_statfs(vnode_mount(args->a_vp))->f_fsid.val[0]);
++				VATTR_RETURN(args->a_vap, va_fsid, native_reported_fsid(vnode_mount(args->a_vp)).val[0]);
+ 			}
+ 			if (VATTR_IS_ACTIVE(args->a_vap, va_fsid64)) {
+ 				/* fix up fsid so it doesn't say the underlying fs*/
+-				VATTR_RETURN(args->a_vap, va_fsid64, vfs_statfs(vnode_mount(args->a_vp))->f_fsid);
++				VATTR_RETURN(args->a_vap, va_fsid64, native_reported_fsid(vnode_mount(args->a_vp)));
+ 			}
+ 			struct vnode * parent = vnode_parent(args->a_vp);
+ 			if (vnode_isvroot(args->a_vp)) {
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index e4d6803..ecf76fd 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -59,6 +59,8 @@
+ 
+ #define ATTR_TIME_SIZE  -1
+ 
++fsid_t native_reported_fsid(mount_t mp);   /* nuwa port of fuxi bindfs stable fsid */
++
+ static int readdirattr(vnode_t, struct fd_vn_data *, uio_t, struct attrlist *,
+     uint64_t, int *, int *, vfs_context_t ctx) __attribute__((noinline));
+ 
+@@ -1315,11 +1317,11 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		ab.actual.commonattr |= ATTR_CMN_NAME;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+-		ATTR_PACK4(ab, mnt->mnt_vfsstat.f_fsid.val[0]);
++		{ uint32_t native_rd = (uint32_t)native_reported_fsid(mnt).val[0]; ATTR_PACK4(ab, native_rd); }
+ 		ab.actual.commonattr |= ATTR_CMN_DEVID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+-		ATTR_PACK8(ab, mnt->mnt_vfsstat.f_fsid);
++		{ fsid_t native_rf = native_reported_fsid(mnt); ATTR_PACK8(ab, native_rf); }
+ 		ab.actual.commonattr |= ATTR_CMN_FSID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_OBJTYPE) {
+@@ -1741,8 +1743,7 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else if (vp) {
+ #if !XNU_TARGET_OS_OSX
+-			ATTR_PACK4((*abp),
+-			    native_union_root_base(vp->v_mount)->mnt_vfsstat.f_fsid.val[0]);
++			{ uint32_t native_rd = (uint32_t)native_reported_fsid(native_union_root_base(vp->v_mount)).val[0]; ATTR_PACK4((*abp), native_rd); }
+ #else
+ 			ATTR_PACK4((*abp),
+ 			    vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
+@@ -1765,8 +1766,7 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else if (vp) {
+ #if !XNU_TARGET_OS_OSX
+-			ATTR_PACK8((*abp),
+-			    native_union_root_base(vp->v_mount)->mnt_vfsstat.f_fsid);
++			{ fsid_t native_rf = native_reported_fsid(native_union_root_base(vp->v_mount)); ATTR_PACK8((*abp), native_rf); }
+ #else
+ 			ATTR_PACK8((*abp),
+ 			    vp->v_mount->mnt_vfsstat.f_fsid);
+@@ -2470,12 +2470,10 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
+ 		if (mp) {
+-			ATTR_PACK4((*abp),
+-			    mp->mnt_vfsstat.f_fsid.val[0]);
++			{ uint32_t native_rd = (uint32_t)native_reported_fsid(mp).val[0]; ATTR_PACK4((*abp), native_rd); }
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
+ 		} else if (vp) {
+-			ATTR_PACK4((*abp),
+-			    vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
++			{ uint32_t native_rd = (uint32_t)native_reported_fsid(vp->v_mount).val[0]; ATTR_PACK4((*abp), native_rd); }
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid)) {
+ 			ATTR_PACK4((*abp), vap->va_fsid);
+@@ -2487,12 +2485,10 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
+ 		if (mp) {
+-			ATTR_PACK8((*abp),
+-			    mp->mnt_vfsstat.f_fsid);
++			{ fsid_t native_rf = native_reported_fsid(mp); ATTR_PACK8((*abp), native_rf); }
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
+ 		} else if (vp) {
+-			ATTR_PACK8((*abp),
+-			    vp->v_mount->mnt_vfsstat.f_fsid);
++			{ fsid_t native_rf = native_reported_fsid(vp->v_mount); ATTR_PACK8((*abp), native_rf); }
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+ 			ATTR_PACK8((*abp), vap->va_fsid64);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 47d7d34..dda7e90 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -192,6 +192,7 @@ static int getfsstat_callback(mount_t mp, void * arg);
+ static int getutimes(user_addr_t usrtvp, struct timespec *tsp);
+ static int setutimes(vfs_context_t ctx, vnode_t vp, const struct timespec *ts, int nullflag);
+ static int sync_callback(mount_t, void *);
++fsid_t native_reported_fsid(mount_t mp);   /* nuwa port of fuxi bindfs stable fsid */
+ static int munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+     user_addr_t bufp, int *sizep, boolean_t is_64_bit,
+     boolean_t partial_copy);
+@@ -3658,6 +3659,49 @@ out:
+ 	return error;
+ }
+ 
++fsid_t
++native_reported_fsid(mount_t mp)
++{
++	static fsid_t preboot;
++	static int preboot_known;
++	if (mp == NULL) {
++		fsid_t none = {{0}};
++		return none;
++	}
++	fsid_t fsid = mp->mnt_vfsstat.f_fsid;
++	if (strncmp(mp->mnt_vfsstat.f_fstypename, "bindfs", MFSNAMELEN) != 0) {
++		return fsid;
++	}
++	{
++		char nuwa_comm[32];
++		proc_selfname(nuwa_comm, sizeof(nuwa_comm));
++		if (strcmp(nuwa_comm, "coreservicesd") == 0) {
++			return fsid;
++		}
++	}
++	if (strcmp(mp->mnt_vfsstat.f_mntonname, "/private/preboot") == 0) {
++		preboot = fsid;
++		preboot_known = 1;
++	} else if (strncmp(mp->mnt_vfsstat.f_mntonname, "/private/preboot/Cryptexes/", 27) == 0) {
++		if (!preboot_known) {
++			vnode_t covered = mp->mnt_vnodecovered;
++			mount_t parent = covered != NULLVP ? covered->v_mount : NULL;
++			while (parent != NULL && strcmp(parent->mnt_vfsstat.f_mntonname, "/private/preboot") != 0) {
++				covered = parent->mnt_vnodecovered;
++				parent = covered != NULLVP ? covered->v_mount : NULL;
++			}
++			if (parent != NULL) {
++				preboot = parent->mnt_vfsstat.f_fsid;
++				preboot_known = 1;
++			}
++		}
++		if (preboot_known) {
++			fsid = preboot;
++		}
++	}
++	return fsid;
++}
++
+ void
+ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ {
+@@ -3672,7 +3716,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_bavail = vsfs->f_bavail;
+ 	sfs->f_files = vsfs->f_files;
+ 	sfs->f_ffree = vsfs->f_ffree;
+-	sfs->f_fsid = vsfs->f_fsid;
++	sfs->f_fsid = native_reported_fsid(mp);
+ 	/*
+ 	 * The SystemOS volume is a union over the root volume, and an Apple device has their files on one system partition: BaseBoard's
+ 	 * BSPathExistsOnSystemPartition compares this number for /System with the one for a daemon's executable. Report one number.
+@@ -14109,12 +14153,12 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		sfs.f_bavail = (user64_long_t)sfsp->f_bavail;
+ 		sfs.f_files = (user64_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
+-		sfs.f_fsid = sfsp->f_fsid;
++		sfs.f_fsid = mp ? native_reported_fsid(mp) : sfsp->f_fsid;
+ #if !XNU_TARGET_OS_OSX
+ 		{
+ 			mount_t base_mp = native_union_root_base(mp);
+ 			if (base_mp != mp) {
+-				sfs.f_fsid = base_mp->mnt_vfsstat.f_fsid;
++				sfs.f_fsid = native_reported_fsid(base_mp);
+ 				sfs.f_flags |= MNT_ROOTFS;
+ 			}
+ 		}
+@@ -14192,12 +14236,12 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		}
+ 		sfs.f_files = (user32_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user32_long_t)sfsp->f_ffree;
+-		sfs.f_fsid = sfsp->f_fsid;
++		sfs.f_fsid = mp ? native_reported_fsid(mp) : sfsp->f_fsid;
+ #if !XNU_TARGET_OS_OSX
+ 		{
+ 			mount_t base_mp = native_union_root_base(mp);
+ 			if (base_mp != mp) {
+-				sfs.f_fsid = base_mp->mnt_vfsstat.f_fsid;
++				sfs.f_fsid = native_reported_fsid(base_mp);
+ 				sfs.f_flags |= MNT_ROOTFS;
+ 			}
+ 		}

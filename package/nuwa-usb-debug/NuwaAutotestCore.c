@@ -49,6 +49,10 @@ uint32_t nuwa_trace_copy_out(struct nuwa_trace_entry *dst, uint32_t max_entries)
 	return n;
 }
 
+void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1) {
+	nuwa_trace_event(cat, op, arg0, arg1);
+}
+
 bool nuwa_vfs_path_allowed(const char *path) {
 	if (!path || path[0] != '/') {
 		return false;

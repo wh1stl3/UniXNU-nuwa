@@ -778,14 +778,43 @@ def patch_text(text: str) -> tuple[str, bool]:
         'directToBoot_restore',
     )
 
-    # 14. Predictive wakeup tuning (matching fuxi: 1200us lead / 300us poll) + NUWA_TR_DPU (cat=4) trace hooks
+    # 14. Predictive wakeup tuning (300us lead / 100us poll) + direct NUWA_TR_DPU (cat=4) trace hook
+    text = _replace_exact(
+        text,
+        'extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);\n',
+        'extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);\n'
+        'extern "C" void nuwa_trace_event_export(uint16_t,uint16_t,uint32_t,uint64_t) __attribute__((weak_import));\n',
+        'declare_nuwa_trace_event',
+    )
     text = _replace_exact(
         text,
         '        nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);\n'
         '        nanoseconds_to_absolutetime(150000ull,&latchPollAbs);\n',
-        '        nanoseconds_to_absolutetime(1200000ull,&latchLeadAbs);\n'
-        '        nanoseconds_to_absolutetime(300000ull,&latchPollAbs);\n',
-        'latch_predictive_wakeup_1200_300',
+        '        nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);\n'
+        '        nanoseconds_to_absolutetime(100000ull,&latchPollAbs);\n',
+        'latch_predictive_wakeup_300_100',
+    )
+    text = _replace_exact(
+        text,
+        '    void armLatchTimer(bool initial) {\n'
+        '        if(!latchTimer)return;\n'
+        '        if(!gopVsyncPll) {\n',
+        '    void armLatchTimer(bool initial) {\n'
+        '        if(!latchTimer)return;\n'
+        '        if(initial && gopHwVblank) {\n'
+        '            latchCoarseWake=true;\n'
+        '            latchTimer->setTimeoutUS(9000);\n'
+        '            return;\n'
+        '        }\n'
+        '        if(!gopVsyncPll) {\n',
+        'armLatchTimer_hwvblank_defer',
+    )
+    text = _replace_exact(
+        text,
+        '        if(!retireSwap(request,true,confirmedTime)) {\n',
+        '        if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,1u,native_legacy_swapstat[11],confirmedTime);\n'
+        '        if(!retireSwap(request,true,confirmedTime)) {\n',
+        'latchTick_direct_trace_cat4',
     )
 
     # 14. stop() & cancelSwapsAfterTimeout(): clear FP16 & scaler state cleanly

@@ -1945,6 +1945,15 @@ bool gpuVote(unsigned level) {
     native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
     return true;
 }
+/* Drop DDR bandwidth vote to 0 while display is off & GPU idle so memory self-refresh can engage. */
+bool gpuVoteZeroBw() {
+    const uint32_t vote[3] = {1, 1, 0};
+    uint32_t out[16], error = 0;
+    size_t count = 0;
+    if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error) return false;
+    native_gpu_perf_vote[0] = 1; native_gpu_perf_vote[1] = 0;
+    return true;
+}
 void gpuPerfTick(uint64_t busyTicks) {
  static NativeGpuPerfCounters counters;static bool configured=false;
  static uint64_t sample=0,lastBusy=0;
@@ -2138,7 +2147,14 @@ void gpuDcvsThread(void *, wait_result_t) {
         unsigned want = dec.want, reason = dec.reason;
         down = dec.down;
         const bool rested = dec.rested != 0;
-        if (!dispOn && sumBusy * 100 <= sumNs * 20) {want = 1u; reason = 4;}
+        if (!dispOn && sumBusy * 100 <= sumNs * 20) {
+            want = 1u; reason = 4;
+            if (cur == 1u && native_gpu_perf_vote[1] != 0u) {
+                (void)gpuVoteZeroBw();
+            }
+        } else if (dispOn && cur == 1u && native_gpu_perf_vote[1] == 0u) {
+            (void)gpuVote(1u);
+        }
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
         if (rested) idle = true;
         if (want != cur) {

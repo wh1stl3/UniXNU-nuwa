@@ -10,6 +10,7 @@ source = (root / 'drivers/ShengUfs').resolve()
 patches = [
     device / 'patches/components/ShengUfs-nuwa-smmu-reuse.patch',
     device / 'patches/components/ShengUfs-nuwa-readv-stats.patch',
+    device / 'patches/components/ShengUfs-nuwa-wait-tune.patch',
 ]
 
 
@@ -27,4 +28,6 @@ if 'p.adopt' not in (source / 'SmmuTakeover.h').read_text():
     raise SystemExit('Missing nuwa UFS SMMU reuse change after patch')
 if 'gReadvBatches' not in (source / 'NativeUfs.cpp').read_text():
     raise SystemExit('Missing nuwa UFS readv stats change after patch')
-print('Verified ShengUfs nuwa SMMU reuse and readv stats policies')
+if 'kUfsAdaptiveSpinBusySlots = 16' not in (source / 'CompletionWait.h').read_text():
+    raise SystemExit('Missing nuwa UFS wait tune change after patch')
+print('Verified ShengUfs nuwa SMMU reuse, readv stats, and wait tune policies')

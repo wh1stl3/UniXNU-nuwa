@@ -48,6 +48,7 @@ extern volatile uint32_t armcpu_cpu_init_completed;
 extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
+extern void nuwa_panel_set_ar_div(uint32_t div) __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
@@ -1075,7 +1076,7 @@ void governorThread(void *, wait_result_t) {
         if (gPsciActiveWfi && &armcpu_psci_idle_control) {
             if (!displayOn) {
                 psciStaticIdleNs = 2000000000ULL;
-            } else if (quietIdle && busy[1] < 150 && busy[2] < 150) {
+            } else if (quietIdle && busy[1] < 250 && busy[2] < 250) {
                 psciStaticIdleNs += ns;
             } else {
                 psciStaticIdleNs = 0;
@@ -1086,6 +1087,15 @@ void governorThread(void *, wait_result_t) {
                     appliedPsciMode = wantPsciMode;
                 }
             }
+        }
+        /* Drive OLED static-idle autorefresh divider (120 -> 60 -> 30 Hz) without DCS mode switch flicker. */
+        if (&nuwa_panel_set_ar_div) {
+            uint32_t wantDiv = 1u;
+            if (displayOn && quietIdle) {
+                if (psciStaticIdleNs >= 5000000000ULL) wantDiv = 4u;
+                else if (psciStaticIdleNs >= 2000000000ULL) wantDiv = 2u;
+            }
+            nuwa_panel_set_ar_div(wantDiv);
         }
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();

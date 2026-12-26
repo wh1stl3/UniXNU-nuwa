@@ -1,0 +1,24 @@
+diff --git a/CompletionWait.h b/CompletionWait.h
+--- a/CompletionWait.h
++++ b/CompletionWait.h
+@@ -26,7 +26,7 @@
+ // Adaptive spin cutoff (migrated from caihong v110): under deep queue depth (>= 6 concurrent
+ // UFS slots busy), drop spin budget to 0 so waiting threads block immediately on the completion
+ // IRQ instead of burning CPU cycles and starving other cores, while keeping QD=1 polling fast.
+-static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 6;
++static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 16;
+ static inline uint64_t ufsAdaptiveSpinTicks (uint64_t baseSpinTicks, uint32_t busySlots)
+ {
+   return busySlots >= kUfsAdaptiveSpinBusySlots ? 0ULL : baseSpinTicks;
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1162,7 +1162,7 @@
+   if (preemptPending && gWaitMode == kUfsWaitSpin && now - started < gSpinTicks) __atomic_fetch_add (&gWaitYields, 1, __ATOMIC_RELAXED);
+   __atomic_store_n (&gSlotDoneAt[slot], 0, __ATOMIC_RELAXED);
+   assert_wait_timeout ((event_t) (uintptr_t) &gSlotGen[slot], THREAD_UNINT, 1000, NSEC_PER_USEC);
+-  if (hostCompletionCount (slot) != seen) {
++  if (hostCompletionCount (slot) != seen || (gHost.hc && !(read32 (gHost.hc, 0x58) & (1U << slot)))) {
+     clear_wait (current_thread (), THREAD_AWAKENED);
+     return;
+   }

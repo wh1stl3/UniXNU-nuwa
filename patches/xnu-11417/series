@@ -126,3 +126,7 @@ nuwa-dataprotect-create.patch
 arm64-user-ssbs-default.patch
 arm64-commpage-crypto-from-isar0.patch
 nuwa-static-if-sched-hygiene-off.patch
+memwired-booter-size-accounting.patch
+nuwa-4k-zone-va-budget.patch
+window-memory-excluded-ranges.patch
+nuwa-bindfs-vol-uuid.patch

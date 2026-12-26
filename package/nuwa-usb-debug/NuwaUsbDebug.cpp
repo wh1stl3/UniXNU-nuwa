@@ -59,6 +59,8 @@ int nuwa_panel_set_vig_qos(uint32_t mode);
 int nuwa_panel_set_vsync_count(uint32_t count);
 int nuwa_panel_set_mdp_cfg(uint32_t srcSel, uint32_t hidDiv, uint32_t *outEstKhz);
 void nuwa_wifi_scan_now(char *buf, size_t cap);
+uint32_t nuwa_touch_disp_on(void) __attribute__((weak_import));
+extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 }
 
@@ -1614,21 +1616,24 @@ static void dumpStatusToUsb() {
 			logRingPush("\r\n", 2);
 		}
 		if (1) {
-			char hrow[160];
+			char hrow[192];
 			snprintf(hrow, sizeof(hrow),
-			         "HID  st=%u ok=%u err=%u off=%u last=%x ev=%u/%u res=%x/%x tf=%u tc=%u thr=%u\r\n",
+			         "HID  st=%u syn=%u/%u ev=%u/%u res=%x/%x tf=%u tc=%u thr=%u rec=%u/%u/%u/%u dp=%u\r\n",
 			         __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED),
-			         (1) ? __atomic_load_n(&nuwa_hid_rpt_ok, __ATOMIC_RELAXED) : 0u,
-			         (1) ? __atomic_load_n(&nuwa_hid_rpt_err, __ATOMIC_RELAXED) : 0u,
-			         (1) ? __atomic_load_n(&nuwa_hid_rpt_offline, __ATOMIC_RELAXED) : 0u,
-			         (1) ? static_cast<unsigned>(__atomic_load_n(&nuwa_hid_rpt_last_err, __ATOMIC_RELAXED)) : 0u,
+			         __atomic_load_n(&nuwa_hid_rpt_ok, __ATOMIC_RELAXED),
+			         __atomic_load_n(&nuwa_hid_rpt_err, __ATOMIC_RELAXED),
 			         &native_hid_input_events ? native_hid_input_events[4] : 0u,
 			         &native_hid_input_events ? native_hid_input_events[6] : 0u,
 			         &native_hid_input_results ? static_cast<unsigned>(native_hid_input_results[4]) : 0u,
 			         &native_hid_input_results ? static_cast<unsigned>(native_hid_input_results[6]) : 0u,
 			         &native_touch_frames ? native_touch_frames : 0u,
 			         &native_touch_contacts ? native_touch_contacts : 0u,
-			         &native_touch_hid_reports ? native_touch_hid_reports : 0u);
+			         &native_touch_hid_reports ? native_touch_hid_reports : 0u,
+			         &native_touch_irq_stats ? native_touch_irq_stats[0] : 0u,
+			         &native_touch_irq_stats ? native_touch_irq_stats[1] : 0u,
+			         &native_touch_irq_stats ? native_touch_irq_stats[2] : 0u,
+			         &native_touch_irq_stats ? native_touch_irq_stats[3] : 0u,
+			         (&nuwa_touch_disp_on != nullptr) ? nuwa_touch_disp_on() : 1u);
 			logRingPush(hrow, strlen(hrow));
 		}
 		if (&native_flash_stats[0] != nullptr) {
@@ -3372,11 +3377,8 @@ static void usbDebugThread(void *, wait_result_t) {
 				fpsWinDir = __atomic_load_n(&native_legacy_direct[0], __ATOMIC_RELAXED);
 				absolutetime_to_nanoseconds(mach_absolute_time(), &fpsWinStartNs);
 			}
-			const uint32_t tf = __atomic_load_n(&native_legacy_swapstat[11], __ATOMIC_RELAXED);
-			if (tf != lastTracedFlips) {
-				lastTracedFlips = tf;
-				nuwa_trace_event(4, 1, tf, 0);
-			}
+			/* DPU cat=4 trace events are now emitted directly from NativeLegacyDisplay::latchTick/retireSwap. */
+			(void)lastTracedFlips;
 		}
 		if ((++tick & 0x3fu) == 0u) {
 			uint64_t nowNs = 0;

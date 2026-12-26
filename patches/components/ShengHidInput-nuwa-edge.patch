@@ -13,3 +13,33 @@ index 8e7d692..6a1a1a9 100644
  #if __has_feature(ptrauth_calls)
  static void (*originalDispatch)(IOService *,OSObject *,IOOptionBits);
  #else
+@@ -283,14 +283,21 @@ static const int32_t kEdgeX=48*65536/3048,kEdgeY=48*65536/2032;
+     void touchSend() {
+         NativeHidInput *self=this;
+         if(!self->hasEventDriverCached())return;
+-        uint32_t before=native_touch_seq;
+-        if((before&1) || before==self->lastSeq)return;
+-        __asm__ volatile("dmb ish":::"memory");
+-        unsigned count=native_touch_count;if(count>TOUCH_FINGERS)count=TOUCH_FINGERS;
+-        int ids[TOUCH_FINGERS],xs[TOUCH_FINGERS],ys[TOUCH_FINGERS];
+-        for(unsigned i=0;i<count;++i){ids[i]=native_touch_ids[i];xs[i]=native_touch_xs[i];ys[i]=native_touch_ys[i];}
+-        __asm__ volatile("dmb ish":::"memory");
+-        if(native_touch_seq!=before)return;      // torn read: retry on the next tick
++        uint32_t before=0;
++        unsigned count=0;
++        int ids[TOUCH_FINGERS],xs[TOUCH_FINGERS],ys[TOUCH_FINGERS];
++        bool got=false;
++        for(unsigned attempt=0;attempt<3;++attempt) {
++            before=native_touch_seq;
++            if(before&1)continue;
++            if(before==self->lastSeq)return;
++            __asm__ volatile("dmb ish":::"memory");
++            count=native_touch_count;if(count>TOUCH_FINGERS)count=TOUCH_FINGERS;
++            for(unsigned i=0;i<count;++i){ids[i]=native_touch_ids[i];xs[i]=native_touch_xs[i];ys[i]=native_touch_ys[i];}
++            __asm__ volatile("dmb ish":::"memory");
++            if(native_touch_seq==before){got=true;break;}
++        }
++        if(!got)return;                          // torn read after 3 attempts
+         self->lastSeq=before;
+         // Sizes follow the axis maxima of the touch core: 30480 long, 20320 short, mapped to the same 0..32767 range.
+         unsigned char report[1+TOUCH_FINGERS*6+1]={3};

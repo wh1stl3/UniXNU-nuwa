@@ -177,9 +177,10 @@ chip_id = "4acab8db"
 # Device 12 GiB (live FDT ddr_size=0xc, also confirmed by user); 4.75 GiB
 # is approximately 39.6%, matching sheng's choice on a 12 GiB device.
 # Firmware allocation and boot remain unverified.
-owned_memory_size = "0x100000000"
+owned_memory_size = "0x280000000"
+owned_memory_excluded_ranges = 32
 owned_memory_outside_ranges = 64
-owned_memory_outside_reserved = ["0xb8000000:0x02b00000", "0xd0000000:0x01000000"]
+owned_memory_outside_reserved = ["0x80000000:0x80000000", "0x880000000:0x4000"]
 # 实机 FDT /cpus/cpu@0..cpu@700：Affinity1 编号 0x000..0x700，共 8 核。
 cpu_regs = "0,256,512,768,1024,1280,1536,1792"
 # 实机 FDT /soc/psci method = "smc"。
