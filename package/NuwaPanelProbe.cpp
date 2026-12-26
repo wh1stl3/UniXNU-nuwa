@@ -89,9 +89,9 @@ int sendPacket(volatile uint32_t *dsi, const uint32_t *words, unsigned count) {
     const uint32_t savedSchedule = mmioRd(dsi, nuwa_panel::kDsiDmaSchedule);
     const uint32_t savedLen = mmioRd(dsi, nuwa_panel::kDsiDmaLength);
 
-    const uint32_t savedInt = mmioRd(dsi, nuwa_panel::kDsiIntCtrl);
-    /* Mask DSI0 interrupt enable bits during TPG poll so BIT(4) does not latch on shared MDSS_HW_INTR_STATUS. */
-    mmioWr(dsi, nuwa_panel::kDsiIntCtrl, nuwa_panel::kDsiIntDmaDone);
+    /* Clear all W1C status bits AND keep all DSI0 IRQ enable bits 0 (XNU uses TPG polling only).
+     * Never restore savedInt, which would re-enable UEFI-left DSI0 bits on shared level-triggered SPI 115. */
+    mmioWr(dsi, nuwa_panel::kDsiIntCtrl, nuwa_panel::kDsiIntStatusBits);
     mmioWr(dsi, nuwa_panel::kDsiTpgCtrl, 0x30006u);
     for (unsigned i = 0; i < count; ++i) {
         mmioWr(dsi, nuwa_panel::kDsiTpgInit, words[i]);
@@ -114,8 +114,7 @@ int sendPacket(volatile uint32_t *dsi, const uint32_t *words, unsigned count) {
         else IOSleep(1);
     }
 
-    mmioWr(dsi, nuwa_panel::kDsiIntCtrl,
-           (savedInt & ~nuwa_panel::kDsiIntStatusBits) | nuwa_panel::kDsiIntDmaDone);
+    mmioWr(dsi, nuwa_panel::kDsiIntCtrl, nuwa_panel::kDsiIntStatusBits);
     mmioWr(dsi, nuwa_panel::kDsiTpgCtrl, 0u);
     mmioWr(dsi, nuwa_panel::kDsiTpgFifoReset, 1u);
     mmioWr(dsi, nuwa_panel::kDsiTpgFifoReset, 0u);
@@ -197,7 +196,10 @@ int ensureDsi() {
         IOMemoryMap *map = mapMmio(nuwa_panel::kDsi0Base, nuwa_panel::kDsi0Bytes);
         if (map) {
             gDsiMap = map;
-            __atomic_store_n(&gDsi, reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()), __ATOMIC_RELEASE);
+            volatile uint32_t *mapped = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+            /* Quiesce any UEFI-left DSI0 IRQ enable/status bits on shared level-triggered SPI 115. */
+            mmioWr(mapped, nuwa_panel::kDsiIntCtrl, nuwa_panel::kDsiIntStatusBits);
+            __atomic_store_n(&gDsi, mapped, __ATOMIC_RELEASE);
         }
     }
     volatile uint32_t *dsi = gDsi;
