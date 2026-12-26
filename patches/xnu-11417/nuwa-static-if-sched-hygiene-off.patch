@@ -1,0 +1,17 @@
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -2210,7 +2210,12 @@ kern_feature_override_apply(const char *args)
+ 	}
+ #endif /* MACH_ASSERT */
+ #if SCHED_HYGIENE_DEBUG
+-	if ((int64_t)static_if_boot_arg_uint64(args, "wdt", 0) != -1) {
++	if ((int64_t)static_if_boot_arg_uint64(args, "wdt", 0) == -1) {
++		/* Match arm_init.c: wdt=-1 forces hygiene debug modes OFF; disable jump-label keys too. */
++		static_if_key_disable(sched_debug_pmc);
++		static_if_key_disable(sched_debug_preemption_disable);
++		static_if_key_disable(sched_debug_interrupt_disable);
++	} else {
+ 		if (kf_ovrd & KF_SCHED_HYGIENE_DEBUG_PMC_OVRD) {
+ 			static_if_key_disable(sched_debug_pmc);
+ 		}
