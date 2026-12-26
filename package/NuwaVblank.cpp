@@ -46,6 +46,11 @@ constexpr uint32_t kIntf1TearRdPtrBit = (1u << 2);
 constexpr uint32_t kMdssGicIntid = 32u + 83u;
 constexpr uint32_t kSpuriousFaultLimit = 256u;
 
+constexpr uint64_t kDsi0PageBase = 0x0ae94000ULL;
+constexpr uint64_t kDsi0PageSize = 0x1000ULL;
+constexpr uint32_t kDsi0IntCtrlOff = 0x110u;
+constexpr uint32_t kDsi0IntStatusClearAll = 0x55115501u; /* W1C status bits; all enable bits = 0 */
+
 IOSimpleLock *gVblankLock = nullptr;
 IOMemoryMap *gMdssMap = nullptr;
 volatile uint32_t *gMdssVa = nullptr;
@@ -132,17 +137,17 @@ void nuwaMdssVblankIrq(void *) {
 		IOSimpleLockUnlockEnableInterrupt(gVblankLock, state);
 		return;
 	}
-	const uint32_t mdssSt = rdOff(gMdssVa, kMdssHwIntrStatus);
+	(void)rdOff(gMdssVa, kMdssHwIntrStatus);
 	const uint32_t tearSt = rdOff(gIntf1Va, kIntf1TearIntrStatus);
 	if ((tearSt & kIntf1TearRdPtrBit) != 0u) {
 		wrOff(gIntf1Va, kIntf1TearIntrClear, kIntf1TearRdPtrBit);
 		cb = __atomic_load_n(&gVblankCb, __ATOMIC_ACQUIRE);
 		ctx = __atomic_load_n(&gVblankCtx, __ATOMIC_ACQUIRE);
 		fire = true;
-	} else if ((mdssSt & ~kMdssIntrMdpBit) == 0u) {
-		if (__atomic_fetch_add(&gVblankSpurious, 1u, __ATOMIC_RELAXED) > kSpuriousFaultLimit) {
-			vblankTripFaultLocked();
-		}
+	} else if (__atomic_fetch_add(&gVblankSpurious, 1u, __ATOMIC_RELAXED) > kSpuriousFaultLimit) {
+		/* Unconditional breaker: any unhandled level-triggered IRQ on shared SPI 115
+		 * (including non-MDP DSI0 BIT(4)) must trip fault & mask SPI 115 before Core 0 locks up. */
+		vblankTripFaultLocked();
 	}
 	IOSimpleLockUnlockEnableInterrupt(gVblankLock, state);
 
@@ -196,9 +201,27 @@ void ensureVblankInit(void) {
 	wrOff(gIntf1Va, kIntf1TearIntrEn, 0u);
 	wrOff(gIntf1Va, kIntf1TearIntrClear, 0xFFFFFFFFu);
 
+	/* Quiesce any UEFI-left DSI0 IRQ enable/status bits before inspecting shared MDSS_HW_INTR_STATUS. */
+	{
+		IOMemoryMap *pDsi = nullptr;
+		volatile uint32_t *vaDsi = nullptr;
+		if (mapPhys(kDsi0PageBase, kDsi0PageSize, &pDsi, &vaDsi)) {
+			wrOff(vaDsi, kDsi0IntCtrlOff, kDsi0IntStatusClearAll);
+			pDsi->release();
+		}
+	}
+
 	const uint32_t preSt = rdOff(gMdssVa, kMdssHwIntrStatus);
 	if ((preSt & ~kMdssIntrMdpBit) != 0u) {
-		IOLog("nuwa-vblank: non-MDP MDSS IRQ pending (0x%x), attaching SPI %u anyway\n", preSt, kMdssGicIntid);
+		IOLog("nuwa-vblank: non-MDP MDSS IRQ pending (0x%x), skipping SPI %u attach\n", preSt, kMdssGicIntid);
+		gMdssVa = nullptr;
+		gIntf1Va = nullptr;
+		if (gMdssMap) { gMdssMap->release(); gMdssMap = nullptr; }
+		if (gIntf1Map) { gIntf1Map->release(); gIntf1Map = nullptr; }
+		IOSimpleLockFree(gVblankLock);
+		gVblankLock = nullptr;
+		__atomic_store_n(&gVblankInitTried, 2u, __ATOMIC_RELEASE);
+		return;
 	}
 
 	if (armcpu_spi_attach(kMdssGicIntid, false, nuwaMdssVblankIrq, nullptr, nullptr, nullptr) == 0) {
