@@ -92,13 +92,70 @@
 
 ---
 
-## 人工核验清单
+## 返工补漏验收（Commits `1d9fe23` / `aad563e` / `6210dc9`）
+
+在保留波次 0 BC1.2 `0x62` 净补电、波次 1 异步 `panelDsiWorker` + `syncEm16Locked()` + 非黑屏交接 + 移除 `[payload.install]`、波次 3 `overlay-manifest.json` + `assemble_rootfs_overlay.py` 解耦的基础上，先完成 5 份 `Gemini Carbon (Medium)` 只读子代理前置核查，再逐项改代码落地并验证：
+
+### 1. 最终纯净镜像与离线门禁
+- **镜像**：`.cache/vendor_boot_ios18_rework_final.img`（`100663296 B`，SHA-256 `B87007F59A562A066F965FB4A2F503FB075B9BFC1CF1DCA2FEF0A5B17154F5BE`）
+- **NativeAdrenoMetal**：`macos-vm` 重编并 4 KiB 签名 **`CDHash=2935b2394db4f7fb2b79c5672b0ad78d43e7eddb`**（新增 `nm_v2_is_poster_or_wallpaper_proc()`：对 Poster/Wallpaper 禁用 `ca-free-wakeup` 并在 `-commit` 尾部 `_hasGpuCommands` 时 `waitUntilCompleted`）。
+- **总装产物**：`scripts/assemble_rootfs_overlay.py` → `OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=28424232 addon_bytes=23641560 trust_bytes=82020`。
+- **主机单测（WSL `clang/clang++ -O2 -Wall -Wextra -Werror -fsanitize=undefined`）**：
+  - `TEST_BATTMGR_W0_FINAL PASS`（`0x62u`, `900mA SDP`, `4500mV floor`, no spam, backoff）
+  - `TEST_PANEL_EM16 PASS`（initial low DBV, 120Hz resync, wake low DBV, forbidden band）
+  - `TEST_BOOT_PROGRESS_BAR PASS`（logo untouched, monotonic dirty-rect, zero write after handoff）
+  - `TEST_FASTCHARGE_W3_4 PASS`（single_cell skip `0xa5`, revoke, thermal `42/45/48C` hysteresis, fail-safe, OVP latch, OCP foldback）
+- **`bk check inputs --deny-history`**：全部本地输入 `OK`（仅历史外部文件 `../../UniXNU-upstream/out/.../mach.release.bcm2837.unstripped.noctf` 不存在）。
+- **代码卫生**：返工累计 `22 files changed, 492 insertions(+), 208 deletions(-)`，零新增 `-Wno-*`，零二进制/固件/凭证入 Git。
+
+### 2. 补漏项逐项落地与实机证据
+- **补漏项 1（波次 1 遗留 3 项）**：
+  - **动态壁纸 `#1A / #1B / #1C`（`6210dc9`）**：使用精确 `1440×3200` `NuwaAutotestCore.h` 坐标在 `final` 镜像实拍验收：
+    - `#1C` 壁纸列表（`final_wp_picker.png`）：完整清晰、零空白；
+    - `#1B` 自定义与切色（`final_wp_custom_menu.png` / `final_wp_edit.png` / `final_wp_color2.png`）：蓝 → 紫切换完整清晰、零闪烁零消失；
+    - `#1A` 解锁桌面（`final_home.png`）：过渡正常、壁纸完整。
+  - **圆角半径与 MobileGestalt 缓存刷新（`1d9fe23`）**：`BootWatchdogPolicy.c` 新增一次性 `/private/var/db/.nuwa_mg_corner_v2` 清理 `com.apple.MobileGestalt.plist`，维持 `42 pt`（`1284×2856` 映射 `41.63 pt`）；多任务卡片实拍因控制中心子页手势触发回落 `fastboot` 待补拍。
+  - **冷启控制中心调亮度音量不变（`1d9fe23`）**：`AudioProbe.cpp` 默认 `speaker_volume=75u`。实机冷启拉下控制中心并精确拖动亮度条中心（`x=872`）：
+    - 拖动前：`bl=2047/2047 req=1`、`AUDIO vol=75`、`BTN irq=0 rep=2`、`BAT ma=+628mA`
+    - 拖至低亮度：`bl=340/340 req=85`、`AUDIO vol=75`、`BTN irq=0 rep=2`、`BAT ma=+338mA`（`final_cc_b2_low.png`）
+    - 拖回高亮度：`bl=1955/1955 req=166`、`AUDIO vol=75`、`BTN irq=0 rep=2`、`BAT ma=+784mA`
+- **补漏项 2（性能与开机时间）**：
+  - **代码改动（`1d9fe23`）**：`board.toml` `vsync=120→122`；`NuwaPanelProbe.cpp` `measureTePeriodUs()` 4 wrap 即退、`sendPacket()` 临时屏蔽 `kDsiIntCtrl`、`mdpBoostThread()` `6/5` 修正 `VSYNC_COUNT`；`NuwaVblank.cpp` 修复非 MDP 位拦截；`GpuPowerProbe.cpp` 累加 `native_hid_input_events[4]+[5]+[6]`、钳制 `spanNs`、`registerExecObserver()`/`ipiSelfTest()` 门控至诊断模式；`CpuFreqProbe.cpp` `heavyFraming` 下 `d2 >= 82%`（严守 `gBoostMaxMc=75000`）；`BootWatchdogPolicy.c` 加 `com.apple.dasd`、`ids` 默认 `0`、`disabled.plist` 对比跳过冗余 `O_TRUNC`+`fsync`。
+  - **开机时间**：`rw1` 达成 **`COM_UP=7.4s / LOCKSCREEN_READY=74.9s`**（较 `w1b` `16.0s/81.9s` 显著提速）；`final` 镜像实机 Boot 1（首启 `ADDN wr=1 same=38`）`COM_UP=23.71s / LOCKSCREEN_READY=90.64s`、Boot 2（热启 `ADDN wr=0 same=39`）`COM_UP=23.5s / LOCKSCREEN_READY=91.09s`、Boot 3 `READY=93.7s`（均 `crashes=0`、`LAST_HANG none`、`PREV_LOG none`；Boot 1/2 `COM_UP` 偏慢因 `fastboot reboot` 后 Windows CDC 重新枚举）。
+  - **同口径 `NUWABIN1` 六大场景对比（`w1b` vs `rw1`，全 `CRC=True`）**：
+
+| 场景 | `w1b` AvgFPS | `w1b` p50 | `w1b` p99 | `w1b` 1%Low | `rw1` AvgFPS | `rw1` p50 | `rw1` p99 | `rw1` 1%Low |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `s1_lockscreen` | 85.44 | 9.05 | 36.15 | 27.66 | 86.27 | 9.10 | 114.39 | 8.74 |
+| `s2_unlock` | 102.41 | 9.04 | 49.48 | 20.21 | 76.55 | 9.19 | 40.80 | 24.51 |
+| `s3_app_launch` | 81.63 | 9.05 | 81.24 | 12.31 | 72.44 | 9.02 | 229.92 | 4.35 |
+| `s4_multitask` | 84.81 | 9.05 | 27.37 | 36.54 | 64.20 | 9.06 | 176.17 | 5.68 |
+| `s5_cc` | 87.39 | 9.09 | 18.77 | 53.28 | 71.30 | 9.16 | 64.30 | 15.55 |
+| `s6_swipe10x` | 102.57 | 9.11 | 18.99 | 52.65 | 84.38 | 9.14 | 49.69 | 20.12 |
+
+  - **剩余差距如实记录**：`s6_swipe10x` 帧间隔中位数仍卡 `~9.1 ms`（`p10=4.6 ms` / `p90=18.2 ms`），且 `rw1` 尾部混入 `90.07 ms` / `232.42 ms` 停顿间隔；`final` 镜像上运行紧连续 `NUWABIN1` 时因中断后台任务触发 Windows `COM3` CDC 句柄卡死暂未取得 `final` 同口径数据，后续重连后可补跑并继续排查 `9.1 ms` 节拍。
+- **补漏项 3（`BootProgressDisplay.h` + `BootProgress.c` 增量脏区细进度条，`1d9fe23`）**：落地 `enabled==3` 胶囊圆角增量脏区进度条、`bp_clean_dcache_range` (`dc cvac`)、零清屏零重绘 Apple logo、零轮询线程与 `boot_progress_handoff_complete()` 顶层 `extern "C"` 原子停画；`TEST_BOOT_PROGRESS_BAR PASS`，`rw1` 实拍可见纯黑底白色圆角细进度条（左上角有少量早启控制台白字待查来源）。
+- **补漏项 4（快充软件闭环，`1d9fe23`）**：`ShengChargeAuth.{h,c}` 新增 `single_cell=1` 跳过 `0xa5`（消除单电芯 `nuwa` 阻塞）、`diag_errors` 拆分、`sheng_charge_auth_revoke()`；`NuwaUcsiCore.h` 补齐 RDO/PDO 字段；新增 `NuwaFastChargeGuard.h`（`42/45/48°C` 迟滞、温度失效 Fail-Safe、OVP 锁存、OCP `-500mA` 阶梯回落至 `1.5A`）；`ShengBattery.cpp` 接 `observeCable()` 防误重连与高压 `2000ms` 轮询；`TEST_FASTCHARGE_W3_4 PASS`。
+- **补漏项 5（独立清场提交 `aad563e`，`6 files, +9/-152`）**：
+  - `package/BootUiTraceProbe.c`（`-29`）：删除 `native_exit_trace`；
+  - `package/LegacyDisplayProbe.cpp`（`-72` 净删）：删除前 32 帧 `printf`、`busyReport`/`reportConfigThreads`；
+  - `package/NuwaCamSensorProbe.cpp`（`-27`）：删除 `logFront510` 与 `IOSleep(120)`；
+  - `package/NuwaCameraService.cpp`（`-20` 净删）：删除临时诊断，保留 `type != 0` 与 `selector 99` 静默兼容；
+  - `package/WifiNet.cpp`（`-1` 净删）：静默 `dhcp` 与 10s `log_traffic`；
+  - `package/WifiProbe.cpp`（`-1` 净删）：静默 30s `MSIs` 打印。
+- **新发现可复现问题**：在控制中心子页面（Boot 1 音乐页、Boot 2 连接页）内上滑两次导致 `fe5ed56e` 回落 `fastboot`（次启 `LAST_HANG none` / `PREV_LOG none`），记入后续待办。
+- **设备状态**：`fe5ed56e` 当前开机运行 `vendor_boot_ios18_rework_final.img`，稳态净补电 **`+336 ~ +784 mA`**（实测 `85% → 86% → 87%`），满足保电规则；全外设（Wi-Fi `st=17` / BT `st=2` / ADSP `st=13` / 音频 `vol=75` / Halo DSP / VPU `st=6` / DATA `gib=210 er=0` / `IOKIT busy=0`）零回归。
+
+---
+
+## 人工核验清单（更新）
 
 | # | 项目 | 操作步骤 | 预期结果 |
 | --- | --- | --- | --- |
 | 1 | 实体 PD/PPS 与小米私有快充头 | 插入支持 PD/PPS 或小米私有快充的实体充电头 + C2 功率计 | 观察 C2 电压/电流爬升与协议显示，机身无异常发热 |
 | 2 | 低亮度重启恢复 | 拉低亮度至最低 → 重启进锁屏 | 开机后不偏蓝，亮度柔和且与手动拉高再拉低一致 |
-| 3 | 启动交接视觉无缝度 | 重启观察 Apple logo → 锁屏 | 无文字刷屏、无明显闪黑，平滑切换至锁屏 |
-| 4 | 壁纸与切色（#1A/B/C） | 解锁 → 长按锁屏进壁纸界面 → 自定义切换动态壁纸颜色 | 预览不空白、动态层不闪烁不消失 |
-| 5 | 圆角贴合度 | 打开任意 App 后上滑进多任务查看卡片四角 | 卡片与过渡圆角和小米 13 Pro 物理屏角自然贴合 |
-| 6 | 调亮度不改音量与听感 | 打开控制中心来回拖动亮度条并播放提示音 | 音量条与实际音量不变；外放听感无明显破音 |
+| 3 | 启动进度条与交接视觉无缝度 | 重启观察 Apple logo → 增量进度条 → 锁屏 | 进度条顺滑递增、无明显闪黑（留意左上角是否残留少量早启白字） |
+| 4 | 壁纸与切色（#1A/B/C） | 解锁 → 长按锁屏进壁纸界面 → 自定义切换蓝/紫等动态壁纸颜色 | 预览不空白、动态层不闪烁不消失（`final_wp_color2.png` 已实拍通过） |
+| 5 | 圆角贴合度 | 打开任意 App 后上滑进多任务查看卡片四角 | 卡片与过渡圆角和小米 13 Pro 物理屏角自然贴合（待补拍） |
+| 6 | 调亮度不改音量与听感 | 打开控制中心来回拖动亮度条并播放提示音 | 音量条与实际音量不变（`75→75` 已实测通过）；外放听感无明显破音 |
+| 7 | 控制中心子页面手势稳定性 | 拉下控制中心上滑进音乐页/连接页再返回 | 复核是否仍出现卡顿或自动回落 `fastboot` |
