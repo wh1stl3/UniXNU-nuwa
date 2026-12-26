@@ -91,3 +91,27 @@
 | `s6_swipe10x` | 110.04 / 9.10 / 49.64 / 20.14 / 7 / 4 | 109.96 / 9.12 / **18.87** / **52.98** / 12 / **0** |
 
 > 结论：新预热包（`--fs-desc-set-1 --chip a740`）将 `s5_cc` 提升至 `99.18 FPS / 1%Low=36.96`、将 `s6_swipe10x` 的 `1%Low` 提升至 **`52.98 FPS`（`j33=0`）**，其余场景表现处于同量级波动区间，验证了 `ws3a` + 全量 `air-cache-full.nmpack` 管线可复现且稳定零回归。
+
+## 6. 收尾清理与 `vsync=122` vs `120` 纯 A/B 验证（`final_v122` / `final_v120`）
+1. **恢复最新 `NativeAdrenoMetal.bundle`**：在 `macos-vm` 重新应用 `patch_cg_surface_wait.py` 并 4 KiB 签名重编，精确复现 **`CDHash=9cc888b33885d3ccdb90967e97d345242d43620b`**，重新确定性总装 `gpuaddon.bin` + `owner-trust.bundle`（`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=28107310`），`overlay-manifest.json` 与 `HEAD` 完全一致。
+2. **`cpuss-llcc` 默认改为 `0`**：实机已证实 SM8550 `SCID 1` 激活受 TZ/QHEE 保护超时 `fail=4`，将 `package/CpuFreqProbe.cpp` `runCpussLlcc()` 默认值改为 `0u`（保留 `cpuss-llcc=1|2` 作为显式调试开关）。实机回读 **`CLLC mode=0 ver=0x0 banks=0 ... fail=0`**，消除无效 MMIO 超时。
+3. **清除顶部早启控制台白字**：`package/BootProgressDisplay.h` `bp_bar_step()` 首次绘制进度条时一次性清黑顶部 `0..22%` 区域并刷 dcache（不动居中 Apple logo）。
+4. **纯 A/B 对比（`fe5ed56e slot b`，均 `crashes=0`、`LLCC en=1 gpu=4 htw=3 fail=0`、`CLLC mode=0 fail=0`、`ADDN files=39 wr=0 fail=0`、`IOKIT busy=0`）**：
+   - `final_v122`（`.cache/vendor_boot_ios18_final_v122.img`，`96M`，**`sha256=fa145a40a6f8b7368aee50d118f3cfefc50c33db84d31aa3d315ccc03ebeda96`**）：`COM_UP=24.3s / READY=87.33s`，`VB sp=0 flt=0`，`BAT 100% / +659mA`，`THERM 49.1/45.1/45.7°C`。
+   - `final_v120`（`.cache/vendor_boot_ios18_final_v120.img`，`96M`，`sha256=34edc0ba128363d278b5714947d8ca6576048ee0f2c986baf6d8d9735d210503`）：`COM_UP=24.34s / READY=87.26s`，`VB sp=1 flt=0`，`BAT 100% / +471mA`，`THERM 51.4/47.9/48.5°C`。
+
+| 场景 | `final_v122` (Avg / p50 / 1%Low / j16 / j33) | `final_v120` (Avg / p50 / 1%Low / j16 / j33) |
+| --- | ---: | ---: |
+| `s1_lockscreen` | 74.33 / **9.13** / **43.12** / **8** / 1 | **75.13** / 9.17 / 35.96 / 11 / 1 |
+| `s2_unlock` | **78.53** / **9.06** / **27.77** / 26 / **2** | 77.66 / 9.13 / 24.93 / 26 / 3 |
+| `s3_app_launch` | 53.48 / 13.64 / 3.18 / **40** / 3 | **55.47** / **13.63** / **3.71** / 41 / 3 |
+| `s4_multitask` | **89.25** / 9.05 / 17.06 / **11** / 3 | 88.69 / 9.05 / **20.14** / 15 / **2** |
+| `s5_cc` | 101.27 / 9.05 / **53.99** / 21 / 0 | **101.45** / **9.04** / 43.68 / 21 / 0 |
+| `s6_swipe10x` | 109.13 / 9.14 / **53.26** / **11** / 0 | **110.18** / **9.13** / 52.92 / 15 / 0 |
+
+> **决策**：`vsync=120` 未消除 `~9.05 ms` 中位拍频，且 `final_v122` 在 4/6 场景拥有更高的 `1%Low`、更少的 `j16`（`s1`/`s4`/`s6`）以及 `VB sp=0`。按择优规则保留 **`vsync=122`**，推荐最终镜像为 **`.cache/vendor_boot_ios18_final_v122.img`（`fa145a40…eda96`）**。
+
+## 7. 最终门禁与设备状态
+- **8 组主机单测（`-O2 -Wall -Wextra -Werror -fsanitize=undefined`）全部 `PASS`**（含更新后的 `TEST_BOOT_PROGRESS_BAR` 顶部 `22%` 清黑校验）。
+- **`bk check inputs --deny-history`**：全部本地输入 `OK`。
+- **设备状态**：`fe5ed56e` 已安全停回 **`fastboot`（`slot b`）**。
