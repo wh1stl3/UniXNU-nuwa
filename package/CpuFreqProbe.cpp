@@ -17,10 +17,12 @@
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
 #include "NuwaCpuFreqPolicy.h"
+#include "NuwaCpussLlcc.h"
 
 extern "C" {
 char native_cpufreq_row[120];
 volatile uint32_t native_cpufreq_stage;
+volatile uint32_t native_cpuss_llcc[11];
 // Mode 4, per domain over the last 10 s: level changes, mean MHz, mean busy % of the busiest CPU
 volatile uint32_t native_cpufreq_gov[9];
 // Mode 4: touch boosts started since boot
@@ -1199,6 +1201,78 @@ extern "C" void nuwa_cpufreq_wake(void) {
     }
 }
 
+struct CpussLlccMap {
+    static constexpr unsigned kCap = 12u;
+    uint64_t phys[kCap];
+    uintptr_t va[kCap];
+    IOMemoryMap *maps[kCap];
+    unsigned count = 0u;
+    uintptr_t lookup(uint64_t addr, bool forWrite) {
+        const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+        const uint64_t page = addr & ~pageMask;
+        const bool isBc = page >= NUWA_CPUSS_LLCC_BROADCAST && page < NUWA_CPUSS_LLCC_BROADCAST + 0x200000ull;
+        const bool isBank = page >= NUWA_CPUSS_LLCC_BASE && page < NUWA_CPUSS_LLCC_BROADCAST;
+        if (forWrite && !isBc) return 0u;
+        if (!isBc && !isBank) return 0u;
+        for (unsigned i = 0u; i < count; ++i) if (phys[i] == page) return va[i];
+        if (count >= kCap) return 0u;
+        IODeviceMemory *mem = IODeviceMemory::withRange(page, PAGE_SIZE);
+        if (!mem) return 0u;
+        const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache | (isBc ? 0u : kIOMapReadOnly);
+        IOMemoryMap *m = mem->map(opts);
+        mem->release();
+        if (!m) return 0u;
+        maps[count] = m;
+        phys[count] = page;
+        va[count] = static_cast<uintptr_t>(m->getVirtualAddress());
+        return va[count++];
+    }
+    void releaseAll() {
+        for (unsigned i = 0u; i < count; ++i) {
+            if (maps[i]) { maps[i]->release(); maps[i] = nullptr; }
+        }
+        count = 0u;
+    }
+};
+static int cpussLlccRd(void *c, uint64_t phys, uint32_t *out) {
+    if (!c || !out || (phys & 3u)) return -1;
+    const uintptr_t base = static_cast<CpussLlccMap *>(c)->lookup(phys, false);
+    if (!base) return -1;
+    *out = *reinterpret_cast<volatile uint32_t *>(base + (phys & (uint64_t(PAGE_SIZE) - 1u)));
+    return 0;
+}
+static int cpussLlccWr(void *c, uint64_t phys, uint32_t val) {
+    if (!c || (phys & 3u)) return -1;
+    const uintptr_t base = static_cast<CpussLlccMap *>(c)->lookup(phys, true);
+    if (!base) return -1;
+    *reinterpret_cast<volatile uint32_t *>(base + (phys & (uint64_t(PAGE_SIZE) - 1u))) = val;
+    return 0;
+}
+static void cpussLlccBar(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+static void cpussLlccDelay(void *, unsigned us) { IODelay(us); }
+static void runCpussLlcc() {
+    unsigned llccMode = 2u;
+    PE_parse_boot_argn("cpuss-llcc", &llccMode, sizeof(llccMode));
+    CpussLlccMap map{};
+    const NuwaCpussLlccIo io{&map, cpussLlccRd, cpussLlccWr, cpussLlccBar, cpussLlccDelay};
+    NuwaCpussLlccStatus st{};
+    nuwa_cpuss_llcc_run(&io, llccMode, &st);
+    map.releaseAll();
+    native_cpuss_llcc[0] = st.mode;
+    native_cpuss_llcc[1] = st.version;
+    native_cpuss_llcc[2] = st.banks_ok;
+    native_cpuss_llcc[3] = st.act_status;
+    native_cpuss_llcc[4] = st.attr0;
+    native_cpuss_llcc[5] = st.attr1;
+    native_cpuss_llcc[6] = st.bonus_ways;
+    native_cpuss_llcc[7] = st.wrsc_en;
+    native_cpuss_llcc[8] = st.already_active;
+    native_cpuss_llcc[9] = st.activated;
+    native_cpuss_llcc[10] = st.fail_code;
+    printf("[nuwa-cpuss-llcc] mode=%u ver=0x%x banks=%u st=0x%x a1=0x%x bw=0x%x wr=0x%x already=%u act=%u fail=%u\n",
+           st.mode, st.version, st.banks_ok, st.act_status, st.attr1,
+           st.bonus_ways, st.wrsc_en, st.already_active, st.activated, st.fail_code);
+}
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 400, frameMs = 100, framePct = 76, primeFramePct = 90, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 78, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
@@ -1268,6 +1342,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     for (unsigned d = 0; d < 3; ++d) mapWindow(gDomain[d], kDomainBase[d]);
     mapWindow(gL3, kL3Base);
     if (mode >= 4) initMemBcm();
+    runCpussLlcc();
     gMode = mode;
     sheng_cpufreq_poll();
     printf("[nuwa-cpufreq] mode=%u boost=%u memBcm=%u(rdy=%u) | %s\n",
