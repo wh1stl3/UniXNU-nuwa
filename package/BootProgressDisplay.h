@@ -49,6 +49,16 @@ static void bp_bar_step(struct bp_display *d, unsigned permille) {
   if (barX + barW > d->width || barY + barH > d->height) return;
 
   if (d->bar_drawn_px == ~0U) {
+    /* Wipe residual UEFI FrameBufferSerialPortLib / early console white text in top margin once;
+     * never touches the centered Apple logo (~44%..54%). */
+    const unsigned clearH = (d->height * 22u) / 100u;
+    for (unsigned y = 0; y < clearH; ++y) {
+      if (__atomic_load_n(&d->yield_requested, __ATOMIC_ACQUIRE)) return;
+      uintptr_t row = d->frame + (uintptr_t)y * d->stride;
+      volatile uint32_t *px = (volatile uint32_t *)row;
+      for (unsigned x = 0; x < d->width; ++x) px[x] = 0xff000000u;
+      bp_clean_dcache_range(row, (size_t)d->width * 4u);
+    }
     const uint32_t track = 0xff2c2c2eu;
     for (unsigned ly = 0; ly < barH; ++ly) {
       if (__atomic_load_n(&d->yield_requested, __ATOMIC_ACQUIRE)) return;

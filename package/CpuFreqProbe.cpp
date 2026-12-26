@@ -1251,7 +1251,7 @@ static int cpussLlccWr(void *c, uint64_t phys, uint32_t val) {
 static void cpussLlccBar(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
 static void cpussLlccDelay(void *, unsigned us) { IODelay(us); }
 static void runCpussLlcc() {
-    unsigned llccMode = 2u;
+    unsigned llccMode = 0u;
     PE_parse_boot_argn("cpuss-llcc", &llccMode, sizeof(llccMode));
     CpussLlccMap map{};
     const NuwaCpussLlccIo io{&map, cpussLlccRd, cpussLlccWr, cpussLlccBar, cpussLlccDelay};
