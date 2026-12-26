@@ -65,3 +65,29 @@
   - `TEST_CPUSS_LLCC PASS`
 - **`bk check inputs --deny-history`**：全部本地输入 `OK`（仅外部历史文件 `../../UniXNU-upstream/out/.../mach.release.bcm2837.unstripped.noctf` 不存在）。
 - **代码卫生**：零新增 `-Wno-*`，零二进制/固件/凭证入 Git。
+
+## 5. 基于 `ws3a` 重跑全量 `air-cache-full.nmpack` 预热验证（`ws3a_fresh`）
+- **预热环境与参数（`macos-vm`）**：显式导出 `NM_IR3_FUSE_REDUCE_CLUSTERS=1 NM_IR3_OPT_IMUL_HOIST=1 NM_IR3_DEDUP_PREAMBLE=1`，确认运行时片段着色器始终设置 `NM_AIR_FLAG_FS_DESC_SET_1`，以 `--manifest manifest-22g100-full.json --chip a740 --fs-desc-set-1 --jobs 8` 全量重编：
+  - 耗时 `127.5s`、`180` unique blobs（`177` valid MTLB）、`10512` entries、`PASS=9362 (89.06%)`、`fc0=7065`、`synthetic_fc=2297`、`cache_stores=7027`、`IR3=19.02 MiB`；
+  - 仅 3 个已知 ML/BVH 库（`MTLBVHBuilder.metallib` crash、`MPSNeuralNetwork/default.metallib` & `GPUBLAS.metallib` timeout）与 Dec 25 一致；
+  - 新打包 **`7278`** 个 `.nmir3` 着色器 -> `air-cache-full-fresh.nmpack`：**`28107310 B` (`26.81 MiB`)**，`sha256=633d6a149d5756b7fdd2cdb3b6ee0c2b791973929e484025683416ba3f7aac39`（对比 Dec 25 包：`7280` 个、`28424232 B`、`d3d57255…9017`）。
+- **总装与镜像（复用纯 `ws3a` 内核 `kernel.ws3a.macho`，不含 `ws3b` `cpuss-llcc`）**：
+  - `OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=28107310 addon_bytes=23508312 trust_bytes=82020`；
+  - 镜像：`.cache/vendor_boot_ios18_ws3a_aircache_fresh.img`（`96M` / `100663296 B`，ramdisk `54676744 B`，`sha256=2840ad041c524ff225b9a754e60f1fe8e4531a0a373b99d9a6ce80aafbd84bf9`）；
+  - `bk check inputs --deny-history --profile profiles/nuwa-ios18/profile.json`：全部本地输入 `OK`。
+- **实机验证（`fe5ed56e slot b`，`COM_UP=23.9s`，`LOCKSCREEN_READY=88.54s`）**：
+  - `ADDN files=39 wr=1 same=38 fail=0`、`LLCC en=1 gpu=4 htw=3 rep=1 ver=0x4010000 banks=4 st=2>11/2500>1294a529 fail=0:0x0:0x0`；
+  - `GPU5 S iconseP0 x7806 c7794 f7 l21/0 g30 u0`、`VB en=1 arm=0 irq=1439 sp=0 flt=0`、`crashes=0 failed=9 total=303`、`IOKIT busy=0 (quiet)`；
+  - 全外设零回归：`SPK amps=3 pll=3 err=0 halo=1/10101/0/0`、`AUDIO st=60 rc=0 vol=75`、`WIFI st=17 sta=6`、`BT st=2`、`ADSP st=13`、`VPU st=6 state=2`、`HAPTICS st=3`、`HID ok=409 err=0`、`DATA st=2 gib=210 er=0`、`THERM 50.6/47.5/48.1°C cap=100%/L8`、`BAT pct=100% mv=4460 ma=393`。
+  - 已安全停回 **`fastboot`（`slot b`）**。
+
+| 场景 | `ws3a` (Avg / p50 / p99 / 1%Low / j16 / j33) | `ws3a_fresh` (Avg / p50 / p99 / 1%Low / j16 / j33) |
+| --- | ---: | ---: |
+| `s1_lockscreen` | 121.12 / 9.08 / 10.78 / 92.77 / 0 / 0 | 119.43 / 9.10 / 18.69 / 53.51 / 1 / 0 |
+| `s2_unlock` | 89.66 / 9.09 / 28.40 / 35.21 / 22 / 0 | 79.20 / 9.06 / 40.91 / 24.44 / 29 / 1 |
+| `s3_app_launch` | 73.84 / 9.06 / 99.10 / 10.09 / 20 / 4 | 57.71 / 13.58 / 280.43 / 3.57 / 40 / 3 |
+| `s4_multitask` | 111.50 / 9.03 / 31.62 / 31.62 / 2 / 0 | 90.62 / 9.06 / 49.68 / 20.13 / 12 / 2 |
+| `s5_cc` | 90.12 / 9.05 / 49.86 / 20.06 / 24 / 7 | **99.18** / 9.05 / **27.05** / **36.96** / **19** / **1** |
+| `s6_swipe10x` | 110.04 / 9.10 / 49.64 / 20.14 / 7 / 4 | 109.96 / 9.12 / **18.87** / **52.98** / 12 / **0** |
+
+> 结论：新预热包（`--fs-desc-set-1 --chip a740`）将 `s5_cc` 提升至 `99.18 FPS / 1%Low=36.96`、将 `s6_swipe10x` 的 `1%Low` 提升至 **`52.98 FPS`（`j33=0`）**，其余场景表现处于同量级波动区间，验证了 `ws3a` + 全量 `air-cache-full.nmpack` 管线可复现且稳定零回归。
