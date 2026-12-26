@@ -1259,7 +1259,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
             thread_yield_to_preemption(); yields++; sliceStarted = pNowNs();
         }
         const uint64_t now = pNow();
-        if (now >= nextReport) {
+        if (diagnostics && now >= nextReport) {
             nextReport = now + 30000;
             native_wifi_logf(6, "wifi: %u MSIs so far, vectors seen %08x", gMsiCount, gMsiBits);
             native_wifi_logf(6, "wifi: DMA used %zu peak %zu total %zu failures %u", gArena.used, gArena.peak, gArena.bytes, gArena.failures);

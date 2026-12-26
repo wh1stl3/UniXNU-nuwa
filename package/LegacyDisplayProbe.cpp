@@ -209,8 +209,7 @@ void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uin
         native_legacy_frame_stats[n][3]=maxx;native_legacy_frame_stats[n][4]=maxy;
     }
     native_legacy_frame_count=n+1;
-    if(n<NATIVE_LEGACY_FRAMES)
-        printf("sheng-fb: frame %u kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n",n,kind,count,minx,miny,maxx,maxy);
+    if(n<NATIVE_LEGACY_FRAMES){(void)kind;(void)count;(void)minx;(void)miny;(void)maxx;(void)maxy;}
 }
 volatile uint32_t native_legacy_frame_colors[8][4];
 volatile uint64_t native_legacy_frame_color_counts[8][4],native_legacy_frame_color_other[8];
@@ -298,10 +297,7 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     native_legacy_copy_bytes_last=bytes;native_legacy_copy_bytes_sum=native_legacy_copy_bytes_sum+bytes;
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
-    if(native_legacy_copy_n<=32) {
-        uint64_t frequency;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(frequency));
-        printf("sheng-fb: copy %u: %llu bytes in %llu us\n",(unsigned)native_legacy_copy_n,bytes,frequency?ticks*1000000/frequency:0);
-    }
+    if(native_legacy_copy_n<=32){(void)bytes;}
 }
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
@@ -803,73 +799,7 @@ extern "C" void sheng_dpu_probe(void);
 extern "C" int boot_kthread_report_nth(const char *prefix, unsigned nth, char *name, unsigned name_size, char *out, unsigned size);
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
-namespace {
-// IOKit's matching threads, once, when the same busy set has stayed for two rounds: which thread holds a service's matching and where.
-void reportConfigThreads() {
-    unsigned kept = 1;
-    for (unsigned n = 0, tries = 0; n < 16 && tries < 64; ++tries) {
-        char name[64], where[400];
-        // The kernel task's lock is only tried: a busy lock is taken again a little later.
-        if (boot_kthread_report_nth("IOConfigThread", n, name, sizeof name, where, sizeof where)) {
-            if (n >= 1 && tries > 8) break;
-            IOSleep(5);
-            continue;
-        }
-        IOLog("IOKit matching thread %u %s: %s\n", n, name, where);
-        if (kept < 4) snprintf(native_iokit_busy_text[kept++], sizeof native_iokit_busy_text[0], "T%u %.40s %.140s", n, name, where);
-        ++n;
-    }
-}
-void busyReport(void *, wait_result_t) {
-    char last[400] = "";
-    unsigned same = 0;
-    bool threadsShown = false;
-    for (unsigned round = 1; round <= 60; ++round) {
-        IOSleep(10000);
-        IOService *root = IOService::getServiceRoot();
-        const UInt32 busy = root ? root->getBusyState() : 0;
-        char line[400];
-        int at = snprintf(line, sizeof line, "IOKit busy %u:", (unsigned)busy);
-        unsigned shown = 0;
-        if (busy) {
-            if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
-                while (OSObject *object = it->getNextObject()) {
-                    IOService *service = OSDynamicCast(IOService, object);
-                    if (!service || !service->getBusyState()) continue;
-                    bool busyChild = false;
-                    if (OSIterator *children = service->getChildIterator(gIOServicePlane)) {
-                        while (OSObject *child = children->getNextObject()) {
-                            IOService *c = OSDynamicCast(IOService, child);
-                            if (c && c->getBusyState()) {busyChild = true; break;}
-                        }
-                        children->release();
-                    }
-                    if (busyChild) continue;
-                    if (at < (int)sizeof line - 2)
-                        at += snprintf(line + at, sizeof line - at, " %s(%s,%u,%c)", service->getName(), service->getMetaClass()->getClassName(),
-                                       (unsigned)service->getBusyState(), (service->getState() & kIOServiceMatchedState) ? 'm' : '-');
-                    if (++shown >= 8) break;
-                }
-                it->release();
-            }
-        }
-        if (strcmp(line, last)) {
-            IOLog("%s\n", line);
-            strlcpy(last, line, sizeof last);
-            snprintf(native_iokit_busy_text[0], sizeof native_iokit_busy_text[0], "%u s %.170s", round * 10, line);
-            same = 0;
-        } else if (busy && ++same == 2 && !threadsShown) {
-            threadsShown = true;
-            reportConfigThreads();
-        }
-        if (!busy && round > 3) break;
-    }
-    thread_terminate(current_thread());
-}
-}  // namespace
-
 void native_legacy_display_late_probe(void) {
-    {thread_t thread = nullptr; if (kernel_thread_start(busyReport, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
     // Bring up COM3 CDC-ACM debug serial as early as possible.
     nuwa_usb_debug_install();
     // First: AppleImage4's start already waits for an IOAESAccelerator, holding its expert lock (SoftwareAesProbe.cpp).

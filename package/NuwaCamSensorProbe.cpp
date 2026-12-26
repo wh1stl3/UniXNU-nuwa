@@ -440,23 +440,6 @@ void configureWriter(unsigned phyId, bool cphy, unsigned stride, unsigned h) {
     wr32(gLiveCsid.va, 0x18u, (1u << 4) | (1u << 20));
 }
 
-void logFront510(const char *tag) {
-    if (!gLiveTlmm.va) return;
-    gTlmm = gLiveTlmm.va;
-    const NuwaCamSensorSpec &s = kNuwaCamSensors[1];
-    Bus bus = {s.sda_gpio, s.scl_gpio, 0};
-    uint8_t st = 0, lines[3] = {}, analog[2] = {}, vts[2] = {};
-    bool ok = read16(bus, s.i2c_slave_7bit, 0x0100u, &st, 1u);
-    ok &= read16(bus, s.i2c_slave_7bit, 0x3500u, lines, 3u);
-    ok &= read16(bus, s.i2c_slave_7bit, 0x3508u, analog, 2u);
-    ok &= read16(bus, s.i2c_slave_7bit, 0x380eu, vts, 2u);
-    IOLog("[nuwa-cam] %s rd=%u st=%x exp=%x gain=%x vts=%x avg=%u max=%u\n",
-          tag, static_cast<unsigned>(ok), static_cast<unsigned>(st),
-          static_cast<unsigned>((lines[0] << 16) | (lines[1] << 8) | lines[2]),
-          static_cast<unsigned>((analog[0] << 8) | analog[1]),
-          static_cast<unsigned>((vts[0] << 8) | vts[1]), gAecAvg, gAecMax);
-}
-
 void aecStep(uint32_t slot) {
     if (!gCamDmaUncachedVa || !gLiveTlmm.va || gActiveSensor != 1u) return;
     gTlmm = gLiveTlmm.va;
@@ -494,10 +477,6 @@ void aecStep(uint32_t slot) {
     } else {
         return;
     }
-    if (gAecExp == maxExp && gAecGain == maxGain) {
-        static unsigned readCount510 = 0;
-        if ((readCount510++ % 32u) == 0u) logFront510("FRONT510");
-    }
     if (exp == gAecExp && gain == gAecGain) return;
     const NuwaCamSensorSpec &s = kNuwaCamSensors[1];
     Bus b = {s.sda_gpio, s.scl_gpio, 0};
@@ -517,7 +496,6 @@ void liveStreamLoop(void *, wait_result_t) {
     unsigned tick = 0, done = 0;
     const uint64_t start = mach_absolute_time();
     uint64_t lastAec = 0, lastReport = 0;
-    unsigned rxSeen = 0, rdiSeen = 0, bufSeen = 0;
     auto *ctrl = gCamDmaUncachedVa
         ? reinterpret_cast<NuwaCamDmaCtrl *>(gCamDmaUncachedVa + kCamCtrlOffset)
         : nullptr;
@@ -531,7 +509,6 @@ void liveStreamLoop(void *, wait_result_t) {
         wr32(c, 0xa4u, rx);
         wr32(c, 0x94u, buf);
         wr32(c, 0xf4u, rdi);
-        rxSeen |= rx; rdiSeen |= rdi; bufSeen |= buf;
         if (buf & 2u) {
             const uint32_t completedSlot = gWriteSlot & 1u;
             ++done;
@@ -565,8 +542,6 @@ void liveStreamLoop(void *, wait_result_t) {
             snprintf(native_cam_probe_text, sizeof(native_cam_probe_text),
                      "CAM live s=%u done=%u w0=%x wmid=%x avg=%u max=%u exp=%x gain=%x",
                      gActiveSensor, done, w0, wmid, gAecAvg, gAecMax, gAecExp, gAecGain);
-            rxSeen = rdiSeen = bufSeen = 0;
-            (void)rxSeen; (void)rdiSeen; (void)bufSeen;
         }
         ++tick;
         IOSleep(3);
@@ -902,8 +877,6 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
         return -3;
     }
     thread_deallocate(th);
-    IOSleep(120);
-    logFront510("FRONT510_START");
     IOLog("[nuwa-cam] live %s started phy=%u wr=%u rx=0x%x rdi0=0x%x pa=0x%llx\n",
           s.name, phyId, wrOk, rd32(gLiveCsid.va, 0x9cu), rd32(gLiveCsid.va, 0xecu), gCamDmaPa);
     return 0;

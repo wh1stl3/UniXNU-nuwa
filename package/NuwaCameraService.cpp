@@ -25,14 +25,11 @@ static uint32_t gUcOpens = 0;
 static uint32_t gUcEmCalls = 0;
 static char gUcWho[17] = "-";
 static uint32_t gUcLastType = 0;
-static uint32_t gHalBits = 0;
-static uint32_t gHalLast = 0;
-static char gHalWho[17] = "-";
 
 static void nuwa_cam_update_diag_text(void) {
     if (strncmp(native_cam_probe_text, "CAM live", 8) == 0) return;
-    snprintf(native_cam_probe_text, 256, "CAM uc=%u(%s,t=%x) em=%u hb=%x l=%x(%s)",
-             gUcOpens, gUcWho, gUcLastType, gUcEmCalls, gHalBits, gHalLast, gHalWho);
+    snprintf(native_cam_probe_text, 256, "CAM uc=%u(%s,t=%x) em=%u",
+             gUcOpens, gUcWho, gUcLastType, gUcEmCalls);
 }
 
 class NuwaCameraUserClient : public IOUserClient {
@@ -43,14 +40,7 @@ public:
     bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
         char who[17] = {};
         proc_selfname(who, sizeof(who));
-        if ((type & 0xFF000000u) == 0x4E000000u) {
-            uint32_t code = type & 0xFFFFu;
-            if (code < 32u) gHalBits |= (1u << code);
-            gHalLast = code;
-            strlcpy(gHalWho, who, sizeof(gHalWho));
-            nuwa_cam_update_diag_text();
-            return false;
-        }
+        if ((type & 0xFF000000u) == 0x4E000000u) return false;
         strlcpy(gUcWho, who, sizeof(gUcWho));
         gUcLastType = type;
         return IOUserClient::initWithTask(task, security, type, properties);
@@ -90,15 +80,7 @@ public:
             mOwnsStream = false;
             return kIOReturnSuccess;
         }
-        if (selector == 99) {
-            uint64_t code = (args && args->scalarInputCount >= 1) ? args->scalarInput[0] : 0;
-            uint64_t arg = (args && args->scalarInputCount >= 2) ? args->scalarInput[1] : 0;
-            IOLog("[nuwa-camera] hal_trace code=%llu arg=0x%llx\n",
-                  (unsigned long long)code, (unsigned long long)arg);
-            gHalLast = (uint32_t)(code & 0xFFFFu);
-            nuwa_cam_update_diag_text();
-            return kIOReturnSuccess;
-        }
+        if (selector == 99) return kIOReturnSuccess;
         return kIOReturnBadArgument;
     }
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
