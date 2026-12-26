@@ -75,6 +75,8 @@ bool nuwa_vfs_path_allowed(const char *path) {
 	}
 	static const char *const kAllowed[] = {
 		"/private/var/log",
+		"/private/var/tmp/nuwa_appleid_diag.log",
+		"/private/var/hakios_sapd",
 		"/private/var/anisetted.log",
 		"/private/var/mobile/Library/Logs",
 		"/Library/Logs",

@@ -80,7 +80,7 @@ static const char lite_jobs[]=
 // reads from it, and the board clock. The Metal plugin reads its own switches from kern.bootargs, so they stay on the command line.
 // NuwaDpu9Backend.cpp now detects nuwa's real 2-LM VIG0+VIG1 topology (720x3200/LM) and preserves the bootloader's QSEED4 scaler
 // for fullscreen linear BGRA while supporting 2-LM full reprogram for NV12/P010/UBWC. Pass dpu9=0 in boot-args to fall back.
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 dpu9=1 nuwa-panel-hz=120 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=256 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 gpu-dcvs-span=1 gpu-dcvs-display-top=1 gpu-dcvs-min=3 gpu-dcvs-active-min=5 gpu-dcvs-boost-ms=500 fb-gpu=1 backlight=2 log=0 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 thermal-level=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 touch-split=1 buttons=1 banner=0 armcpu-psci-idle=2 edge-ep-bg-keep=1 edge-gold-spill-e=1 adsp=2 sensors=2 battery=1 charge-auth=1 usb-sdp-ma=900 audio=5 wifi=5 bluetooth=1"
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 dpu9=1 nuwa-panel-hz=120 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=256 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 gpu-dcvs-span=1 gpu-dcvs-display-top=1 gpu-dcvs-min=3 gpu-dcvs-active-min=5 gpu-dcvs-boost-ms=500 fb-gpu=1 backlight=2 log=0 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 thermal-level=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1 banner=0 armcpu-psci-idle=2 edge-ep-bg-keep=1 edge-gold-spill-e=1 adsp=2 sensors=2 battery=1 charge-auth=1 usb-sdp-ma=900 audio=5 wifi=5 bluetooth=1"
 #if XNU_TARGET_OS_OSX
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0"
 #endif
@@ -139,6 +139,27 @@ static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
   } else {
    struct close_args cl={.fd=res_chk};
    (void)sys_close(p,&cl,&res_chk);
+  }
+ }
+ /* Always ensure /private/var/hakios_sapd exists (even on warm boot) for NAC config delivery. */
+ {
+  static const char sapd_dir[]="/private/var/hakios_sapd";
+  if(copyout(sapd_dir,scratch,sizeof(sapd_dir))==0) {
+   struct mkdir_args smd={.path=scratch,.mode=0755};
+   int32_t sres=0;
+   int serr=mkdir(p,&smd,&sres);
+   if(serr==0 || serr==EEXIST) {
+    struct open_args sop={.path=scratch,.flags=O_RDONLY|O_DIRECTORY|O_NOFOLLOW,.mode=0};
+    if(open(p,&sop,&sres)==0) {
+     int sfd=sres;
+     struct fchown_args sow={.fd=sfd,.uid=0,.gid=0};
+     struct fchmod_args smod={.fd=sfd,.mode=0755};
+     struct close_args scl={.fd=sfd};
+     (void)fchown(p,&sow,&sres);
+     (void)fchmod(p,&smod,&sres);
+     (void)sys_close(p,&scl,&sres);
+    }
+   }
   }
  }
  /* Warm-boot fast path: if timed seed already exists, skip redundant 11-dir mkdir/chown/chmod loop. */

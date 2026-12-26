@@ -11,7 +11,9 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -45,18 +47,25 @@ static unsigned gRoles = kRoleNone;
 static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
 static os_log_t gLog = NULL;
 
-static void nuwa_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void nuwa_logf(const char *fmt, ...) {
-    static os_unfair_lock l = OS_UNFAIR_LOCK_INIT;
-    char buf[320];
+#define NUWA_DIAG_LOG_PATH  "/private/var/tmp/nuwa_appleid_diag.log"
+#define NUWA_DIAG_MAX_BYTES 131072LL
+#define NUWA_DIAG_MAX_LINES 1024u
+
+static os_unfair_lock gDiagLock = OS_UNFAIR_LOCK_INIT;
+static uint32_t gDiagLines = 0;
+
+static void nuwa_diag_write_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void nuwa_diag_write_line(const char *fmt, ...) {
+    if (__atomic_fetch_add(&gDiagLines, 1u, __ATOMIC_RELAXED) >= NUWA_DIAG_MAX_LINES) return;
+    char buf[384];
     struct timespec ts = {0, 0};
     clock_gettime(CLOCK_REALTIME, &ts);
-    int n = snprintf(buf, sizeof(buf), "%ld.%03ld %s[%d] ", (long)ts.tv_sec,
-                     (long)(ts.tv_nsec / 1000000), getprogname() ?: "?", getpid());
-    if (n < 0 || n >= (int)sizeof(buf)) return;
+    int n = snprintf(buf, sizeof(buf), "%ld.%03ld [%s] ", (long)ts.tv_sec,
+                     (long)(ts.tv_nsec / 1000000), getprogname() ?: "?");
+    if (n < 0 || n >= (int)sizeof(buf) - 2) return;
     va_list ap;
     va_start(ap, fmt);
-    int m = vsnprintf(buf + n, sizeof(buf) - (size_t)n - 1, fmt, ap);
+    int m = vsnprintf(buf + n, sizeof(buf) - (size_t)n - 2, fmt, ap);
     va_end(ap);
     if (m < 0) return;
     size_t len = strlen(buf);
@@ -64,28 +73,77 @@ static void nuwa_logf(const char *fmt, ...) {
         buf[len++] = '\n';
         buf[len] = '\0';
     }
-    os_unfair_lock_lock(&l);
-    static int udp_fd = -1;
-    if (udp_fd < 0) udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (udp_fd >= 0) {
-        struct sockaddr_in sa = {};
-        sa.sin_family = AF_INET;
-        sa.sin_port = htons(19999);
-        sa.sin_addr.s_addr = inet_addr("192.168.1.2");
-        ssize_t s = sendto(udp_fd, buf, len, 0, (struct sockaddr *)&sa, sizeof(sa));
-        (void)s;
-    }
-    int fd = open("/private/var/mobile/Library/Logs/nuwa_appleid.log",
-                  O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (fd < 0) {
-        fd = open("/private/var/log/nuwa_appleid.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    os_unfair_lock_lock(&gDiagLock);
+    const char *dp = getprogname();
+    int fd = -1;
+    if (dp && !strcmp(dp, "akd")) {
+        fd = open("/private/var/mobile/Library/Caches/com.apple.akd/nuwa_appleid_diag.log",
+                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+    } else {
+        fd = open(NUWA_DIAG_LOG_PATH,
+                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+        if (fd < 0) {
+            fd = open("/private/var/mobile/Library/Caches/com.apple.AppleAccount/nuwa_appleid_diag.log",
+                      O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+        }
     }
     if (fd >= 0) {
-        ssize_t w = write(fd, buf, len);
-        (void)w;
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (geteuid() == 0 && st.st_uid == 0) {
+                (void)fchown(fd, 501, 501);
+            }
+            if (st.st_size < NUWA_DIAG_MAX_BYTES) {
+                ssize_t w = write(fd, buf, len);
+                (void)w;
+            }
+        }
         close(fd);
     }
-    os_unfair_lock_unlock(&l);
+    os_unfair_lock_unlock(&gDiagLock);
+}
+
+#define nuwa_logf nuwa_diag_write_line
+
+static bool nuwa_proc_is_auth_client(void) {
+    const char *p = getprogname();
+    if (!p) return false;
+    return !strcmp(p, "akd") || !strcmp(p, "Preferences") ||
+           !strcmp(p, "appleaccountd") || !strcmp(p, "accountsd");
+}
+
+static bool nuwa_url_is_gsa_str(NSString *host, NSString *urlStr) {
+    if (!host && !urlStr) return false;
+    if ([host hasSuffix:@"gsa.apple.com"] || [host hasSuffix:@"gsas.apple.com"] ||
+        [host hasSuffix:@"idmsa.apple.com"]) {
+        return true;
+    }
+    return urlStr && [urlStr containsString:@"/grandslam/GsService2"];
+}
+
+static bool nuwa_url_is_icloud_host_str(NSString *host) {
+    if (!host || host.length == 0) return false;
+    return [host isEqualToString:@"icloud.com"] || [host hasSuffix:@".icloud.com"];
+}
+
+static bool nuwa_url_is_aa_token_exchange(NSString *urlStr) {
+    if (!urlStr || urlStr.length == 0) return false;
+    return [urlStr containsString:@"/setup/signin/v2/login"] ||
+           [urlStr containsString:@"/setup/iosbuddy/loginDelegates"] ||
+           [urlStr containsString:@"/setup/iosbuddy/loginOrCreateDelegates"];
+}
+
+static void nuwa_format_host_path(NSURL *url, char *hostOut, size_t hostCap,
+                                  char *pathOut, size_t pathCap) {
+    if (hostOut && hostCap) {
+        NSString *h = url.host ?: @"none";
+        strlcpy(hostOut, h.UTF8String ?: "none", hostCap);
+    }
+    if (pathOut && pathCap) {
+        NSString *p = url.path ?: @"/";
+        if (p.length == 0) p = @"/";
+        strlcpy(pathOut, p.UTF8String ?: "/", pathCap);
+    }
 }
 
 static const char *kAbsintheRequestsJson =
@@ -331,6 +389,11 @@ static NSString *nuwa_anisette_base_url(void) {
     while (urlStr.length > 1 && [urlStr hasSuffix:@"/"]) {
         urlStr = [urlStr substringToIndex:urlStr.length - 1];
     }
+    if ([urlStr hasSuffix:@"/v1/headers"]) {
+        urlStr = [urlStr substringToIndex:urlStr.length - 11];
+    } else if ([urlStr hasSuffix:@"/anisette"]) {
+        urlStr = [urlStr substringToIndex:urlStr.length - 9];
+    }
     return urlStr;
 }
 
@@ -385,11 +448,77 @@ static NSData *nuwa_http_get_sync(NSString *urlStr, int timeout_ms, long *status
     return respData;
 }
 
+static os_unfair_lock gAniBackoffLock = OS_UNFAIR_LOCK_INIT;
+static int64_t gAniBackoffUntilMs = 0;
+static int64_t gAniBackoffStepMs = 2000;
+
+static os_unfair_lock gGsaCacheLock = OS_UNFAIR_LOCK_INIT;
+static int64_t gGsaCacheTsMs = 0;
+static NSString *gGsaCachedCi = nil;
+static NSString *gGsaCachedDid = nil;
+static NSString *gGsaCachedLu = nil;
+
+static void nuwa_gsa_cache_invalidate(void) {
+    os_unfair_lock_lock(&gGsaCacheLock);
+    gGsaCacheTsMs = 0;
+    gGsaCachedCi = nil;
+    gGsaCachedDid = nil;
+    gGsaCachedLu = nil;
+    os_unfair_lock_unlock(&gGsaCacheLock);
+}
+
+static void nuwa_gsa_cache_store(NSDictionary *dict) {
+    if (!dict) return;
+    NSString *ci = dict[@"X-Redwood-GSA-Client-Info"];
+    if (![ci isKindOfClass:NSString.class] || ci.length == 0) ci = dict[@"X-MMe-Client-Info"];
+    NSString *did = dict[@"X-Redwood-GSA-Device-Id"];
+    if (![did isKindOfClass:NSString.class] || did.length == 0) did = dict[@"X-Mme-Device-Id"];
+    NSString *lu = dict[@"X-Apple-I-MD-LU"];
+    if (![ci isKindOfClass:NSString.class] || ci.length == 0 ||
+        ![did isKindOfClass:NSString.class] || did.length == 0) {
+        return;
+    }
+    os_unfair_lock_lock(&gGsaCacheLock);
+    gGsaCachedCi = [ci copy];
+    gGsaCachedDid = [did copy];
+    gGsaCachedLu = ([lu isKindOfClass:NSString.class] && lu.length > 0) ? [lu copy] : nil;
+    gGsaCacheTsMs = nuwa_mono_ms();
+    os_unfair_lock_unlock(&gGsaCacheLock);
+}
+
 static NSDictionary *nuwa_fetch_unicorn_anisette_once(int timeout_ms) {
+    int64_t now = nuwa_mono_ms();
+    os_unfair_lock_lock(&gAniBackoffLock);
+    bool backedOff = (gAniBackoffUntilMs > 0 && now < gAniBackoffUntilMs);
+    os_unfair_lock_unlock(&gAniBackoffLock);
+    if (backedOff) return nil;
+
     NSString *urlStr = [nuwa_anisette_base_url() stringByAppendingString:@"/v1/headers"];
     long httpCode = 0;
-    NSData *respData = nuwa_http_get_sync(urlStr, timeout_ms, &httpCode);
-    if (httpCode != 200 || respData.length == 0) return nil;
+    NSData *respData = nil;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        httpCode = 0;
+        respData = nuwa_http_get_sync(urlStr, timeout_ms, &httpCode);
+        if (httpCode != 0 || attempt >= 1) break;
+        usleep(150000);
+    }
+    if (httpCode == 0 || httpCode == 503) {
+        os_unfair_lock_lock(&gAniBackoffLock);
+        gAniBackoffUntilMs = nuwa_mono_ms() + gAniBackoffStepMs;
+        if (gAniBackoffStepMs < 16000) gAniBackoffStepMs *= 2;
+        if (gAniBackoffStepMs > 16000) gAniBackoffStepMs = 16000;
+        os_unfair_lock_unlock(&gAniBackoffLock);
+        return nil;
+    }
+    os_unfair_lock_lock(&gAniBackoffLock);
+    gAniBackoffUntilMs = 0;
+    gAniBackoffStepMs = 2000;
+    os_unfair_lock_unlock(&gAniBackoffLock);
+
+    if (httpCode != 200 || respData.length == 0) {
+        nuwa_diag_write_line("ani_fail st=%ld len=%lu", httpCode, (unsigned long)respData.length);
+        return nil;
+    }
     id obj = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
     if ([obj isKindOfClass:NSDictionary.class]) {
         NSDictionary *dict = (NSDictionary *)obj;
@@ -398,10 +527,19 @@ static NSDictionary *nuwa_fetch_unicorn_anisette_once(int timeout_ms) {
         BOOL hasAdi = [otp isKindOfClass:NSString.class] && [(NSString *)otp length] > 0 &&
                       [mid isKindOfClass:NSString.class] && [(NSString *)mid length] > 0;
         if (hasAdi || [dict[@"ok"] boolValue]) {
+            nuwa_gsa_cache_store(dict);
+            static uint32_t gAniOkLogs = 0;
+            if (__atomic_fetch_add(&gAniOkLogs, 1u, __ATOMIC_RELAXED) < 8u) {
+                NSString *ri = [dict[@"X-Apple-I-MD-RINFO"] isKindOfClass:NSString.class] ? dict[@"X-Apple-I-MD-RINFO"] : @"";
+                NSString *ci = [dict[@"X-Redwood-GSA-Client-Info"] isKindOfClass:NSString.class] ? dict[@"X-Redwood-GSA-Client-Info"] : @"";
+                NSString *did = [dict[@"X-Redwood-GSA-Device-Id"] isKindOfClass:NSString.class] ? dict[@"X-Redwood-GSA-Device-Id"] : @"";
+                nuwa_diag_write_line("ani_ok rinfo=%s ci=%lu did=%lu",
+                                     ri.UTF8String ?: "", (unsigned long)ci.length, (unsigned long)did.length);
+            }
             return dict;
         }
     }
-    nuwa_logf("ani headers parse fail len=%lu", (unsigned long)respData.length);
+    nuwa_diag_write_line("ani headers parse fail len=%lu", (unsigned long)respData.length);
     return nil;
 }
 
@@ -414,6 +552,34 @@ static NSDictionary *nuwa_fetch_unicorn_anisette(void) {
     NSDictionary *dict = nuwa_fetch_unicorn_anisette_once(18000);
     t_nuwa_ani_fetch--;
     return dict;
+}
+
+static BOOL nuwa_get_cached_gsa_identity(NSString *__autoreleasing *ciOut,
+                                         NSString *__autoreleasing *didOut,
+                                         NSString *__autoreleasing *luOut) {
+    int64_t now = nuwa_mono_ms();
+    os_unfair_lock_lock(&gGsaCacheLock);
+    bool fresh = (gGsaCacheTsMs > 0 && now >= gGsaCacheTsMs && (now - gGsaCacheTsMs) < 60000 &&
+                  gGsaCachedCi.length > 0 && gGsaCachedDid.length > 0);
+    if (fresh) {
+        if (ciOut) *ciOut = gGsaCachedCi;
+        if (didOut) *didOut = gGsaCachedDid;
+        if (luOut) *luOut = gGsaCachedLu;
+    }
+    os_unfair_lock_unlock(&gGsaCacheLock);
+    if (fresh) return YES;
+
+    NSDictionary *ani = nuwa_fetch_unicorn_anisette();
+    if (!ani) return NO;
+    os_unfair_lock_lock(&gGsaCacheLock);
+    bool ok = (gGsaCachedCi.length > 0 && gGsaCachedDid.length > 0);
+    if (ok) {
+        if (ciOut) *ciOut = gGsaCachedCi;
+        if (didOut) *didOut = gGsaCachedDid;
+        if (luOut) *luOut = gGsaCachedLu;
+    }
+    os_unfair_lock_unlock(&gGsaCacheLock);
+    return ok;
 }
 
 static os_unfair_lock gAniReprovLock = OS_UNFAIR_LOCK_INIT;
@@ -433,7 +599,8 @@ static BOOL nuwa_trigger_anisette_reprovision(const char *reason) {
         long st = 0;
         NSData *d = nuwa_http_get_sync(urlStr, 18000, &st);
         BOOL ok = (st == 200 && d.length > 0);
-        nuwa_logf("ani reprovision %s st=%ld ok=%d", reason ?: "?", st, ok ? 1 : 0);
+        nuwa_gsa_cache_invalidate();
+        nuwa_diag_write_line("ani reprovision %s st=%ld ok=%d", reason ?: "?", st, ok ? 1 : 0);
         if (ok) return YES;
     }
     return nuwa_fetch_unicorn_anisette() != nil;
@@ -446,77 +613,344 @@ static NSString *nuwa_iso_utc_now(void) {
     return [df stringFromDate:[NSDate date]];
 }
 
+static id nuwa_aa_align_req_obj(id reqObj, const char *tag);
+
 static NSURLRequest *nuwa_aa_url_request(id self, SEL _cmd) {
     auto orig = (NSURLRequest *(*)(id, SEL))gOrigAaUrlRequest;
     NSURLRequest *req = orig(self, _cmd);
     if (!req || !req.URL) return req;
-    NSString *urlStr = req.URL.absoluteString ?: @"";
-    if ([urlStr containsString:@"icloud.com"] || [urlStr containsString:@"apple.com"]) {
-        NSMutableURLRequest *mreq = [req isKindOfClass:NSMutableURLRequest.class]
-            ? (NSMutableURLRequest *)req : [req mutableCopy];
-        BOOL rewritten = NO;
-        // Round 141: Do NOT rewrite /setup/signin/v2/login; test native absd + fairplayd.H2
-        NSArray *hdrKeys = [mreq.allHTTPHeaderFields.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        NSString *bodyKeys = @"";
-        if (mreq.HTTPBody.length > 0 && mreq.HTTPBody.length < 8192) {
-            id plist = [NSPropertyListSerialization propertyListWithData:mreq.HTTPBody options:0 format:nil error:nil];
-            if ([plist isKindOfClass:NSDictionary.class]) {
-                NSArray *ks = [[(NSDictionary *)plist allKeys] sortedArrayUsingSelector:@selector(compare:)];
-                bodyKeys = [ks componentsJoinedByString:@","];
-            }
-        }
-        os_log(gLog, "NuwaAppleID: AARequest(native) method=%{public}@ bodyLen=%lu bodyKeys=%{public}@ url=%{public}@ hdrs=%{public}@",
-               mreq.HTTPMethod ?: @"GET", (unsigned long)mreq.HTTPBody.length, bodyKeys,
-               urlStr, [hdrKeys componentsJoinedByString:@","]);
-        return mreq;
+    if (nuwa_proc_is_auth_client() && nuwa_url_is_icloud_host_str(req.URL.host)) {
+        return nuwa_aa_align_req_obj(req, "AAReqAlign");
     }
     return req;
 }
 
+static bool nuwa_is_allowed_nac_ipv4(const char *ipStr) {
+    struct in_addr ina = {};
+    if (!ipStr || inet_pton(AF_INET, ipStr, &ina) != 1) return false;
+    uint32_t h = ntohl(ina.s_addr);
+    if ((h & 0xFF000000u) == 0x7F000000u) return true; // 127.0.0.0/8
+    if ((h & 0xFF000000u) == 0x0A000000u) return true; // 10.0.0.0/8
+    if ((h & 0xFFF00000u) == 0xAC100000u) return true; // 172.16.0.0/12
+    if ((h & 0xFFFF0000u) == 0xC0A80000u) return true; // 192.168.0.0/16
+    return false;
+}
+
+static bool nuwa_is_valid_nonce_char(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+struct NuwaNacConf {
+    bool enabled;
+    bool diag;
+    char ip[32];
+    uint16_t port;
+    char nonce[132];
+};
+
+static os_unfair_lock gNacConfLock = OS_UNFAIR_LOCK_INIT;
+static int64_t gNacConfTsMs = 0;
+static struct NuwaNacConf gNacConfCached = {};
+
+static os_unfair_lock gNacBackoffLock = OS_UNFAIR_LOCK_INIT;
+static int64_t gNacBackoffUntilMs = 0;
+static int64_t gNacBackoffStepMs = 2000;
+
+static void nuwa_trim_ascii(char *s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+    char *p = s;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static bool nuwa_read_nac_conf(struct NuwaNacConf *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    int64_t now = nuwa_mono_ms();
+    os_unfair_lock_lock(&gNacConfLock);
+    bool fresh = (gNacConfTsMs > 0 && now >= gNacConfTsMs && (now - gNacConfTsMs) < 5000);
+    if (fresh) *out = gNacConfCached;
+    os_unfair_lock_unlock(&gNacConfLock);
+    if (fresh) return out->enabled;
+
+    struct NuwaNacConf parsed = {};
+    parsed.enabled = true;
+    int fd = open("/private/var/hakios_sapd/nac_signer.conf",
+                  O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st = {};
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            (st.st_mode & 0022) == 0 && st.st_size > 0 && st.st_size <= 512) {
+            char raw[513] = {};
+            ssize_t n = read(fd, raw, 512);
+            if (n > 0) {
+                raw[n] = '\0';
+                char *save = NULL;
+                for (char *line = strtok_r(raw, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+                    nuwa_trim_ascii(line);
+                    if (!line[0] || line[0] == '#') continue;
+                    if (strncmp(line, "endpoint=", 9) == 0) {
+                        char *ep = line + 9;
+                        nuwa_trim_ascii(ep);
+                        char *colon = strrchr(ep, ':');
+                        if (colon && colon > ep && colon[1] != '\0') {
+                            *colon = '\0';
+                            char *endp = NULL;
+                            unsigned long port = strtoul(colon + 1, &endp, 10);
+                            if (endp && *endp == '\0' && port >= 1ul && port <= 65535ul &&
+                                nuwa_is_allowed_nac_ipv4(ep)) {
+                                strlcpy(parsed.ip, ep, sizeof(parsed.ip));
+                                parsed.port = (uint16_t)port;
+                            }
+                        }
+                    } else if (strncmp(line, "nonce=", 6) == 0) {
+                        char *nc = line + 6;
+                        nuwa_trim_ascii(nc);
+                        size_t nlen = strlen(nc);
+                        bool ok = (nlen >= 8 && nlen <= 128);
+                        for (size_t i = 0; i < nlen && ok; ++i) {
+                            if (!nuwa_is_valid_nonce_char(nc[i])) ok = false;
+                        }
+                        if (ok) strlcpy(parsed.nonce, nc, sizeof(parsed.nonce));
+                    } else if (strncmp(line, "enabled=", 8) == 0) {
+                        parsed.enabled = (atoi(line + 8) != 0);
+                    } else if (strncmp(line, "diag=", 5) == 0) {
+                        parsed.diag = (atoi(line + 5) != 0);
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+    if (parsed.ip[0] == '\0' || parsed.port == 0 || parsed.nonce[0] == '\0') {
+        parsed.enabled = false;
+    }
+    os_unfair_lock_lock(&gNacConfLock);
+    gNacConfCached = parsed;
+    gNacConfTsMs = now;
+    os_unfair_lock_unlock(&gNacConfLock);
+    *out = parsed;
+    return out->enabled;
+}
+
+static bool nuwa_poll_fd(int fd, short events, int64_t deadlineMs) {
+    for (;;) {
+        int64_t rem = deadlineMs - nuwa_mono_ms();
+        if (rem <= 0) return false;
+        struct pollfd pfd = { fd, events, 0 };
+        int rc = poll(&pfd, 1, (int)(rem > 10000 ? 10000 : rem));
+        if (rc > 0) return true;
+        if (rc == 0) return false;
+        if (errno != EINTR) return false;
+    }
+}
+
+static bool nuwa_send_all(int fd, const uint8_t *buf, size_t len, int64_t deadlineMs, int *errOut) {
+    size_t sent = 0;
+    while (sent < len) {
+        if (!nuwa_poll_fd(fd, POLLOUT, deadlineMs)) {
+            if (errOut) *errOut = ETIMEDOUT;
+            return false;
+        }
+        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+        if (errOut) *errOut = (n < 0) ? errno : EPIPE;
+        return false;
+    }
+    return true;
+}
+
 static NSData *nuwa_relay_absinthe_sign(NSData *payload) {
-    if (!payload) return nil;
+    if (!payload || payload.length == 0 || payload.length > 1048576u) return nil;
+    struct NuwaNacConf conf = {};
+    if (!nuwa_read_nac_conf(&conf)) return nil;
+
+    int64_t now = nuwa_mono_ms();
+    os_unfair_lock_lock(&gNacBackoffLock);
+    bool backedOff = (gNacBackoffUntilMs > 0 && now < gNacBackoffUntilMs);
+    os_unfair_lock_unlock(&gNacBackoffLock);
+    if (backedOff) return nil;
+
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return nil;
-    struct timeval tv = {10, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (fd < 0) {
+        nuwa_diag_write_line("nac_relay http=0 in=%lu out=0 err=%d", (unsigned long)payload.length, errno);
+        return nil;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(16969);
-    inet_pton(AF_INET, "192.168.1.25", &addr.sin_addr);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    addr.sin_port = htons(conf.port);
+    if (inet_pton(AF_INET, conf.ip, &addr.sin_addr) != 1) {
         close(fd);
         return nil;
     }
-    char hdr[256];
+    int connErr = 0;
+    int64_t connDeadline = nuwa_mono_ms() + 8000;
+    int crc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (crc < 0 && errno != EINPROGRESS) {
+        connErr = errno;
+    } else if (crc < 0) {
+        if (!nuwa_poll_fd(fd, POLLOUT, connDeadline)) {
+            connErr = ETIMEDOUT;
+        } else {
+            socklen_t sl = sizeof(connErr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &connErr, &sl) != 0) connErr = errno;
+        }
+    }
+    if (connErr != 0) {
+        close(fd);
+        os_unfair_lock_lock(&gNacBackoffLock);
+        gNacBackoffUntilMs = nuwa_mono_ms() + gNacBackoffStepMs;
+        if (gNacBackoffStepMs < 15000) gNacBackoffStepMs *= 2;
+        if (gNacBackoffStepMs > 15000) gNacBackoffStepMs = 15000;
+        os_unfair_lock_unlock(&gNacBackoffLock);
+        nuwa_diag_write_line("nac_relay http=0 in=%lu out=0 err=%d", (unsigned long)payload.length, connErr);
+        return nil;
+    }
+
+    char hdr[512];
     int hl = snprintf(hdr, sizeof(hdr),
-                      "POST /absinthe-sign HTTP/1.1\r\nHost: 192.168.1.25:16969\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                      "POST /nac HTTP/1.1\r\n"
+                      "Host: %s:%u\r\n"
+                      "X-Nac-Nonce: %s\r\n"
+                      "Content-Type: application/octet-stream\r\n"
+                      "Content-Length: %lu\r\n"
+                      "Connection: close\r\n\r\n",
+                      conf.ip, (unsigned)conf.port, conf.nonce,
                       (unsigned long)payload.length);
-    send(fd, hdr, (size_t)hl, 0);
-    if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
+    int64_t ioDeadline = nuwa_mono_ms() + 10000;
+    int ioErr = 0;
+    bool sentOk = (hl > 0 && hl < (int)sizeof(hdr)) &&
+                  nuwa_send_all(fd, (const uint8_t *)hdr, (size_t)hl, ioDeadline, &ioErr) &&
+                  nuwa_send_all(fd, (const uint8_t *)payload.bytes, payload.length, ioDeadline, &ioErr);
+    if (!sentOk) {
+        close(fd);
+        os_unfair_lock_lock(&gNacBackoffLock);
+        gNacBackoffUntilMs = nuwa_mono_ms() + gNacBackoffStepMs;
+        if (gNacBackoffStepMs < 15000) gNacBackoffStepMs *= 2;
+        if (gNacBackoffStepMs > 15000) gNacBackoffStepMs = 15000;
+        os_unfair_lock_unlock(&gNacBackoffLock);
+        nuwa_diag_write_line("nac_relay http=0 in=%lu out=0 err=%d", (unsigned long)payload.length, ioErr);
+        return nil;
+    }
+
     NSMutableData *resp = [NSMutableData data];
-    char buf[2048];
-    ssize_t n;
-    while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
-        [resp appendBytes:buf length:(NSUInteger)n];
+    uint8_t buf[2048];
+    const size_t maxResp = 65536u;
+    long contentLen = -1;
+    NSUInteger hdrEnd = NSNotFound;
+    for (;;) {
+        if (!nuwa_poll_fd(fd, POLLIN, ioDeadline)) {
+            if (resp.length == 0) ioErr = ETIMEDOUT;
+            break;
+        }
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            if (resp.length + (size_t)n > maxResp) {
+                ioErr = EMSGSIZE;
+                break;
+            }
+            [resp appendBytes:buf length:(NSUInteger)n];
+            if (hdrEnd == NSNotFound) {
+                NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
+                NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
+                if (r.location != NSNotFound) {
+                    hdrEnd = NSMaxRange(r);
+                    NSString *hdrStr = [[NSString alloc] initWithBytes:resp.bytes length:r.location encoding:NSASCIIStringEncoding];
+                    if (hdrStr) {
+                        for (NSString *hline in [hdrStr componentsSeparatedByString:@"\r\n"]) {
+                            if ([hline.lowercaseString hasPrefix:@"content-length:"]) {
+                                NSString *v = [[hline substringFromIndex:15] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                                contentLen = strtol(v.UTF8String ?: "", NULL, 10);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (hdrEnd != NSNotFound && contentLen >= 0 && resp.length >= hdrEnd + (NSUInteger)contentLen) {
+                break;
+            }
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+        ioErr = errno;
+        break;
     }
     close(fd);
-    NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
-    NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
-    if (r.location == NSNotFound) return nil;
-    NSData *sig = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
-    return sig.length > 0 ? sig : nil;
+
+    long httpCode = 0;
+    NSData *sig = nil;
+    if (hdrEnd != NSNotFound) {
+        NSString *statusLine = [[NSString alloc] initWithBytes:resp.bytes length:MIN((NSUInteger)32, hdrEnd) encoding:NSASCIIStringEncoding];
+        if (statusLine) {
+            const char *sp = strchr(statusLine.UTF8String ?: "", ' ');
+            if (sp) httpCode = strtol(sp + 1, NULL, 10);
+        }
+        if (httpCode == 200) {
+            NSUInteger avail = resp.length - hdrEnd;
+            NSUInteger bodyLen = (contentLen >= 0 && (NSUInteger)contentLen <= avail) ? (NSUInteger)contentLen : avail;
+            if (bodyLen >= 1 && bodyLen <= 32768) {
+                sig = [resp subdataWithRange:NSMakeRange(hdrEnd, bodyLen)];
+            }
+        }
+    }
+    if (sig.length > 0) {
+        os_unfair_lock_lock(&gNacBackoffLock);
+        gNacBackoffUntilMs = 0;
+        gNacBackoffStepMs = 2000;
+        os_unfair_lock_unlock(&gNacBackoffLock);
+    } else {
+        os_unfair_lock_lock(&gNacBackoffLock);
+        gNacBackoffUntilMs = nuwa_mono_ms() + gNacBackoffStepMs;
+        if (gNacBackoffStepMs < 15000) gNacBackoffStepMs *= 2;
+        if (gNacBackoffStepMs > 15000) gNacBackoffStepMs = 15000;
+        os_unfair_lock_unlock(&gNacBackoffLock);
+    }
+    nuwa_diag_write_line("nac_relay http=%ld in=%lu out=%lu err=%d",
+                         httpCode, (unsigned long)payload.length, (unsigned long)sig.length, ioErr);
+    return sig;
 }
 
 static void nuwa_aa_signer_sig_for_data(id self, SEL _cmd, NSData *data, void (^completion)(NSData *sig, NSError *err)) {
-    (void)self;
-    (void)_cmd;
+    struct NuwaNacConf conf = {};
+    if (!nuwa_read_nac_conf(&conf)) {
+        if (gOrigAaSigner) {
+            ((void (*)(id, SEL, NSData *, void (^)(NSData *, NSError *)))gOrigAaSigner)(self, _cmd, data, completion);
+        } else if (completion) {
+            completion(nil, nil);
+        }
+        return;
+    }
     NSData *copy = [data copy];
+    void (^cb)(NSData *, NSError *) = completion ? [completion copy] : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSData *sig = nuwa_relay_absinthe_sign(copy);
-        os_log(gLog, "NuwaAppleID: AAAbsintheSigner RELAY signed %lu bytes -> sigLen=%lu",
-               (unsigned long)copy.length, (unsigned long)sig.length);
-        if (completion) completion(sig, nil);
+        if (sig.length > 0) {
+            nuwa_diag_write_line("AAAbsintheSigner relay ok in=%lu out=%lu",
+                                 (unsigned long)copy.length, (unsigned long)sig.length);
+            if (cb) cb(sig, nil);
+            return;
+        }
+        nuwa_diag_write_line("AAAbsintheSigner relay fallback in=%lu", (unsigned long)copy.length);
+        if (gOrigAaSigner) {
+            ((void (*)(id, SEL, NSData *, void (^)(NSData *, NSError *)))gOrigAaSigner)(self, _cmd, copy, cb);
+        } else if (cb) {
+            cb(nil, nil);
+        }
     });
 }
 
@@ -533,25 +967,101 @@ static id nuwa_aa_serial_number(id self, SEL _cmd) {
     return @"C02FX24A4460";
 }
 
+static void nuwa_diag_extract_numeric(NSDictionary *dict, long *ecOut, long *stOut, long *ftOut, long *mcOut) {
+    if (![dict isKindOfClass:NSDictionary.class]) return;
+    id ec = dict[@"ec"];
+    id st = dict[@"status"];
+    id ft = dict[@"failureType"];
+    id mc = dict[@"messageCode"];
+    if ([ec respondsToSelector:@selector(integerValue)]) *ecOut = (long)[ec integerValue];
+    if ([st respondsToSelector:@selector(integerValue)]) *stOut = (long)[st integerValue];
+    if ([ft respondsToSelector:@selector(integerValue)]) *ftOut = (long)[ft integerValue];
+    if ([mc respondsToSelector:@selector(integerValue)]) *mcOut = (long)[mc integerValue];
+}
+
 static id nuwa_aa_response_init(id self, SEL _cmd, NSHTTPURLResponse *httpResp, NSData *data, BOOL isPlist) {
     auto orig = (id (*)(id, SEL, NSHTTPURLResponse *, NSData *, BOOL))gOrigAaResponseInit;
     id r = orig(self, _cmd, httpResp, data, isPlist);
     if (httpResp) {
-        NSString *urlStr = httpResp.URL.absoluteString ?: @"(nil)";
+        char host[64] = {}, path[96] = {};
+        nuwa_format_host_path(httpResp.URL, host, sizeof(host), path, sizeof(path));
         long code = (long)httpResp.statusCode;
-        NSString *preview = @"";
-        if (data.length > 0 && data.length < 4096) {
-            preview = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"<binary>";
-            preview = [[preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
-                       stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
-            if (preview.length > 480) preview = [preview substringToIndex:480];
-        }
         NSString *reason = httpResp.allHeaderFields[@"x-apple-reason-code"]
             ?: httpResp.allHeaderFields[@"X-Apple-Reason-Code"] ?: @"";
-        os_log(gLog, "NuwaAppleID: AAResponse status=%ld reason=%{public}@ url=%{public}@ len=%lu body=%{public}@",
-               code, reason, urlStr, (unsigned long)data.length, preview);
+        long ec = -9999, st = -9999, ft = -9999, mc = -9999;
+        if (data.length > 0 && data.length < 32768) {
+            id parsed = nil;
+            if (isPlist) {
+                parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+            } else {
+                parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (!parsed) {
+                    parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+                }
+            }
+            if ([parsed isKindOfClass:NSDictionary.class]) {
+                nuwa_diag_extract_numeric((NSDictionary *)parsed, &ec, &st, &ft, &mc);
+                if (st == -9999) {
+                    id inner = ((NSDictionary *)parsed)[@"Status"];
+                    if ([inner isKindOfClass:NSDictionary.class]) {
+                        nuwa_diag_extract_numeric((NSDictionary *)inner, &ec, &st, &ft, &mc);
+                    }
+                }
+            }
+        }
+        nuwa_diag_write_line("AAResp http=%ld host=%s path=%s rsn=%s ec=%ld st=%ld ft=%ld mc=%ld len=%lu",
+                             code, host, path, reason.UTF8String ?: "", ec, st, ft, mc, (unsigned long)data.length);
     }
     return r;
+}
+
+static IMP gOrigAaResponseInitMedia, gOrigAaLoginAcctParse;
+static BOOL gHookedAaResponseMedia, gHookedAaLoginAcctParse;
+
+static id nuwa_aa_response_init_media(id self, SEL _cmd, NSHTTPURLResponse *httpResp, NSData *data, NSString *mediaType) {
+    auto orig = (id (*)(id, SEL, NSHTTPURLResponse *, NSData *, NSString *))gOrigAaResponseInitMedia;
+    id r = orig(self, _cmd, httpResp, data, mediaType);
+    if (httpResp) {
+        char host[64] = {}, path[96] = {};
+        nuwa_format_host_path(httpResp.URL, host, sizeof(host), path, sizeof(path));
+        long code = (long)httpResp.statusCode;
+        NSString *reason = httpResp.allHeaderFields[@"x-apple-reason-code"]
+            ?: httpResp.allHeaderFields[@"X-Apple-Reason-Code"] ?: @"";
+        long ec = -9999, st = -9999, ft = -9999, mc = -9999;
+        if (data.length > 0 && data.length < 32768) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if (!parsed) parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+            if ([parsed isKindOfClass:NSDictionary.class]) {
+                nuwa_diag_extract_numeric((NSDictionary *)parsed, &ec, &st, &ft, &mc);
+            }
+        }
+        nuwa_diag_write_line("AARespM http=%ld host=%s path=%s rsn=%s ec=%ld st=%ld ft=%ld mc=%ld len=%lu",
+                             code, host, path, reason.UTF8String ?: "", ec, st, ft, mc, (unsigned long)data.length);
+    }
+    return r;
+}
+
+static void nuwa_aa_login_acct_parse(id self, SEL _cmd, NSInteger httpStatus, id responseBody) {
+    if (gOrigAaLoginAcctParse) {
+        ((void (*)(id, SEL, NSInteger, id))gOrigAaLoginAcctParse)(self, _cmd, httpStatus, responseBody);
+    }
+    long ec = -9999, st = -9999, ft = -9999, mc = -9999;
+    long mmSt = -9999;
+    if ([responseBody isKindOfClass:NSDictionary.class]) {
+        NSDictionary *rb = (NSDictionary *)responseBody;
+        nuwa_diag_extract_numeric(rb, &ec, &st, &ft, &mc);
+        id dels = rb[@"delegates"];
+        if ([dels isKindOfClass:NSDictionary.class]) {
+            id mm = ((NSDictionary *)dels)[@"com.apple.mobileme"];
+            if ([mm isKindOfClass:NSDictionary.class] && [((NSDictionary *)mm)[@"status"] respondsToSelector:@selector(integerValue)]) {
+                mmSt = (long)[((NSDictionary *)mm)[@"status"] integerValue];
+            }
+        }
+    }
+    struct NuwaNacConf conf = {};
+    (void)nuwa_read_nac_conf(&conf);
+    nuwa_diag_write_line("AALoginAcctResp http=%ld ec=%ld st=%ld ft=%ld mc=%ld mm_st=%ld nac=%d",
+                         (long)httpStatus, ec, st, ft, mc, mmSt, conf.enabled ? 1 : 0);
 }
 
 // ============================================================================
@@ -595,22 +1105,21 @@ static NSURLSessionDataTask *nuwa_ns_data_task_comp(id self, SEL _cmd, NSURLRequ
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsDataTaskComp)(self, _cmd, patched, completion);
 }
 
-static void nuwa_aa_dev_prov_add(id self, SEL _cmd, NSMutableURLRequest *req, BOOL sendEmpty) {
-    (void)self;
-    (void)_cmd;
-    (void)sendEmpty;
-    NSDictionary *ani = nuwa_fetch_unicorn_anisette();
-    if (ani && req) {
-        if (ani[@"X-Apple-I-MD"]) [req setValue:ani[@"X-Apple-I-MD"] forHTTPHeaderField:@"X-Apple-I-MD"];
-        if (ani[@"X-Apple-I-MD-M"]) [req setValue:ani[@"X-Apple-I-MD-M"] forHTTPHeaderField:@"X-Apple-I-MD-M"];
-        if (ani[@"X-Apple-I-MD-RINFO"]) [req setValue:ani[@"X-Apple-I-MD-RINFO"] forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
-        if (ani[@"X-Mme-Device-Id"]) [req setValue:ani[@"X-Mme-Device-Id"] forHTTPHeaderField:@"X-Mme-Device-Id"];
-        [req setValue:@"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7"
-            forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-        os_log(gLog, "NuwaAppleID: AADeviceProvisioningSession injected Unicorn ADI");
-        return;
+static NSDictionary *nuwa_aa_dev_prov_info(id self, SEL _cmd) {
+    Class cls = object_getClass(self);
+    Ivar dsid_ivar = cls ? class_getInstanceVariable(cls, "_dsid") : NULL;
+    if (dsid_ivar && ivar_getOffset(dsid_ivar) > 0 && object_getIvar(self, dsid_ivar) == nil) {
+        return nil;
     }
-    ((void (*)(id, SEL, NSMutableURLRequest *, BOOL))gOrigAaDevProvAdd)(self, _cmd, req, sendEmpty);
+    NSDictionary *ani = nuwa_fetch_unicorn_anisette();
+    NSString *mid = [ani[@"X-Apple-I-MD-M"] isKindOfClass:NSString.class] ? ani[@"X-Apple-I-MD-M"] : nil;
+    NSString *otp = [ani[@"X-Apple-I-MD"] isKindOfClass:NSString.class] ? ani[@"X-Apple-I-MD"] : nil;
+    if (mid.length > 0 && otp.length > 0) {
+        nuwa_diag_write_line("AADevProvInfo relay ok mid=%lu otp=%lu",
+                             (unsigned long)mid.length, (unsigned long)otp.length);
+        return @{ @"mid_data": mid, @"otp_data": otp };
+    }
+    return gOrigAaDevProvAdd ? ((NSDictionary *(*)(id, SEL))gOrigAaDevProvAdd)(self, _cmd) : nil;
 }
 
 static id nuwa_make_ak_anisette_data(NSDictionary **outDict) {
@@ -762,11 +1271,12 @@ static NSString *const kNuwaMdLuFallback = @"53B61E30966EFBBD6F15539294FF5FA753B
 static NSString *const kNuwaGsaClientInfoFallback = @"<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 
 static NSString *nuwa_ani_gsa_client_info(NSDictionary *ani) {
+    if (!ani) return nil;
     NSString *ci = ani[@"X-Redwood-GSA-Client-Info"];
     if ([ci isKindOfClass:NSString.class] && ci.length > 0) return ci;
     ci = ani[@"X-MMe-Client-Info"];
     if ([ci isKindOfClass:NSString.class] && ci.length > 0) return ci;
-    return kNuwaGsaClientInfoFallback;
+    return nil;
 }
 
 static NSString *nuwa_ani_gsa_device_id(NSDictionary *ani) {
@@ -815,23 +1325,30 @@ static id nuwa_get_ci_dict_value(NSDictionary *dict, NSString *key) {
 }
 
 static void nuwa_patch_gsa_header_dict(NSMutableDictionary *m, NSDictionary *ani, BOOL isGsa, BOOL isIcloudSetup) {
-    if (!m) return;
+    if (!m || !ani) return;
     nuwa_strip_baa_keys(m);
-    NSString *mdLu = ani[@"X-Apple-I-MD-LU"] ?: kNuwaMdLuFallback;
+    NSString *mdLu = [ani[@"X-Apple-I-MD-LU"] isKindOfClass:NSString.class] ? ani[@"X-Apple-I-MD-LU"] : nil;
     NSString *clientInfo = nuwa_ani_gsa_client_info(ani);
     NSString *devId = nuwa_ani_gsa_device_id(ani);
     NSString *srlNo = [ani[@"X-Apple-I-SRL-NO"] isKindOfClass:NSString.class]
         ? (NSString *)ani[@"X-Apple-I-SRL-NO"] : nil;
-    if (ani) {
-        if (ani[@"X-Apple-I-MD"]) nuwa_set_ci_dict_value(m, @"X-Apple-I-MD", ani[@"X-Apple-I-MD"]);
-        if (ani[@"X-Apple-I-MD-M"]) nuwa_set_ci_dict_value(m, @"X-Apple-I-MD-M", ani[@"X-Apple-I-MD-M"]);
-        if (ani[@"X-Apple-I-MD-RINFO"]) nuwa_set_ci_dict_value(m, @"X-Apple-I-MD-RINFO", ani[@"X-Apple-I-MD-RINFO"]);
+    static NSString *const kCopyAni[] = {
+        @"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
+        @"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone", @"X-Apple-Locale",
+    };
+    for (size_t i = 0; i < sizeof(kCopyAni) / sizeof(kCopyAni[0]); ++i) {
+        id v = ani[kCopyAni[i]];
+        if ([v isKindOfClass:NSString.class] && [(NSString *)v length] > 0) {
+            nuwa_set_ci_dict_value(m, kCopyAni[i], v);
+        }
     }
-    nuwa_set_ci_dict_value(m, @"X-Apple-I-MD-LU", mdLu);
+    if (mdLu.length > 0) {
+        nuwa_set_ci_dict_value(m, @"X-Apple-I-MD-LU", mdLu);
+    }
     if (isGsa || isIcloudSetup) {
         if (srlNo.length > 0) nuwa_set_ci_dict_value(m, @"X-Apple-I-SRL-NO", srlNo);
-        nuwa_set_ci_dict_value(m, @"X-MMe-Client-Info", clientInfo);
-        if (devId) {
+        if (clientInfo.length > 0) nuwa_set_ci_dict_value(m, @"X-MMe-Client-Info", clientInfo);
+        if (devId.length > 0) {
             nuwa_set_ci_dict_value(m, @"X-Mme-Device-Id", devId);
             nuwa_set_ci_dict_value(m, @"X-Apple-I-Provisioning-Device-Id", devId);
             if (isIcloudSetup) {
@@ -872,114 +1389,179 @@ static NSURLRequest *nuwa_patch_anisette_urlreq(NSURLRequest *req, NSDictionary 
     return mreq;
 }
 
-static NSDictionary *nuwa_patch_ak_headers(NSDictionary *origHdrs, NSURL *url) {
-    NSMutableDictionary *m = origHdrs ? [origHdrs mutableCopy] : [NSMutableDictionary dictionary];
-    NSDictionary *ani = nuwa_fetch_unicorn_anisette();
-    int used = 0;
+static void nuwa_apply_cached_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *ani, const char *tag) {
+    if (!mreq || !mreq.URL || !nuwa_proc_is_auth_client()) return;
+    NSString *host = mreq.URL.host ?: @"";
+    NSString *urlStr = mreq.URL.absoluteString ?: @"";
+    BOOL isGsa = nuwa_url_is_gsa_str(host, urlStr);
+    BOOL isIcloud = nuwa_url_is_icloud_host_str(host);
+    if (!isGsa && !isIcloud) return;
+    NSString *ci = nil, *did = nil, *lu = nil;
     if (ani) {
-        if (ani[@"X-Apple-I-MD"]) m[@"X-Apple-I-MD"] = ani[@"X-Apple-I-MD"];
-        if (ani[@"X-Apple-I-MD-M"]) m[@"X-Apple-I-MD-M"] = ani[@"X-Apple-I-MD-M"];
-        if (ani[@"X-Apple-I-MD-RINFO"]) m[@"X-Apple-I-MD-RINFO"] = ani[@"X-Apple-I-MD-RINFO"];
-        if (ani[@"X-Mme-Device-Id"]) m[@"X-Mme-Device-Id"] = ani[@"X-Mme-Device-Id"];
-        used = 1;
+        ci = nuwa_ani_gsa_client_info(ani);
+        did = nuwa_ani_gsa_device_id(ani);
+        lu = [ani[@"X-Apple-I-MD-LU"] isKindOfClass:NSString.class] ? ani[@"X-Apple-I-MD-LU"] : nil;
     }
-    NSString *urlStr = url.absoluteString ?: @"";
-    if ([urlStr containsString:@"/setup/prefpane/"] || [urlStr containsString:@"/setup/signin/"]) {
-        m[@"X-MMe-Client-Info"] = @"<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>";
+    if (ci.length == 0 || did.length == 0) {
+        (void)nuwa_get_cached_gsa_identity(&ci, &did, &lu);
     }
-    NSArray *ks = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
-    NSString *md = m[@"X-Apple-I-MD"];
-    NSString *mdm = m[@"X-Apple-I-MD-M"];
-    os_log(gLog, "NuwaAppleID: AKSessionHeaders adi=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ url=%{public}@ keys=%{public}@",
-           used, (unsigned long)md.length, (unsigned long)mdm.length,
-           m[@"X-Apple-I-MD-RINFO"] ?: @"", urlStr, [ks componentsJoinedByString:@","]);
-    return m;
+    if (ci.length == 0 || did.length == 0) return;
+    [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+    [mreq setValue:did forHTTPHeaderField:@"X-Mme-Device-Id"];
+    [mreq setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+    if (isIcloud) {
+        [mreq setValue:did forHTTPHeaderField:@"Device-UDID"];
+        [mreq setValue:did forHTTPHeaderField:@"X-Apple-Device-Id"];
+        if ([mreq valueForHTTPHeaderField:@"X-Client-UDID"] != nil) {
+            [mreq setValue:did forHTTPHeaderField:@"X-Client-UDID"];
+        }
+    }
+    if (lu.length > 0) [mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+    if (ani) {
+        static NSString *const kCopyAni[] = {
+            @"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
+            @"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone", @"X-Apple-Locale",
+        };
+        for (size_t i = 0; i < sizeof(kCopyAni) / sizeof(kCopyAni[0]); ++i) {
+            id v = ani[kCopyAni[i]];
+            if ([v isKindOfClass:NSString.class] && [(NSString *)v length] > 0) {
+                [mreq setValue:(NSString *)v forHTTPHeaderField:kCopyAni[i]];
+            }
+        }
+        if (isIcloud && ani[@"X-Apple-I-MD"] && ani[@"X-Apple-I-MD-M"]) {
+            [mreq setValue:ani[@"X-Apple-I-MD"] forHTTPHeaderField:@"X-Apple-MD"];
+            [mreq setValue:ani[@"X-Apple-I-MD-M"] forHTTPHeaderField:@"X-Apple-MD-M"];
+        }
+    }
+    char h[64] = {}, p[96] = {};
+    nuwa_format_host_path(mreq.URL, h, sizeof(h), p, sizeof(p));
+    nuwa_diag_write_line("%s host=%s path=%s aligned=1", tag ?: "align", h, p);
 }
 
-static void nuwa_ak_sess_gen_task(id self, SEL _cmd, NSURLSessionTask *task, void (^completion)(NSDictionary *, NSError *)) {
-    NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
-    void (^wrapped)(NSDictionary *, NSError *) = ^(NSDictionary *hdrs, NSError *err) {
-        NSDictionary *patched = nuwa_patch_ak_headers(hdrs, url);
-        if (completion) completion(patched, err);
-    };
-    ((void (*)(id, SEL, NSURLSessionTask *, void (^)(NSDictionary *, NSError *)))gOrigAkSessGenTask)(self, _cmd, task, wrapped);
+static IMP gOrigAkUrlSessHdrs, gOrigAkUrlSessReqOrHdrs, gOrigAkSessAppleIdHdrs;
+static BOOL gHookedAkUrlSessHdrs, gHookedAkUrlSessReqOrHdrs, gHookedAkSessAppleIdHdrs;
+
+static void nuwa_log_http_resp_diag(const char *tag, NSURL *url, NSURLResponse *resp, BOOL ok) {
+    char h[64] = {}, p[96] = {};
+    nuwa_format_host_path(url, h, sizeof(h), p, sizeof(p));
+    long code = 0;
+    NSString *mdAction = @"";
+    NSString *reason = @"";
+    if ([resp isKindOfClass:NSHTTPURLResponse.class]) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        code = (long)hr.statusCode;
+        mdAction = hr.allHeaderFields[@"X-Apple-I-MD-Action"]
+                ?: hr.allHeaderFields[@"x-apple-i-md-action"] ?: @"";
+        reason = hr.allHeaderFields[@"x-apple-reason-code"]
+              ?: hr.allHeaderFields[@"X-Apple-Reason-Code"] ?: @"";
+    }
+    nuwa_diag_write_line("%s ok=%d http=%ld host=%s path=%s act=%s rsn=%s",
+                         tag, ok ? 1 : 0, code, h, p,
+                         mdAction.UTF8String ?: "", reason.UTF8String ?: "");
 }
 
-static NSDictionary *nuwa_ak_sess_gen_req(id self, SEL _cmd, NSURLRequest *req, NSError **err) {
-    NSDictionary *hdrs = ((NSDictionary *(*)(id, SEL, NSURLRequest *, NSError **))gOrigAkSessGenReq)(self, _cmd, req, err);
-    return nuwa_patch_ak_headers(hdrs, req.URL);
+static NSDictionary *nuwa_ak_sess_appleid_hdrs_sync(id self, SEL _cmd, id req) {
+    NSDictionary *hdrs = gOrigAkSessAppleIdHdrs
+        ? ((NSDictionary *(*)(id, SEL, id))gOrigAkSessAppleIdHdrs)(self, _cmd, req) : nil;
+    if (!nuwa_proc_is_auth_client() || ![req isKindOfClass:NSURLRequest.class]) return hdrs;
+    NSURL *url = [(NSURLRequest *)req URL];
+    if (!url || (!nuwa_url_is_gsa_str(url.host, url.absoluteString) && !nuwa_url_is_icloud_host_str(url.host))) {
+        return hdrs;
+    }
+    bool hasMd = [hdrs isKindOfClass:NSDictionary.class] &&
+                 nuwa_get_ci_dict_value(hdrs, @"X-Apple-I-MD") != nil &&
+                 nuwa_get_ci_dict_value(hdrs, @"X-Apple-I-MD-M") != nil;
+    NSDictionary *ani = hasMd ? nil : nuwa_fetch_unicorn_anisette();
+    NSString *ci = nil, *did = nil, *lu = nil;
+    if (ani) {
+        ci = nuwa_ani_gsa_client_info(ani);
+        did = nuwa_ani_gsa_device_id(ani);
+        lu = ani[@"X-Apple-I-MD-LU"];
+    }
+    if (ci.length == 0 || did.length == 0) {
+        (void)nuwa_get_cached_gsa_identity(&ci, &did, &lu);
+    }
+    if (ci.length == 0 || did.length == 0) return hdrs;
+    NSMutableDictionary *m = [hdrs isKindOfClass:NSDictionary.class]
+        ? [hdrs mutableCopy] : [NSMutableDictionary dictionaryWithCapacity:10];
+    if (ani) nuwa_patch_gsa_header_dict(m, ani, YES, nuwa_url_is_icloud_host_str(url.host));
+    nuwa_set_ci_dict_value(m, @"X-MMe-Client-Info", ci);
+    nuwa_set_ci_dict_value(m, @"X-Mme-Device-Id", did);
+    nuwa_set_ci_dict_value(m, @"X-Apple-I-Provisioning-Device-Id", did);
+    if (lu.length > 0) nuwa_set_ci_dict_value(m, @"X-Apple-I-MD-LU", lu);
+    return [m copy];
 }
-
-static IMP gOrigAkUrlSessHdrs, gOrigAkUrlSessReqOrHdrs;
-static BOOL gHookedAkUrlSessHdrs, gHookedAkUrlSessReqOrHdrs;
 
 static void nuwa_ak_urlsess_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
                                  NSURLResponse *resp, void (^completion)(BOOL, NSDictionary *)) {
-    nuwa_logf("akurlsess enter url=%s", (task.currentRequest.URL ?: task.originalRequest.URL).absoluteString.UTF8String ?: "?");
     NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
+    if (!nuwa_proc_is_auth_client() ||
+        (!nuwa_url_is_gsa_str(url.host, url.absoluteString) && !nuwa_url_is_icloud_host_str(url.host))) {
+        ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, NSDictionary *)))gOrigAkUrlSessHdrs)(
+            self, _cmd, sess, task, resp, completion);
+        return;
+    }
     void (^wrapped)(BOOL, NSDictionary *) = ^(BOOL ok, NSDictionary *hdrs) {
-        nuwa_logf("akurlsess cb ok=%d", ok ? 1 : 0);
+        nuwa_log_http_resp_diag("akurlsess", url, resp, ok);
         NSMutableDictionary *m = hdrs ? [hdrs mutableCopy] : [NSMutableDictionary dictionary];
-        NSString *baaErr = m[@"x-apple-baa-error"] ?: m[@"X-Apple-BAA-Error"] ?: @"";
-        NSDictionary *ani = nuwa_fetch_unicorn_anisette();
-        nuwa_patch_anisette_hdr_dict(m, ani, url);
-        NSArray *ks = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        NSString *md = m[@"X-Apple-I-MD"];
-        NSString *mdm = m[@"X-Apple-I-MD-M"];
-        os_log(gLog, "NuwaAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ url=%{public}@ keys=%{public}@",
-               ok ? 1 : 0, baaErr, (unsigned long)md.length, (unsigned long)mdm.length,
-               m[@"X-Apple-I-MD-RINFO"] ?: @"",
-               url.absoluteString ?: @"", [ks componentsJoinedByString:@","]);
+        bool hasMd = nuwa_get_ci_dict_value(m, @"X-Apple-I-MD") != nil &&
+                     nuwa_get_ci_dict_value(m, @"X-Apple-I-MD-M") != nil;
+        NSDictionary *ani = hasMd ? nil : nuwa_fetch_unicorn_anisette();
+        if (ani) {
+            nuwa_patch_anisette_hdr_dict(m, ani, url);
+        } else {
+            NSString *ci = nil, *did = nil, *lu = nil;
+            if (nuwa_get_cached_gsa_identity(&ci, &did, &lu)) {
+                nuwa_set_ci_dict_value(m, @"X-MMe-Client-Info", ci);
+                nuwa_set_ci_dict_value(m, @"X-Mme-Device-Id", did);
+                nuwa_set_ci_dict_value(m, @"X-Apple-I-Provisioning-Device-Id", did);
+                if (lu.length > 0) nuwa_set_ci_dict_value(m, @"X-Apple-I-MD-LU", lu);
+            }
+        }
         if (completion) completion(ok, m);
-        nuwa_logf("akurlsess cb done");
     };
-    nuwa_logf("akurlsess orig-call");
     ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, NSDictionary *)))gOrigAkUrlSessHdrs)(
         self, _cmd, sess, task, resp, wrapped);
-    nuwa_logf("akurlsess orig-ret");
 }
 
 static void nuwa_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
                                         NSURLResponse *resp, void (^completion)(BOOL, id, id)) {
-    nuwa_logf("akurlsess reqor enter url=%s", (task.currentRequest.URL ?: task.originalRequest.URL).absoluteString.UTF8String ?: "?");
     NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
+    if (!nuwa_proc_is_auth_client() ||
+        (!nuwa_url_is_gsa_str(url.host, url.absoluteString) && !nuwa_url_is_icloud_host_str(url.host))) {
+        ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, id, id)))gOrigAkUrlSessReqOrHdrs)(
+            self, _cmd, sess, task, resp, completion);
+        return;
+    }
     void (^wrapped)(BOOL, id, id) = ^(BOOL ok, id arg1, id arg2) {
-        nuwa_logf("akurlsess reqor cb ok=%d a1=%s a2=%s", ok ? 1 : 0, object_getClassName(arg1), object_getClassName(arg2));
+        nuwa_log_http_resp_diag("akurlsess_reqor", url, resp, ok);
         id out1 = arg1;
         id out2 = arg2;
         if (ok) {
-            NSDictionary *ani = nuwa_fetch_unicorn_anisette();
+            NSDictionary *checkDict = [arg1 isKindOfClass:NSDictionary.class] ? (NSDictionary *)arg1
+                : ([arg2 isKindOfClass:NSDictionary.class] ? (NSDictionary *)arg2 : nil);
+            bool hasMd = checkDict && nuwa_get_ci_dict_value(checkDict, @"X-Apple-I-MD") != nil &&
+                         nuwa_get_ci_dict_value(checkDict, @"X-Apple-I-MD-M") != nil;
+            NSDictionary *ani = hasMd ? nil : nuwa_fetch_unicorn_anisette();
             if ([arg1 isKindOfClass:NSDictionary.class]) {
                 NSMutableDictionary *m = [(NSDictionary *)arg1 mutableCopy];
-                nuwa_patch_anisette_hdr_dict(m, ani, url);
+                if (ani) nuwa_patch_anisette_hdr_dict(m, ani, url);
                 out1 = [m copy];
             } else if ([arg1 isKindOfClass:NSURLRequest.class]) {
-                out1 = nuwa_patch_anisette_urlreq((NSURLRequest *)arg1, ani);
+                if (ani) out1 = nuwa_patch_anisette_urlreq((NSURLRequest *)arg1, ani);
             }
             if ([arg2 isKindOfClass:NSDictionary.class]) {
                 NSMutableDictionary *m = [(NSDictionary *)arg2 mutableCopy];
-                nuwa_patch_anisette_hdr_dict(m, ani, url);
+                if (ani) nuwa_patch_anisette_hdr_dict(m, ani, url);
                 out2 = [m copy];
             } else if ([arg2 isKindOfClass:NSURLRequest.class]) {
-                out2 = nuwa_patch_anisette_urlreq((NSURLRequest *)arg2, ani);
+                if (ani) out2 = nuwa_patch_anisette_urlreq((NSURLRequest *)arg2, ani);
             }
-            NSDictionary *logDict = [out1 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out1
-                : ([out2 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out2 : nil);
-            os_log(gLog, "NuwaAppleID: AKURLSessReqOrHdrs(clean) ok=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ url=%{public}@",
-                   ok ? 1 : 0,
-                   (unsigned long)[logDict[@"X-Apple-I-MD"] length],
-                   (unsigned long)[logDict[@"X-Apple-I-MD-M"] length],
-                   logDict[@"X-Apple-I-MD-RINFO"] ?: @"",
-                   logDict[@"X-Mme-Device-Id"] ?: @"",
-                   url.absoluteString ?: @"");
         }
         if (completion) completion(ok, out1, out2);
-        nuwa_logf("akurlsess reqor cb done");
     };
-    nuwa_logf("akurlsess reqor orig-call");
     ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, id, id)))gOrigAkUrlSessReqOrHdrs)(
         self, _cmd, sess, task, resp, wrapped);
-    nuwa_logf("akurlsess reqor orig-ret");
 }
 
 // ============================================================================
@@ -1628,13 +2210,15 @@ static id nuwa_aias_request_with_url(id self, SEL _cmd, id url, id data, id clie
     if ([url isKindOfClass:NSURL.class]) {
         NSString *urlStr = [(NSURL *)url absoluteString] ?: @"";
         NSString *host = [(NSURL *)url host] ?: @"";
-        if ([host hasSuffix:@"gsa.apple.com"] || [host hasSuffix:@"gsas.apple.com"] ||
-            [host hasSuffix:@"idmsa.apple.com"] || [urlStr containsString:@"/grandslam/GsService2"]) {
+        if (nuwa_url_is_gsa_str(host, urlStr)) {
+            int hasCpd = 0;
+            int aligned = 0;
             NSDictionary *ani = nuwa_fetch_unicorn_anisette();
             if (ani) {
                 NSString *gsaCi = nuwa_ani_gsa_client_info(ani);
                 NSString *gsaDevId = nuwa_ani_gsa_device_id(ani);
                 if (gsaCi.length > 0 && gsaDevId.length > 0) {
+                    aligned = 1;
                     effClientInfo = gsaCi;
                     NSMutableDictionary *mHdrs = [additionalHeaders isKindOfClass:NSDictionary.class]
                         ? [(NSDictionary *)additionalHeaders mutableCopy] : [NSMutableDictionary dictionary];
@@ -1644,13 +2228,14 @@ static id nuwa_aias_request_with_url(id self, SEL _cmd, id url, id data, id clie
                         NSDictionary *dd = (NSDictionary *)data;
                         id cpdObj = dd[@"cpd"];
                         if ([cpdObj isKindOfClass:NSDictionary.class]) {
+                            hasCpd = 1;
                             NSMutableDictionary *mData = [dd mutableCopy];
                             NSMutableDictionary *mCpd = [(NSDictionary *)cpdObj mutableCopy];
                             nuwa_strip_baa_keys(mCpd);
                             if (ani[@"X-Apple-I-MD"]) nuwa_set_ci_dict_value(mCpd, @"X-Apple-I-MD", ani[@"X-Apple-I-MD"]);
                             if (ani[@"X-Apple-I-MD-M"]) nuwa_set_ci_dict_value(mCpd, @"X-Apple-I-MD-M", ani[@"X-Apple-I-MD-M"]);
                             NSString *rinfo = ani[@"X-Apple-I-MD-RINFO"];
-                            if (rinfo) {
+                            if ([rinfo isKindOfClass:NSString.class] && rinfo.length > 0) {
                                 id prev = nuwa_get_ci_dict_value(mCpd, @"X-Apple-I-MD-RINFO");
                                 id rv = [prev isKindOfClass:NSNumber.class]
                                     ? @((unsigned long long)strtoull(rinfo.UTF8String, NULL, 10)) : (id)rinfo;
@@ -1663,56 +2248,451 @@ static id nuwa_aias_request_with_url(id self, SEL _cmd, id url, id data, id clie
                             if (nuwa_get_ci_dict_value(mCpd, @"X-MMe-Client-Info") != nil) {
                                 nuwa_set_ci_dict_value(mCpd, @"X-MMe-Client-Info", gsaCi);
                             }
-                            nuwa_set_ci_dict_value(mCpd, @"X-Apple-I-MD-LU", ani[@"X-Apple-I-MD-LU"] ?: kNuwaMdLuFallback);
-                            nuwa_set_ci_dict_value(mCpd, @"X-Apple-I-SRL-NO", ani[@"X-Apple-I-SRL-NO"] ?: @"0");
+                            NSString *lu = ani[@"X-Apple-I-MD-LU"];
+                            if ([lu isKindOfClass:NSString.class] && lu.length > 0) {
+                                nuwa_set_ci_dict_value(mCpd, @"X-Apple-I-MD-LU", lu);
+                            }
                             mData[@"cpd"] = [mCpd copy];
                             effData = [mData copy];
                         }
                     }
-                    os_log(gLog, "NuwaAppleID: AIASSession aligned GSA identity dev=%{public}@ url=%{public}@", gsaDevId, urlStr);
                 }
+            }
+            char h[64] = {}, p[96] = {};
+            nuwa_format_host_path((NSURL *)url, h, sizeof(h), p, sizeof(p));
+            nuwa_diag_write_line("aias enter host=%s path=%s cpd=%d aligned=%d", h, p, hasCpd, aligned);
+        }
+    }
+    return orig ? orig(self, _cmd, url, effData, effClientInfo, proxiedClientInfo,
+                       companionClientInfo, teamId, clientId, effAddHdrs) : nil;
+}
+
+static void nuwa_ak_add_anisette_hdrs(id self, SEL _cmd) {
+    if (nuwa_proc_is_auth_client() && [self isKindOfClass:NSMutableURLRequest.class]) {
+        NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+        NSURL *url = mreq.URL;
+        if (url && (nuwa_url_is_gsa_str(url.host, url.absoluteString) || nuwa_url_is_icloud_host_str(url.host))) {
+            NSDictionary *ani = nuwa_fetch_unicorn_anisette();
+            if (ani) {
+                nuwa_apply_cached_identity_to_mreq(mreq, ani, "ak_addAnisette");
+                return;
             }
         }
     }
-    const char *aiasU = [url isKindOfClass:NSURL.class] ? [[(NSURL *)url absoluteString] UTF8String]
-                       : ([url isKindOfClass:NSString.class] ? [(NSString *)url UTF8String] : "?");
-    nuwa_logf("aias enter url=%s", aiasU ?: "?");
-    nuwa_logf("aias orig-call");
-    id aiasRet = orig ? orig(self, _cmd, url, effData, effClientInfo, proxiedClientInfo,
-                       companionClientInfo, teamId, clientId, effAddHdrs) : nil;
-    nuwa_logf("aias orig-ret %p", aiasRet);
-    return aiasRet;
+    if (gOrigAkAddAnisette) ((void (*)(id, SEL))gOrigAkAddAnisette)(self, _cmd);
 }
 
-static void nuwa_akreq_patch_headers(id self, SEL _cmd, IMP orig) {
-    nuwa_logf("akreq enter sel=%s cls=%s", sel_getName(_cmd), object_getClassName(self));
-    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-    nuwa_logf("akreq orig-done sel=%s", sel_getName(_cmd));
-    if (![self isKindOfClass:NSMutableURLRequest.class]) return;
+static void nuwa_ak_add_attest_hdrs(id self, SEL _cmd) {
+    if (gOrigAkAddAttest) ((void (*)(id, SEL))gOrigAkAddAttest)(self, _cmd);
+    if (!nuwa_proc_is_auth_client() || ![self isKindOfClass:NSMutableURLRequest.class]) return;
     NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
     NSURL *url = mreq.URL;
-    if (!url) return;
-    NSString *host = url.host ?: @"";
-    NSString *u = url.absoluteString ?: @"";
-    BOOL isIcloud = [host isEqualToString:@"icloud.com"] || [host hasSuffix:@".icloud.com"];
-    BOOL isGsa = [host hasSuffix:@"gsa.apple.com"] || [host hasSuffix:@"gsas.apple.com"] ||
-                 [host hasSuffix:@"idmsa.apple.com"] || [u containsString:@"/grandslam/GsService2"];
-    BOOL isSetup = [u containsString:@"/setup/signin"] || [u containsString:@"/setup/prefpane"] ||
-                   [u containsString:@"/setup/iosbuddy"] || [u containsString:@"/setup/authenticate"];
-    if (!(isIcloud || isGsa || isSetup)) return;
-    NSMutableDictionary *m = mreq.allHTTPHeaderFields ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
+    if (!url || (!nuwa_url_is_gsa_str(url.host, url.absoluteString) && !nuwa_url_is_icloud_host_str(url.host))) return;
     NSDictionary *ani = nuwa_fetch_unicorn_anisette();
-    if (!ani) { nuwa_logf("akreq no-ani sel=%s", sel_getName(_cmd)); return; }
-    nuwa_patch_gsa_header_dict(m, ani, isGsa || isIcloud, isSetup || isIcloud);
-    mreq.allHTTPHeaderFields = m;
-    nuwa_logf("akreq done sel=%s", sel_getName(_cmd));
+    if (ani) nuwa_apply_cached_identity_to_mreq(mreq, ani, "ak_addAttest");
 }
 
-static void nuwa_ak_add_anisette_hdrs(id self, SEL _cmd) { nuwa_akreq_patch_headers(self, _cmd, gOrigAkAddAnisette); }
-static void nuwa_ak_add_attest_hdrs(id self, SEL _cmd) { nuwa_akreq_patch_headers(self, _cmd, gOrigAkAddAttest); }
-static void nuwa_ak_add_client_info_hdr(id self, SEL _cmd) { nuwa_akreq_patch_headers(self, _cmd, gOrigAkAddClientInfo); }
-static void nuwa_ak_add_device_udid_hdr(id self, SEL _cmd) { nuwa_akreq_patch_headers(self, _cmd, gOrigAkAddDeviceUDID); }
-static void nuwa_ak_add_prov_udid_hdr(id self, SEL _cmd) { nuwa_akreq_patch_headers(self, _cmd, gOrigAkAddProvUDID); }
+static void nuwa_ak_add_client_info_hdr(id self, SEL _cmd) {
+    if (gOrigAkAddClientInfo) ((void (*)(id, SEL))gOrigAkAddClientInfo)(self, _cmd);
+    if (!nuwa_proc_is_auth_client() || ![self isKindOfClass:NSMutableURLRequest.class]) return;
+    NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+    NSURL *url = mreq.URL;
+    if (!url || (!nuwa_url_is_gsa_str(url.host, url.absoluteString) && !nuwa_url_is_icloud_host_str(url.host))) return;
+    NSString *ci = nil;
+    if (nuwa_get_cached_gsa_identity(&ci, NULL, NULL) && ci.length > 0) {
+        [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+    }
+}
+
+static void nuwa_ak_add_device_udid_hdr(id self, SEL _cmd) {
+    if (gOrigAkAddDeviceUDID) ((void (*)(id, SEL))gOrigAkAddDeviceUDID)(self, _cmd);
+    if (!nuwa_proc_is_auth_client() || ![self isKindOfClass:NSMutableURLRequest.class]) return;
+    nuwa_apply_cached_identity_to_mreq((NSMutableURLRequest *)self, nil, "ak_addDeviceUDID");
+}
+
+static void nuwa_ak_add_prov_udid_hdr(id self, SEL _cmd) {
+    if (gOrigAkAddProvUDID) ((void (*)(id, SEL))gOrigAkAddProvUDID)(self, _cmd);
+    if (!nuwa_proc_is_auth_client() || ![self isKindOfClass:NSMutableURLRequest.class]) return;
+    NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+    NSURL *url = mreq.URL;
+    if (!url || (!nuwa_url_is_gsa_str(url.host, url.absoluteString) && !nuwa_url_is_icloud_host_str(url.host))) return;
+    NSString *did = nil;
+    if (nuwa_get_cached_gsa_identity(NULL, &did, NULL) && did.length > 0) {
+        [mreq setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+    }
+}
+
+/* ---- AKAnisetteProvisioningService XPC hooks (inside akd) ---- */
+static IMP gOrigSvcFetchCtx, gOrigSvcProvCtx, gOrigSvcSyncCtx, gOrigSvcLegacyCtx;
+static IMP gOrigSvcFetchDev, gOrigSvcProvDev, gOrigSvcSyncDev, gOrigSvcEraseDev;
+static IMP gOrigSvcResetId, gOrigSvcSetTimeAdj, gOrigSvcRefreshBaa, gOrigSvcLegacyDev;
+static IMP gOrigSvcAttReq, gOrigSvcAttDev;
+static BOOL gHookedSvcFetchCtx, gHookedSvcProvCtx, gHookedSvcSyncCtx, gHookedSvcLegacyCtx;
+static BOOL gHookedSvcFetchDev, gHookedSvcProvDev, gHookedSvcSyncDev, gHookedSvcEraseDev;
+static BOOL gHookedSvcResetId, gHookedSvcSetTimeAdj, gHookedSvcRefreshBaa, gHookedSvcLegacyDev;
+static BOOL gHookedSvcAttReq, gHookedSvcAttDev;
+
+static void nuwa_svc_fetch_ctx(id self, SEL _cmd, id ctx, BOOL prov, void (^completion)(id, NSError *)) {
+    nuwa_diag_write_line("svc fetch_ctx enter prov=%d", prov ? 1 : 0);
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id d = nuwa_make_ak_anisette_data(NULL);
+            if (d) { cb(d, nil); return; }
+            if (gOrigSvcFetchCtx) ((void (*)(id, SEL, id, BOOL, void (^)(id, NSError *)))gOrigSvcFetchCtx)(self, _cmd, ctx, prov, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigSvcFetchCtx) ((void (*)(id, SEL, id, BOOL, void (^)(id, NSError *)))gOrigSvcFetchCtx)(self, _cmd, ctx, prov, completion);
+}
+
+static void nuwa_svc_prov_ctx(id self, SEL _cmd, id ctx, void (^completion)(BOOL, NSError *)) {
+    nuwa_diag_write_line("svc prov_ctx enter");
+    if (completion) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (nuwa_fetch_unicorn_anisette() != nil) { cb(YES, nil); return; }
+            if (gOrigSvcProvCtx) ((void (*)(id, SEL, id, void (^)(BOOL, NSError *)))gOrigSvcProvCtx)(self, _cmd, ctx, cb);
+            else cb(NO, nil);
+        });
+        return;
+    }
+    if (gOrigSvcProvCtx) ((void (*)(id, SEL, id, void (^)(BOOL, NSError *)))gOrigSvcProvCtx)(self, _cmd, ctx, completion);
+}
+
+static void nuwa_svc_sync_ctx(id self, SEL _cmd, id ctx, id simData, void (^completion)(BOOL, NSError *)) {
+    nuwa_diag_write_line("svc sync_ctx enter");
+    if (completion) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (nuwa_fetch_unicorn_anisette() != nil) { cb(YES, nil); return; }
+            if (gOrigSvcSyncCtx) ((void (*)(id, SEL, id, id, void (^)(BOOL, NSError *)))gOrigSvcSyncCtx)(self, _cmd, ctx, simData, cb);
+            else cb(NO, nil);
+        });
+        return;
+    }
+    if (gOrigSvcSyncCtx) ((void (*)(id, SEL, id, id, void (^)(BOOL, NSError *)))gOrigSvcSyncCtx)(self, _cmd, ctx, simData, completion);
+}
+
+static void nuwa_svc_fetch_dev(id self, SEL _cmd, BOOL prov, id device, void (^completion)(id, NSError *)) {
+    nuwa_diag_write_line("svc fetch_dev enter prov=%d", prov ? 1 : 0);
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id d = nuwa_make_ak_anisette_data(NULL);
+            if (d) { cb(d, nil); return; }
+            if (gOrigSvcFetchDev) ((void (*)(id, SEL, BOOL, id, void (^)(id, NSError *)))gOrigSvcFetchDev)(self, _cmd, prov, device, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigSvcFetchDev) ((void (*)(id, SEL, BOOL, id, void (^)(id, NSError *)))gOrigSvcFetchDev)(self, _cmd, prov, device, completion);
+}
+
+static void nuwa_svc_prov_dev(id self, SEL _cmd, id device, void (^completion)(BOOL, NSError *)) {
+    nuwa_diag_write_line("svc prov_dev enter");
+    if (completion) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (nuwa_fetch_unicorn_anisette() != nil) { cb(YES, nil); return; }
+            if (gOrigSvcProvDev) ((void (*)(id, SEL, id, void (^)(BOOL, NSError *)))gOrigSvcProvDev)(self, _cmd, device, cb);
+            else cb(NO, nil);
+        });
+        return;
+    }
+    if (gOrigSvcProvDev) ((void (*)(id, SEL, id, void (^)(BOOL, NSError *)))gOrigSvcProvDev)(self, _cmd, device, completion);
+}
+
+static void nuwa_svc_sync_dev(id self, SEL _cmd, id simData, id device, void (^completion)(BOOL, NSError *)) {
+    nuwa_diag_write_line("svc sync_dev enter");
+    if (completion) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (nuwa_fetch_unicorn_anisette() != nil) { cb(YES, nil); return; }
+            if (gOrigSvcSyncDev) ((void (*)(id, SEL, id, id, void (^)(BOOL, NSError *)))gOrigSvcSyncDev)(self, _cmd, simData, device, cb);
+            else cb(NO, nil);
+        });
+        return;
+    }
+    if (gOrigSvcSyncDev) ((void (*)(id, SEL, id, id, void (^)(BOOL, NSError *)))gOrigSvcSyncDev)(self, _cmd, simData, device, completion);
+}
+
+static void nuwa_svc_erase_dev(id self, SEL _cmd, id device, void (^completion)(BOOL, NSError *)) {
+    nuwa_diag_write_line("svc erase_dev enter");
+    if (completion) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (nuwa_trigger_anisette_reprovision("svc_erase_dev")) { cb(YES, nil); return; }
+            if (gOrigSvcEraseDev) ((void (*)(id, SEL, id, void (^)(BOOL, NSError *)))gOrigSvcEraseDev)(self, _cmd, device, cb);
+            else cb(NO, nil);
+        });
+        return;
+    }
+    if (gOrigSvcEraseDev) ((void (*)(id, SEL, id, void (^)(BOOL, NSError *)))gOrigSvcEraseDev)(self, _cmd, device, completion);
+}
+
+static void nuwa_svc_reset_id(id self, SEL _cmd, void (^completion)(NSError *)) {
+    nuwa_diag_write_line("svc reset_id enter");
+    if (completion) {
+        void (^cb)(NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (nuwa_trigger_anisette_reprovision("svc_reset_id")) { cb(nil); return; }
+            if (gOrigSvcResetId) ((void (*)(id, SEL, void (^)(NSError *)))gOrigSvcResetId)(self, _cmd, cb);
+            else cb(nil);
+        });
+        return;
+    }
+    if (gOrigSvcResetId) ((void (*)(id, SEL, void (^)(NSError *)))gOrigSvcResetId)(self, _cmd, completion);
+}
+
+static void nuwa_svc_set_time_adj(id self, SEL _cmd, id serverTime, void (^completion)(uint64_t, NSError *)) {
+    (void)self; (void)_cmd; (void)serverTime;
+    nuwa_diag_write_line("svc set_time_adj enter");
+    if (completion) {
+        void (^cb)(uint64_t, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ cb(1ULL, nil); });
+    }
+}
+
+static void nuwa_svc_refresh_baa(id self, SEL _cmd, void (^completion)(NSError *)) {
+    (void)self; (void)_cmd;
+    if (completion) {
+        void (^cb)(NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ cb(nil); });
+    }
+}
+
+static void nuwa_svc_legacy_dev(id self, SEL _cmd, id dsid, id device, void (^completion)(id, NSError *)) {
+    nuwa_diag_write_line("svc legacy_dev enter");
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id d = nuwa_make_ak_anisette_data(NULL);
+            if (d) { cb(d, nil); return; }
+            if (gOrigSvcLegacyDev) ((void (*)(id, SEL, id, id, void (^)(id, NSError *)))gOrigSvcLegacyDev)(self, _cmd, dsid, device, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigSvcLegacyDev) ((void (*)(id, SEL, id, id, void (^)(id, NSError *)))gOrigSvcLegacyDev)(self, _cmd, dsid, device, completion);
+}
+
+static void nuwa_svc_legacy_ctx(id self, SEL _cmd, id ctx, id dsid, void (^completion)(id, NSError *)) {
+    nuwa_diag_write_line("svc legacy_ctx enter");
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id d = nuwa_make_ak_anisette_data(NULL);
+            if (d) { cb(d, nil); return; }
+            if (gOrigSvcLegacyCtx) ((void (*)(id, SEL, id, id, void (^)(id, NSError *)))gOrigSvcLegacyCtx)(self, _cmd, ctx, dsid, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigSvcLegacyCtx) ((void (*)(id, SEL, id, id, void (^)(id, NSError *)))gOrigSvcLegacyCtx)(self, _cmd, ctx, dsid, completion);
+}
+
+static void nuwa_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *)) {
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id baa = nuwa_ak_baa_attestation_data();
+            if (baa) { cb(baa, nil); return; }
+            if (gOrigSvcAttReq) ((void (*)(id, SEL, id, void (^)(id, NSError *)))gOrigSvcAttReq)(self, _cmd, reqData, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigSvcAttReq) ((void (*)(id, SEL, id, void (^)(id, NSError *)))gOrigSvcAttReq)(self, _cmd, reqData, completion);
+}
+
+static void nuwa_svc_att_dev(id self, SEL _cmd, id device, id req, void (^completion)(id, NSError *)) {
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id baa = nuwa_ak_baa_attestation_data();
+            if (baa) { cb(baa, nil); return; }
+            if (gOrigSvcAttDev) ((void (*)(id, SEL, id, id, void (^)(id, NSError *)))gOrigSvcAttDev)(self, _cmd, device, req, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigSvcAttDev) ((void (*)(id, SEL, id, id, void (^)(id, NSError *)))gOrigSvcAttDev)(self, _cmd, device, req, completion);
+}
+
+/* ---- Missing AKAnisetteProvisioningController hooks ---- */
+static IMP gOrigApcResetId, gOrigApcSetTimeAdj, gOrigApcLegacyComp, gOrigApcAttReq, gOrigApcAttData;
+static BOOL gHookedApcResetId, gHookedApcSetTimeAdj, gHookedApcLegacyComp, gHookedApcAttReq, gHookedApcAttData;
+
+static void nuwa_ak_apc_reset_id(id self, SEL _cmd, void (^completion)(NSError *)) {
+    nuwa_diag_write_line("apc reset_id enter");
+    if (completion) {
+        void (^cb)(NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (nuwa_trigger_anisette_reprovision("apc_reset_id")) { cb(nil); return; }
+            if (gOrigApcResetId) ((void (*)(id, SEL, void (^)(NSError *)))gOrigApcResetId)(self, _cmd, cb);
+            else cb(nil);
+        });
+        return;
+    }
+    if (gOrigApcResetId) ((void (*)(id, SEL, void (^)(NSError *)))gOrigApcResetId)(self, _cmd, completion);
+}
+
+static void nuwa_ak_apc_set_time_adj(id self, SEL _cmd, id serverTime, void (^completion)(NSError *)) {
+    (void)self; (void)_cmd; (void)serverTime;
+    nuwa_diag_write_line("apc set_time_adj enter");
+    if (completion) {
+        void (^cb)(NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ cb(nil); });
+    }
+}
+
+static void nuwa_ak_apc_legacy_comp(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *)) {
+    nuwa_diag_write_line("apc legacy enter");
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id d = nuwa_make_ak_anisette_data(NULL);
+            if (d) { cb(d, nil); return; }
+            if (gOrigApcLegacyComp) ((void (*)(id, SEL, id, void (^)(id, NSError *)))gOrigApcLegacyComp)(self, _cmd, dsid, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigApcLegacyComp) ((void (*)(id, SEL, id, void (^)(id, NSError *)))gOrigApcLegacyComp)(self, _cmd, dsid, completion);
+}
+
+static void nuwa_ak_apc_att_req(id self, SEL _cmd, id req, void (^completion)(id, NSError *)) {
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id baa = nuwa_ak_baa_attestation_data();
+            if (baa) { cb(baa, nil); return; }
+            if (gOrigApcAttReq) ((void (*)(id, SEL, id, void (^)(id, NSError *)))gOrigApcAttReq)(self, _cmd, req, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigApcAttReq) ((void (*)(id, SEL, id, void (^)(id, NSError *)))gOrigApcAttReq)(self, _cmd, req, completion);
+}
+
+static void nuwa_ak_apc_att_data(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *)) {
+    if (completion) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id baa = nuwa_ak_baa_attestation_data();
+            if (baa) { cb(baa, nil); return; }
+            if (gOrigApcAttData) ((void (*)(id, SEL, id, void (^)(id, NSError *)))gOrigApcAttData)(self, _cmd, reqData, cb);
+            else cb(nil, nil);
+        });
+        return;
+    }
+    if (gOrigApcAttData) ((void (*)(id, SEL, id, void (^)(id, NSError *)))gOrigApcAttData)(self, _cmd, reqData, completion);
+}
+
+/* ---- AppleAccount token-exchange & AAURLSessionContext hooks ---- */
+static IMP gOrigAaLoginDelReq, gOrigAaLoginAcctReq, gOrigAaLoginOrCreateReq, gOrigAaAddDevId;
+static IMP gOrigAaCtxAbsinthe, gOrigAaCtxAppleIdHdrs;
+static BOOL gHookedAaLoginDelReq, gHookedAaLoginAcctReq, gHookedAaLoginOrCreateReq, gHookedAaAddDevId;
+static BOOL gHookedAaCtxAbsinthe, gHookedAaCtxAppleIdHdrs;
+
+static id nuwa_aa_align_req_obj(id reqObj, const char *tag) {
+    if (![reqObj isKindOfClass:NSURLRequest.class] || !nuwa_proc_is_auth_client()) return reqObj;
+    NSURL *url = [(NSURLRequest *)reqObj URL];
+    if (!url || (!nuwa_url_is_icloud_host_str(url.host) && !nuwa_url_is_aa_token_exchange(url.absoluteString))) {
+        return reqObj;
+    }
+    NSMutableURLRequest *mreq = [reqObj isKindOfClass:NSMutableURLRequest.class]
+        ? (NSMutableURLRequest *)reqObj : [(NSURLRequest *)reqObj mutableCopy];
+    if (!mreq) return reqObj;
+    bool isTokenExch = nuwa_url_is_aa_token_exchange(url.absoluteString);
+    NSDictionary *ani = isTokenExch ? nuwa_fetch_unicorn_anisette() : nil;
+    nuwa_apply_cached_identity_to_mreq(mreq, ani, tag);
+    return mreq;
+}
+
+static id nuwa_aa_login_del_req(id self, SEL _cmd) {
+    id r = gOrigAaLoginDelReq ? ((id (*)(id, SEL))gOrigAaLoginDelReq)(self, _cmd) : nil;
+    return nuwa_aa_align_req_obj(r, "AALoginDelReq");
+}
+
+static id nuwa_aa_login_acct_req(id self, SEL _cmd) {
+    id r = gOrigAaLoginAcctReq ? ((id (*)(id, SEL))gOrigAaLoginAcctReq)(self, _cmd) : nil;
+    return nuwa_aa_align_req_obj(r, "AALoginAcctReq");
+}
+
+static id nuwa_aa_login_or_create_req(id self, SEL _cmd) {
+    id r = gOrigAaLoginOrCreateReq ? ((id (*)(id, SEL))gOrigAaLoginOrCreateReq)(self, _cmd) : nil;
+    return nuwa_aa_align_req_obj(r, "AALoginOrCreateReq");
+}
+
+static void nuwa_aa_add_devid_hdr(id self, SEL _cmd) {
+    if (gOrigAaAddDevId) ((void (*)(id, SEL))gOrigAaAddDevId)(self, _cmd);
+    if (nuwa_proc_is_auth_client() && [self isKindOfClass:NSMutableURLRequest.class]) {
+        nuwa_apply_cached_identity_to_mreq((NSMutableURLRequest *)self, nil, "aa_addDeviceID");
+    }
+}
+
+/* Verified 22G100 ABI: 2-arg -[AAURLSessionContext _additionalAbsintheHeadersForData:completion:] */
+static void nuwa_aa_ctx_absinthe(id self, SEL _cmd, NSData *data, void (^completion)(NSDictionary *, NSError *)) {
+    struct NuwaNacConf conf = {};
+    if (nuwa_read_nac_conf(&conf)) {
+        if (gOrigAaCtxAbsinthe) {
+            ((void (*)(id, SEL, NSData *, void (^)(NSDictionary *, NSError *)))gOrigAaCtxAbsinthe)(self, _cmd, data, completion);
+        } else if (completion) {
+            completion(nil, nil);
+        }
+        return;
+    }
+    nuwa_diag_write_line("AAURLSessionCtx skip absinthe (nac disabled)");
+    if (completion) {
+        void (^cb)(NSDictionary *, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ cb(nil, nil); });
+    }
+}
+
+static void nuwa_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
+                                     void (^completion)(BOOL, NSDictionary *)) {
+    if (!gOrigAaCtxAppleIdHdrs) {
+        if (completion) completion(NO, nil);
+        return;
+    }
+    NSURL *url = nil;
+    if ([task respondsToSelector:@selector(currentRequest)]) {
+        id req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(currentRequest));
+        if ([req isKindOfClass:NSURLRequest.class]) url = [(NSURLRequest *)req URL];
+    }
+    if (!url && [task respondsToSelector:@selector(originalRequest)]) {
+        id req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(originalRequest));
+        if ([req isKindOfClass:NSURLRequest.class]) url = [(NSURLRequest *)req URL];
+    }
+    if (!nuwa_proc_is_auth_client() || !url || !nuwa_url_is_icloud_host_str(url.host)) {
+        ((void (*)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *)))gOrigAaCtxAppleIdHdrs)(self, _cmd, session, task, response, completion);
+        return;
+    }
+    void (^cb)(BOOL, NSDictionary *) = completion ? [completion copy] : nil;
+    ((void (*)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *)))gOrigAaCtxAppleIdHdrs)(
+        self, _cmd, session, task, response, ^(BOOL shouldRetry, NSDictionary *hdrsIn) {
+            nuwa_log_http_resp_diag("AAURLSessionCtx", url, response, shouldRetry);
+            if (shouldRetry) {
+                NSString *ci = nil, *did = nil, *lu = nil;
+                if (nuwa_get_cached_gsa_identity(&ci, &did, &lu) && ci.length > 0 && did.length > 0) {
+                    NSMutableDictionary *m = [hdrsIn isKindOfClass:NSDictionary.class]
+                        ? [hdrsIn mutableCopy] : [NSMutableDictionary dictionary];
+                    nuwa_set_ci_dict_value(m, @"X-MMe-Client-Info", ci);
+                    nuwa_set_ci_dict_value(m, @"X-Mme-Device-Id", did);
+                    nuwa_set_ci_dict_value(m, @"Device-UDID", did);
+                    nuwa_set_ci_dict_value(m, @"X-Apple-I-Provisioning-Device-Id", did);
+                    nuwa_set_ci_dict_value(m, @"X-Apple-Device-Id", did);
+                    if (lu.length > 0) nuwa_set_ci_dict_value(m, @"X-Apple-I-MD-LU", lu);
+                    if (cb) cb(shouldRetry, [m copy]);
+                    return;
+                }
+            }
+            if (cb) cb(shouldRetry, hdrsIn);
+        });
+}
 
 static void nuwa_install_ak_anisette_hooks(void) {
     Class nat = objc_getClass("AKNativeAnisetteService");
@@ -1734,12 +2714,29 @@ static void nuwa_install_ak_anisette_hooks(void) {
     }
     Class akStrong = objc_getClass("AKStrongDeviceIdentitySigner");
     if (akStrong) {
-        nuwa_swizzle(akStrong, "_shouldExcludeBAAForProcess:host:completion:", (IMP)nuwa_ak_should_exclude_baa, &gOrigAkShouldExclBaa, &gHookedAkShouldExclBaa, "-[AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcess:host:completion:]");
+        nuwa_swizzle(akStrong, "_shouldExcludeBAAForProcessName:requestHostName:completion:", (IMP)nuwa_ak_should_exclude_baa, &gOrigAkShouldExclBaa, &gHookedAkShouldExclBaa, "-[AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcessName:requestHostName:completion:]");
     }
     Class akBaa = objc_getClass("AKBAAAttestationData");
     if (akBaa) {
         nuwa_swizzle(akBaa, "updateFromAnisetteData:", (IMP)nuwa_ak_baa_update, &gOrigAkBaaUpdate, &gHookedAkBaaUpdate, "-[AKBAAAttestationData updateFromAnisetteData:]");
         nuwa_swizzle(akBaa, "allHeaders", (IMP)nuwa_ak_baa_all_hdrs, &gOrigAkBaaAllHdrs, &gHookedAkBaaAllHdrs, "-[AKBAAAttestationData allHeaders]");
+    }
+    Class svc = objc_getClass("AKAnisetteProvisioningService");
+    if (svc) {
+        nuwa_swizzle(svc, "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", (IMP)nuwa_svc_fetch_ctx, &gOrigSvcFetchCtx, &gHookedSvcFetchCtx, "svc.fetchCtx");
+        nuwa_swizzle(svc, "provisionAnisetteForContext:withCompletion:", (IMP)nuwa_svc_prov_ctx, &gOrigSvcProvCtx, &gHookedSvcProvCtx, "svc.provCtx");
+        nuwa_swizzle(svc, "syncAnisetteForContext:withSIMData:completion:", (IMP)nuwa_svc_sync_ctx, &gOrigSvcSyncCtx, &gHookedSvcSyncCtx, "svc.syncCtx");
+        nuwa_swizzle(svc, "fetchAnisetteDataAndProvisionIfNecessary:device:completion:", (IMP)nuwa_svc_fetch_dev, &gOrigSvcFetchDev, &gHookedSvcFetchDev, "svc.fetchDev");
+        nuwa_swizzle(svc, "provisionAnisetteForDevice:completion:", (IMP)nuwa_svc_prov_dev, &gOrigSvcProvDev, &gHookedSvcProvDev, "svc.provDev");
+        nuwa_swizzle(svc, "syncAnisetteWithSIMData:device:completion:", (IMP)nuwa_svc_sync_dev, &gOrigSvcSyncDev, &gHookedSvcSyncDev, "svc.syncDev");
+        nuwa_swizzle(svc, "eraseAnisetteForDevice:completion:", (IMP)nuwa_svc_erase_dev, &gOrigSvcEraseDev, &gHookedSvcEraseDev, "svc.eraseDev");
+        nuwa_swizzle(svc, "resetDeviceIdentityWithCompletion:", (IMP)nuwa_svc_reset_id, &gOrigSvcResetId, &gHookedSvcResetId, "svc.resetId");
+        nuwa_swizzle(svc, "setTimeAdjustmentWithServerTime:completion:", (IMP)nuwa_svc_set_time_adj, &gOrigSvcSetTimeAdj, &gHookedSvcSetTimeAdj, "svc.setTimeAdj");
+        nuwa_swizzle(svc, "refreshBAADeviceTokenWithCompletion:", (IMP)nuwa_svc_refresh_baa, &gOrigSvcRefreshBaa, &gHookedSvcRefreshBaa, "svc.refreshBaa");
+        nuwa_swizzle(svc, "legacyAnisetteDataForDSID:device:completion:", (IMP)nuwa_svc_legacy_dev, &gOrigSvcLegacyDev, &gHookedSvcLegacyDev, "svc.legacyDev");
+        nuwa_swizzle(svc, "legacyAnisetteDataForContext:DSID:withCompletion:", (IMP)nuwa_svc_legacy_ctx, &gOrigSvcLegacyCtx, &gHookedSvcLegacyCtx, "svc.legacyCtx");
+        nuwa_swizzle(svc, "attestationDataForRequestData:completion:", (IMP)nuwa_svc_att_req, &gOrigSvcAttReq, &gHookedSvcAttReq, "svc.attReq");
+        nuwa_swizzle(svc, "attestationDataForDevice:withRequest:completion:", (IMP)nuwa_svc_att_dev, &gOrigSvcAttDev, &gHookedSvcAttDev, "svc.attDev");
     }
     Class apc = objc_getClass("AKAnisetteProvisioningController");
     if (apc) {
@@ -1754,10 +2751,15 @@ static void nuwa_install_ak_anisette_hooks(void) {
         nuwa_swizzle(apc, "provisionWithCompletion:", (IMP)nuwa_ak_apc_prov_comp, &gOrigAkApcProvComp, &gHookedAkApcProvComp, "-[AKAnisetteProvisioningController provisionWithCompletion:]");
         nuwa_swizzle(apc, "syncWithSIMData:completion:", (IMP)nuwa_ak_apc_sync_comp, &gOrigAkApcSyncComp, &gHookedAkApcSyncComp, "-[AKAnisetteProvisioningController syncWithSIMData:completion:]");
         nuwa_swizzle(apc, "eraseWithCompletion:", (IMP)nuwa_ak_apc_erase_comp, &gOrigAkApcEraseComp, &gHookedAkApcEraseComp, "-[AKAnisetteProvisioningController eraseWithCompletion:]");
+        nuwa_swizzle(apc, "resetDeviceIdentityWithCompletion:", (IMP)nuwa_ak_apc_reset_id, &gOrigApcResetId, &gHookedApcResetId, "apc.resetId");
+        nuwa_swizzle(apc, "setTimeAdjustmentWithServerTime:completion:", (IMP)nuwa_ak_apc_set_time_adj, &gOrigApcSetTimeAdj, &gHookedApcSetTimeAdj, "apc.setTimeAdj");
+        nuwa_swizzle(apc, "legacyAnisetteDataForDSID:withCompletion:", (IMP)nuwa_ak_apc_legacy_comp, &gOrigApcLegacyComp, &gHookedApcLegacyComp, "apc.legacy");
+        nuwa_swizzle(apc, "attestationDataForRequest:completion:", (IMP)nuwa_ak_apc_att_req, &gOrigApcAttReq, &gHookedApcAttReq, "apc.attReq");
+        nuwa_swizzle(apc, "attestationDataForRequestData:completion:", (IMP)nuwa_ak_apc_att_data, &gOrigApcAttData, &gHookedApcAttData, "apc.attData");
     }
     Class devProv = objc_getClass("AADeviceProvisioningSession");
     if (devProv) {
-        nuwa_swizzle(devProv, "addDeviceProvisioningData:sendEmpty:", (IMP)nuwa_aa_dev_prov_add, &gOrigAaDevProvAdd, &gHookedAaDevProvAdd, "-[AADeviceProvisioningSession addDeviceProvisioningData:sendEmpty:]");
+        nuwa_swizzle(devProv, "deviceProvisioningInfo", (IMP)nuwa_aa_dev_prov_info, &gOrigAaDevProvAdd, &gHookedAaDevProvAdd, "-[AADeviceProvisioningSession deviceProvisioningInfo]");
     }
     Class mutReq = objc_getClass("NSMutableURLRequest");
     if (mutReq) {
@@ -1771,7 +2773,12 @@ static void nuwa_install_ak_anisette_hooks(void) {
     if (prog && !strcmp(prog, "akd")) {
         Class aias = objc_getClass("AIASSession");
         if (aias) {
-            nuwa_swizzle(aias, "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:teamId:clientId:additionalHeaders:", (IMP)nuwa_aias_request_with_url, &gOrigAiasReqWithUrl, &gHookedAiasReqWithUrl, "-[AIASSession requestWithURL:data:clientInfo:...]");
+            nuwa_swizzle(aias, "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:", (IMP)nuwa_aias_request_with_url, &gOrigAiasReqWithUrl, &gHookedAiasReqWithUrl, "-[AIASSession requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:]");
+        }
+        static bool loggedAias = false;
+        if (!loggedAias && (aias || gHookedAiasReqWithUrl)) {
+            loggedAias = true;
+            nuwa_diag_write_line("aias_hook cls=%d hooked=%d", aias != Nil, gHookedAiasReqWithUrl ? 1 : 0);
         }
     }
 }
@@ -1833,8 +2840,24 @@ static void nuwa_install_hooks(void) {
         nuwa_swizzle(devInfo, "serialNumber", (IMP)nuwa_aa_serial_number, &gOrigAaSerial, &gHookedAaSerial, "-[AADeviceInfo serialNumber]");
         Class aaResp = objc_getClass("AAResponse");
         nuwa_swizzle(aaResp, "initWithHTTPResponse:data:bodyIsPlist:", (IMP)nuwa_aa_response_init, &gOrigAaResponseInit, &gHookedAaResponse, "-[AAResponse initWithHTTPResponse:data:bodyIsPlist:]");
+        nuwa_swizzle(aaResp, "initWithHTTPResponse:data:mediaType:", (IMP)nuwa_aa_response_init_media, &gOrigAaResponseInitMedia, &gHookedAaResponseMedia, "-[AAResponse initWithHTTPResponse:data:mediaType:]");
+        Class aaLoginResp = objc_getClass("AALoginAccountResponse");
+        nuwa_swizzle(aaLoginResp, "_parseResponse:responseBody:", (IMP)nuwa_aa_login_acct_parse, &gOrigAaLoginAcctParse, &gHookedAaLoginAcctParse, "-[AALoginAccountResponse _parseResponse:responseBody:]");
         Class aaReq = objc_getClass("AARequest");
         nuwa_swizzle(aaReq, "urlRequest", (IMP)nuwa_aa_url_request, &gOrigAaUrlRequest, &gHookedAaUrlRequest, "-[AARequest urlRequest]");
+        Class aaDelReq = objc_getClass("AALoginDelegatesRequest");
+        nuwa_swizzle(aaDelReq, "urlRequest", (IMP)nuwa_aa_login_del_req, &gOrigAaLoginDelReq, &gHookedAaLoginDelReq, "-[AALoginDelegatesRequest urlRequest]");
+        Class aaAcctReq = objc_getClass("AALoginAccountRequest");
+        nuwa_swizzle(aaAcctReq, "urlRequest", (IMP)nuwa_aa_login_acct_req, &gOrigAaLoginAcctReq, &gHookedAaLoginAcctReq, "-[AALoginAccountRequest urlRequest]");
+        Class aaLocReq = objc_getClass("AALoginOrCreateDelegatesRequest");
+        nuwa_swizzle(aaLocReq, "urlRequest", (IMP)nuwa_aa_login_or_create_req, &gOrigAaLoginOrCreateReq, &gHookedAaLoginOrCreateReq, "-[AALoginOrCreateDelegatesRequest urlRequest]");
+        Class aaCtx = objc_getClass("AAURLSessionContext");
+        if (aaCtx) {
+            nuwa_swizzle(aaCtx, "_additionalAbsintheHeadersForData:completion:", (IMP)nuwa_aa_ctx_absinthe, &gOrigAaCtxAbsinthe, &gHookedAaCtxAbsinthe, "-[AAURLSessionContext _additionalAbsintheHeadersForData:completion:]");
+            nuwa_swizzle(aaCtx, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)nuwa_aa_ctx_appleid_hdrs, &gOrigAaCtxAppleIdHdrs, &gHookedAaCtxAppleIdHdrs, "-[AAURLSessionContext URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
+        }
+        Class mutReq = objc_getClass("NSMutableURLRequest");
+        nuwa_swizzle(mutReq, "aa_addDeviceIDHeader", (IMP)nuwa_aa_add_devid_hdr, &gOrigAaAddDevId, &gHookedAaAddDevId, "-[NSMutableURLRequest aa_addDeviceIDHeader]");
         Class nsSess = objc_getClass("NSURLSession");
         nuwa_swizzle(nsSess, "dataTaskWithRequest:", (IMP)nuwa_ns_data_task, &gOrigNsDataTask, &gHookedNsDataTask, "-[NSURLSession dataTaskWithRequest:]");
         nuwa_swizzle(nsSess, "dataTaskWithRequest:completionHandler:", (IMP)nuwa_ns_data_task_comp, &gOrigNsDataTaskComp, &gHookedNsDataTaskComp, "-[NSURLSession dataTaskWithRequest:completionHandler:]");
@@ -1842,6 +2865,7 @@ static void nuwa_install_hooks(void) {
 
     if (gRoles & kRoleAnisette) {
         Class akSess = objc_getClass("AKAppleIDSession");
+        nuwa_swizzle(akSess, "appleIDHeadersForRequest:", (IMP)nuwa_ak_sess_appleid_hdrs_sync, &gOrigAkSessAppleIdHdrs, &gHookedAkSessAppleIdHdrs, "-[AKAppleIDSession appleIDHeadersForRequest:]");
         nuwa_swizzle(akSess, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)nuwa_ak_urlsess_hdrs, &gOrigAkUrlSessHdrs, &gHookedAkUrlSessHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
         nuwa_swizzle(akSess, "URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:", (IMP)nuwa_ak_urlsess_req_or_hdrs, &gOrigAkUrlSessReqOrHdrs, &gHookedAkUrlSessReqOrHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]");
         nuwa_install_ak_anisette_hooks();
@@ -1907,30 +2931,65 @@ static void nuwa_image_added(const struct mach_header *mh, intptr_t slide) {
     if (p && !strcmp(p, "akd")) nuwa_install_akd_aps_hook();
 }
 
-static id (*orig_aps_publicToken)(id, SEL) = nullptr;
-static id nuwa_aps_publicToken(id self, SEL _cmd) {
-    id tok = orig_aps_publicToken ? orig_aps_publicToken(self, _cmd) : nil;
-    if (tok) return tok;
-    static const uint8_t kFallbackApsToken[32] = {
-        0x46, 0x55, 0x58, 0x49, 0x41, 0x50, 0x53, 0x54,
-        0x4f, 0x4b, 0x45, 0x4e, 0x32, 0x34, 0x41, 0x34,
-        0x34, 0x36, 0x56, 0x35, 0x37, 0x41, 0x50, 0x01,
-        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09
-    };
-    return [NSData dataWithBytes:kFallbackApsToken length:sizeof(kFallbackApsToken)];
+static NSData *(*orig_ak_public_aps_token)(id, SEL) = nullptr;
+static _Thread_local int t_in_ak_aps_probe = 0;
+
+static NSData *nuwa_ak_public_aps_token(id self, SEL _cmd) {
+    if (t_in_ak_aps_probe > 0 || !self) {
+        return orig_ak_public_aps_token ? orig_ak_public_aps_token(self, _cmd) : nil;
+    }
+    Class cls = object_getClass(self);
+    Ivar q_ivar = cls ? class_getInstanceVariable(cls, "_pushServiceQueue") : NULL;
+    Ivar conn_ivar = cls ? class_getInstanceVariable(cls, "_apsConnection") : NULL;
+    if (!q_ivar || !conn_ivar || ivar_getOffset(q_ivar) <= 0 || ivar_getOffset(conn_ivar) <= 0) {
+        return orig_ak_public_aps_token ? orig_ak_public_aps_token(self, _cmd) : nil;
+    }
+    id q_obj = object_getIvar(self, q_ivar);
+    if (!q_obj) return orig_ak_public_aps_token ? orig_ak_public_aps_token(self, _cmd) : nil;
+    dispatch_queue_t q = (dispatch_queue_t)q_obj;
+    __block bool has_tok = false;
+    SEL pub_sel = sel_registerName("publicToken");
+    t_in_ak_aps_probe++;
+    const char *cur_lbl = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    const char *q_lbl = dispatch_queue_get_label(q);
+    if (cur_lbl && q_lbl && q_lbl[0] && strcmp(cur_lbl, q_lbl) == 0) {
+        id conn = object_getIvar(self, conn_ivar);
+        if (conn && [conn respondsToSelector:pub_sel]) {
+            has_tok = (((NSData *(*)(id, SEL))objc_msgSend)(conn, pub_sel) != nil);
+        }
+    } else {
+        dispatch_sync(q, ^{
+            id conn = object_getIvar(self, conn_ivar);
+            if (conn && [conn respondsToSelector:pub_sel]) {
+                has_tok = (((NSData *(*)(id, SEL))objc_msgSend)(conn, pub_sel) != nil);
+            }
+        });
+    }
+    t_in_ak_aps_probe--;
+    if (has_tok) {
+        return orig_ak_public_aps_token ? orig_ak_public_aps_token(self, _cmd) : nil;
+    }
+    nuwa_diag_write_line("akd _publicAPSToken fast-nil");
+    return nil;
 }
 
 static void nuwa_install_akd_aps_hook(void) {
     static bool done = false;
+    static bool loggedMiss = false;
     if (done) return;
-    Class cls = objc_getClass("APSConnection");
-    if (!cls) return;
-    Method m = class_getInstanceMethod(cls, sel_registerName("publicToken"));
-    if (!m) return;
-    orig_aps_publicToken = (id (*)(id, SEL))method_getImplementation(m);
-    method_setImplementation(m, (IMP)nuwa_aps_publicToken);
+    Class cls = objc_getClass("AKAppleIDPushHelperService");
+    Method m = cls ? class_getInstanceMethod(cls, sel_registerName("_publicAPSToken")) : NULL;
+    if (!cls || !m) {
+        if (!loggedMiss && cls) {
+            loggedMiss = true;
+            nuwa_diag_write_line("akd_aps_hook cls=1 m=0");
+        }
+        return;
+    }
+    orig_ak_public_aps_token = (NSData *(*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, (IMP)nuwa_ak_public_aps_token);
     done = true;
-    os_log(gLog, "NuwaAppleID: hooked -[APSConnection publicToken] in akd (bypass 118s APSTokenPopulate stall)");
+    nuwa_diag_write_line("akd_aps_hook cls=1 m=1");
 }
 
 static SecIdentityRef gApsdIdentity = NULL;
@@ -2336,7 +3395,14 @@ __attribute__((constructor)) static void nuwa_appleid_init(void) {
     } else if (!strcmp(prog, "akd")) {
         gRoles = kRoleKeychain | kRoleAnisette;
         nuwa_install_akd_aps_hook();
-    } else if (!strcmp(prog, "accountsd") || !strcmp(prog, "appstored") ||
+    } else if (!strcmp(prog, "accountsd")) {
+        void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
+        if (h) {
+            gRoles = kRoleAbsinthe;
+        } else {
+            gRoles = kRoleKeychain | kRoleAbsinthe | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
+        }
+    } else if (!strcmp(prog, "appstored") ||
                !strcmp(prog, "itunesstored") || !strcmp(prog, "amsaccountsd") ||
                !strcmp(prog, "AppStore")) {
         void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);

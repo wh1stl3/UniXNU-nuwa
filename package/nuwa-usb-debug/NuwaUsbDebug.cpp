@@ -29,6 +29,7 @@
 #include <sys/fcntl.h>
 #include <sys/msgbuf.h>
 #include <sys/proc.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -410,7 +411,7 @@ static IOMemoryMap *gTsensMap[3] = { nullptr, nullptr, nullptr };
 static volatile uint32_t *gTsensVa[3] = { nullptr, nullptr, nullptr };
 static volatile uint32_t gRebootAction = 0; /* 1=normal, 2=fastboot */
 static bool     gStarted = false;
-static char     gCmdLine[320] = "";
+static char     gCmdLine[600] = "";
 static size_t   gCmdLen = 0;
 
 static inline uint32_t rd32(volatile uint8_t *base, uint32_t off) {
@@ -921,6 +922,151 @@ static void execLs(const char *path) {
 	(void)usbStreamDrain();
 	const char *ftr = "=== LS END ===\r\n";
 	logRingPush(ftr, strlen(ftr));
+}
+
+static vnode_t  gFwVp = NULLVP;
+static off_t    gFwOff = 0;
+
+static int nuwa_hex_nibble(char ch) {
+	if (ch >= '0' && ch <= '9') return ch - '0';
+	if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+	if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+	return -1;
+}
+
+static bool nuwa_fw_path_allowed(const char *path) {
+	if (!path) return false;
+	for (size_t i = 0; path[i] != '\0' && path[i + 1] != '\0'; ++i) {
+		if (path[i] == '.' && path[i + 1] == '.') return false;
+	}
+	return strcmp(path, "/private/var/hakios_sapd/nac_signer.conf") == 0;
+}
+
+static void handleFwOpen(const char *path) {
+	if (!nuwa_fw_path_allowed(path)) {
+		const char *e = "ERR fw-open bad-path\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	if (!rootvnode) {
+		const char *e = "ERR fw-open no-root\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	vfs_context_t ctx = vfs_context_kernel();
+	if (!ctx) {
+		const char *e = "ERR fw-open no-ctx\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	if (gFwVp != NULLVP) {
+		(void)vnode_close(gFwVp, FWRITE, ctx);
+		gFwVp = NULLVP;
+		gFwOff = 0;
+	}
+	vnode_t vp = NULLVP;
+	const int cmode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH; /* 0644 */
+	const errno_t err = vnode_open(path, FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW,
+	                               cmode, 0, &vp, ctx);
+	if (err != 0 || vp == NULLVP) {
+		char line[96];
+		snprintf(line, sizeof(line), "ERR fw-open rc=%d\r\n", err);
+		logRingPush(line, strlen(line));
+		return;
+	}
+	if (!vnode_isreg(vp)) {
+		(void)vnode_close(vp, FWRITE, ctx);
+		const char *e = "ERR fw-open not-reg\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_uid, 0);
+	VATTR_SET(&va, va_gid, 0);
+	VATTR_SET(&va, va_mode, static_cast<mode_t>(cmode));
+	(void)vnode_setattr(vp, &va, ctx);
+	gFwVp = vp;
+	gFwOff = 0;
+	const char *ok = "OK fw-open\r\n";
+	logRingPush(ok, strlen(ok));
+}
+
+static void handleFwHex(const char *hex) {
+	if (gFwVp == NULLVP) {
+		const char *e = "ERR fw-hex not-open\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	const size_t hlen = strlen(hex);
+	if (hlen == 0u || (hlen & 1u) != 0u || hlen > 512u) {
+		const char *e = "ERR fw-hex bad-len\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	uint8_t raw[256];
+	const size_t nbytes = hlen / 2u;
+	for (size_t i = 0u; i < nbytes; ++i) {
+		const int hi = nuwa_hex_nibble(hex[i * 2u]);
+		const int lo = nuwa_hex_nibble(hex[i * 2u + 1u]);
+		if (hi < 0 || lo < 0) {
+			const char *e = "ERR fw-hex bad-hex\r\n";
+			logRingPush(e, strlen(e));
+			return;
+		}
+		raw[i] = static_cast<uint8_t>((hi << 4) | lo);
+	}
+	vfs_context_t ctx = vfs_context_kernel();
+	if (!ctx) {
+		const char *e = "ERR fw-hex no-ctx\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	int resid = 0;
+	const int err = vn_rdwr(UIO_WRITE, gFwVp, reinterpret_cast<caddr_t>(raw),
+	                        static_cast<int>(nbytes), gFwOff, UIO_SYSSPACE,
+	                        IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+	char line[96];
+	if (err != 0 || resid != 0) {
+		snprintf(line, sizeof(line), "ERR fw-hex rc=%d resid=%d\r\n", err, resid);
+		logRingPush(line, strlen(line));
+		return;
+	}
+	gFwOff += static_cast<off_t>(nbytes);
+	snprintf(line, sizeof(line), "OK fw-hex %llu\r\n", static_cast<unsigned long long>(gFwOff));
+	logRingPush(line, strlen(line));
+}
+
+static void handleFwClose() {
+	if (gFwVp == NULLVP) {
+		const char *e = "ERR fw-close not-open\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	vfs_context_t ctx = vfs_context_kernel();
+	uint32_t uid = 0, gid = 0, mode = 0;
+	uint64_t fsz = static_cast<uint64_t>(gFwOff);
+	if (ctx) {
+		struct vnode_attr va;
+		VATTR_INIT(&va);
+		VATTR_WANTED(&va, va_uid);
+		VATTR_WANTED(&va, va_gid);
+		VATTR_WANTED(&va, va_mode);
+		VATTR_WANTED(&va, va_data_size);
+		if (vnode_getattr(gFwVp, &va, ctx) == 0) {
+			if (VATTR_IS_SUPPORTED(&va, va_uid)) uid = static_cast<uint32_t>(va.va_uid);
+			if (VATTR_IS_SUPPORTED(&va, va_gid)) gid = static_cast<uint32_t>(va.va_gid);
+			if (VATTR_IS_SUPPORTED(&va, va_mode)) mode = static_cast<uint32_t>(va.va_mode & 0777u);
+			if (VATTR_IS_SUPPORTED(&va, va_data_size)) fsz = static_cast<uint64_t>(va.va_data_size);
+		}
+	}
+	const errno_t err = ctx ? vnode_close(gFwVp, FWRITE, ctx) : -1;
+	gFwVp = NULLVP;
+	gFwOff = 0;
+	char line[128];
+	snprintf(line, sizeof(line), "OK fw-close bytes=%llu uid=%u gid=%u mode=%o rc=%d\r\n",
+	         static_cast<unsigned long long>(fsz), uid, gid, mode, err);
+	logRingPush(line, strlen(line));
 }
 
 static void execCat(const char *path, uint64_t off, uint32_t maxLen) {
@@ -2407,6 +2553,12 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "OK reboot\r\n";
 		logRingPush(r, strlen(r));
 		__atomic_store_n(&gRebootAction, 1u, __ATOMIC_RELEASE);
+	} else if (strncmp(cmd, "fw-open ", 8) == 0) {
+		handleFwOpen(cmd + 8);
+	} else if (strncmp(cmd, "fw-hex ", 7) == 0) {
+		handleFwHex(cmd + 7);
+	} else if (strcmp(cmd, "fw-close") == 0) {
+		handleFwClose();
 	} else if (strncmp(cmd, "bl ", 3) == 0) {
 		unsigned lvl = 0;
 		for (const char *p = cmd + 3; *p >= '0' && *p <= '9'; ++p) {
