@@ -199,12 +199,19 @@ void publishBoostSnapshot(uint32_t sampleCount) {
     IOLockUnlock(gBoostLock);
 }
 
+volatile bool gThermalDisplayOn = true;
+
+extern "C" void nuwa_thermal_display_power(bool on) {
+    __atomic_store_n(&gThermalDisplayOn, on, __ATOMIC_RELEASE);
+}
+
 void samplerThread(void *, wait_result_t) {
     unsigned tickAccumMs = 500u;
     for (;;) {
-        IOSleep(gPeriodMs);
+        const unsigned effMs = __atomic_load_n(&gThermalDisplayOn, __ATOMIC_ACQUIRE) ? gPeriodMs : (gPeriodMs < 2000u ? 2000u : gPeriodMs);
+        IOSleep(effMs);
         sheng_thermal_sample();
-        tickAccumMs += gPeriodMs;
+        tickAccumMs += effMs;
         if (tickAccumMs >= 500u) {
             tickAccumMs = 0u;
             sheng_thermal_level_tick();

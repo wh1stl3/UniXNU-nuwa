@@ -715,8 +715,17 @@ void governorThread(void *, wait_result_t) {
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-        const uint32_t sleepMs = dispSleep ? 100u : (fastPoll ? 8u : (idlePoll ? 40u : 16u));
-        if (!dispSleep && !prevBoost && boostAbs) {
+        const uint32_t sleepMs = dispSleep ? 1000u : (fastPoll ? 8u : (idlePoll ? 40u : 16u));
+        if (dispSleep) {
+            const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
+            assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
+            if (__atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE) != seenWake ||
+                __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+        } else if (!prevBoost && boostAbs) {
             const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&gGovWantInputWake, 1u, __ATOMIC_SEQ_CST);
             if (hidActivity() != hidCount) {
@@ -764,13 +773,32 @@ void governorThread(void *, wait_result_t) {
         if (displayOn) {
             uint64_t nowNsChk = 0;
             absolutetime_to_nanoseconds(t, &nowNsChk);
-            uint64_t dispAgeNs = UINT64_MAX;
+            /* Filter sparse ~10 Hz home-screen clock icon redraws (iola1999 §4.2): only treat
+             * frames as active when consecutive flips/submits are <= 50 ms apart or boosted. */
+            static uint32_t sPrevDispFlips = 0;
+            static uint64_t sLastDispFlipNs = 0;
+            static uint64_t sLastActiveDispNs = 0;
             if (&native_legacy_last_display_wait) {
                 const uint64_t dispWait = __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED);
-                if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
+                if (dispWait) {
+                    uint64_t waitNs = 0;
+                    absolutetime_to_nanoseconds(dispWait, &waitNs);
+                    if (waitNs != sLastDispFlipNs) {
+                        if (sLastDispFlipNs && waitNs >= sLastDispFlipNs && (waitNs - sLastDispFlipNs) <= 50000000ull) {
+                            sLastActiveDispNs = waitNs;
+                        }
+                        sLastDispFlipNs = waitNs;
+                    }
+                }
             }
+            (void)sPrevDispFlips;
+            const uint64_t actDispAgeNs = (sLastActiveDispNs && nowNsChk >= sLastActiveDispNs)
+                ? (nowNsChk - sLastActiveDispNs) : UINT64_MAX;
             const uint64_t subAgeNs = (haveSubmit && nowNsChk >= lastSubmitNs) ? (nowNsChk - lastSubmitNs) : UINT64_MAX;
-            frameIdle250ms = (dispAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS) && (subAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS);
+            const bool activeSub = (t < frameEnd);
+            frameIdle250ms = !boost && !activeSub &&
+                             (actDispAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS) &&
+                             (subAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS || !framing);
         }
         uint64_t busy[3] = {};
         uint32_t cpuBusy[kCpus] = {};
@@ -786,6 +814,8 @@ void governorThread(void *, wait_result_t) {
         for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
         const bool heavyFraming = sheng_cpufreq_heavy_framing(
             framing ? 1 : 0, boost ? 1 : 0, (uint32_t)busy[1], (uint32_t)busy[2], sumBusy) != 0;
+        const bool quietIdle = nuwa_cpufreq_quiet_idle(
+            displayOn ? 1 : 0, boost ? 1 : 0, heavyFraming ? 1 : 0, frameIdle250ms ? 1 : 0, 0) != 0;
         if (heavyFraming) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
@@ -925,7 +955,7 @@ void governorThread(void *, wait_result_t) {
                     const uint32_t effFloor = boost ? (polFloor < NUWA_CPUFREQ_TOUCH_FLOOR_PCT ? NUWA_CPUFREQ_TOUCH_FLOOR_PCT : polFloor) : polFloor;
                     while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * effFloor) ++want;
                 }
-            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
+            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000 && (!quietIdle || busy[0] >= 200u)) {
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
             }
             if (!displayOn) {
@@ -1045,7 +1075,7 @@ void governorThread(void *, wait_result_t) {
         if (gPsciActiveWfi && &armcpu_psci_idle_control) {
             if (!displayOn) {
                 psciStaticIdleNs = 2000000000ULL;
-            } else if (frameIdle250ms && !boost && !heavyFraming && busy[1] < 150 && busy[2] < 150) {
+            } else if (quietIdle && busy[1] < 150 && busy[2] < 150) {
                 psciStaticIdleNs += ns;
             } else {
                 psciStaticIdleNs = 0;

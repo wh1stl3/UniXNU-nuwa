@@ -41,6 +41,14 @@ volatile uint32_t nuwa_hid_stage = 0u;
 static void (*volatile gTouchSink)(void *);
 static void *volatile gTouchSinkContext;
 static IOLock *gTouchPublishLock = nullptr;
+static volatile bool gTouchDisplayOn = true;
+
+extern "C" void nuwa_touch_display_power(bool on) {
+    __atomic_store_n(&gTouchDisplayOn, on, __ATOMIC_RELEASE);
+    if (on) {
+        thread_wakeup((event_t)&gTouchDisplayOn);
+    }
+}
 
 static IOLock *ensureTouchPublishLock(void) {
     IOLock *l = __atomic_load_n(&gTouchPublishLock, __ATOMIC_ACQUIRE);
@@ -534,8 +542,35 @@ void touchThread(void *, wait_result_t) {
     uint8_t fifo[NUWA_FTM5_MAX_EVENTS * 8];
     int ids[NUWA_FTM5_MAX_SLOTS], xs[NUWA_FTM5_MAX_SLOTS], ys[NUWA_FTM5_MAX_SLOTS];
     unsigned idleTicks = 0, enterLogs = 0, miscLogs = 0;
+    bool wasDark = false;
 
     for (;;) {
+        const bool dispOn = __atomic_load_n(&gTouchDisplayOn, __ATOMIC_ACQUIRE);
+        if (!dispOn) {
+            if (!wasDark) {
+                wasDark = true;
+                static const uint8_t scanOff[3] = {0xa0u, 0x00u, 0x00u};
+                pins.spiWrite(scanOff, sizeof scanOff);
+                if (st.active_mask != 0u) {
+                    st.active_mask = 0u;
+                    publishContacts(0u, ids, xs, ys);
+                }
+            }
+            assert_wait((event_t)&gTouchDisplayOn, THREAD_UNINT);
+            if (!__atomic_load_n(&gTouchDisplayOn, __ATOMIC_ACQUIRE)) {
+                thread_block(THREAD_CONTINUE_NULL);
+            } else {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            }
+            continue;
+        }
+        if (wasDark) {
+            wasDark = false;
+            ftsDrain(pins, 16u);
+            ftsStartSensing(pins, thpOff != 0u);
+            gKeepalive.lastHwEventAbs = mach_absolute_time();
+            idleTicks = 0;
+        }
         const bool irqLow = (pins.get(kPinIrq) == 0u);
         if (irqLow || st.active_mask != 0u || (++idleTicks % 12u) == 0u) {
             native_touch_cost[0] = native_touch_cost[0] + 1u;

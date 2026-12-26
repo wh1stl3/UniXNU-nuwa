@@ -98,6 +98,8 @@ text_fixups = [
   "dyld_shared_cache_arm64e.31,6a54140,e20300aa,220080d2",
   # D64AP (22G100) AVFCapture: bypass _po_photoSettingsAreValid (return 1, keep errReason NULL at [sp,#0x70])
   "dyld_shared_cache_arm64e.11,260eb14,8516fd97,20008052",
+  # D64AP (22G100) CoreBrightness!_CBU_IsSliderCommitTelemetrySupported: return 0 (prevent NSNumber objectForKey:@"NitsPhysical" SIGABRT without ALS)
+  "dyld_shared_cache_arm64e.17,6983b50,28008052,08008052",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []

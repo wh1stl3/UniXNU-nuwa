@@ -2830,8 +2830,8 @@ static void processEvents() {
 }
 
 static void executeReboot(uint32_t action) {
-	if (action == 2u) {
-		/* Write SPMI v7 SDAM SID 0, 0x7148 = bootloader (2) using BootResetCore.h. */
+	if (action == 1u || action == 2u) {
+		/* Update SPMI v7 SDAM SID 0, 0x7148 bits 7:1: 0 = normal reboot, 2 = bootloader (fastboot). */
 		int findRc = -1, setRc = -1;
 		int apid = -1, owner = -1;
 		uint8_t before = 0, after = 0;
@@ -2854,10 +2854,17 @@ static void executeReboot(uint32_t action) {
 			apid = found.apid;
 			owner = found.owner;
 			if (findRc == 0 && found.apid >= 0) {
-				setRc = br_set_bootloader(
-				    reinterpret_cast<volatile uint32_t *>(pObs->getVirtualAddress()),
-				    reinterpret_cast<volatile uint32_t *>(pChn->getVirtualAddress()),
-				    &arb, found.apid, &before, &after);
+				if (action == 2u) {
+					setRc = br_set_bootloader(
+					    reinterpret_cast<volatile uint32_t *>(pObs->getVirtualAddress()),
+					    reinterpret_cast<volatile uint32_t *>(pChn->getVirtualAddress()),
+					    &arb, found.apid, &before, &after);
+				} else {
+					setRc = br_clear_reboot_reason(
+					    reinterpret_cast<volatile uint32_t *>(pObs->getVirtualAddress()),
+					    reinterpret_cast<volatile uint32_t *>(pChn->getVirtualAddress()),
+					    &arb, found.apid, &before, &after);
+				}
 			}
 		}
 		if (pChn) pChn->release(); if (mChn) mChn->release();
@@ -2867,8 +2874,8 @@ static void executeReboot(uint32_t action) {
 
 		char msg[128];
 		snprintf(msg, sizeof(msg),
-		         "SDAM find=%d apid=%d own=%d set=%d b=%02x a=%02x -> PSCI_RESET2\r\n",
-		         findRc, apid, owner, setRc, before, after);
+		         "SDAM(%s) find=%d apid=%d own=%d set=%d b=%02x a=%02x -> PSCI_RESET2\r\n",
+		         action == 2u ? "fb" : "norm", findRc, apid, owner, setRc, before, after);
 		logRingPush(msg, strlen(msg));
 	}
 

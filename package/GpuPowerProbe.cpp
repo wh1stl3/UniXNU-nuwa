@@ -2019,8 +2019,17 @@ void gpuDcvsThread(void *, wait_result_t) {
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
         const bool dispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
-        const uint32_t sleepMs = dispOn ? (idlePoll ? 48u : 16u) : 200u;
-        if (dispOn && boostAbs && &native_hid_input_events && cur < kGpuTop) {
+        const uint32_t sleepMs = dispOn ? (idlePoll ? 48u : 16u) : 2000u;
+        if (!dispOn) {
+            const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
+            assert_wait_timeout((event_t)&gGpuDcvsWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
+            if (__atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE) != seenWake ||
+                __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE)) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+        } else if (boostAbs && &native_hid_input_events && cur < kGpuTop) {
             const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&gGpuDcvsWantInputWake, 1u, __ATOMIC_SEQ_CST);
             const uint32_t hidNow = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];
@@ -2129,7 +2138,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         unsigned want = dec.want, reason = dec.reason;
         down = dec.down;
         const bool rested = dec.rested != 0;
-        if (!dispOn && sumBusy * 100 <= sumNs * 20) {want = floor; reason = 4;}
+        if (!dispOn && sumBusy * 100 <= sumNs * 20) {want = 1u; reason = 4;}
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
         if (rested) idle = true;
         if (want != cur) {
@@ -2176,6 +2185,14 @@ void heartbeat() {
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
     char row[64];
     for (unsigned t = 0;; t += 2) {
+        unsigned diagMode = 0, bannerMode = 0;
+        PE_parse_boot_argn("gpu-diag", &diagMode, sizeof(diagMode));
+        PE_parse_boot_argn("banner", &bannerMode, sizeof(bannerMode));
+        if (!__atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE) && !diagMode && !bannerMode) {
+            IOSleep(10000);
+            t += 8;
+            continue;
+        }
         uint32_t info = 0;
         gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info);
         if (gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
@@ -2224,9 +2241,6 @@ void heartbeat() {
         }
         setRow(4, row);
         metalRows();
-        unsigned diagMode = 0, bannerMode = 0;
-        PE_parse_boot_argn("gpu-diag", &diagMode, sizeof(diagMode));
-        PE_parse_boot_argn("banner", &bannerMode, sizeof(bannerMode));
         if (diagMode || bannerMode) {
             registerExecObserver();
             if (!(gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
