@@ -909,7 +909,7 @@ void governorThread(void *, wait_result_t) {
             /* Step 1: Never cliff-cut d1/d2 heavyFraming floor at 75 C; let smooth E-first thermal ramp handle heat. */
             if (heavyFraming && (d > 0 || gThermalLegacy)) {
                 uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
-                if (!boost && busy[d] < 400u && floorPct > 72u) floorPct = 72u;
+                if (!boost && busy[d] < (d == 2u ? 200u : 400u) && floorPct > (d == 2u ? 82u : 72u)) floorPct = (d == 2u ? 82u : 72u);
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
             if (d > 0) {

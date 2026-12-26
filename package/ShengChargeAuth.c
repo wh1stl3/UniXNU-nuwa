@@ -65,6 +65,11 @@ static void diagnostics(ShengChargeAuth *a, int result) {
     memset(a->expected, 0, sizeof a->expected);
 }
 static void failure(ShengChargeAuth *a, int result, uint64_t now) {
+    if (a->state == ChargeDiagnostics) {
+        a->diag_errors++;
+        a->last_result = result;
+        return;
+    }
     a->errors++; a->last_result = result;
     if (a->state >= ChargeGaugeCheck && a->state <= ChargeGaugeMark && a->tries < 10) {
         a->retries++; a->state = ChargeGaugeChallenge; a->due_ms = now + 200; return;
@@ -77,8 +82,12 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
 static void gauge_done(ShengChargeAuth *a, uint64_t now) {
     a->gauge_verified |= 1u << a->slave;
     a->tries = 0;
-    a->state = a->slave ? ChargeAdapterCheck : ChargeGaugeCheck;
-    a->slave = 1;
+    if (a->single_cell || a->slave) {
+        a->state = ChargeAdapterCheck;
+    } else {
+        a->state = ChargeGaugeCheck;
+        a->slave = 1;
+    }
     a->due_ms = now + 500;
 }
 static void vdm_next(ShengChargeAuth *a, uint64_t now) {
@@ -92,14 +101,24 @@ void sheng_charge_auth_init(ShengChargeAuth *a, const ShengChargeCrypto *crypto)
 }
 void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
     const ShengChargeCrypto crypto = a->crypto;
+    const uint8_t single_cell = a->single_cell;
     const uint32_t generation = a->generation, pending = a->pending, opcode = a->opcode,
                    property = a->property, bytes = a->pending_bytes;
     sheng_charge_auth_init(a, &crypto);
+    a->single_cell = single_cell;
     a->generation = generation; a->due_ms = now;
     if (pending) {
         a->pending = a->cancelled = 1;
         a->opcode = opcode; a->property = property; a->pending_bytes = bytes;
     }
+}
+void sheng_charge_auth_revoke(ShengChargeAuth *a, uint64_t now) {
+    if (!a) return;
+    a->adapter_verified = 0;
+    a->diagnostic_due = 0;
+    a->state = ChargeFailed;
+    a->result = -1;
+    a->due_ms = now + 5000;
 }
 void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uint64_t now) {
     const int pd = usb_type == 6 || usb_type == 7 || usb_type == 8;

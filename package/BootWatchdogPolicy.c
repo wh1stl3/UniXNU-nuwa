@@ -52,7 +52,7 @@ static const char lite_jobs[]=
  // Stage 2A thermal fix: disable cameracaptured (150 MB OOM loop + .nm_probe spam) until camera=1 enables Phase 2/3 camera HAL.
  // Stage 2B enables patched 24A446 bluetoothd + QcaBTType0.dylib + BlueTool.
  // Stage 2C: SoftwareAES unblocks IOKit busy=0 -> en0 up; gamed (missing group container/fairplayd) and dasd (companion coreduetd/duetexpertd disabled) hit +[NSURL fileURLWithPath:nil] NSInvalidArgumentException.
- "com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed,"
+ "com.apple.ReportMemoryException,com.apple.WorkflowKit.BackgroundShortcutRunner,com.apple.intelligenceflowd,com.apple.gamed,com.apple.dasd,"
  // Task 3.3 background noise & telemetry cleanup (observed running in procs_t3_1.txt; spotlightknowledged SIGTRAP).
  "com.apple.spotlightknowledged,com.apple.suggestd,com.apple.mlhostd,com.apple.analyticsd,com.apple.osanalyticshelper,"
  "com.apple.rtcreportingd,com.apple.diagnosticspushd,com.apple.CloudTelemetryService,com.apple.promotedcontentd,"
@@ -80,7 +80,7 @@ static const char lite_jobs[]=
 // reads from it, and the board clock. The Metal plugin reads its own switches from kern.bootargs, so they stay on the command line.
 // NuwaDpu9Backend.cpp now detects nuwa's real 2-LM VIG0+VIG1 topology (720x3200/LM) and preserves the bootloader's QSEED4 scaler
 // for fullscreen linear BGRA while supporting 2-LM full reprogram for NV12/P010/UBWC. Pass dpu9=0 in boot-args to fall back.
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 dpu9=1 nuwa-panel-hz=120 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=256 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 gpu-dcvs-span=3 gpu-dcvs-display-top=1 gpu-dcvs-min=3 gpu-dcvs-active-min=5 gpu-dcvs-boost-ms=1000 fb-gpu=1 backlight=2 log=0 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 thermal-level=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1 banner=0 armcpu-psci-idle=2 edge-ep-bg-keep=1 edge-gold-spill-e=1 platform-sleep=1 adsp=2 sensors=2 battery=1 charge-auth=1 usb-sdp-ma=900 audio=5 wifi=5 bluetooth=1"
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 appsync=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 dpu9=1 nuwa-panel-hz=120 nuwa-te-sync=1 vm_compressor=2 jetsam-min-mb=256 lite=1 gpu-power=9 gpu-metal=1 gpu-addon=1 gpu-dcvs=1 gpu-dcvs-span=3 gpu-dcvs-display-top=1 gpu-dcvs-min=3 gpu-dcvs-active-min=5 gpu-dcvs-boost-ms=220 fb-gpu=1 backlight=2 log=0 offline-key-events=1 aks-sls=3 gpu-owned-coherent=1 armcpu-edge=1 thermal=1 thermal-level=1 cpufreq=4 cpufreq-boost=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 buttons=1 banner=0 armcpu-psci-idle=2 edge-ep-bg-keep=1 edge-gold-spill-e=1 platform-sleep=1 adsp=2 sensors=2 battery=1 charge-auth=1 usb-sdp-ma=900 audio=5 wifi=5 bluetooth=1"
 #if XNU_TARGET_OS_OSX
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0"
 #endif
@@ -118,6 +118,39 @@ static int append_job_state(const char **cursor,int disabled) {
 }
 
 static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
+ int32_t res_chk=0;
+ /* One-time MobileGestalt cache invalidation so ADT display-corner-radius (42 pt) takes effect under data-persist=2. */
+ const char *mg_mark="/private/var/db/.nuwa_mg_corner_v2";
+ if(copyout(mg_mark,scratch,strlen(mg_mark)+1)==0) {
+  struct open_args mo={.path=scratch,.flags=O_RDONLY|O_NOFOLLOW,.mode=0};
+  if(open(p,&mo,&res_chk)!=0) {
+   const char *mg_cache="/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
+   if(copyout(mg_cache,scratch,strlen(mg_cache)+1)==0) {
+    struct unlink_args rm={.path=scratch};
+    (void)unlink(p,&rm,&res_chk);
+   }
+   if(copyout(mg_mark,scratch,strlen(mg_mark)+1)==0) {
+    struct open_args mc={.path=scratch,.flags=O_WRONLY|O_CREAT|O_NOFOLLOW,.mode=0644};
+    if(open(p,&mc,&res_chk)==0) {
+     struct close_args cl={.fd=res_chk};
+     (void)sys_close(p,&cl,&res_chk);
+    }
+   }
+  } else {
+   struct close_args cl={.fd=res_chk};
+   (void)sys_close(p,&cl,&res_chk);
+  }
+ }
+ /* Warm-boot fast path: if timed seed already exists, skip redundant 11-dir mkdir/chown/chmod loop. */
+ const char *timed_seed_chk="/private/var/db/timed/Library/Preferences/com.apple.timed.plist";
+ if(copyout(timed_seed_chk,scratch,strlen(timed_seed_chk)+1)==0) {
+  struct open_args to={.path=scratch,.flags=O_RDONLY|O_NOFOLLOW,.mode=0};
+  if(open(p,&to,&res_chk)==0) {
+   struct close_args cl={.fd=res_chk};
+   (void)sys_close(p,&cl,&res_chk);
+   return;
+  }
+ }
  static const struct {
   const char *path;
   uid_t uid;
@@ -245,7 +278,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
  if(lite) {
-  int ids=1;
+  int ids=0;
   PE_parse_boot_argn("nuwa-ids",&ids,sizeof(ids));
   if(ids==0) {
    const char *label=lite_ids_job;
@@ -273,6 +306,35 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  error=POLICY_CALL("launch policy mkdir", mkdir(p,&md,&result));
  if(error && error!=EEXIST)goto done;
  if((error=copyout(path,scratch,strlen(path)+1)))goto done;
+ /* Warm-boot fast path: skip O_TRUNC + fsync when existing disabled.plist matches byte-for-byte. */
+ {
+  const size_t want_len=strlen(policy);
+  struct open_args rop={.path=scratch,.flags=O_RDONLY|O_NOFOLLOW,.mode=0};
+  if(open(p,&rop,&result)==0) {
+   int rfd=result;
+   size_t off=0;
+   int same=1;
+   while(off<want_len && same) {
+    size_t chunk=want_len-off<0x1f0?want_len-off:0x1f0;
+    struct read_args rd={.fd=rfd,.cbuf=scratch+0x200,.nbyte=chunk};
+    user_ssize_t got=0;
+    if(read(p,&rd,&got)!=0 || got!=(user_ssize_t)chunk){same=0;break;}
+    char tmp[0x1f0];
+    if(copyin(scratch+0x200,tmp,chunk)!=0 || memcmp(tmp,policy+off,chunk)!=0){same=0;break;}
+    off+=chunk;
+   }
+   if(same) {
+    char extra=0;
+    struct read_args rd={.fd=rfd,.cbuf=scratch+0x200,.nbyte=1};
+    user_ssize_t got=0;
+    if(read(p,&rd,&got)!=0 || got!=0)same=0;
+    (void)extra;
+   }
+   struct close_args rcl={.fd=rfd};
+   (void)sys_close(p,&rcl,&result);
+   if(same){error=0;goto done;}
+  }
+ }
  // With persistent Data the previous boot's file is there: this policy is rewritten in place on every boot (it must follow the
  // boot arguments). Symlinks are still refused (O_NOFOLLOW) and the fstat check below insists on a root-owned regular file.
  struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};

@@ -555,7 +555,7 @@ int boot_progress_prepare_scanout(void) {
     __atomic_store_n(&render_busy,0,__ATOMIC_RELEASE);return 0;
   }
   __atomic_store_n(&display.yield_requested,0,__ATOMIC_RELEASE);
-  if (!boot_progress_display_owned) {
+  if (!boot_progress_display_owned && enabled != 3) {
     line(0,"DISPLAY HANDOFF: CPU scanout copy pending; diagnostic renderer yielding",0xffffff00);
     __asm__ volatile("dsb sy" ::: "memory");
   }
@@ -567,16 +567,31 @@ int boot_progress_prepare_scanout(void) {
   __atomic_store_n(&render_busy,0,__ATOMIC_RELEASE);
   return 1;
 }
+void boot_progress_handoff_complete(void) {
+  if (!enabled) return;
+  __atomic_store_n(&display.yield_requested,1,__ATOMIC_RELEASE);
+  while (__atomic_exchange_n(&render_busy,1,__ATOMIC_ACQUIRE)) {
+    __asm__ volatile("yield" ::: "memory");
+  }
+  boot_progress_display_owned=1;
+  display.bound=0;
+  __atomic_store_n(&last_scanout_at,seconds(),__ATOMIC_RELAXED);
+  __atomic_store_n(&render_busy,0,__ATOMIC_RELEASE);
+}
 void boot_progress_cancel_scanout(void) {
   __atomic_store_n(&display.yield_requested,0,__ATOMIC_RELEASE);
 }
 void boot_progress_init(void) {
-  unsigned opt=0;
-  if (!PE_parse_boot_argn("boot-progress",&opt,sizeof(opt)) || (opt != 1 && opt != 2)) return;
+  unsigned opt=3;
+  if (PE_parse_boot_argn("boot-progress",&opt,sizeof(opt))) {
+    if (opt == 0) return;
+    if (opt != 1 && opt != 2 && opt != 3) opt = 3;
+  }
   __asm__ volatile("mrs %0,cntfrq_el0" : "=r"(boot_progress_frequency));
   if (!boot_progress_frequency) return;
   boot_progress_epoch=ticks(); state.limit=120; state.stall=30;
   state.continuous=opt==2; enabled=opt;
+  display.bar_drawn_px=~0U; display.bar_permille=0u;
   PE_parse_boot_argn("build-tag",build_tag,sizeof(build_tag));build_tag[sizeof(build_tag)-1]=0;
   if (PE_parse_boot_argn("boot-diag-resume",&resume_after,sizeof(resume_after)) && (resume_after<5 || resume_after>3600)) resume_after=0;
   boot_progress_stage("PE initialized; early native mappings");
@@ -604,13 +619,19 @@ void boot_progress_bind(uintptr_t base,unsigned w,unsigned h,unsigned rb,unsigne
     bind_result=0;
     if(!__atomic_load_n(&pulse.ready,__ATOMIC_ACQUIRE))
       bp_panic_bind(&boot_progress_panic_vinfo,base,w,h,rb);
-    bp_clear(&display);
-    draw(seconds());
+    if (enabled == 3) {
+      display.bar_drawn_px = ~0U;
+      display.bar_permille = 0u;
+      bp_bar_step(&display, 80u);
+    } else {
+      bp_clear(&display);
+      draw(seconds());
+    }
   }
   release();
 }
 void boot_progress_putc(char c) {
-  if (!enabled || !take()) return;
+  if (!enabled || enabled == 3 || !take()) return;
   bp_char(&state,c);
   unsigned now=seconds();
   if (!started && !state.frozen && c=='\n' && now!=last_draw) draw(now);
@@ -619,6 +640,11 @@ void boot_progress_putc(char c) {
 void boot_progress_stage(const char *text) {
   if (&boot_log_startup_stage) boot_log_startup_stage(0, text);
   if (!enabled || !take()) return;
+  if (enabled == 3) {
+    if (native_ufs_blocks_published) bp_bar_step(&display, 220u);
+    release();
+    return;
+  }
   unsigned now=seconds();
   char stamped[BP_COLS], name[32]={0};
   if (started && !ml_at_interrupt_context()) {
@@ -633,6 +659,14 @@ void boot_progress_stage(const char *text) {
 void boot_progress_process_stage(int pid,const char *name,const char *text) {
   if (&boot_log_startup_stage) boot_log_startup_stage(pid, text);
   if(!enabled || !take())return;
+  if (enabled == 3) {
+    if (pid == 1) bp_bar_step(&display, 380u);
+    else if (name && (!strcmp(name, "logd") || !strcmp(name, "UserEventAgent"))) bp_bar_step(&display, 540u);
+    else if (name && !strcmp(name, "backboardd")) bp_bar_step(&display, 740u);
+    else if (name && !strcmp(name, "SpringBoard")) bp_bar_step(&display, 920u);
+    release();
+    return;
+  }
   char stamped[BP_COLS];unsigned now=seconds();
   if(!strncmp(text,"exec process signature",22))census_note(name,0);
   snprintf(stamped,sizeof(stamped),"target pid=%d %.24s %.70s",pid,name,text);
@@ -720,7 +754,7 @@ static void bp_kernel_chain(uint64_t pc) {
 }
 void boot_progress_irq(uint64_t pc,uint64_t psr,uint64_t sp) {
   // Independent of the recorder lock. IRQ still performs no pixel stores.
-  if(enabled) {
+  if(enabled && enabled != 3) {
     __atomic_fetch_add(&irq_entries,1,__ATOMIC_RELAXED);
     __atomic_store_n(&irq_entry_pc,pc,__ATOMIC_RELAXED);
     if(started && nprocs>0) {
@@ -1192,7 +1226,7 @@ static void cpu0_park(void *arg, wait_result_t result) {
   for (;;) __asm__ volatile("yield");
 }
 void boot_progress_start(void) {
-  if (!enabled || started) return;
+  if (!enabled || enabled == 3 || started) return;
   started=1;thread_t thread;
   if(kernel_thread_start_priority(monitor,0,BASEPRI_PREEMPT,&thread)!=KERN_SUCCESS) {
     boot_progress_stage("monitor thread creation FAILED; IRQ sampling remains"); return;

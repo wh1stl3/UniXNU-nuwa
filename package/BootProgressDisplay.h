@@ -7,9 +7,80 @@ struct bp_display {
   uintptr_t frame;
   unsigned bound, width, height, stride, scale;
   unsigned yield_requested;
+  unsigned bar_drawn_px, bar_permille;
   char previous[48][BP_COLS];
   uint32_t colors[48][2];
 };
+static inline void bp_clean_dcache_range(uintptr_t start, size_t len) {
+#ifdef __aarch64__
+  if (!len) return;
+  for (uintptr_t p = start & ~63ULL, end = (start + len + 63ULL) & ~63ULL; p < end; p += 64ULL) {
+    __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
+  (void)start; (void)len;
+#endif
+}
+static inline int bp_capsule_inside(unsigned lx, unsigned ly, unsigned barW, unsigned barH) {
+  const unsigned R = barH / 2u;
+  if (lx < R) {
+    const int dx = (int)(R - 1u - lx);
+    const int dy = (int)ly - (int)R;
+    return (dx * dx + dy * dy) <= (int)(R * R);
+  }
+  if (lx >= barW - R) {
+    const int dx = (int)(lx - (barW - R));
+    const int dy = (int)ly - (int)R;
+    return (dx * dx + dy * dy) <= (int)(R * R);
+  }
+  return 1;
+}
+/* Minimal Apple-style incremental dirty-rect progress bar beneath UEFI Apple logo.
+ * Never clears screen or touches logo pixels; only writes newly advanced columns & cleans their cache lines. */
+static void bp_bar_step(struct bp_display *d, unsigned permille) {
+  if (!d || !d->bound || __atomic_load_n(&d->yield_requested, __ATOMIC_ACQUIRE)) return;
+  if (d->width < 200u || d->height < 200u || d->stride < d->width * 4u) return;
+  if (permille > 1000u) permille = 1000u;
+  const unsigned barW = (d->width * 32u) / 100u;
+  const unsigned barH = 10u;
+  const unsigned barX = (d->width - barW) / 2u;
+  const unsigned barY = (d->height * 58u) / 100u;
+  if (barX + barW > d->width || barY + barH > d->height) return;
+
+  if (d->bar_drawn_px == ~0U) {
+    const uint32_t track = 0xff2c2c2eu;
+    for (unsigned ly = 0; ly < barH; ++ly) {
+      if (__atomic_load_n(&d->yield_requested, __ATOMIC_ACQUIRE)) return;
+      uintptr_t row = d->frame + (uintptr_t)(barY + ly) * d->stride + (uintptr_t)barX * 4u;
+      volatile uint32_t *px = (volatile uint32_t *)row;
+      for (unsigned lx = 0; lx < barW; ++lx) {
+        if (bp_capsule_inside(lx, ly, barW, barH)) px[lx] = track;
+      }
+      bp_clean_dcache_range(row, (size_t)barW * 4u);
+    }
+    d->bar_drawn_px = 0u;
+    d->bar_permille = 0u;
+  }
+
+  if (permille <= d->bar_permille) return;
+  d->bar_permille = permille;
+  const unsigned fill_px = (barW * permille) / 1000u;
+  const unsigned old_px = d->bar_drawn_px;
+  if (fill_px <= old_px) return;
+  const unsigned dirty_w = fill_px - old_px;
+  const uint32_t fill = 0xffffffffu;
+  for (unsigned ly = 0; ly < barH; ++ly) {
+    if (__atomic_load_n(&d->yield_requested, __ATOMIC_ACQUIRE)) return;
+    uintptr_t row = d->frame + (uintptr_t)(barY + ly) * d->stride + (uintptr_t)(barX + old_px) * 4u;
+    volatile uint32_t *px = (volatile uint32_t *)row;
+    for (unsigned lx = 0; lx < dirty_w; ++lx) {
+      if (bp_capsule_inside(old_px + lx, ly, barW, barH)) px[lx] = fill;
+    }
+    bp_clean_dcache_range(row, (size_t)dirty_w * 4u);
+  }
+  d->bar_drawn_px = fill_px;
+}
 static void bp_clear(struct bp_display *d) {
   if (!d->bound) return;
   for(unsigned y=0;y<d->height;++y) {

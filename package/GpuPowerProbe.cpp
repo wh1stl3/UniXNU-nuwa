@@ -1954,11 +1954,13 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (dispOn && boostAbs && &native_hid_input_events && cur < kGpuTop) {
             const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&gGpuDcvsWantInputWake, 1u, __ATOMIC_SEQ_CST);
-            if (native_hid_input_events[6] != touches) {
+            const uint32_t hidNow = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];
+            if (hidNow != touches) {
                 __atomic_store_n(&gGpuDcvsWantInputWake, 0u, __ATOMIC_RELEASE);
             } else {
                 assert_wait_timeout((event_t)&gGpuDcvsWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
-                if (__atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE) != seenWake || native_hid_input_events[6] != touches) {
+                if (__atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE) != seenWake ||
+                    (native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6]) != touches) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
                 } else {
                     thread_block(THREAD_CONTINUE_NULL);
@@ -1986,7 +1988,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else if (active) {
             ++seenRing;
         }
-        spanBusy[spanAt] = busyNs; spanNs[spanAt] = ns; spanWork[spanAt] = busyNs * kGpuMHz[cur];
+        /* Clamp idle poll window length so a 48 ms sleep does not dilute first-frame GPU busy %. */
+        const uint64_t effNs = (ns > 16000000ull && active) ? (busyNs > 16000000ull ? busyNs : 16000000ull) : ns;
+        spanBusy[spanAt] = busyNs; spanNs[spanAt] = effNs; spanWork[spanAt] = busyNs * kGpuMHz[cur];
         spanAt = (spanAt + 1) % span;
         spanActive = (spanActive << 1 | (active ? 1u : 0u)) & ((1u << span) - 1);
         uint64_t sumBusy = 0, sumNs = 0, sumWork = 0;
@@ -2006,11 +2010,16 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t quiet = 0;
         if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);
         if (active || lightActive) idleSince = t;
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
-            if (dispOn) {
-                if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-                touchEnd = t + boostAbs;
+        if (boostAbs && &native_hid_input_events) {
+            const uint32_t hidEv = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];
+            if (hidEv != touches) {
+                touches = hidEv;
+                /* Reset stale idle poll history on touch edge for instant first-frame GPU ramp. */
+                for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 16000000ull; spanWork[i] = 0; }
+                if (dispOn) {
+                    if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                    touchEnd = t + boostAbs;
+                }
             }
         }
         {
@@ -2134,9 +2143,14 @@ void heartbeat() {
         }
         setRow(4, row);
         metalRows();
-        registerExecObserver();
-        if (!(gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
-        if (t == 4 || t == 40 || t == 120) ipiSelfTest();
+        unsigned diagMode = 0, bannerMode = 0;
+        PE_parse_boot_argn("gpu-diag", &diagMode, sizeof(diagMode));
+        PE_parse_boot_argn("banner", &bannerMode, sizeof(bannerMode));
+        if (diagMode || bannerMode) {
+            registerExecObserver();
+            if (!(gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
+            if (t == 4 || t == 40 || t == 120) ipiSelfTest();
+        }
         IOSleep(2000);
     }
 }
@@ -2383,7 +2397,10 @@ void gmuPrerequisites(const gpb_result &r) {
     }
 }
 void probeThread(void *, wait_result_t) {
-    registerExecObserver();
+    unsigned diagMode = 0, bannerMode = 0;
+    PE_parse_boot_argn("gpu-diag", &diagMode, sizeof(diagMode));
+    PE_parse_boot_argn("banner", &bannerMode, sizeof(bannerMode));
+    if (diagMode || bannerMode) registerExecObserver();
     unsigned mode = 0;
     PE_parse_boot_argn("gpu-power", &mode, sizeof mode);
     {unsigned us = 0; if (PE_parse_boot_argn("gpu-pause-us", &us, sizeof us) && us >= 20 && us <= 100000) gPauseUs = us;}

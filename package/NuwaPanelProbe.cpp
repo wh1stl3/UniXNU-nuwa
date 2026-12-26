@@ -51,19 +51,20 @@ uint32_t measureTePeriodUs(volatile uint32_t *intf) {
     const uint64_t began = mach_absolute_time();
     uint64_t lastWrap = 0;
     uint32_t best = 0;
+    unsigned wraps = 0;
     uint32_t prev = mmioRd(intf, nuwa_panel::kTearLineCount) & 0xffffu;
     for (;;) {
         const uint32_t line = mmioRd(intf, nuwa_panel::kTearLineCount) & 0xffffu;
         const uint64_t now = mach_absolute_time();
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(now - began, &ns);
-        if (ns > 100000000ull) break;
+        if (ns > 100000000ull || wraps >= 4u) break;
         if (prev > 16u && line < prev / 2u) {
             if (lastWrap) {
                 uint64_t gap = 0;
                 absolutetime_to_nanoseconds(now - lastWrap, &gap);
                 const uint32_t us = uint32_t(gap / 1000ull);
-                if (us > 1000u && (!best || us < best)) best = us;
+                if (us > 1000u && (!best || us < best)) { best = us; ++wraps; }
             }
             lastWrap = now;
         }
@@ -88,8 +89,9 @@ int sendPacket(volatile uint32_t *dsi, const uint32_t *words, unsigned count) {
     const uint32_t savedSchedule = mmioRd(dsi, nuwa_panel::kDsiDmaSchedule);
     const uint32_t savedLen = mmioRd(dsi, nuwa_panel::kDsiDmaLength);
 
-    mmioWr(dsi, nuwa_panel::kDsiIntCtrl,
-           (mmioRd(dsi, nuwa_panel::kDsiIntCtrl) & ~nuwa_panel::kDsiIntStatusBits) | nuwa_panel::kDsiIntDmaDone);
+    const uint32_t savedInt = mmioRd(dsi, nuwa_panel::kDsiIntCtrl);
+    /* Mask DSI0 interrupt enable bits during TPG poll so BIT(4) does not latch on shared MDSS_HW_INTR_STATUS. */
+    mmioWr(dsi, nuwa_panel::kDsiIntCtrl, nuwa_panel::kDsiIntDmaDone);
     mmioWr(dsi, nuwa_panel::kDsiTpgCtrl, 0x30006u);
     for (unsigned i = 0; i < count; ++i) {
         mmioWr(dsi, nuwa_panel::kDsiTpgInit, words[i]);
@@ -113,7 +115,7 @@ int sendPacket(volatile uint32_t *dsi, const uint32_t *words, unsigned count) {
     }
 
     mmioWr(dsi, nuwa_panel::kDsiIntCtrl,
-           (status & ~nuwa_panel::kDsiIntStatusBits) | nuwa_panel::kDsiIntDmaDone);
+           (savedInt & ~nuwa_panel::kDsiIntStatusBits) | nuwa_panel::kDsiIntDmaDone);
     mmioWr(dsi, nuwa_panel::kDsiTpgCtrl, 0u);
     mmioWr(dsi, nuwa_panel::kDsiTpgFifoReset, 1u);
     mmioWr(dsi, nuwa_panel::kDsiTpgFifoReset, 0u);
@@ -871,6 +873,13 @@ static void mdpBoostThread(void *, wait_result_t) {
                 rc = nuwa_panel_set_mdp_cfg(1u, 4u, &estKhz);
             }
             if (rc == 0) {
+                /* MDP_CLK raised 325->390 MHz (x6/5): rescale saved VSYNC_COUNT before 120Hz reprogram. */
+                if (src == 1u && hdiv == 5u && nuwa_panel_stats[15] != 0u) {
+                    const uint32_t orig = nuwa_panel_stats[15];
+                    const uint32_t cnt = orig & 0x7ffffu;
+                    const uint32_t scaled = ((cnt * 6u + 2u) / 5u) & 0x7ffffu;
+                    nuwa_panel_stats[15] = (orig & ~0x7ffffu) | scaled;
+                }
                 (void)nuwa_panel_set_mode(120u);
                 IOSleep(50);
                 volatile uint32_t *intf = ensureIntf();
