@@ -123,3 +123,6 @@ nuwa-metal-cache-access.patch
 sheng-psci-idle.patch
 sheng-cpu-sched-ccidx.patch
 nuwa-dataprotect-create.patch
+arm64-user-ssbs-default.patch
+arm64-commpage-crypto-from-isar0.patch
+nuwa-static-if-sched-hygiene-off.patch
