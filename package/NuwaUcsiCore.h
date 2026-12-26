@@ -118,6 +118,12 @@ struct QcomUcsi {
     uint16_t features;
     uint32_t last_conn_cap;
     uint64_t ntfy_mask;
+    /* PD/PPS negotiated RDO & Source PDO/APDO summary (Wave 3.4) */
+    uint32_t rdo;
+    uint32_t src_pdos[7];
+    uint8_t num_pdos;
+    uint16_t apdo_max_mv;
+    uint16_t apdo_max_ma;
     uint8_t power_op_mode, power_dir;
     int cmd_had_error, ready, cancel_next_state;
 };

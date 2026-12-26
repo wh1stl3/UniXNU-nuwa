@@ -138,10 +138,16 @@ def _patch_boot_handoff_nonblack(text: str) -> tuple[str, bool]:
         '                   !slotHasLitPixel(directSlots[slot].memory,uint32_t(sourceStride),width,height)) {\n'
         '                    retireSwap(request,true,nowUs());transferred=false;return;\n'
         '                }\n'
+        '                if(!bootHandoffDone){boot_progress_handoff_complete();}\n'
         '                bootHandoffDone=true;\n'
         + old_flip
     )
     text = _replace_exact(text, old_flip, new_flip, 'bootHandoff_flip_gate')
+    decl = 'extern "C" void boot_progress_handoff_complete(void) __attribute__((weak_import));\n'
+    if decl not in text:
+        anchor_decl = 'extern "C" bool native_legacy_prepare_scanout(void);'
+        if anchor_decl in text:
+            text = text.replace(anchor_decl, decl + anchor_decl, 1)
     return text, True
 
 

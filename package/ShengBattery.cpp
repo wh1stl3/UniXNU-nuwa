@@ -28,6 +28,7 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
 #include "ShengChargeAuth.h"
+#include "NuwaFastChargeGuard.h"
 }
 
 extern "C" void qcom_dwc3_vbus(int) __attribute__((weak_import));
@@ -69,7 +70,7 @@ volatile uint32_t gBattmgrMtbfTries = 0;
 volatile int32_t gBattmgrMtbfResult = 0;
 volatile uint32_t gBattmgrMtbfVal = 0;
 volatile int32_t gBattmgrPort = -1;
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kMtbfKeepaliveMs = SHENG_BATTMGR_MTBF_KEEPALIVE_MS, kNotifyCooldownMs = 2000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kFastChargeRefreshMs = 2000, kMtbfKeepaliveMs = SHENG_BATTMGR_MTBF_KEEPALIVE_MS, kNotifyCooldownMs = 2000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void chargeRandom(void *bytes, uint32_t count) {read_random(bytes, count);}
 void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
@@ -97,6 +98,7 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t refreshes = 0;
     ShengBattmgr bm;
     ShengChargeAuth auth;
+    struct NuwaFcGuard fcGuard;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false;
     uint32_t cableGeneration = 0;
@@ -124,7 +126,9 @@ class ShengBattery : public IOPMPowerSource {
             sheng_battmgr_refresh(&bm, 1);
         }
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
-        const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
+        const int ucsi_pd = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
+        const int bm_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+        const int pd_sink = ucsi_pd || (bm_type >= 6 && bm_type <= 8);
         sheng_charge_auth_observe(&auth, connected, pd_sink ? 6 : 5, now);
         return true;
     }
@@ -321,6 +325,28 @@ class ShengBattery : public IOPMPowerSource {
             notifyDeferred = false;
             publish();
             armMtbfTimer();
+            {
+                const int ext = ((bm.valid >> BmUsbOnline) & 1u) ? (bm.value[BmUsbOnline] != 0) : 0;
+                const int rtype = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+                const int pd_on = (rtype >= 6 && rtype <= 8) || (bm.value[BmUsbVoltage] >= 6500000);
+                struct NuwaFcInput fci = {
+                    ext, pd_on ? 1 : 0,
+                    ((bm.valid >> BmTemperature) & 1u) ? 1 : 0,
+                    bm.value[BmTemperature],
+                    bm.value[BmUsbVoltage] / 1000,
+                    bm.value[BmVoltage] / 1000,
+                    bm.value[BmUsbCurrent] / 1000,
+                    bm.value[BmCurrent] / 1000
+                };
+                struct NuwaFcAction fca;
+                nuwa_fc_guard_step(&fcGuard, &fci, &fca);
+                if (fca.revoke_pd_verified && auth.adapter_verified) {
+                    sheng_charge_auth_revoke(&auth, lastCycleMs);
+                }
+                if (ext && pd_on) {
+                    refresh->setTimeoutMS(kFastChargeRefreshMs);
+                }
+            }
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
                 if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
@@ -347,6 +373,8 @@ class ShengBattery : public IOPMPowerSource {
                 self->notifyDeferred = false;
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                self->auth.single_cell = 1u;
+                nuwa_fc_guard_init(&self->fcGuard);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->bm.mtbf_target_ma = self->mtbfTargetMa;
@@ -483,6 +511,8 @@ public:
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
         chargeAuthEnabled = authentication != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
+        auth.single_cell = 1u;
+        nuwa_fc_guard_init(&fcGuard);
         __atomic_store_n(&gChargeAuthEnabled, (uint32_t)auth.enabled, __ATOMIC_RELAXED);
         __atomic_store_n(&gChargeAuthOnline, 0u, __ATOMIC_RELAXED);
         uint32_t ma = 0;

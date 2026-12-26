@@ -1576,6 +1576,10 @@ bool publishService() {
     cfg.manufacturer = "Apple";
     if (native_ioa2_audio_publish(&cfg) == 0) {
         gAudio.ioa2 = native_ioa2_audio_state();
+        /* Avoid cold-boot full-scale (100%) volume jump before Control Center aligns with persisted iOS volume. */
+        if (gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED) == 100u) {
+            __atomic_store_n(&gAudio.ioa2->speaker_volume, 75u, __ATOMIC_RELEASE);
+        }
         gAudio.ioa2OutPos = 0;
         if (void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name)) {
             native_audio_service_static_init();

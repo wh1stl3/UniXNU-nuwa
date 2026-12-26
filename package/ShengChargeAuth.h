@@ -27,15 +27,17 @@ typedef struct {
     ShengChargeCrypto crypto;
     uint32_t state, pending, opcode, property, pending_bytes;
     uint64_t due_ms, deadline_ms;
-    uint32_t generation, reads, writes, errors, timeouts, ignored, retries;
+    uint32_t generation, reads, writes, errors, diag_errors, timeouts, ignored, retries;
     uint32_t gauge_verified, adapter_verified, diagnostic_valid;
     int32_t diagnostic[ChargeDiagnosticCount];
     int32_t result, last_result, host_ready;
-    uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
+    uint8_t online, enabled, single_cell, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
     uint8_t challenge[32], expected[32];
 } ShengChargeAuth;
 
 void sheng_charge_auth_init(ShengChargeAuth *, const ShengChargeCrypto *);
+/* Revoke active HV/MiPPS session immediately (thermal/OVP/OCP guard trip). */
+void sheng_charge_auth_revoke(ShengChargeAuth *, uint64_t now_ms);
 /* Retire an attachment. An outstanding exchange keeps its queue slot until its
  * reply or timeout, so the reply cannot advance a replacement attachment. */
 void sheng_charge_auth_reconnect(ShengChargeAuth *, uint64_t now_ms);
