@@ -24,8 +24,10 @@
 extern "C" {
 #include "ShengSleep.h"
 #include "TouchBoard.h"
+#include "power/NuwaRestPolicy.h"
 #include "power/NuwaSleepPolicy.h"
 }
+extern "C" void nuwa_bt_sleep_diag(uint32_t *gated, uint32_t *retries) __attribute__((weak_import));
 
 // ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
 struct armcpu_sleep_board {
@@ -232,7 +234,9 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
             if (nuwa_sleep_policy_enter(&gPolicy, usbConnected, t)) {
                 IOLockUnlock(lock);
                 if (&sheng_bt_sleep_quiesce != nullptr) sheng_bt_sleep_quiesce();
-                if (&nuwa_wifi_sleep_radio != nullptr && gPolicy.enabled == 2u) {
+                unsigned wifiSleepOpt = 0u;
+                PE_parse_boot_argn("nuwa-wifi-sleep", &wifiSleepOpt, sizeof wifiSleepOpt);
+                if (&nuwa_wifi_sleep_radio != nullptr && (gPolicy.enabled == 2u || wifiSleepOpt != 0u)) {
                     nuwa_wifi_sleep_radio(1);
                 }
                 IOLockLock(lock);
@@ -248,7 +252,9 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
         } else {
             if (nuwa_sleep_policy_wake(&gPolicy, true, t)) {
                 IOLockUnlock(lock);
-                if (&nuwa_wifi_sleep_radio != nullptr && gPolicy.enabled == 2u) {
+                unsigned wifiSleepOpt = 0u;
+                PE_parse_boot_argn("nuwa-wifi-sleep", &wifiSleepOpt, sizeof wifiSleepOpt);
+                if (&nuwa_wifi_sleep_radio != nullptr && (gPolicy.enabled == 2u || wifiSleepOpt != 0u)) {
                     nuwa_wifi_sleep_radio(0);
                 }
                 if (&sheng_bt_sleep_resume != nullptr) sheng_bt_sleep_resume();
@@ -319,8 +325,10 @@ extern "C" void nuwa_sleep_status_row(char *buf, size_t cap) {
     const uint32_t m3 = (&nuwa_wifi_sleep_stats != nullptr)
                         ? __atomic_load_n(&nuwa_wifi_sleep_stats[0], __ATOMIC_RELAXED)
                         : __atomic_load_n(&gPolicy.wifi_m3_entries, __ATOMIC_RELAXED);
+    uint32_t btGated = 0u, btRetries = 0u;
+    if (&nuwa_bt_sleep_diag != nullptr) nuwa_bt_sleep_diag(&btGated, &btRetries);
     snprintf(buf, cap,
-             "SLEEP st=%d phase=%u entries=%u pwr_wakes=%u wifi_m3=%u usb_inh=%u asleep_ms=%llu spur=%u rc=%d",
+             "SLEEP st=%d phase=%u entries=%u pwr_wakes=%u wifi_m3=%u usb_inh=%u asleep_ms=%llu spur=%u rc=%d bt_g=%u bt_r=%u",
              static_cast<int>(__atomic_load_n(&sheng_sleep_stats[0], __ATOMIC_RELAXED)),
              static_cast<unsigned>(phase),
              static_cast<unsigned>(entries),
@@ -329,5 +337,7 @@ extern "C" void nuwa_sleep_status_row(char *buf, size_t cap) {
              static_cast<unsigned>(usbInh),
              static_cast<unsigned long long>(asleepMs),
              static_cast<unsigned>(spur),
-             static_cast<int>(__atomic_load_n(&sheng_sleep_stats[5], __ATOMIC_RELAXED)));
+             static_cast<int>(__atomic_load_n(&sheng_sleep_stats[5], __ATOMIC_RELAXED)),
+             btGated,
+             btRetries);
 }

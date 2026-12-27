@@ -556,7 +556,9 @@ int boot_progress_prepare_scanout(void) {
   if(!bp_pulse_enter(&pulse)) {
     __atomic_store_n(&render_busy,0,__ATOMIC_RELEASE);return 0;
   }
-  __atomic_store_n(&display.yield_requested,0,__ATOMIC_RELEASE);
+  if (display.bound) {
+    __atomic_store_n(&display.yield_requested,0,__ATOMIC_RELEASE);
+  }
   if (!boot_progress_display_owned && enabled != 3) {
     line(0,"DISPLAY HANDOFF: CPU scanout copy pending; diagnostic renderer yielding",0xffffff00);
     __asm__ volatile("dsb sy" ::: "memory");
@@ -577,10 +579,14 @@ void boot_progress_handoff_complete(void) {
   while (__atomic_exchange_n(&render_busy,1,__ATOMIC_ACQUIRE)) {
     __asm__ volatile("yield" ::: "memory");
   }
+  while (!take()) {
+    __asm__ volatile("yield" ::: "memory");
+  }
   boot_progress_display_owned=1;
   if (enabled == 3 && display.bound) bp_bar_erase(&display);
   display.bound=0;
   __atomic_store_n(&last_scanout_at,seconds(),__ATOMIC_RELAXED);
+  release();
   __atomic_store_n(&render_busy,0,__ATOMIC_RELEASE);
 }
 void boot_progress_cancel_scanout(void) {

@@ -140,6 +140,7 @@ kernel_args = [
   "camera=1",
   "sensors=0",
   "nuwa-screen-sleep=1",
+  "nuwa-panel-sleep=1",
 ]
 # Boot-menu Tools entry (id = "tools", action = "tools") for reading the firmware's exported log.
 tools = true

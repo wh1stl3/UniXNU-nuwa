@@ -43,10 +43,12 @@ extern volatile uint32_t native_aks_opens __attribute__((weak_import));
 extern volatile uint32_t native_aks_calls __attribute__((weak_import));
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size);
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs, uint32_t *spurious, uint32_t *faulted);
+void nuwa_vblank_get_diag(uint32_t *suspended, int32_t *attachRc) __attribute__((weak_import));
 void nuwa_panel_get_stats(uint32_t *mode, uint32_t *peakHz, uint32_t *switches,
                           uint32_t *teBeforeUs, uint32_t *teAfterUs,
                           uint32_t *vsyncBase, uint32_t *vsyncCur,
                           uint32_t *lastDbv, int32_t *lastRc);
+void nuwa_panel_sleep_stats(uint32_t *sleeping, uint32_t *inCnt, uint32_t *outCnt, int32_t *errOut) __attribute__((weak_import));
 uint32_t nuwa_panel_measure_te_us(void);
 uint32_t nuwa_panel_read_vsync_reg(void);
 int nuwa_panel_set_mode(uint32_t newMode);
@@ -61,6 +63,8 @@ int nuwa_panel_set_mdp_cfg(uint32_t srcSel, uint32_t hidDiv, uint32_t *outEstKhz
 void nuwa_wifi_scan_now(char *buf, size_t cap);
 uint32_t nuwa_touch_disp_on(void) __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
+extern volatile uint32_t nuwa_touch_irq_ext[8] __attribute__((weak_import));
+extern volatile uint32_t native_touch_ttw[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_cost[9] __attribute__((weak_import));
 extern volatile uint32_t nuwa_touch_diag[4] __attribute__((weak_import));
 extern "C" void nuwa_touch_request_recover(void) __attribute__((weak_import));
@@ -160,6 +164,7 @@ extern volatile int32_t native_flash_stats[16];
 int nuwa_flash_pulse_safe(uint32_t ma, uint32_t ms);
 extern volatile int32_t native_haptics_stats[10];
 extern volatile int32_t native_buttons_stats[10];
+extern volatile uint32_t nuwa_buttons_ext[4] __attribute__((weak_import));
 int nuwa_haptics_tap(uint32_t strength_milli);
 int nuwa_adsp_mic_test(uint32_t durationMs, uint32_t *outFrames, uint32_t *outPeriods,
                        uint32_t *outNonZero, int32_t *outPeak);
@@ -1515,22 +1520,26 @@ static void dumpStatusToUsb() {
 			}
 		}
 		if (1) {
-			uint32_t vbEn = 0, vbArm = 0, vbSp = 0, vbFlt = 0;
+			uint32_t vbEn = 0, vbArm = 0, vbSp = 0, vbFlt = 0, vbSusp = 0;
+			int32_t vbRc = 0;
 			uint64_t vbIrq = 0;
 			nuwa_vblank_get_stats(&vbEn, &vbArm, &vbIrq, &vbSp, &vbFlt);
-			char vrow[128];
-			snprintf(vrow, sizeof(vrow), "VB   en=%u arm=%u irq=%llu sp=%u flt=%u\r\n",
-			         vbEn, vbArm, static_cast<unsigned long long>(vbIrq), vbSp, vbFlt);
+			if (&nuwa_vblank_get_diag) nuwa_vblank_get_diag(&vbSusp, &vbRc);
+			char vrow[160];
+			snprintf(vrow, sizeof(vrow), "VB   en=%u arm=%u irq=%llu sp=%u flt=%u susp=%u rc=%d\r\n",
+			         vbEn, vbArm, static_cast<unsigned long long>(vbIrq), vbSp, vbFlt, vbSusp, vbRc);
 			logRingPush(vrow, strlen(vrow));
 		}
 		if (1) {
 			uint32_t pMode = 0, pPeak = 0, pSw = 0, teB = 0, teA = 0, vBase = 0, vCur = 0, pDbv = 0;
-			int32_t pRc = 0;
+			int32_t pRc = 0, slpErr = 0;
+			uint32_t slpOn = 0, slpIn = 0, slpOut = 0;
 			nuwa_panel_get_stats(&pMode, &pPeak, &pSw, &teB, &teA, &vBase, &vCur, &pDbv, &pRc);
-			char prow[160];
+			if (&nuwa_panel_sleep_stats) nuwa_panel_sleep_stats(&slpOn, &slpIn, &slpOut, &slpErr);
+			char prow[200];
 			snprintf(prow, sizeof(prow),
-			         "PANEL mode=%u peak=%uHz sw=%u te=%u->%uus vsync=%08x->%08x dbv=%u/328 rc=%d\r\n",
-			         pMode, pPeak, pSw, teB, teA, vBase, vCur, pDbv, pRc);
+			         "PANEL mode=%u peak=%uHz sw=%u te=%u->%uus vsync=%08x->%08x dbv=%u/328 rc=%d slp=%u/%u/%u/%d\r\n",
+			         pMode, pPeak, pSw, teB, teA, vBase, vCur, pDbv, pRc, slpOn, slpIn, slpOut, slpErr);
 			logRingPush(prow, strlen(prow));
 		}
 		if (1) {
@@ -1605,14 +1614,17 @@ static void dumpStatusToUsb() {
 			logRingPush("\r\n", 2);
 		}
 		if (&native_buttons_stats[0] != nullptr) {
-			char brow[128];
+			char brow[160];
 			snprintf(brow, sizeof(brow),
-			         "BTN st=%d irq=%d rep=%d mask=0x%x err=%d",
+			         "BTN st=%d irq=%d rep=%d mask=0x%x err=%d clr=%u/%u db=%u",
 			         static_cast<int>(native_buttons_stats[0]),
 			         static_cast<int>(native_buttons_stats[1]),
 			         static_cast<int>(native_buttons_stats[2]),
 			         static_cast<unsigned>(native_buttons_stats[3]),
-			         static_cast<int>(native_buttons_stats[8]));
+			         static_cast<int>(native_buttons_stats[8]),
+			         &nuwa_buttons_ext ? nuwa_buttons_ext[0] : 0u,
+			         &nuwa_buttons_ext ? nuwa_buttons_ext[1] : 0u,
+			         &nuwa_buttons_ext ? nuwa_buttons_ext[2] : 0u);
 			logRingPush(brow, strlen(brow));
 			logRingPush("\r\n", 2);
 		}
@@ -1621,9 +1633,9 @@ static void dumpStatusToUsb() {
 			logRingPush("\r\n", 2);
 		}
 		if (1) {
-			char hrow[192];
+			char hrow[288];
 			snprintf(hrow, sizeof(hrow),
-			         "HID  st=%u syn=%u/%u ev=%u/%u res=%x/%x tf=%u tc=%u thr=%u rec=%u/%u/%u/%u dp=%u poll=%u irq=%u cid=%04x wd=%u/%u\r\n",
+			         "HID  st=%u syn=%u/%u ev=%u/%u res=%x/%x tf=%u tc=%u thr=%u rec=%u/%u/%u/%u dp=%u poll=%u irq=%u cid=%04x wd=%u/%u tirq=%u/%u/%u/%u/%u ttw=%u/%u/%u\r\n",
 			         __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED),
 			         __atomic_load_n(&nuwa_hid_rpt_ok, __ATOMIC_RELAXED),
 			         __atomic_load_n(&nuwa_hid_rpt_err, __ATOMIC_RELAXED),
@@ -1643,7 +1655,15 @@ static void dumpStatusToUsb() {
 			         &nuwa_touch_diag ? nuwa_touch_diag[0] : 0u,
 			         &nuwa_touch_diag ? nuwa_touch_diag[1] : 0u,
 			         &nuwa_touch_diag ? nuwa_touch_diag[2] : 0u,
-			         &nuwa_touch_diag ? nuwa_touch_diag[3] : 0u);
+			         &nuwa_touch_diag ? nuwa_touch_diag[3] : 0u,
+			         &nuwa_touch_irq_ext ? nuwa_touch_irq_ext[2] : 0u,
+			         &nuwa_touch_irq_ext ? nuwa_touch_irq_ext[0] : 0u,
+			         &nuwa_touch_irq_ext ? nuwa_touch_irq_ext[1] : 0u,
+			         &nuwa_touch_irq_ext ? nuwa_touch_irq_ext[4] : 0u,
+			         &nuwa_touch_irq_ext ? nuwa_touch_irq_ext[6] : 0u,
+			         &native_touch_ttw ? native_touch_ttw[0] : 0u,
+			         &native_touch_ttw ? native_touch_ttw[1] : 0u,
+			         &native_touch_ttw ? native_touch_ttw[2] : 0u);
 			logRingPush(hrow, strlen(hrow));
 		}
 		if (&native_flash_stats[0] != nullptr) {

@@ -659,6 +659,14 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaButtonCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaTapToWakeCore.h",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaFtm5Touch.cpp",
           "kind": "source"
         },
@@ -743,6 +751,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaBatteryPolicy.h",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaUcsi.c",
           "kind": "source"
         },
@@ -776,6 +788,10 @@
         },
         {
           "path": "package/power/NuwaSleepPolicy.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/power/NuwaRestPolicy.h",
           "kind": "source"
         },
         {

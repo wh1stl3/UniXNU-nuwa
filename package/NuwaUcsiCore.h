@@ -105,11 +105,12 @@ enum {
     kUcsiPartnerCableUfp = 4
 };
 enum { kUcsiPwrOpModePd = 3 };
-enum { kUcsiPollMs = 20, kUcsiPollsPerCommand = 250 };
+enum { kUcsiPollMs = 20, kUcsiPollsPerCommand = 250, kUcsiPollTimeoutMs = 5000 };
 
 struct QcomUcsi {
     int state;
     uint32_t buffer_bytes, version, cci, status, polls, polling, changes, errors, connection_generation;
+    uint32_t poll_elapsed_ms;
     int change_pending, change_read;   /* connector change latched; status read and awaiting ACK_CI */
     int connected, partner, usb, status_valid;   /* latest GET_CONNECTOR_STATUS */
     int data_host_requested, data_host_error, connect_change_latched;
@@ -193,6 +194,7 @@ static inline uint32_t ucsi_command(struct QcomUcsi *u, int state, uint8_t *out,
     u->state = state;
     u->polls = 0u;
     u->polling = 0u;
+    u->poll_elapsed_ms = 0u;
     u->cmd_had_error = 0;
     return ucsi_write_request(u, out, control);
 }
@@ -556,13 +558,30 @@ static inline uint32_t ucsi_receive(struct QcomUcsi *u, const uint8_t *data, uin
     return ucsi_advance(u, out, data + 12);
 }
 
-/* Every kUcsiPollMs while polling is set. Returns the bytes to send. */
+static inline uint32_t ucsi_poll_delay_ms(const struct QcomUcsi *u) {
+    if (!u || !u->polling) return 0u;
+    if (!u->ready) {
+        if (u->polls == 0u) return 50u;
+        if (u->polls == 1u) return 100u;
+        if (u->polls == 2u) return 200u;
+        return 500u;
+    }
+    if (u->polls == 0u) return 250u;
+    if (u->polls == 1u) return 500u;
+    return 1000u;
+}
+
+/* Backoff watchdog while polling is set (no 20 ms 50 Hz polling). Returns bytes to send. */
 static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
     if (!u->polling) return 0u;
-    if (++u->polls > kUcsiPollsPerCommand) {
+    const uint32_t step_ms = ucsi_poll_delay_ms(u);
+    u->polls++;
+    u->poll_elapsed_ms += step_ms;
+    if (u->poll_elapsed_ms > kUcsiPollTimeoutMs) {
         u->errors++;
         u->polling = 0u;
         u->polls = 0u;
+        u->poll_elapsed_ms = 0u;
         if (u->ready) {
             if (u->state == kUcsiSetDataHost || u->state == kUcsiAckDataHost) u->data_host_error = 1;
             if (u->state != kUcsiCancelling && u->state != kUcsiAckCancel) {

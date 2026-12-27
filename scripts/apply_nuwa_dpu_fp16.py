@@ -105,7 +105,7 @@ def _patch_boot_handoff_nonblack(text: str) -> tuple[str, bool]:
         '        if(bootHandoffDone)return true;\n'
         '        uint64_t nowNs=0;absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);\n'
         '        if(!bootHandoffStartNs)bootHandoffStartNs=nowNs;\n'
-        '        if(nowNs>=bootHandoffStartNs+90000000000ull){bootHandoffDone=true;return true;}\n'
+        '        if(nowNs>=bootHandoffStartNs+90000000000ull){return true;}\n'
         '        if(!mem || !stride || !w || !h)return false;\n'
         '        IOMemoryMap *m=mem->map(kIOMapReadOnly);if(!m)return true;\n'
         '        const uint8_t *base=reinterpret_cast<const uint8_t *>(m->getVirtualAddress());\n'
@@ -126,7 +126,7 @@ def _patch_boot_handoff_nonblack(text: str) -> tuple[str, bool]:
         '                }\n'
         '            }\n'
         '        } else {lit=true;}\n'
-        '        m->release();if(lit)bootHandoffDone=true;return lit;\n'
+        '        m->release();return lit;\n'
         '    }\n'
     )
     text = _replace_exact(text, old_field, new_field, 'bootHandoff_field')
@@ -144,8 +144,8 @@ def _patch_boot_handoff_nonblack(text: str) -> tuple[str, bool]:
         '                   !slotHasLitPixel(directSlots[slot].memory,uint32_t(sourceStride),width,height)) {\n'
         '                    retireSwap(request,true,nowUs());transferred=false;return;\n'
         '                }\n'
-        '                if(!bootHandoffDone){boot_progress_handoff_complete();}\n'
-        '                bootHandoffDone=true;\n'
+        '                if(!bootHandoffDone){if(&boot_progress_handoff_complete)boot_progress_handoff_complete();bootHandoffDone=true;}\n'
+        '                if(native_legacy_panel_off || (&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping())){retireSwap(request,true,nowUs());transferred=false;return;}\n'
         + old_flip
     )
     text = _replace_exact(text, old_flip, new_flip, 'bootHandoff_flip_gate')
@@ -157,12 +157,46 @@ def _patch_boot_handoff_nonblack(text: str) -> tuple[str, bool]:
     return text, True
 
 
+def _patch_vsync_suspend_guard(text: str) -> tuple[str, bool]:
+    """Prevent 25ms watchdog from degenerating into an 8.2ms (122Hz) SW timer loop while panel is off."""
+    marker = 'nuwa_vblank_is_suspended()'
+    if marker in text:
+        return text, False
+    old = (
+        '    void vsyncTick() {\n'
+        '        vsyncArmed=false;\n'
+        '        if(!vsyncTimer)return;\n'
+        '        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}\n'
+    )
+    new = (
+        '    void vsyncTick() {\n'
+        '        vsyncArmed=false;\n'
+        '        if(!vsyncTimer)return;\n'
+        '        if((&nuwa_vblank_is_suspended && nuwa_vblank_is_suspended()) || native_legacy_panel_off){return;}\n'
+        '        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}\n'
+    )
+    if old not in text:
+        return text, False
+    text = _replace_exact(text, old, new, 'vsyncTick_suspend_guard')
+    decl = (
+        'extern "C" bool nuwa_vblank_is_suspended(void) __attribute__((weak_import));\n'
+        'extern "C" bool nuwa_panel_is_sleeping(void) __attribute__((weak_import));\n'
+        'extern "C" {extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));}\n'
+    )
+    if 'nuwa_vblank_is_suspended(void)' not in text:
+        anchor = 'extern "C" bool native_legacy_prepare_scanout(void);'
+        if anchor in text:
+            text = text.replace(anchor, decl + anchor, 1)
+    return text, True
+
+
 def patch_text(text: str) -> tuple[str, bool]:
     if MARKER in text:
         text, c1 = _patch_latch_backend_guard(text)
         text, c2 = _patch_latch_vblank_disarm(text)
         text, c3 = _patch_boot_handoff_nonblack(text)
-        return text, (c1 or c2 or c3)
+        text, c4 = _patch_vsync_suspend_guard(text)
+        return text, (c1 or c2 or c3 or c4)
 
     # 1. Expand native_legacy_direct[14] -> [32] and define kScaleWords[]
     text = _replace_exact(
@@ -745,7 +779,9 @@ def patch_text(text: str) -> tuple[str, bool]:
         '            if(pendingScaled)native_legacy_direct[27]=native_legacy_direct[27]+1;\n'
         '            if(stagedRequest)untake(stagedRequest);\n'
         '            disarmFenceWatch();if(fenceTimer)fenceTimer->cancelTimeout();fenceFor=nullptr;\n'
-        '            directFault=true;recoveringBoot=true;clearStaged();directToBoot();return;\n'
+        '            const bool panelOff=(native_legacy_panel_off!=0u) || (&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping());\n'
+        '            if(!panelOff)directFault=true;\n'
+        '            recoveringBoot=true;clearStaged();directToBoot();return;\n'
         '        }\n',
         'latchTick_timeout_recovery',
     )
@@ -878,6 +914,8 @@ def patch_text(text: str) -> tuple[str, bool]:
         '            }\n'
         '            if(snapshotPin.deferFallbackKickIfActive())return;\n'
         '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+        '            if(!bootHandoffDone && directBoot){retireSwap(request,true,nowUs());transferred=false;return;}\n'
+        '            if(!directBoot){native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U);__asm__ volatile("dsb sy" ::: "memory");}\n'
         '            directToBoot();\n'
         '            if(bootFlushPending)return;\n',
         'kickOnce_blank_physical_gop',
@@ -1042,6 +1080,7 @@ def patch_text(text: str) -> tuple[str, bool]:
     text, _ = _patch_latch_backend_guard(text)
     text, _ = _patch_latch_vblank_disarm(text)
     text, _ = _patch_boot_handoff_nonblack(text)
+    text, _ = _patch_vsync_suspend_guard(text)
     return text, True
 
 

@@ -28,6 +28,7 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
 #include "ShengChargeAuth.h"
+#include "NuwaBatteryPolicy.h"
 #include "NuwaFastChargeGuard.h"
 }
 
@@ -38,6 +39,7 @@ extern "C" uint32_t qcom_ucsi_start(uint8_t *) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_tick(uint8_t *) __attribute__((weak_import));
 extern "C" bool qcom_ucsi_polling(void) __attribute__((weak_import));
+extern "C" uint32_t qcom_ucsi_poll_delay_ms(void) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *) __attribute__((weak_import));
 extern "C" int qcom_ucsi_data_host(void) __attribute__((weak_import));
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
@@ -70,7 +72,10 @@ volatile uint32_t gBattmgrMtbfTries = 0;
 volatile int32_t gBattmgrMtbfResult = 0;
 volatile uint32_t gBattmgrMtbfVal = 0;
 volatile int32_t gBattmgrPort = -1;
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kFastChargeRefreshMs = 2000, kMtbfKeepaliveMs = SHENG_BATTMGR_MTBF_KEEPALIVE_MS, kNotifyCooldownMs = 2000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+volatile uint32_t gBatNotified = 0;
+volatile uint32_t gBatSuppressed = 0;
+volatile uint32_t gBatLastRefreshMs = 60000u;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kFastChargeAwakeMs = 5000, kFastChargeDarkMs = 15000, kMtbfKeepaliveMs = SHENG_BATTMGR_MTBF_KEEPALIVE_MS, kNotifyCooldownMs = 2000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void chargeRandom(void *bytes, uint32_t count) {read_random(bytes, count);}
 void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
@@ -99,6 +104,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     ShengChargeAuth auth;
     struct NuwaFcGuard fcGuard;
+    struct nuwa_battery_notify_state notifyState = {};
     bool chargeAuthEnabled = true;
     bool cableKnown = false, cableConnected = false, usbDisconnected = false;
     uint32_t cableGeneration = 0;
@@ -143,7 +149,11 @@ class ShengBattery : public IOPMPowerSource {
 
     void ucsiSend(uint32_t n) {
         if (n) sheng_adsp_send(channel, ucsiOut, n);
-        if (qcom_ucsi_polling && qcom_ucsi_polling()) ucsiTimer->setTimeoutMS(20);
+        uint32_t delay = 0u;
+        if (qcom_ucsi_poll_delay_ms) delay = qcom_ucsi_poll_delay_ms();
+        else if (qcom_ucsi_polling && qcom_ucsi_polling()) delay = 250u;
+        if (delay > 0u) ucsiTimer->setTimeoutMS(delay);
+        else if (!ucsiPending) ucsiTimer->cancelTimeout();
     }
     static void ucsiTick(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
@@ -298,7 +308,12 @@ class ShengBattery : public IOPMPowerSource {
                    s.percent, s.voltage_mv, s.current_ma, s.external, s.charging, s.fully_charged,
                    s.full_mah, s.design_mah, s.temperature, s.temperature_valid);
         }
-        updateStatus();
+        if (nuwa_battery_should_notify(&notifyState, &s, isAwake() ? 1 : 0, chargeNowMs())) {
+            __atomic_store_n(&gBatNotified, notifyState.notified, __ATOMIC_RELAXED);
+            updateStatus();
+        } else {
+            __atomic_store_n(&gBatSuppressed, notifyState.suppressed, __ATOMIC_RELAXED);
+        }
     }
     void counters() {
         native_battery_stats[6] = (int32_t)bm.cycles_done;
@@ -352,7 +367,11 @@ class ShengBattery : public IOPMPowerSource {
                     sheng_charge_auth_revoke(&auth, lastCycleMs);
                 }
                 if (ext && pd_on) {
-                    refresh->setTimeoutMS(kFastChargeRefreshMs);
+                    const uint32_t rfshMs = isAwake() ? kFastChargeAwakeMs : kFastChargeDarkMs;
+                    __atomic_store_n(&gBatLastRefreshMs, rfshMs, __ATOMIC_RELAXED);
+                    refresh->setTimeoutMS(rfshMs);
+                } else {
+                    __atomic_store_n(&gBatLastRefreshMs, kRefreshMs, __ATOMIC_RELAXED);
                 }
             }
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
@@ -377,6 +396,8 @@ class ShengBattery : public IOPMPowerSource {
                 self->request->cancelTimeout();
                 self->authTimer->cancelTimeout();
                 self->refresh->cancelTimeout();
+                if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
+                self->ucsiPending = false;
                 self->lastCycleMs = 0;
                 self->notifyDeferred = false;
                 sheng_battmgr_init(&self->bm);
@@ -406,6 +427,8 @@ class ShengBattery : public IOPMPowerSource {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
                 self->refresh->cancelTimeout();
                 if (self->mtbfTimer) self->mtbfTimer->cancelTimeout();
+                if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
+                self->ucsiPending = false;
                 self->lastCycleMs = 0;
                 self->notifyDeferred = false;
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
@@ -601,7 +624,7 @@ extern "C" void nuwa_battery_diag_row(char *buf, size_t cap) {
     const uint32_t ign = ((uint32_t)native_battery_stats[14]) >> 16;
     const uint32_t limSets = ((uint32_t)native_charger_stats[14]) & 0xffu;
     snprintf(buf, cap,
-             "BAT cyc=%d rsp=%d ntf=%d to=%u err=%u ign=%u port=%d lim=%u/%d mtbf=%u/%u/%d/%umA usb=%d/%dmV icl=%d/%dmA",
+             "BAT cyc=%d rsp=%d ntf=%d to=%u err=%u ign=%u port=%d lim=%u/%d mtbf=%u/%u/%d/%umA usb=%d/%dmV icl=%d/%dmA upd=%u/%u rfsh=%ums",
              (int)native_battery_stats[6],
              (int)native_battery_stats[7],
              (int)native_battery_stats[9],
@@ -618,5 +641,8 @@ extern "C" void nuwa_battery_diag_row(char *buf, size_t cap) {
              (int)native_charger_stats[2],
              (int)native_charger_stats[6],
              (int)native_charger_stats[4],
-             (int)native_charger_stats[7]);
+             (int)native_charger_stats[7],
+             (unsigned)__atomic_load_n(&gBatNotified, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&gBatSuppressed, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&gBatLastRefreshMs, __ATOMIC_RELAXED));
 }

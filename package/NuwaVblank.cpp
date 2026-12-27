@@ -20,6 +20,8 @@ void sheng_dpu_vblank_arm(bool enable);
 uint64_t sheng_dpu_vblank_last_abs(void);
 void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64_t *irqs,
                            uint32_t *spurious, uint32_t *faulted);
+void nuwa_vblank_get_diag(uint32_t *suspended, int32_t *attachRc);
+bool nuwa_vblank_is_suspended(void);
 void nuwa_vblank_set_suspended(bool suspended);
 }
 
@@ -56,6 +58,8 @@ IOMemoryMap *gMdssMap = nullptr;
 volatile uint32_t *gMdssVa = nullptr;
 IOMemoryMap *gIntf1Map = nullptr;
 volatile uint32_t *gIntf1Va = nullptr;
+IOMemoryMap *gDsi0Map = nullptr;
+volatile uint32_t *gDsi0Va = nullptr;
 
 volatile uint32_t gVblankInitTried = 0;
 volatile uint32_t gVblankEnabled = 0;
@@ -63,6 +67,7 @@ volatile uint32_t gVblankWanted = 0;
 volatile uint32_t gVblankSuspended = 0;
 volatile uint32_t gVblankFaulted = 0;
 volatile uint32_t gVblankSpurious = 0;
+volatile int32_t gVblankAttachRc = 0;
 volatile uint64_t gVblankIrqs = 0;
 volatile uint64_t gLastVblankAbs = 0;
 void (*volatile gVblankCb)(void *) = nullptr;
@@ -201,13 +206,14 @@ void ensureVblankInit(void) {
 	wrOff(gIntf1Va, kIntf1TearIntrEn, 0u);
 	wrOff(gIntf1Va, kIntf1TearIntrClear, 0xFFFFFFFFu);
 
-	/* Quiesce any UEFI-left DSI0 IRQ enable/status bits before inspecting shared MDSS_HW_INTR_STATUS. */
+	/* Quiesce any UEFI-left DSI0 IRQ enable/status bits and keep DSI0 page mapped for lock-safe wake clears. */
 	{
 		IOMemoryMap *pDsi = nullptr;
 		volatile uint32_t *vaDsi = nullptr;
 		if (mapPhys(kDsi0PageBase, kDsi0PageSize, &pDsi, &vaDsi)) {
 			wrOff(vaDsi, kDsi0IntCtrlOff, kDsi0IntStatusClearAll);
-			pDsi->release();
+			gDsi0Map = pDsi;
+			gDsi0Va = vaDsi;
 		}
 	}
 
@@ -216,15 +222,19 @@ void ensureVblankInit(void) {
 		IOLog("nuwa-vblank: non-MDP MDSS IRQ pending (0x%x), skipping SPI %u attach\n", preSt, kMdssGicIntid);
 		gMdssVa = nullptr;
 		gIntf1Va = nullptr;
+		gDsi0Va = nullptr;
 		if (gMdssMap) { gMdssMap->release(); gMdssMap = nullptr; }
 		if (gIntf1Map) { gIntf1Map->release(); gIntf1Map = nullptr; }
+		if (gDsi0Map) { gDsi0Map->release(); gDsi0Map = nullptr; }
 		IOSimpleLockFree(gVblankLock);
 		gVblankLock = nullptr;
 		__atomic_store_n(&gVblankInitTried, 2u, __ATOMIC_RELEASE);
 		return;
 	}
 
-	if (armcpu_spi_attach(kMdssGicIntid, false, nuwaMdssVblankIrq, nullptr, nullptr, nullptr) == 0) {
+	const int attachRc = armcpu_spi_attach(kMdssGicIntid, false, nuwaMdssVblankIrq, nullptr, nullptr, nullptr);
+	__atomic_store_n(&gVblankAttachRc, attachRc, __ATOMIC_RELAXED);
+	if (attachRc == 0) {
 		const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gVblankLock);
 		__atomic_store_n(&gVblankEnabled, 1u, __ATOMIC_RELEASE);
 		if (__atomic_load_n(&gVblankSuspended, __ATOMIC_ACQUIRE) != 0u) {
@@ -237,15 +247,19 @@ void ensureVblankInit(void) {
 		}
 		IOSimpleLockUnlockEnableInterrupt(gVblankLock, state);
 		IOLog("nuwa-vblank: attached GIC SPI %u (DPU 9.0 INTF_1_TEAR RD_PTR)\n", kMdssGicIntid);
+		__atomic_store_n(&gVblankInitTried, 2u, __ATOMIC_RELEASE);
 	} else {
 		gMdssVa = nullptr;
 		gIntf1Va = nullptr;
+		gDsi0Va = nullptr;
 		if (gMdssMap) { gMdssMap->release(); gMdssMap = nullptr; }
 		if (gIntf1Map) { gIntf1Map->release(); gIntf1Map = nullptr; }
+		if (gDsi0Map) { gDsi0Map->release(); gDsi0Map = nullptr; }
 		IOSimpleLockFree(gVblankLock);
 		gVblankLock = nullptr;
+		/* Retry later if GIC is not ready yet; otherwise latch failure. */
+		__atomic_store_n(&gVblankInitTried, (attachRc == kIOReturnNotReady || attachRc == kIOReturnBadArgument) ? 0u : 2u, __ATOMIC_RELEASE);
 	}
-	__atomic_store_n(&gVblankInitTried, 2u, __ATOMIC_RELEASE);
 }
 
 }  // namespace
@@ -257,6 +271,15 @@ extern "C" void nuwa_vblank_get_stats(uint32_t *enabled, uint32_t *armed, uint64
 	if (irqs)     *irqs     = __atomic_load_n(&gVblankIrqs, __ATOMIC_RELAXED);
 	if (spurious) *spurious = __atomic_load_n(&gVblankSpurious, __ATOMIC_RELAXED);
 	if (faulted)  *faulted  = __atomic_load_n(&gVblankFaulted, __ATOMIC_RELAXED);
+}
+
+extern "C" void nuwa_vblank_get_diag(uint32_t *suspended, int32_t *attachRc) {
+	if (suspended) *suspended = __atomic_load_n(&gVblankSuspended, __ATOMIC_RELAXED);
+	if (attachRc)  *attachRc  = __atomic_load_n(&gVblankAttachRc, __ATOMIC_RELAXED);
+}
+
+extern "C" bool nuwa_vblank_is_suspended(void) {
+	return __atomic_load_n(&gVblankSuspended, __ATOMIC_ACQUIRE) != 0u;
 }
 
 extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
@@ -303,6 +326,10 @@ extern "C" void nuwa_vblank_set_suspended(bool suspended) {
 				(void)armcpu_spi_mask(kMdssGicIntid, true);
 			}
 		} else if (__atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u) {
+			/* Clear any stale DSI0 status bits before unmasking shared SPI 115 (pre-mapped, lock-safe). */
+			if (gDsi0Va) {
+				wrOff(gDsi0Va, kDsi0IntCtrlOff, kDsi0IntStatusClearAll);
+			}
 			vblankApplyHwLocked(__atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE) != 0u);
 			if (armcpu_spi_mask != nullptr) {
 				(void)armcpu_spi_mask(kMdssGicIntid, false);

@@ -30,6 +30,23 @@ enum nuwa_ftm5_recover_tier {
     NUWA_FTM5_TIER_FAILED = 0xff,
 };
 
+enum nuwa_ftm5_irq_action {
+    NUWA_FTM5_IRQ_REARM = 0,
+    NUWA_FTM5_IRQ_BACKOFF = 1,
+    NUWA_FTM5_IRQ_RECOVER = 2,
+    NUWA_FTM5_IRQ_FALLBACK_POLL = 3,
+};
+
+struct nuwa_ftm5_irq_guard {
+    uint32_t empty_streak;
+    uint32_t consec_recover_fails;
+    uint32_t total_empty_wakes;
+    uint32_t total_recoveries;
+    uint32_t total_storm_trips;
+    uint8_t irq_tripped;
+    uint64_t cooldown_until_ns;
+};
+
 struct nuwa_ftm5_watchdog {
     uint32_t health_ticks;
     uint32_t empty_irq_reads;
@@ -40,6 +57,8 @@ struct nuwa_ftm5_state {
     uint32_t active_mask;
     int slot_x[NUWA_FTM5_MAX_SLOTS];
     int slot_y[NUWA_FTM5_MAX_SLOTS];
+    int slot_raw_x[NUWA_FTM5_MAX_SLOTS];
+    int slot_raw_y[NUWA_FTM5_MAX_SLOTS];
     int super_res;
     int flip_x;
     int flip_y;
@@ -123,10 +142,15 @@ static inline int nuwa_ftm5_process_event(struct nuwa_ftm5_state *st, const uint
         const int hy = st->letterbox
             ? nuwa_ftm5_scale_window(ry, my, st->lb_dy, st->lb_h, NUWA_FTM5_HID_MAX_Y, st->flip_y)
             : nuwa_ftm5_scale(ry, my, NUWA_FTM5_HID_MAX_Y, st->flip_y);
+        const int panel_x = nuwa_ftm5_scale(rx, mx, NUWA_FTM5_STD_MAX_X, st->flip_x);
+        const int panel_y = nuwa_ftm5_scale(ry, my, NUWA_FTM5_STD_MAX_Y, st->flip_y);
         const uint32_t bit = 1u << tid;
-        if (!(st->active_mask & bit) || st->slot_x[tid] != hx || st->slot_y[tid] != hy) {
+        if (!(st->active_mask & bit) || st->slot_x[tid] != hx || st->slot_y[tid] != hy ||
+            st->slot_raw_x[tid] != panel_x || st->slot_raw_y[tid] != panel_y) {
             st->slot_x[tid] = hx;
             st->slot_y[tid] = hy;
+            st->slot_raw_x[tid] = panel_x;
+            st->slot_raw_y[tid] = panel_y;
             st->active_mask |= bit;
             return 1;
         }
@@ -191,6 +215,36 @@ static inline int nuwa_ftm5_watchdog_tick(struct nuwa_ftm5_watchdog *wd, int has
     return 0;
 }
 
+static inline void nuwa_ftm5_irq_guard_reset(struct nuwa_ftm5_irq_guard *g) {
+    if (!g) return;
+    memset(g, 0, sizeof(*g));
+}
+
+// Guard against stuck level-low IRQ storms on GPIO 25.
+static inline enum nuwa_ftm5_irq_action nuwa_ftm5_irq_guard_step(
+    struct nuwa_ftm5_irq_guard *g, int got_event, int irq_still_low, uint64_t now_ns) {
+    if (!g) return NUWA_FTM5_IRQ_REARM;
+    if (g->irq_tripped) return NUWA_FTM5_IRQ_FALLBACK_POLL;
+    if (got_event || !irq_still_low) {
+        g->empty_streak = 0u;
+        g->consec_recover_fails = 0u;
+        return NUWA_FTM5_IRQ_REARM;
+    }
+    ++g->total_empty_wakes;
+    ++g->empty_streak;
+    if (g->empty_streak < 4u) return NUWA_FTM5_IRQ_BACKOFF;
+    if (g->cooldown_until_ns != 0u && now_ns < g->cooldown_until_ns) return NUWA_FTM5_IRQ_BACKOFF;
+    if (++g->consec_recover_fails >= 3u) {
+        g->irq_tripped = 1u;
+        ++g->total_storm_trips;
+        return NUWA_FTM5_IRQ_FALLBACK_POLL;
+    }
+    g->empty_streak = 0u;
+    g->cooldown_until_ns = now_ns + 2000000000ull; /* 2s cooldown between recoveries */
+    ++g->total_recoveries;
+    return NUWA_FTM5_IRQ_RECOVER;
+}
+
 // Pack active slots into contiguous arrays using 1-based tracking IDs (1..10).
 static inline unsigned nuwa_ftm5_pack(const struct nuwa_ftm5_state *st, int *ids, int *xs, int *ys, unsigned max_out) {
     unsigned n = 0;
@@ -199,6 +253,20 @@ static inline unsigned nuwa_ftm5_pack(const struct nuwa_ftm5_state *st, int *ids
             ids[n] = (int)(tid + 1u);
             xs[n] = st->slot_x[tid];
             ys[n] = st->slot_y[tid];
+            ++n;
+        }
+    }
+    return n;
+}
+
+// Pack native panel coordinates [0..1440) x [0..3200) for tap-to-wake logic.
+static inline unsigned nuwa_ftm5_pack_raw(const struct nuwa_ftm5_state *st, int *ids, int *xs, int *ys, unsigned max_out) {
+    unsigned n = 0;
+    for (unsigned tid = 0; tid < NUWA_FTM5_MAX_SLOTS && n < max_out; ++tid) {
+        if (st->active_mask & (1u << tid)) {
+            ids[n] = (int)(tid + 1u);
+            xs[n] = st->slot_raw_x[tid];
+            ys[n] = st->slot_raw_y[tid];
             ++n;
         }
     }

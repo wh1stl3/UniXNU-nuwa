@@ -20,6 +20,7 @@
 #endif
 extern "C" {
 #include "BootResetCore.h"
+#include "NuwaButtonCore.h"
 #include "ShengSleep.h"
 }
 
@@ -28,9 +29,13 @@ extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
 extern "C" void nuwa_thermal_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_touch_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_spmi_lock(void);
+extern "C" void nuwa_spmi_unlock(void);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
+// [0] LATCHED_CLR retries, [1] LATCHED_CLR fails, [2] debounced vol_up glitches, [3] missed clicks
+extern "C" {volatile uint32_t nuwa_buttons_ext[4];}
 
 namespace {
 constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kChnls = 0xc500000, kIntr = 0xc4c0000, kCnfg = 0xc42d000, kPdc = 0xb220000;
@@ -51,6 +56,7 @@ volatile uint32_t gEvents;
 // Report bits of the buttons whose interrupt fired since the thread last looked (both edges), so a press released before the thread
 // runs is still reported under load.
 volatile uint32_t gEdges;
+volatile uint32_t gPendingClrPon, gPendingClrGpio;
 uint32_t gMissed;
 void (*volatile gSink)(void *, uint32_t);
 // Set by sheng_buttons_sleep_check when the power key woke the system: the thread then reports neither that press nor its release.
@@ -80,12 +86,39 @@ int findApid(uint32_t ppid) {
     }
     return found;
 }
-// Both edges of the given interrupt bits, latched state cleared, then enabled in the peripheral. A command that ends with an error is
-// retried with the whole sequence: the peripheral answers NACK while its power state settles (kbd2: the PON reads failed this way once
-// at boot, kbd1 the same code succeeded). Returns 0, or (step << 2) | rc of the last failure, step 1..8 within the sequence.
+int spmiRead8Locked(int apid, uint8_t reg, uint8_t *val) {
+    nuwa_spmi_lock();
+    const int rc = br_read8(gObs.va, &gArb, apid, reg, val);
+    nuwa_spmi_unlock();
+    return rc;
+}
+
+int spmiWrite8Locked(int apid, uint8_t reg, uint8_t val) {
+    nuwa_spmi_lock();
+    const int rc = br_write8(gChn.va, apid, reg, val);
+    nuwa_spmi_unlock();
+    return rc;
+}
+
+void flushPendingLatchedClr(int apid, volatile uint32_t *pending) {
+    const uint32_t bits = __atomic_exchange_n(pending, 0u, __ATOMIC_ACQ_REL);
+    if (!bits || apid < 0) return;
+    int rc = 0;
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        rc = spmiWrite8Locked(apid, kLatchedClr, static_cast<uint8_t>(bits));
+        if (rc == 0) return;
+        __atomic_fetch_add(&nuwa_buttons_ext[0], 1u, __ATOMIC_RELAXED);
+        IOSleep(1);
+    }
+    __atomic_fetch_add(&nuwa_buttons_ext[1], 1u, __ATOMIC_RELAXED);
+    native_buttons_stats[8] = rc;
+}
+
+// Both edges of the given interrupt bits, latched state cleared, then enabled in the peripheral.
 int armPeripheral(int apid, uint8_t bits) {
     for (unsigned attempt = 0; ; ++attempt) {
         uint8_t type = 0, high = 0, low = 0;
+        nuwa_spmi_lock();
         int rc = br_read8(gObs.va, &gArb, apid, kSetType, &type);
         unsigned step = 1;
         if (!rc) {step = 2; rc = br_read8(gObs.va, &gArb, apid, kPolHigh, &high);}
@@ -95,15 +128,14 @@ int armPeripheral(int apid, uint8_t bits) {
         if (!rc) {step = 6; rc = br_write8(gChn.va, apid, kPolLow, low | bits);}
         if (!rc) {step = 7; rc = br_write8(gChn.va, apid, kLatchedClr, bits);}
         if (!rc) {step = 8; rc = br_write8(gChn.va, apid, kEnSet, bits);}
+        nuwa_spmi_unlock();
         if (!rc) {*apidReg(apid, kAccEnable) = 1; return 0;}
         if (attempt == 3) return (int)((step << 2) | (unsigned)rc);
         IOSleep(25);
     }
 }
 
-// Primary interrupt context: acknowledge in the arbiter and the peripheral, then wake the thread. An APID that is not ours but raised
-// the line only gets its arbiter status cleared (mainline cleanup_irq): reading another APID's registers can end in a synchronous
-// external abort (int-227 panicked reading ACC_ENABLE of APIDs it did not own).
+// Primary interrupt context: MMIO-only acknowledge in arbiter; defer SPMI LATCHED_CLR to thread under nuwa_spmi_lock().
 void buttonsIrq(void *) {
     bool ours = false;
     for (uint32_t word = 0; word * 32 < gApids; ++word) {
@@ -118,7 +150,10 @@ void buttonsIrq(void *) {
             }
             const uint32_t status = *apidReg(apid, kIrqStatus);
             *apidReg(apid, kIrqClear) = status;
-            if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
+            if (status) {
+                if (apid == gPon) __atomic_fetch_or(&gPendingClrPon, status, __ATOMIC_RELEASE);
+                else __atomic_fetch_or(&gPendingClrGpio, status, __ATOMIC_RELEASE);
+            }
             uint32_t edges = 0;
             if (apid == gPon) {if (status & kPowerBit) edges |= kReportPower; if (status & kResinBit) edges |= kReportVolumeDown;}
             else if (status & kGpioBit) edges |= kReportVolumeUp;
@@ -127,8 +162,6 @@ void buttonsIrq(void *) {
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    // A line that keeps firing without one of our peripherals behind it would hold this core in the handler: after 1000 such interrupts
-    // in a row the PDC pin is masked, which drops the line, and stage -9 records it.
     static uint32_t idle;
     if (!ours) {
         native_buttons_stats[9] = native_buttons_stats[9] + 1;
@@ -148,11 +181,11 @@ void buttonsIrq(void *) {
 uint32_t pressed() {
     uint8_t pon = 0, gpio = 0xff;
     uint32_t mask = 0;
-    if (!br_read8(gObs.va, &gArb, gPon, kRtSts, &pon)) {
+    if (!spmiRead8Locked(gPon, kRtSts, &pon)) {
         if (pon & kPowerBit) mask |= kReportPower;
         if (pon & kResinBit) mask |= kReportVolumeDown;
     }
-    if (gGpio >= 0 && !br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio) && !(gpio & kGpioBit)) mask |= kReportVolumeUp;
+    if (gGpio >= 0 && !spmiRead8Locked(gGpio, kRtSts, &gpio) && !(gpio & kGpioBit)) mask |= kReportVolumeUp;
     return mask;
 }
 
@@ -208,12 +241,18 @@ uint64_t nowNs() {
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "buttons");
     if (!setup()) return;
-    uint32_t seen = gEvents, last = 0;
-    uint64_t lastReleaseNs[4] = {};
-    constexpr uint64_t kBounceGuardNs = 40000000ULL;    // 40 ms guard so release contact bounce does not synthesize a phantom missed click.
+    uint32_t last = 0;
+    struct nuwa_btn_debounce db;
+    nuwa_btn_debounce_init(&db, 0u);
     for (;;) {
+        const uint32_t seq = __atomic_load_n(&gEvents, __ATOMIC_ACQUIRE);
+        flushPendingLatchedClr(gPon, &gPendingClrPon);
+        flushPendingLatchedClr(gGpio, &gPendingClrGpio);
         const uint64_t now = nowNs();
-        uint32_t mask = pressed();
+        const uint32_t rawMask = pressed();
+        uint64_t waitNs = 0u;
+        uint32_t mask = nuwa_btn_debounce_step(&db, rawMask, kReportVolumeUp, now, &waitNs);
+        __atomic_store_n(&nuwa_buttons_ext[2], db.debounced_glitches, __ATOMIC_RELAXED);
         uint32_t edges = __atomic_exchange_n(&gEdges, 0u, __ATOMIC_ACQUIRE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
@@ -228,15 +267,9 @@ void buttonsThread(void *, wait_result_t) {
             }
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
         }
-        // A button released before and after but with an interrupt in between was a whole click the level read missed: report it,
-        // unless that same button was just released within the contact-bounce window.
-        uint32_t missed = edges & ~mask & ~last;
-        for (unsigned bit = 1; bit < 4; ++bit) {
-            if ((missed & (1u << bit)) && lastReleaseNs[bit] && (now - lastReleaseNs[bit] < kBounceGuardNs)) {
-                missed &= ~(1u << bit);
-            }
-        }
+        const uint32_t missed = nuwa_btn_filter_missed(&db, edges, mask, last, now);
         if (missed) {
+            __atomic_store_n(&nuwa_buttons_ext[3], db.missed_clicks, __ATOMIC_RELAXED);
             if (missed & kReportPower) {
                 nuwa_cpufreq_display_power(true);
                 nuwa_gpu_display_power(true);
@@ -253,7 +286,7 @@ void buttonsThread(void *, wait_result_t) {
             }
             const uint64_t done = nowNs();
             for (unsigned bit = 1; bit < 4; ++bit) {
-                if (missed & (1u << bit)) lastReleaseNs[bit] = done;
+                if (missed & (1u << bit)) db.last_release_ns[bit] = done;
             }
             printf("[nuwa-buttons] missed click 0x%x reported (missed=%u)\n", missed, gMissed);
         }
@@ -261,7 +294,7 @@ void buttonsThread(void *, wait_result_t) {
             const uint32_t newlyPressed = mask & ~last;
             const uint32_t released = last & ~mask;
             for (unsigned bit = 1; bit < 4; ++bit) {
-                if (released & (1u << bit)) lastReleaseNs[bit] = now;
+                if (released & (1u << bit)) db.last_release_ns[bit] = now;
             }
             if (newlyPressed & kReportPower) {
                 nuwa_cpufreq_display_power(true);
@@ -274,10 +307,15 @@ void buttonsThread(void *, wait_result_t) {
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
-        assert_wait((event_t)&gEvents, THREAD_UNINT);
-        if (gEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
+        if (waitNs > 0u) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(static_cast<uint32_t>((waitNs + 999999ULL) / 1000000ULL), kMillisecondScale, &deadline);
+            assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, deadline);
+        } else {
+            assert_wait((event_t)&gEvents, THREAD_UNINT);
+        }
+        if (__atomic_load_n(&gEvents, __ATOMIC_ACQUIRE) != seq) clear_wait(current_thread(), THREAD_AWAKENED);
         else thread_block(THREAD_CONTINUE_NULL);
-        seen = gEvents;
     }
 }
 }  // namespace

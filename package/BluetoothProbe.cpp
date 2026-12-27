@@ -68,7 +68,8 @@ struct Bluetooth {
     unsigned log,baud;
     uint8_t address[6];
     bool resources,dma_attached,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback,sleep_quiesced,sleep_gated_by_us;
-    uint32_t sleep_seq,sleep_acked;
+    uint32_t sleep_seq,sleep_acked,sleep_retries;
+    uint64_t sleep_next_retry_ns;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -522,14 +523,22 @@ void worker(void *,wait_result_t) {
         uint64_t t=nowNs(nullptr);
         const bool wantSleep = (__atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE) != 0u);
         if (wantSleep && !bt.sleep_quiesced) {
-            if (bt.powered && !bt.gated) {
+            if (!bt.powered || bt.gated) {
+                bt.sleep_quiesced = true;
+                bt.sleep_next_retry_ns = 0u;
+            } else if (bt.sleep_next_retry_ns == 0u || t >= bt.sleep_next_retry_ns) {
                 if (clockVote(nullptr, false) == 0) {
                     bt.sleep_gated_by_us = true;
+                    bt.sleep_quiesced = true;
+                    bt.sleep_next_retry_ns = 0u;
+                } else {
+                    ++bt.sleep_retries;
+                    bt.sleep_next_retry_ns = t + 200000000ULL; /* retry every 200ms on -EBUSY */
                 }
             }
-            bt.sleep_quiesced = true;
-        } else if (!wantSleep && bt.sleep_quiesced) {
+        } else if (!wantSleep && (bt.sleep_quiesced || bt.sleep_next_retry_ns != 0u)) {
             bt.sleep_quiesced = false;
+            bt.sleep_next_retry_ns = 0u;
             if (bt.powered && bt.sleep_gated_by_us) {
                 bt.sleep_gated_by_us = false;
                 if (bt.gated) (void)clockVote(nullptr, true);
@@ -568,6 +577,11 @@ void worker(void *,wait_result_t) {
     }
 }
 }
+extern "C" void nuwa_bt_sleep_diag(uint32_t *gated, uint32_t *retries) {
+    if (gated) *gated = bt.gated ? 1u : 0u;
+    if (retries) *retries = bt.sleep_retries;
+}
+
 extern "C" void sheng_bt_sleep_quiesce(void) {
     if (!__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&bt.sleep_seq, 1u, __ATOMIC_RELEASE);

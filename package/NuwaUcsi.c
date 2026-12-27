@@ -39,6 +39,8 @@ static int gVbus;
 static uint32_t gRxMsgs;
 static uint32_t gTxMsgs;
 static uint32_t gNotifies;
+static uint32_t gPollTicks;
+static uint32_t gLastPollMs;
 
 static void ucsi_publish_snapshot(void) {
     const uint32_t seq = __atomic_load_n(&gSnapSeq, __ATOMIC_RELAXED);
@@ -106,6 +108,7 @@ uint32_t qcom_ucsi_receive(const uint8_t *data, uint32_t length, uint8_t *out) {
 
 uint32_t qcom_ucsi_tick(uint8_t *out) {
     if (!out) return 0u;
+    __atomic_fetch_add(&gPollTicks, 1u, __ATOMIC_RELAXED);
     const uint32_t n = ucsi_tick(&gUcsi, out);
     if (n) __atomic_fetch_add(&gTxMsgs, 1u, __ATOMIC_RELAXED);
     ucsi_publish_snapshot();
@@ -114,6 +117,12 @@ uint32_t qcom_ucsi_tick(uint8_t *out) {
 
 bool qcom_ucsi_polling(void) {
     return gUcsi.polling != 0u;
+}
+
+uint32_t qcom_ucsi_poll_delay_ms(void) {
+    const uint32_t d = ucsi_poll_delay_ms(&gUcsi);
+    __atomic_store_n(&gLastPollMs, d, __ATOMIC_RELAXED);
+    return d;
 }
 
 uint32_t qcom_ucsi_request_data_host(uint8_t *out) {
@@ -148,7 +157,7 @@ void nuwa_ucsi_status_row(char *buf, size_t cap) {
     ucsi_load_snapshot(&s);
     const int vbus = __atomic_load_n(&gVbus, __ATOMIC_ACQUIRE);
     snprintf(buf, cap,
-             "UCSI st=%d ver=0x%04x ready=%d conn=%d pd=%d pdir=%d usb=%d part=%d cci=0x%08x sts=0x%08x chg=%u err=%u vbus=%d rx=%u tx=%u ntf=%u",
+             "UCSI st=%d ver=0x%04x ready=%d conn=%d pd=%d pdir=%d usb=%d part=%d cci=0x%08x sts=0x%08x chg=%u err=%u vbus=%d rx=%u tx=%u ntf=%u poll=%u/%ums",
              s.state,
              (unsigned)s.version,
              s.ready,
@@ -164,5 +173,7 @@ void nuwa_ucsi_status_row(char *buf, size_t cap) {
              vbus,
              (unsigned)__atomic_load_n(&gRxMsgs, __ATOMIC_RELAXED),
              (unsigned)__atomic_load_n(&gTxMsgs, __ATOMIC_RELAXED),
-             (unsigned)__atomic_load_n(&gNotifies, __ATOMIC_RELAXED));
+             (unsigned)__atomic_load_n(&gNotifies, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&gPollTicks, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&gLastPollMs, __ATOMIC_RELAXED));
 }

@@ -312,12 +312,31 @@ extern "C" int nuwa_panel_open(void) {
 }
 
 static volatile bool gPanelSleeping = false;
+static volatile bool gPanelOff = false;
+static uint32_t gSavedAutorefresh = 0u;
+static uint64_t gPanelSleptAbs = 0ull;
+static volatile uint32_t gPanelSleepInCnt = 0u;
+static volatile uint32_t gPanelSleepOutCnt = 0u;
+static volatile int32_t gPanelSleepErr = 0;
 static volatile uint32_t gPanelArDiv = 1u;
 static int gSysctlPanelHz = 121;
 SYSCTL_INT(_hw, OID_AUTO, unixnu_panel_hz, CTLFLAG_RD, &gSysctlPanelHz, 0, "nuwa panel refresh Hz");
 
+extern "C" bool nuwa_panel_is_sleeping(void) {
+    return __atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gPanelOff, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void nuwa_panel_sleep_stats(uint32_t *sleeping, uint32_t *inCnt, uint32_t *outCnt, int32_t *errOut) {
+    if (sleeping) *sleeping = nuwa_panel_is_sleeping() ? 1u : 0u;
+    if (inCnt) *inCnt = __atomic_load_n(&gPanelSleepInCnt, __ATOMIC_RELAXED);
+    if (outCnt) *outCnt = __atomic_load_n(&gPanelSleepOutCnt, __ATOMIC_RELAXED);
+    if (errOut) *errOut = __atomic_load_n(&gPanelSleepErr, __ATOMIC_RELAXED);
+}
+
 /* Fast (< 1 us) INTF_TEAR_AUTOREFRESH_CONFIG divider helper for 120 -> 60 -> 30 Hz static idle drop. */
 extern "C" void nuwa_panel_set_ar_div(uint32_t div) {
+    if (nuwa_panel_is_sleeping()) return;
     static int sDropEn = -1;
     if (sDropEn < 0) {
         unsigned v = 0u;
@@ -337,59 +356,120 @@ extern "C" void nuwa_panel_set_ar_div(uint32_t div) {
 }
 
 extern "C" void nuwa_panel_touch_wake(void) {
+    if (nuwa_panel_is_sleeping()) return;
     if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) != 1u) {
         nuwa_panel_set_ar_div(1u);
     }
 }
 
-/* Samsung E6 command-mode Display OFF/Sleep IN (keep rails alive, avoid 339-cmd reinit). */
+/* Samsung E6 command-mode Display OFF/Sleep IN (keep rails alive, avoid 339-cmd reinit).
+ * Follows OEM DTBO qcom,mdss-dsi-off-command: 0x28 -> 20ms -> 0x10 -> 100/120ms settle,
+ * stops INTF_TEAR_AUTOREFRESH while asleep, and replays 120Hz + VSYNC_COUNT on wake. */
 extern "C" int nuwa_panel_sleep(bool sleep) {
     unsigned en = 0u;
     PE_parse_boot_argn("nuwa-panel-sleep", &en, sizeof en);
     if (!en) return 0;
     const int err = ensureDsi();
-    if (err != 0) return err;
+    if (err != 0) {
+        __atomic_store_n(&gPanelSleepErr, err, __ATOMIC_RELAXED);
+        return err;
+    }
     IOLockLock(gDsiLock);
     volatile uint32_t *dsi = gDsi;
+    volatile uint32_t *intf = __atomic_load_n(&gIntf, __ATOMIC_ACQUIRE);
     int rc = 0;
     if (sleep) {
         if (!gPanelSleeping) {
+            for (unsigned n = 0; n < 40u && (mmioRd(dsi, nuwa_panel::kDsiStatus) & 6u); ++n) {
+                IOSleep(1);
+            }
+            if (intf) {
+                const uint32_t ar = mmioRd(intf, nuwa_panel::kTearAutorefresh);
+                if (ar & (1u << 31)) {
+                    gSavedAutorefresh = ar;
+                    mmioWr(intf, nuwa_panel::kTearAutorefresh, ar & ~(1u << 31));
+                    for (unsigned n = 0; n < 10u && (mmioRd(dsi, nuwa_panel::kDsiStatus) & 4u); ++n) {
+                        IOSleep(1);
+                    }
+                }
+            }
             static const nuwa_panel::DcsCmd cmdOff = {0x05u, 1u, {0x28u}};
             static const nuwa_panel::DcsCmd cmdSlpIn = {0x05u, 1u, {0x10u}};
-            rc = sendSequence(dsi, &cmdOff, 1u);
-            if (rc == 0) {
-                IOSleep(20);
-                rc = sendSequence(dsi, &cmdSlpIn, 1u);
+            if (!gPanelOff) {
+                rc = sendSequence(dsi, &cmdOff, 1u);
+                if (rc == 0) {
+                    __atomic_store_n(&gPanelOff, true, __ATOMIC_RELEASE);
+                    IOSleep(20);
+                }
             }
             if (rc == 0) {
-                IOSleep(10);
-                gPanelSleeping = true;
-                gEm16State = -1;
+                rc = sendSequence(dsi, &cmdSlpIn, 1u);
+                if (rc == 0) {
+                    gPanelSleptAbs = mach_absolute_time();
+                    __atomic_store_n(&gPanelSleeping, true, __ATOMIC_RELEASE);
+                    gEm16State = -1;
+                    gLastLevel = 0u;
+                    __atomic_fetch_add(&gPanelSleepInCnt, 1u, __ATOMIC_RELAXED);
+                    IOSleep(100);
+                }
             }
         }
     } else {
-        if (gPanelSleeping) {
+        if (gPanelSleeping || gPanelOff) {
             static const nuwa_panel::DcsCmd cmdSlpOut = {0x05u, 1u, {0x11u}};
             static const nuwa_panel::DcsCmd cmdOn = {0x05u, 1u, {0x29u}};
-            rc = sendSequence(dsi, &cmdSlpOut, 1u);
+            if (gPanelSleeping) {
+                uint64_t elapsedNs = 0ull;
+                if (gPanelSleptAbs != 0ull) {
+                    absolutetime_to_nanoseconds(mach_absolute_time() - gPanelSleptAbs, &elapsedNs);
+                }
+                if (elapsedNs < 120000000ull) {
+                    const uint32_t waitMs = static_cast<uint32_t>((120000000ull - elapsedNs + 999999ull) / 1000000ull);
+                    IOSleep(waitMs);
+                }
+                rc = sendSequence(dsi, &cmdSlpOut, 1u);
+                if (rc == 0) {
+                    IOSleep(120);
+                    /* Replay 120Hz DCS sequence because E6 resets DDIC refresh/TE on 0x10->0x11. */
+                    const uint32_t mode = nuwa_panel_stats[1];
+                    if (mode == 120u || mode == 121u || mode == 122u) {
+                        (void)sendSequence(dsi, nuwa_panel::kWindowFull,
+                                           sizeof(nuwa_panel::kWindowFull) / sizeof(nuwa_panel::kWindowFull[0]));
+                        (void)sendSequence(dsi, nuwa_panel::kFixTe120,
+                                           sizeof(nuwa_panel::kFixTe120) / sizeof(nuwa_panel::kFixTe120[0]));
+                        if (mode == 120u) {
+                            (void)sendSequence(dsi, nuwa_panel::kManual120,
+                                               sizeof(nuwa_panel::kManual120) / sizeof(nuwa_panel::kManual120[0]));
+                        } else {
+                            (void)sendSequence(dsi, nuwa_panel::kAuto120,
+                                               sizeof(nuwa_panel::kAuto120) / sizeof(nuwa_panel::kAuto120[0]));
+                        }
+                        gEm16State = 0;
+                        if (intf && nuwa_panel_stats[21] != 0u) {
+                            mmioWr(intf, nuwa_panel::kTearSyncCfgVsync, nuwa_panel_stats[21]);
+                        }
+                    }
+                }
+            }
             if (rc == 0) {
-                IOSleep(120);
                 rc = sendSequence(dsi, &cmdOn, 1u);
             }
             if (rc == 0) {
                 IOSleep(5);
-                gPanelSleeping = false;
-                volatile uint32_t *intf = __atomic_load_n(&gIntf, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&gPanelSleeping, false, __ATOMIC_RELEASE);
+                __atomic_store_n(&gPanelOff, false, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&gPanelSleepOutCnt, 1u, __ATOMIC_RELAXED);
                 if (intf) {
-                    const uint32_t cur = mmioRd(intf, nuwa_panel::kTearAutorefresh);
-                    if (cur & (1u << 31)) {
-                        mmioWr(intf, nuwa_panel::kTearAutorefresh, (cur & ~0xffffu) | 1u);
+                    const uint32_t restore = gSavedAutorefresh ? gSavedAutorefresh : mmioRd(intf, nuwa_panel::kTearAutorefresh);
+                    if (restore & (1u << 31)) {
+                        mmioWr(intf, nuwa_panel::kTearAutorefresh, (restore & ~0xffffu) | 1u);
                         __atomic_store_n(&gPanelArDiv, 1u, __ATOMIC_RELEASE);
                     }
                 }
             }
         }
     }
+    __atomic_store_n(&gPanelSleepErr, rc, __ATOMIC_RELAXED);
     IOLockUnlock(gDsiLock);
     return rc;
 }

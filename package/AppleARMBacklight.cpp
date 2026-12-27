@@ -48,6 +48,7 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" int nuwa_panel_open(void) __attribute__((weak_import));
 extern "C" int nuwa_panel_level(uint32_t) __attribute__((weak_import));
 extern "C" int nuwa_panel_sleep(bool sleep) __attribute__((weak_import));
+extern "C" bool nuwa_panel_is_sleeping(void) __attribute__((weak_import));
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
@@ -70,13 +71,15 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
 constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 8, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 0x400;
-constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240, kSleepPowerDelayMs = 1500;
+constexpr uint32_t kStepMs = 16, kPollMs = 4, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240, kSleepPowerDelayMs = 1500;
 bool gPanel = false;
 volatile bool gDisplayPowered = true;
 volatile uint64_t gDisplayOnTs = 0;
 volatile uint32_t gLastLit = kPanelDefaultLevel;
 volatile uint32_t gPanelTarget = kPanelDefaultLevel;
 volatile uint32_t gPanelSeq = 0;
+volatile uint32_t gPanelSleepReq = 0;
+volatile uint32_t gPanelVblankWakeReq = 0;
 volatile uint32_t gPanelWorkerStarted = 0;
 volatile uint64_t gLastPublishAbs = 0;
 
@@ -85,28 +88,43 @@ void panelDsiWorker(void *, wait_result_t) {
     uint32_t sentLevel = 0xffffffffu;
     for (;;) {
         const uint32_t curSeq = __atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE);
-        if (curSeq == seenSeq) {
+        const uint32_t sleepReq = __atomic_exchange_n(&gPanelSleepReq, 0u, __ATOMIC_ACQ_REL);
+        if (curSeq == seenSeq && !sleepReq) {
             assert_wait((event_t)&gPanelSeq, THREAD_UNINT);
-            if (__atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE) == seenSeq) {
+            if (__atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE) == seenSeq &&
+                __atomic_load_n(&gPanelSleepReq, __ATOMIC_ACQUIRE) == 0u) {
                 thread_block(THREAD_CONTINUE_NULL);
             } else {
                 clear_wait(current_thread(), THREAD_AWAKENED);
             }
             continue;
         }
+        if (sleepReq && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && &nuwa_panel_sleep) {
+            (void)nuwa_panel_sleep(true);
+            sentLevel = 0u;
+            continue;
+        }
         seenSeq = curSeq;
         const uint32_t want = __atomic_load_n(&gPanelTarget, __ATOMIC_ACQUIRE);
-        if (want == sentLevel) continue;
-        if (want > 0u && &nuwa_panel_sleep) (void)nuwa_panel_sleep(false);
-        if (nuwa_panel_level && nuwa_panel_level(want) == 0) {
-            if (want == 0u && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && &nuwa_panel_sleep) {
-                (void)nuwa_panel_sleep(true);
+        if (want == sentLevel && !__atomic_load_n(&gPanelVblankWakeReq, __ATOMIC_ACQUIRE)) continue;
+        if (want > 0u && &nuwa_panel_sleep && (&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping())) {
+            int wrc = -1;
+            for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+                wrc = nuwa_panel_sleep(false);
+                if (wrc == 0) break;
+                IOSleep(10);
             }
+            if (wrc != 0) native_backlight_stats[5] = native_backlight_stats[5] + 1;
+        }
+        if (nuwa_panel_level && nuwa_panel_level(want) == 0) {
             sentLevel = want;
             native_backlight_stats[2] = (int32_t)want;
             native_backlight_stats[15] = native_backlight_stats[15] + 1;
         } else {
             native_backlight_stats[5] = native_backlight_stats[5] + 1;
+        }
+        if (want > 0u && __atomic_exchange_n(&gPanelVblankWakeReq, 0u, __ATOMIC_ACQ_REL)) {
+            if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);
         }
     }
 }
@@ -192,6 +210,8 @@ class ShengBacklight : public IOService {
     IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr, *sleepPower = nullptr;
     IOInterruptEventSource *inbox = nullptr;
     uint32_t level = 0, from = 0, to = 0, target = 0, attachTries = 0, lastSent = 0xffffffffu;
+    uint8_t irqAttachedMask = 0u;
+    uint32_t pollTicks = 0u;
     uint64_t start = 0, period = 0;
     bool irqMode = false, published = false;
 
@@ -257,15 +277,17 @@ class ShengBacklight : public IOService {
         if (result != GeniPending) finished(i, result);
     }
     void armTick() {
+        if (gPanel) return;
         bool busy = false;
         uint64_t soonest = UINT64_MAX;
         for (const Engine &e : engine) if (geni_i2c_busy(&e.bus)) {busy = true; if (e.deadline < soonest) soonest = e.deadline;}
         if (!busy) {tick->cancelTimeout(); return;}
-        if (!irqMode) {tick->setTimeoutMS(kPollMs); return;}
+        if (!irqMode) {++pollTicks; tick->setTimeoutMS(kPollMs); return;}
         tick->wakeAtTime((AbsoluteTime)soonest);
     }
     // The work loop's view of the engines: what the interrupts gathered, in polling mode the status register itself, then deadlines.
     void service() {
+        if (gPanel) return;
         for (unsigned i = 0; i < 2; ++i) {
             uint32_t status = __atomic_exchange_n(&gIrqStatus[i], 0u, __ATOMIC_ACQUIRE);
             if (!irqMode) {
@@ -328,13 +350,20 @@ class ShengBacklight : public IOService {
         if (!self || self->irqMode) return;
         if (!armcpu_spi_attach) {native_backlight_stats[12] = -1; return;}
         native_backlight_stats[14] = (int32_t)++self->attachTries;
-        int rc = armcpu_spi_attach(32 + kSpi[0], false, seIrq, (void *)(uintptr_t)0, nullptr, nullptr);
-        if (rc == kIOReturnNotReady && self->attachTries < kAttachTries) {sender->setTimeoutMS(kAttachMs); return;}
-        if (!rc) rc = armcpu_spi_attach(32 + kSpi[1], false, seIrq, (void *)(uintptr_t)1, nullptr, nullptr);
-        // Engine a alone attached: its interrupts still arrive and are used; the deadline timer covers engine b only in polling mode.
+        int rc = 0;
+        if (!(self->irqAttachedMask & 1u)) {
+            rc = armcpu_spi_attach(32 + kSpi[0], false, seIrq, (void *)(uintptr_t)0, nullptr, nullptr);
+            if (rc == kIOReturnNotReady && self->attachTries < kAttachTries) {sender->setTimeoutMS(kAttachMs); return;}
+            if (!rc) self->irqAttachedMask |= 1u;
+        }
+        if (!rc && !(self->irqAttachedMask & 2u)) {
+            rc = armcpu_spi_attach(32 + kSpi[1], false, seIrq, (void *)(uintptr_t)1, nullptr, nullptr);
+            if (rc == kIOReturnNotReady && self->attachTries < kAttachTries) {sender->setTimeoutMS(kAttachMs); return;}
+            if (!rc) self->irqAttachedMask |= 2u;
+        }
         if (rc) {native_backlight_stats[12] = rc; return;}
-        self->irqMode = true;
-        native_backlight_stats[12] = 1;
+        self->irqMode = (self->irqAttachedMask == 3u);
+        native_backlight_stats[12] = self->irqMode ? 1 : 0;
         self->service();
     }
 
@@ -371,6 +400,8 @@ class ShengBacklight : public IOService {
             if (&nuwa_thermal_display_power) nuwa_thermal_display_power(false);
             if (&nuwa_touch_display_power) nuwa_touch_display_power(false);
             if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(true);
+            __atomic_store_n(&gPanelSleepReq, 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gPanelSeq);
             if (&nuwa_sleep_on_display_power) nuwa_sleep_on_display_power(false);
         }
     }
@@ -581,6 +612,9 @@ public:
         if (!registerSleepWakeInterest(&sleepWake, nullptr, nullptr)) IOLog("sheng backlight: no sleep/wake interest\n");
 #endif
         native_backlight_stats[0] = 2;
+        if (!__atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gDisplayOnTs, mach_continuous_time(), __ATOMIC_RELEASE);
+        }
         ensurePanelWorker();
         loop->runAction(&ShengBacklight::beginPanel, this);
         return true;
@@ -636,12 +670,8 @@ public:
     }
     using IOService::copyProperty;
     OSObject *copyDisplayTimestamp() const {
-        uint64_t ts = __atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE);
-        if (!ts) {
-            ts = mach_continuous_time();
-            __atomic_store_n(&gDisplayOnTs, ts, __ATOMIC_RELEASE);
-        }
-        return OSNumber::withNumber((unsigned long long)ts, 64);
+        const uint64_t ts = __atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE);
+        return ts ? OSNumber::withNumber((unsigned long long)ts, 64) : nullptr;
     }
     OSObject *copyProperty(const char *aKey) const override {
         if (gPanel && aKey && !strcmp(aKey, "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
@@ -691,7 +721,10 @@ public:
         }
         if (gPanel) {
             if (goal == 0) {
-                __atomic_store_n(&gDisplayPowered, false, __ATOMIC_RELEASE);
+                if (__atomic_exchange_n(&gDisplayPowered, false, __ATOMIC_ACQ_REL)) {
+                    /* Immediately arm tap-to-wake on display off instead of waiting 1.5s. */
+                    if (&nuwa_touch_display_power) nuwa_touch_display_power(false);
+                }
             } else {
                 __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
                 if (!__atomic_exchange_n(&gDisplayPowered, true, __ATOMIC_ACQ_REL)) {
@@ -704,7 +737,11 @@ public:
                     const uint64_t wakeTs = mach_continuous_time();
                     __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
                     setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
-                    if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);
+                    if (&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()) {
+                        __atomic_store_n(&gPanelVblankWakeReq, 1u, __ATOMIC_RELEASE);
+                    } else if (nuwa_vblank_set_suspended) {
+                        nuwa_vblank_set_suspended(false);
+                    }
                 }
             }
         }

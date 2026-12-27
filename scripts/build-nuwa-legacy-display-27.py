@@ -1183,6 +1183,8 @@ sources = [
     KITS / 'ButtonProbe.cpp',
     KITS / 'NuwaFtm5Touch.cpp',
     KITS / 'NuwaFtm5Core.h',
+    KITS / 'NuwaButtonCore.h',
+    KITS / 'NuwaTapToWakeCore.h',
     PLAT_BUS / 'AppsSmmuLock.h',
     KITS / 'CpuFreqProbe.cpp',
     KITS / 'CpuFreqSnapshot.h',
@@ -1215,6 +1217,7 @@ sources = [
     KITS / 'ShengChargeAuth.h',
     KITS / 'NuwaUcsi.c',
     KITS / 'NuwaUcsiCore.h',
+    KITS / 'NuwaBatteryPolicy.h',
     *(KITS / 'sensors' / f for f in (
         'NuwaExt4Ro.c', 'NuwaExt4Ro.h', 'NuwaPersistOverlay.c', 'NuwaPersistOverlay.h',
         'SensorsPb.c', 'SensorsPb.h', 'SensorsSsc.c', 'SensorsSsc.h',
