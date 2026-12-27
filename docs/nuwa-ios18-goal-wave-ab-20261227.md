@@ -139,3 +139,21 @@
 - `bk check inputs --deny-history`：全部本地输入 `OK`，零新增 `-Wno-*`；
 - 全仓历史与 HEAD 序列号脱敏校验：`0 命中`；
 - 设备收尾：`<nuwa-serial>` 已通过 `COM5 reboot-fastboot` 安全停回 `fastboot`（`slot b`）。
+
+---
+
+## 5. `waveab4` 修复系统 App 缺失与 `PSCI mode=2` 真指触摸断流线索
+
+- **问题原因**：`nuwa-bindfs-vol-uuid.patch` 在 `bsd/kern/kern_exec.c` 提前写入 `/private/var/ngpu/ls-store-v2` 标记，导致 `lsd` 尚未完成 50+ 系统 App 注册前就将不完整的 `.csstore` 持久化，跨重启后仅剩「设置」和「电话」。
+- **修复**：移除 `patches/xnu-11417/nuwa-bindfs-vol-uuid.patch` 中 `ls-store-v2` 标记 hunk（保留稳定的 `bindfs` `f_fsid` / `ATTR_VOL_UUID`）；在 `nuwa/ISSUES.md` 重新挂回 `#9`（LaunchServices 持久化待安全方案）。
+- **构建产物**：`.cache/vendor_boot_ios18_waveab4.img`（`96 MiB` / `100,663,296 B`，ramdisk `54,084,200 B`，SHA-256 `1f11b731dbb0f3e214436a94cdfc07224b7b5372be1afbba8b641c69625dd3ad`）。
+- **实机启动验收（`<nuwa-serial>`，`slot b`，串口 `COM5`）**：
+  - `COM_UP=15.66s`、`LOCKSCREEN_READY=82.06s flips=92`
+  - `CRASH: crashes=0 failed=7 total=250`
+  - `MEM max=10170MB out=15MB`、`GPU5 f0`、`VB sp=0 flt=0`、`UFS rv=265/1007 poison=0/0/0`、`ADDN files=39 wr=0 same=39 fail=0`
+  - `PANEL mode=120 peak=120Hz sw=1 te=8214us dbv=589/328`、`ADSP st=13`、`SPK amps=3 halo=1/10505/0/0`、`AUDIO st=60`、`WIFI st=17 sta=6`、`BT st=2`、`FTS active id=36:40`、`HID st=5 syn=0/0 ev=0/0 dp=1`、`BAT 100% mv=4451 ma=-581`、`THERM 77.0/58.1/59.7°C (cap=99%/L8)`、`IOKIT busy=0 (quiet)`
+  - 当前设备保持在 `waveab4` 桌面运行，供人工核验系统 App 恢复与静置后触摸表现。
+- **`PSCI mode=2` 真指触摸断流现场线索（`waveab3` `COM5` 抓包）**：
+  - 现场：`HID st=5 syn=0/0 ev=0/655 res=ffffffff/0 tf=719 tc=0 thr=655 rec=0/0/0/0 dp=1`
+  - 伴随：`PSCI mode=2 ready=1 att=381 pd=379`、`THERM 38.6/38.5/39.0°C`、`GPU5 f0`、`VB sp=0`
+  - 分析：前段真指触摸正常（`tf=719`、`ev=0/655`），静置进入 `PSCI mode=2` 后停止上报；因 `nuwa-ftm5-wd` 默认 `0`，未触发自动重布防。后续若在 `waveab4` 复现，将定向排查 `PSCI mode=2` 下 FTM5 停报原因（避免重新引入 `waveab2` 导致 `WriteFile failed` 的 `rpmhEnableRails`/`0x20000029` 改动）。

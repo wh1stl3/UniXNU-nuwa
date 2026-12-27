@@ -1,40 +1,7 @@
-Port of Kerfand-UniXNU-fuxi fuxi-bindfs-vol-uuid.patch to XNU 11417.140.69 (nuwa iOS 18.6.2),
-plus /private/var/ngpu/ls-store-v2 marker in native_ls_store_drop() so LaunchServices persists
-its .csstore across reboots once deterministic bindfs f_fsid and ATTR_VOL_UUID are active.
+Port of Kerfand-UniXNU-fuxi fuxi-bindfs-vol-uuid.patch to XNU 11417.140.69 (nuwa iOS 18.6.2).
+Note: ls-store-v2 marker in native_ls_store_drop() was removed because writing the marker before
+lsd flushes all 50+ staged system apps traps a partial .csstore across reboots (Settings/Phone only).
 
-diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 682971d..f69f809 100644
---- a/bsd/kern/kern_exec.c
-+++ b/bsd/kern/kern_exec.c
-@@ -7899,8 +7899,15 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
- 	 * Status: removed * 1000 + data containers looked at. */
- 	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
- 		                              "/private/var/containers/Data/System", "/private/var/containers/Shared/SystemGroup"};
-+	static const char marker[] = "/private/var/ngpu/ls-store-v2";
- 	static const char prefix[] = "com.apple.LaunchServices-";
- 	vfs_context_t ctx = vfs_context_current();
-+	vnode_t mvp = NULLVP;
-+	if (!vnode_lookup(marker, 0, &mvp, ctx)) {
-+		vnode_put(mvp);
-+		native_ls_store_status = -2;
-+		return;
-+	}
- 	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
- 	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
- 	char *path = kalloc_data(256, Z_WAITOK);
-@@ -7932,6 +7939,12 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
- 		}
- 	}
- 	native_ls_store_status = removed * 1000 + looked;
-+	if (looked > 0) {
-+		vnode_t cvp = NULLVP;
-+		if (!vnode_open(marker, O_CREAT | FWRITE, 0644, 0, &cvp, ctx)) {
-+			vnode_close(cvp, FWRITE, ctx);
-+		}
-+	}
- done:
- 	if (containers) {
- 		kfree_data(containers, 128 * 64);
 diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 index f37c973..40eb905 100644
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
