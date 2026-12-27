@@ -89,7 +89,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382,
+  kAbortScan = 382, kEventFilter = 564,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -178,6 +178,7 @@ struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // in
 int gAssocResult = kAssocPending;
 bool gAssocModern, gAssoc900;
 bool gJoinPending;
+WifiAppleEventFilter gEventFilter = {};
 struct ScanCursorSlot { int pid; unsigned cursor; uint32_t stamp; };
 ScanCursorSlot gScanCursors[8];
 uint32_t gScanCursorClock;
@@ -1013,6 +1014,18 @@ int apple80211(bool set, apple80211req &rq) {
       return 0;
     }
     case 365: case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    case kEventFilter: {
+      if (rq.req_len != sizeof(WifiAppleEventFilter) || !rq.req_data) return EINVAL;
+      WifiAppleEventFilter f{};
+      if (copy_in(rq, &f, sizeof f)) return EFAULT;
+      gEventFilter = f;
+      static unsigned filterLogged;
+      if (filterLogged++ < 8) {
+        log(6, "wifi-net: event filter set (enable=%u bits=%u)",
+            static_cast<unsigned>(f.enable), wifi_proto_event_filter_popcount(&f));
+      }
+      return 0;
+    }
     default: return EOPNOTSUPP;
     }
   }
@@ -1038,6 +1051,11 @@ int apple80211(bool set, apple80211req &rq) {
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
   case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
+  case kRssiBounds: {
+    WifiAppleRssiBounds bounds{};
+    wifi_proto_fill_rssi_bounds(&bounds);
+    return copy_out(rq, &bounds, sizeof bounds);
+  }
   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
     int32_t rssi = static_cast<int32_t>(st.signal_dbm);
@@ -1101,11 +1119,6 @@ int apple80211(bool set, apple80211req &rq) {
                                           reinterpret_cast<const uint8_t *>(st.bssid), st.freq_mhz,
                                           curRssi, gKeyed, nowNs, rq.req_len);
     return copy_out(rq, &out.res, sizeof out.res); }
-  case kRssiBounds: {
-    // {version, rssi_min, rssi_max, rssi_threshold} in dBm; prevents wifid from keeping a bogus threshold and rejecting auto-join candidates.
-    const int32_t b[4] = { 1, -100, -10, -85 };
-    return copy_out(rq, b, sizeof b);
-  }
   case kChannelsInfo: {
     // IO80211 passes a 0x2720-byte buffer and reads uint16_t channel count at offset 0xc.
     const uint32_t hdr[4] = { 1, 0, 0, 0 };

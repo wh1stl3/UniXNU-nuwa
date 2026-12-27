@@ -130,3 +130,4 @@ memwired-booter-size-accounting.patch
 nuwa-4k-zone-va-budget.patch
 window-memory-excluded-ranges.patch
 nuwa-bindfs-vol-uuid.patch
+nuwa-ls-persist-safe.patch

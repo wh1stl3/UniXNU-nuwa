@@ -2271,7 +2271,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
         const bool dispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
-        const uint32_t sleepMs = dispOn ? (idlePoll ? 48u : 16u) : 2000u;
+        const uint32_t sleepMs = dispOn ? (idlePoll ? 48u : 16u) : 5000u;
         if (!dispOn) {
             const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
             assert_wait_timeout((event_t)&gGpuDcvsWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);

@@ -208,7 +208,7 @@ extern "C" void nuwa_thermal_display_power(bool on) {
 void samplerThread(void *, wait_result_t) {
     unsigned tickAccumMs = 500u;
     for (;;) {
-        const unsigned effMs = __atomic_load_n(&gThermalDisplayOn, __ATOMIC_ACQUIRE) ? gPeriodMs : (gPeriodMs < 2000u ? 2000u : gPeriodMs);
+        const unsigned effMs = __atomic_load_n(&gThermalDisplayOn, __ATOMIC_ACQUIRE) ? gPeriodMs : (gPeriodMs < 5000u ? 5000u : gPeriodMs);
         IOSleep(effMs);
         sheng_thermal_sample();
         tickAccumMs += effMs;

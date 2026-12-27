@@ -147,6 +147,46 @@ static inline void wifi_proto_synthesize_current_network(struct sheng_wifi_scan_
   sheng_wifi_scan_result_stamp(r, kEmptyIe, 0u, 0u, now_ns, request_bytes);
 }
 
+// Standard Apple80211 RSSI bounds reply for APPLE80211_IOC_RSSI_BOUNDS (ioctl 106, 16 bytes).
+// Ported from Kerfand-UniXNU-fuxi/package/WifiProtocol.h (BSD-2-Clause-Patent).
+// Prevents wifid from leaving WiFiDeviceManager RSSI threshold at 0 dBm (rejecting Auto-Join).
+struct WifiAppleRssiBounds {
+  uint32_t version;
+  int32_t  rssi_min;
+  int32_t  rssi_max;
+  int32_t  rssi_threshold;
+};
+
+static inline void wifi_proto_fill_rssi_bounds(struct WifiAppleRssiBounds *out) {
+  if (!out) return;
+  out->version = 1u;
+  out->rssi_min = -100;
+  out->rssi_max = 0;
+  out->rssi_threshold = -80;
+}
+
+// Standard Apple80211 event monitoring filter payload for ioctl 564 (SIOCSA80211, 33 bytes).
+// Ported from Kerfand-UniXNU-fuxi/package/WifiProtocol.h (BSD-2-Clause-Patent).
+// Without ioctl 564, wifid aborts event registration and routableTimer forces a periodic
+// disassociation every 60 seconds (reason=Not Primary Interface).
+struct WifiAppleEventFilter {
+  uint8_t enable;
+  uint8_t mask[32];
+};
+
+static inline uint32_t wifi_proto_event_filter_popcount(const struct WifiAppleEventFilter *f) {
+  if (!f) return 0u;
+  uint32_t n = 0u;
+  for (uint32_t i = 0; i < 32u; ++i) {
+    uint8_t b = f->mask[i];
+    while (b) {
+      b &= (uint8_t)(b - 1u);
+      ++n;
+    }
+  }
+  return n;
+}
+
 #ifdef __cplusplus
 }
 #endif

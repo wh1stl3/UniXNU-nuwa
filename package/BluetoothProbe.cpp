@@ -600,7 +600,7 @@ void processWatch(void *,wait_result_t) {
             if(found[i] && (uint32_t)found[i]!=native_bluetooth_processes[i*2])native_bluetooth_processes[i*2+1]=native_bluetooth_processes[i*2+1]+1;
             native_bluetooth_processes[i*2]=(uint32_t)found[i];
         }
-        IOSleep(2000);
+        IOSleep(__atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE) ? 10000u : 2000u);
     }
 }
 extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {

@@ -29,7 +29,7 @@ struct NuwaSleepState {
 
 static inline void nuwa_sleep_policy_init(struct NuwaSleepState *st, uint32_t enabled) {
 	if (!st) return;
-	st->enabled = enabled ? 1u : 0u;
+	st->enabled = enabled;
 	st->phase = st->enabled ? NUWA_SLEEP_ARMED : NUWA_SLEEP_OFF;
 	st->entries = 0u;
 	st->pwr_wakes = 0u;

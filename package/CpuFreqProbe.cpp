@@ -716,7 +716,7 @@ void governorThread(void *, wait_result_t) {
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-        const uint32_t sleepMs = dispSleep ? 1000u : (fastPoll ? 8u : (idlePoll ? 40u : 16u));
+        const uint32_t sleepMs = dispSleep ? 3000u : (fastPoll ? 8u : (idlePoll ? 40u : 16u));
         if (dispSleep) {
             const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
             assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);

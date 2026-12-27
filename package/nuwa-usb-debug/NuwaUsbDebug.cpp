@@ -74,6 +74,159 @@ extern "C" void nuwa_lasthang_dump_to_usb(bool withKlog);
 #include "../common/NuwaRamTier.h"
 #include "NuwaUsbHotplugCore.h"
 #include "NuwaAutotestCore.h"
+#include "../NuwaLsPersistPolicy.h"
+
+extern "C" {
+extern volatile int native_ls_store_status __attribute__((weak_import));
+extern volatile uint64_t native_ls_store_max_bytes __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swapstat[16];
+int vnode_size(vnode_t vp, off_t *sizep, vfs_context_t ctx);
+}
+static volatile uint32_t gLsAppsCount = 0;
+static volatile uint64_t gLsCsstoreBytes = 0;
+static volatile uint32_t gLsMarkerOnDisk = 0;
+
+static unsigned lsCountDirMatches(const char *dirPath, const char *suffix, const char *prefix,
+                                  char (*names)[64], unsigned maxNames) {
+	vfs_context_t ctx = vfs_context_current();
+	vnode_t vp = NULLVP;
+	if (vnode_lookup(dirPath, 0, &vp, ctx) != 0) return 0;
+	char *buf = reinterpret_cast<char *>(IOMallocData(4096));
+	uio_t uio = buf ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : nullptr;
+	unsigned found = 0;
+	int eof = 0;
+	const size_t plen = prefix ? strlen(prefix) : 0;
+	const size_t slen = suffix ? strlen(suffix) : 0;
+	while (uio && !eof && found < maxNames) {
+		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
+		uio_addiov(uio, CAST_USER_ADDR_T(buf), 4096);
+		int nent = 0;
+		if (VNOP_READDIR(vp, uio, 0, &eof, &nent, ctx) != 0) break;
+		const size_t used = 4096 - static_cast<size_t>(uio_resid(uio));
+		if (!used) break;
+		for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < maxNames;) {
+			const struct dirent *e = reinterpret_cast<const struct dirent *>(buf + at);
+			if (!e->d_reclen) break;
+			const size_t nl = e->d_namlen;
+			const bool dot = (nl == 1 && e->d_name[0] == '.') || (nl == 2 && e->d_name[0] == '.' && e->d_name[1] == '.');
+			if (!dot && nl < 64) {
+				bool ok = true;
+				if (plen && (nl < plen || strncmp(e->d_name, prefix, plen) != 0)) ok = false;
+				if (ok && slen && (nl < slen || strncmp(e->d_name + nl - slen, suffix, slen) != 0)) ok = false;
+				if (ok) {
+					if (names) {
+						memcpy(names[found], e->d_name, nl);
+						names[found][nl] = '\0';
+					}
+					++found;
+				}
+			}
+			at += e->d_reclen;
+		}
+	}
+	if (uio) uio_free(uio);
+	if (buf) IOFreeData(buf, 4096);
+	vnode_put(vp);
+	return found;
+}
+
+static uint64_t lsFindMaxCsstoreBytes(void) {
+	static const char *const kParents[] = {
+		"/private/var/mobile/Containers/Data/InternalDaemon",
+		"/private/var/containers/Data/InternalDaemon",
+		"/private/var/containers/Data/System",
+		"/private/var/containers/Shared/SystemGroup",
+	};
+	char (*containers)[64] = reinterpret_cast<char (*)[64]>(IOMallocData(128 * 64));
+	char (*files)[64] = reinterpret_cast<char (*)[64]>(IOMallocData(8 * 64));
+	char *path = reinterpret_cast<char *>(IOMallocData(256));
+	uint64_t maxBytes = 0;
+	vfs_context_t ctx = vfs_context_current();
+	if (containers && files && path) {
+		for (size_t k = 0; k < sizeof(kParents) / sizeof(kParents[0]); ++k) {
+			const unsigned cnt = lsCountDirMatches(kParents[k], nullptr, nullptr, containers, 128);
+			for (unsigned i = 0; i < cnt; ++i) {
+				snprintf(path, 256, "%s/%s/Library/Caches", kParents[k], containers[i]);
+				const unsigned n = lsCountDirMatches(path, ".csstore", "com.apple.LaunchServices-", files, 8);
+				for (unsigned j = 0; j < n; ++j) {
+					snprintf(path, 256, "%s/%s/Library/Caches/%s", kParents[k], containers[i], files[j]);
+					vnode_t vp = NULLVP;
+					if (vnode_lookup(path, 0, &vp, ctx) == 0) {
+						off_t fsz = 0;
+						if (vnode_size(vp, &fsz, ctx) == 0 && fsz > 0 && static_cast<uint64_t>(fsz) > maxBytes) {
+							maxBytes = static_cast<uint64_t>(fsz);
+						}
+						vnode_put(vp);
+					}
+				}
+			}
+		}
+	}
+	if (containers) IOFreeData(containers, 128 * 64);
+	if (files) IOFreeData(files, 8 * 64);
+	if (path) IOFreeData(path, 256);
+	return maxBytes;
+}
+
+static bool lsMarkerExists(void) {
+	vfs_context_t ctx = vfs_context_current();
+	vnode_t vp = NULLVP;
+	if (vnode_lookup(NUWA_LS_READY_MARKER, 0, &vp, ctx) == 0) {
+		vnode_put(vp);
+		return true;
+	}
+	return false;
+}
+
+static bool lsWriteMarkerFwrite(void) {
+	vfs_context_t ctx = vfs_context_current();
+	vnode_t vp = NULLVP;
+	if (vnode_open(NUWA_LS_READY_MARKER, O_CREAT | FWRITE | O_TRUNC, 0644, 0, &vp, ctx) != 0) {
+		return false;
+	}
+	static const char kVal[] = "v3\n";
+	int resid = 0;
+	const int err = vn_rdwr(UIO_WRITE, vp, const_cast<caddr_t>(kVal), static_cast<int>(sizeof(kVal) - 1),
+	                        0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, current_proc());
+	(void)vnode_close(vp, FWRITE, ctx);
+	return err == 0 && resid == 0;
+}
+
+static void lsPersistWorker(void *, wait_result_t) {
+	thread_set_thread_name(current_thread(), "nuwa-ls-persist");
+	// Wait until SpringBoard has clearly settled on screen before inspecting LaunchServices state.
+	for (unsigned w = 0; w < 180; ++w) {
+		if (native_legacy_swapstat[0] > 15u) break;
+		IOSleep(1000);
+	}
+	IOSleep(20000);
+	uint64_t prevBytes = 0;
+	uint32_t stable = 0;
+	for (unsigned attempt = 0; attempt < 24; ++attempt) {
+		const unsigned apps = lsCountDirMatches("/Applications", ".app", nullptr, nullptr, 128);
+		const uint64_t csBytes = lsFindMaxCsstoreBytes();
+		const bool mk = lsMarkerExists();
+		__atomic_store_n(&gLsAppsCount, apps, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLsCsstoreBytes, csBytes, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLsMarkerOnDisk, mk ? 1u : 0u, __ATOMIC_RELEASE);
+		if (mk && csBytes >= NUWA_LS_DEFAULT_MIN_CSSTORE_BYTES && apps >= NUWA_LS_MIN_STAGED_APPS) {
+			return;
+		}
+		if (csBytes >= NUWA_LS_DEFAULT_MIN_CSSTORE_BYTES && csBytes == prevBytes) {
+			++stable;
+		} else {
+			stable = 0;
+			prevBytes = csBytes;
+		}
+		if (nuwa_ls_ready_to_commit(apps, csBytes, prevBytes, stable, NUWA_LS_DEFAULT_MIN_CSSTORE_BYTES)) {
+			if (lsWriteMarkerFwrite()) {
+				__atomic_store_n(&gLsMarkerOnDisk, 1u, __ATOMIC_RELEASE);
+				return;
+			}
+		}
+		IOSleep(10000);
+	}
+}
 
 extern "C" {
 void nuwa_usb_debug_install(void);
@@ -1737,6 +1890,18 @@ static void dumpStatusToUsb() {
 				logRingPush(srow, strlen(srow));
 				logRingPush("\r\n", 2);
 			}
+		}
+		{
+			char lrow[160];
+			const int lst = (&native_ls_store_status != nullptr) ? native_ls_store_status : -99;
+			const uint64_t initCs = (&native_ls_store_max_bytes != nullptr) ? native_ls_store_max_bytes : 0ULL;
+			snprintf(lrow, sizeof(lrow), "LS_PERSIST st=%d apps=%u cs=%llu mk=%u init_cs=%llu\r\n",
+			         lst,
+			         static_cast<unsigned>(__atomic_load_n(&gLsAppsCount, __ATOMIC_RELAXED)),
+			         static_cast<unsigned long long>(__atomic_load_n(&gLsCsstoreBytes, __ATOMIC_RELAXED)),
+			         static_cast<unsigned>(__atomic_load_n(&gLsMarkerOnDisk, __ATOMIC_RELAXED)),
+			         static_cast<unsigned long long>(initCs));
+			logRingPush(lrow, strlen(lrow));
 		}
 		if (1) {
 			char vrow[224];
@@ -3734,6 +3899,10 @@ extern "C" void nuwa_usb_debug_install(void) {
 	thread_t th = nullptr;
 	if (kernel_thread_start(usbDebugThread, nullptr, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);
+	}
+	thread_t lsTh = nullptr;
+	if (kernel_thread_start(lsPersistWorker, nullptr, &lsTh) == KERN_SUCCESS) {
+		thread_deallocate(lsTh);
 	}
 }
 
