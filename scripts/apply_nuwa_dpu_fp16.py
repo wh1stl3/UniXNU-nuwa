@@ -239,7 +239,7 @@ def patch_text(text: str) -> tuple[str, bool]:
     text = _replace_exact(
         text,
         '        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}\n',
-        '        if(latchRequest || bootFlushPending){if(latchTimer)latchTimer->cancelTimeout();latchTick();}\n',
+        '        if(latchRequest || bootFlushPending){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}\n',
         'hwVblankTick_bootFlushPending',
     )
     text = _replace_exact(

@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""4-track NUWABIN1 performance harness for nuwa (COM3/COM5).
+
+Improvements over legacy capture_4track_trace.py:
+  1. Uses PANEL slp=<0|1>/ and DISP req=<n> (NOT cumulative bl=req/wr) to detect
+     screen sleep/wake reliably under nuwa-panel-sleep=1.
+  2. Verifies unlocked idle Home via flip delta before sampling, avoiding lock
+     screen swipe-into-Camera contamination.
+  3. Uses safe 1440x3200 HID coordinates for regular system Apps (Settings,
+     Clock, Notes) instead of Weather widget / Camera.
+  4. Segments gestures on touch timestamp gaps and reports FIRST (1st) vs
+     REPEAT (2nd..N) metrics separately with 8.27 ms frame-multiple buckets.
+"""
+import argparse
+import json
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nuwa_autotest as nat
+
+# Safe 1440x3200 HID coordinates from Home page 1
+SAFE_APPS = {
+    "settings": (550, 2240),
+    "clock": (890, 1500),
+    "notes": (220, 1500),
+}
+
+
+def send_fire(sp, cmd: str, wait: float = 0.05) -> None:
+    sp.write((cmd + "\r\n").encode("ascii"))
+    if wait > 0:
+        time.sleep(wait)
+
+
+def get_status(sp, timeout: float = 6.0) -> str:
+    nat.drain_input(sp, 0.05)
+    sp.write(b"status\r\n")
+    t = nat.read_text_until(sp, "THERM ", timeout=timeout)
+    t += nat.read_text_until(sp, "\n", timeout=2.0)
+    return t
+
+
+def parse_line(text: str, prefix: str) -> str:
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith(prefix):
+            return s
+    return ""
+
+
+def parse_kvs(line: str) -> dict:
+    out = {}
+    for tok in line.split()[1:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def parse_int_prefix(val: str, default: int = -1) -> int:
+    if not val:
+        return default
+    head = val.split("/", 1)[0].split(",", 1)[0]
+    try:
+        return int(head, 0)
+    except ValueError:
+        return default
+
+
+def get_disp_state(sp) -> dict:
+    st = get_status(sp)
+    disp_s = parse_line(st, "DISP ")
+    panel_s = parse_line(st, "PANEL ")
+    dk = parse_kvs(disp_s)
+    pk = parse_kvs(panel_s)
+    return {
+        "raw": st,
+        "disp_line": disp_s,
+        "panel_line": panel_s,
+        "flips": parse_int_prefix(dk.get("flips", ""), -1),
+        "req": parse_int_prefix(dk.get("req", ""), -1),
+        "slp": parse_int_prefix(pk.get("slp", ""), 0),
+        "dbv": parse_int_prefix(pk.get("dbv", ""), -1),
+        "ifpc": parse_kvs(parse_line(st, "IFPC ")),
+    }
+
+
+def ensure_unlocked_home(sp, max_attempts: int = 5) -> dict:
+    """Wake panel if sleeping, unlock from lockscreen, and verify idle Home."""
+    st = get_disp_state(sp)
+    if st["slp"] == 1 or st["req"] <= 0:
+        print(f"Panel asleep/dark (slp={st['slp']} req={st['req']}), sending power key...")
+        send_fire(sp, "key power 80", 0.2)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            time.sleep(0.35)
+            st = get_disp_state(sp)
+            if st["slp"] == 0 and st["req"] > 0:
+                break
+        time.sleep(0.8)
+
+    for attempt in range(1, max_attempts + 1):
+        # Unlock swipe from bottom edge (twice on first attempt to exit lockscreen/app)
+        send_fire(sp, "swipe 720 3080 720 1100 220", 0.9)
+        if attempt == 1:
+            send_fire(sp, "swipe 720 3080 720 1100 220", 0.9)
+        s0 = get_disp_state(sp)
+        time.sleep(0.6)
+        s1 = get_disp_state(sp)
+        delta_flips = (s1["flips"] - s0["flips"]) if (s0["flips"] >= 0 and s1["flips"] >= 0) else -1
+        print(f"Home gate attempt {attempt}: slp={s1['slp']} req={s1['req']} dbv={s1['dbv']} idle_flips_0.6s={delta_flips}")
+        if s1["slp"] == 0 and s1["req"] > 0 and 0 <= delta_flips < 10:
+            # One gentle swipe home to ensure page 1 / home view
+            send_fire(sp, "swipe 720 3080 720 1200 200", 0.6)
+            return s1
+        if s1["slp"] == 1 or s1["req"] <= 0:
+            send_fire(sp, "key power 80", 1.2)
+    return get_disp_state(sp)
+
+
+def dump_trace(sp, out_path: Path | None) -> dict:
+    nat.drain_input(sp, 0.05)
+    sp.write(b"trace-dump\r\n")
+    ftype, ns_per_1m, _count, payload = nat.read_bin_frame(sp, timeout=25.0)
+    if ftype != 2:
+        raise ValueError(f"Unexpected NUWABIN1 frame type {ftype}, expected 2")
+    doc = nat.trace_bin_to_perfetto_json(ns_per_1m, payload)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(doc), encoding="utf-8")
+    return doc
+
+
+def summarize_deltas(dts_ms: list[float]) -> dict:
+    if not dts_ms:
+        return {"n": 0}
+    s = sorted(dts_ms)
+    n = len(s)
+    avg_ms = sum(s) / n
+    avg_fps = 1000.0 / avg_ms if avg_ms > 0 else 0.0
+    p50 = s[int(n * 0.50)]
+    p95 = s[min(n - 1, int(n * 0.95))]
+    p99 = s[min(n - 1, int(n * 0.99))]
+    mx = s[-1]
+    low1_fps = 1000.0 / p99 if p99 > 0 else 0.0
+    b1x = sum(1 for x in s if x <= 9.5)
+    b2x = sum(1 for x in s if 9.5 < x <= 18.0)
+    b3x = sum(1 for x in s if x > 18.0)
+    return {
+        "n": n,
+        "avg_fps": round(avg_fps, 2),
+        "avg_ms": round(avg_ms, 2),
+        "p50_ms": round(p50, 2),
+        "p95_ms": round(p95, 2),
+        "p99_ms": round(p99, 2),
+        "low1_fps": round(low1_fps, 2),
+        "max_ms": round(mx, 2),
+        "b1x": b1x,
+        "b2x": b2x,
+        "b3x": b3x,
+        "pct_1x": round(b1x * 100.0 / n, 1),
+        "pct_2x": round(b2x * 100.0 / n, 1),
+        "pct_3x": round(b3x * 100.0 / n, 1),
+    }
+
+
+def fmt_stats(label: str, st: dict) -> str:
+    if st.get("n", 0) == 0:
+        return f"  {label}: NO FRAMES"
+    return (
+        f"  {label}: n={st['n']} avg={st['avg_fps']:.2f}fps ({st['avg_ms']:.2f}ms) "
+        f"p50={st['p50_ms']:.2f}ms p95={st['p95_ms']:.2f}ms p99={st['p99_ms']:.2f}ms "
+        f"1%low={st['low1_fps']:.2f}fps max={st['max_ms']:.2f}ms | "
+        f"1x={st['b1x']}({st['pct_1x']}%) 2x={st['b2x']}({st['pct_2x']}%) >=3x={st['b3x']}({st['pct_3x']}%)"
+    )
+
+
+def segment_gestures(evs: list[dict], gap_ms: float = 200.0, tail_ms: float = 550.0) -> list[tuple[float, float]]:
+    touches = sorted(e["ts"] for e in evs if e["cat"] == "touch")
+    if not touches:
+        return []
+    segs = []
+    start = prev = touches[0]
+    for t in touches[1:]:
+        if (t - prev) / 1000.0 > gap_ms:
+            segs.append((start, prev + tail_ms * 1000.0))
+            start = t
+        prev = t
+    segs.append((start, prev + tail_ms * 1000.0))
+    return segs
+
+
+def analyze_trace(label: str, doc: dict, seg_gap_ms: float = 200.0, tail_ms: float = 550.0) -> dict:
+    evs = doc["traceEvents"]
+    cats = Counter(e["cat"] for e in evs)
+    dpu = sorted((e["ts"] for e in evs if e["cat"] == "dpu"))
+    all_dts = [(dpu[i] - dpu[i - 1]) / 1000.0 for i in range(1, len(dpu)) if (dpu[i] - dpu[i - 1]) / 1000.0 <= 150.0]
+
+    segs = segment_gestures(evs, gap_ms=seg_gap_ms, tail_ms=tail_ms)
+    first_dts: list[float] = []
+    repeat_dts: list[float] = []
+    per_seg = []
+    for idx, (s, e) in enumerate(segs):
+        sd = [t for t in dpu if s <= t <= e]
+        deltas = [(sd[i] - sd[i - 1]) / 1000.0 for i in range(1, len(sd)) if (sd[i] - sd[i - 1]) / 1000.0 <= 150.0]
+        per_seg.append((idx + 1, summarize_deltas(deltas)))
+        if idx == 0:
+            first_dts.extend(deltas)
+        else:
+            repeat_dts.extend(deltas)
+
+    res = {
+        "label": label,
+        "events": len(evs),
+        "cats": dict(cats),
+        "segments": len(segs),
+        "all": summarize_deltas(all_dts),
+        "first": summarize_deltas(first_dts),
+        "repeat": summarize_deltas(repeat_dts),
+    }
+    print(f"=== {label} (events={len(evs)}, cats={dict(cats)}, segments={len(segs)}) ===")
+    print(fmt_stats("ALL   ", res["all"]))
+    print(fmt_stats("FIRST ", res["first"]))
+    print(fmt_stats("REPEAT", res["repeat"]))
+    for idx, st in per_seg:
+        if st["n"] > 0:
+            print(f"    seg#{idx}: n={st['n']} avg={st['avg_fps']:.1f}fps p50={st['p50_ms']:.2f}ms max={st['max_ms']:.2f}ms 1x={st['pct_1x']}% 2x={st['pct_2x']}% >=3x={st['pct_3x']}%")
+    return res
+
+
+def ifpc_delta(a: dict, b: dict) -> str:
+    parts = []
+    for k in ("off", "on", "fw", "ret", "pau", "res", "fail", "ito"):
+        va = parse_int_prefix(a.get(k, ""), -1)
+        vb = parse_int_prefix(b.get(k, ""), -1)
+        if va >= 0 and vb >= 0:
+            parts.append(f"{k}={vb - va:+d}")
+    return " ".join(parts)
+
+
+def run_home_swipe10x(sp, out_path: Path | None) -> tuple[dict, dict, dict]:
+    st0 = get_disp_state(sp)
+    send_fire(sp, "trace-start", 0.15)
+    for i in range(10):
+        if i % 2 == 0:
+            send_fire(sp, "swipe 1180 1600 260 1600 240", 0.85)
+        else:
+            send_fire(sp, "swipe 260 1600 1180 1600 240", 0.85)
+    send_fire(sp, "trace-stop", 0.15)
+    doc = dump_trace(sp, out_path)
+    st1 = get_disp_state(sp)
+    return doc, st0, st1
+
+
+def run_app_launch(sp, app_name: str, count: int, out_path: Path | None) -> tuple[dict, dict, dict]:
+    x, y = SAFE_APPS[app_name]
+    st0 = get_disp_state(sp)
+    send_fire(sp, "trace-start", 0.15)
+    for _ in range(count):
+        send_fire(sp, f"tap {x} {y} 60", 1.8)
+        send_fire(sp, "swipe 720 3080 720 1100 220", 0.9)
+    send_fire(sp, "trace-stop", 0.15)
+    doc = dump_trace(sp, out_path)
+    st1 = get_disp_state(sp)
+    return doc, st0, st1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="nuwa 4-track NUWABIN1 perf benchmark")
+    ap.add_argument("--port", default="COM3")
+    ap.add_argument("--app", choices=sorted(SAFE_APPS.keys()), default="settings")
+    ap.add_argument("--launches", type=int, default=5)
+    ap.add_argument("--out-dir", default="")
+    ap.add_argument("--tag", default="run")
+    args = ap.parse_args()
+
+    out_dir = Path(args.out_dir) if args.out_dir else None
+    sp = nat.SerialPort(args.port, 115200)
+    try:
+        st_home = ensure_unlocked_home(sp)
+        print("--- STATUS_HOME ---")
+        for p in ("CPU ", "IFPC ", "GPU5 ", "BAT ", "THERM ", "UFS ", "SWP2 ", "DISP ", "PANEL ", "WIFI ", "VB "):
+            ln = parse_line(st_home["raw"], p)
+            if ln:
+                print(ln)
+
+        sw_path = (out_dir / f"trace_{args.tag}_home_swipe10x.json") if out_dir else None
+        doc_sw, sw0, sw1 = run_home_swipe10x(sp, sw_path)
+        print(f"IFPC_DELTA_SWIPE: {ifpc_delta(sw0['ifpc'], sw1['ifpc'])}")
+        print("THERM_AFTER_SWIPE:", parse_line(sw1["raw"], "THERM "))
+        analyze_trace(f"HOME_SWIPE10X_{args.tag}", doc_sw, seg_gap_ms=200.0, tail_ms=550.0)
+
+        time.sleep(0.5)
+        ap_path = (out_dir / f"trace_{args.tag}_app_{args.app}.json") if out_dir else None
+        doc_ap, ap0, ap1 = run_app_launch(sp, args.app, args.launches, ap_path)
+        print(f"IFPC_DELTA_APP: {ifpc_delta(ap0['ifpc'], ap1['ifpc'])}")
+        print("THERM_AFTER_APP:", parse_line(ap1["raw"], "THERM "))
+        # App launch + home swipe form pairs (~1.8s + 0.9s). Segment on tap vs swipe gap > 400ms.
+        analyze_trace(f"APP_LAUNCH_{args.app.upper()}_{args.tag}", doc_ap, seg_gap_ms=1200.0, tail_ms=1500.0)
+    finally:
+        sp.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
