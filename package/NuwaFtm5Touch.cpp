@@ -217,8 +217,7 @@ bool rpmhEnableRails() {
                 break;
             }
         }
-        const uint32_t irqBit = (chosen == 2u) ? 0u : (1u << chosen);
-        wr32(tcsBase, 0x00u, (rd32(tcsBase, 0x00u) & ~0x4u) | irqBit);
+        wr32(tcsBase, 0x00u, rd32(tcsBase, 0x00u) | 7u);
         // Enable VDD (ldob12 1.8V) then AVDD (ldom6 3.2V).
         rpmhSend1(tcsBase, chosen, ldob12 + 8u, 7u);
         rpmhSend1(tcsBase, chosen, ldob12 + 0u, 1800u);
@@ -351,8 +350,6 @@ void ftsStartSensing(const TouchPins &pins, bool thpOff) {
         pins.spiWrite(cmdThpOff, sizeof(cmdThpOff));
         IOSleep(10);
     }
-    hwregWrite(pins, 0x20000029u, 0x02u); /* enable FTM5 INT line (pubglite55 verified) */
-    IOSleep(10);
     pins.spiWrite(scanOn, sizeof(scanOn));
     IOSleep(20);
 }
@@ -571,6 +568,8 @@ void touchThread(void *, wait_result_t) {
     ftsStartSensing(pins, thpOff != 0u);
     ftsDrain(pins, 16u);
     uint32_t recTier = NUWA_FTM5_TIER_REARM;
+    unsigned ftm5Wd = 0u;
+    PE_parse_boot_argn("nuwa-ftm5-wd", &ftm5Wd, sizeof ftm5Wd);
     nuwa_ftm5_watchdog wd = {};
     nuwa_ftm5_watchdog_reset(&wd, 0u);
     IOLog("NuwaFtm5Touch: active id=%02x:%02x hwfw=%02x:%02x fw=%04x cfg=%04x super=%u thp-off=%u flip=%u/%u\n",
@@ -624,10 +623,10 @@ void touchThread(void *, wait_result_t) {
             wasDark = false;
             if (nuwa_ftm5_clear_contacts(&st)) publishContacts(0u, ids, xs, ys);
             native_touch_irq_stats[0] = native_touch_irq_stats[0] + 1u;
-            if (ftsRecoverController(pins, useRpmh != 0u, thpOff != 0u, true, &recTier)) {
-                native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1u;
-            }
-            native_touch_irq_stats[2] = recTier;
+            ftsDrain(pins, 16u);
+            ftsStartSensing(pins, thpOff != 0u);
+            native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1u;
+            native_touch_irq_stats[2] = NUWA_FTM5_TIER_REARM;
             nuwa_ftm5_watchdog_reset(&wd, 0u);
             gKeepalive.lastHwEventAbs = mach_absolute_time();
             idleTicks = 0;
@@ -699,7 +698,7 @@ void touchThread(void *, wait_result_t) {
                 irqLowEmpty = 1;
             }
         }
-        const int wdAct = nuwa_ftm5_watchdog_tick(&wd, st.active_mask != 0u, gotEvent, irqLowEmpty);
+        const int wdAct = ftm5Wd ? nuwa_ftm5_watchdog_tick(&wd, st.active_mask != 0u, gotEvent, irqLowEmpty) : 0;
         if (wdAct != 0) {
             const bool forceRearm = (wdAct == 2);
             if (forceRearm) {

@@ -320,7 +320,7 @@ SYSCTL_INT(_hw, OID_AUTO, unixnu_panel_hz, CTLFLAG_RD, &gSysctlPanelHz, 0, "nuwa
 extern "C" void nuwa_panel_set_ar_div(uint32_t div) {
     static int sDropEn = -1;
     if (sDropEn < 0) {
-        unsigned v = 1u;
+        unsigned v = 0u;
         PE_parse_boot_argn("nuwa-dpu-idle-drop", &v, sizeof v);
         sDropEn = v ? 1 : 0;
     }

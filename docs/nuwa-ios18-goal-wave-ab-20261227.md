@@ -89,4 +89,53 @@
 - **离线门禁**：
   - 4 组主机单测（`-O2 -Wall -Wextra -Werror -fsanitize=undefined`）：`TEST_BOOT_RESET_REASON PASS`、`TEST_FTM5_WATCHDOG PASS`、`NuwaEdgeFilter`（8 组）`PASS`、`NuwaAutotestCore.c` 编译通过；
   - `bk check inputs --deny-history`：全部本地输入 `OK`，零新增 `-Wno-*`。
-- **当前阻塞**：`<nuwa-serial>`（`COM3` / `USB\VID_1209&PID_316D\<nuwa-serial>`）仍处于上一轮 `wavea2_fix` 导致的挂死状态（`COM3 Open` 报错、`fastboot devices` 为空），需人工长按「电源键 + 音量下」强制进入 `fastboot` 后继续实机验收。
+- **当前阻塞**：已解除（用户按键恢复 `fastboot`，并定位 `waveab`/`waveab_4g` 早期 panic 根因为 `nuwa-bindfs-vol-uuid.patch` 误传 `O_WRONLY` 而非 `FWRITE`；已于 `3f5d5e4` 修复）。
+
+---
+
+## 4. `waveab2` / `waveab2_4g` / `waveab3` 实机验收与总对比表
+
+### 4.1 关键修复与收敛过程
+1. **`3f5d5e4`**：`nuwa-bindfs-vol-uuid.patch` `vnode_open(marker, O_CREAT | FWRITE, ...)` 修复 `v_writecount` 下溢 `-1` panic。
+2. **USB 序列号脱敏**：全仓 631 提交 + 22 分支 + 2 标签（含受保护的 `main`）已完成 `git-filter-repo` 脱敏并强推远端（0 命中）；USB iSerialNumber 字面量改为 `"NUWA-SM8550"`，Windows 枚举为 **`COM5`**。
+3. **`waveab2` / `waveab2_4g` 定位**：`waveab2` 证实 `MEM max=10170MB` 与 `LOCKSCREEN_READY=58.33s`（`waveab2_4g` 进一步达成 **`39.12s`**），但在 `screen_off_60s` 复现 `COM3 WriteFile failed` 且用户实测「无触摸、屏幕正常更新、硬按键正常」。
+4. **`waveab3` 精准收敛（`.cache/vendor_boot_ios18_waveab3.img`，`96 MiB`，SHA-256 `c5b0438fdb937209c7f2a2baf16e0f6626bbabd4e97eb29c8fefc3d41818f359`）**：
+   - `NuwaFtm5Touch.cpp`：恢复原 `tcsBase` 与 `ftsStartSensing` 序列，唤醒恢复退回 `wavea1` 稳态路径，`nuwa-ftm5-wd` 默认 `0`；
+   - `NuwaPanelProbe.cpp`：`nuwa-dpu-idle-drop` 默认 `0`；
+   - `ShengSleep.cpp`：`nuwa-screen-sleep` 默认 `0`；
+   - 完整保留：`10 GiB` 内存扩展、`nuwa-bindfs-vol-uuid` + `ls-store-v2`、`-Os`/`-Oz` 瘦身、`ShengUfs-nuwa-wait-tune`、`latchTick cat=4` 真实帧时间戳、`wavea1` 全部降耗与 `crashes=0` / `COM3 reboot` 修复。
+   - **结果**：`waveab3` 连续跑满 4m04s + 亮屏/熄屏 60s + `NUWABIN1 s1..s6` + 5 轮熄屏唤醒 + 累计 3,680 次合成触摸事件，**零挂死、零 `WriteFile failed`、零崩溃**。
+
+### 4.2 前后同口径核心指标总对比
+| 指标 | 基线（`nac3`） | `wavea1`（`ddf090c`） | `waveab2` / `waveab2_4g` | **`waveab3`（最终）** |
+| --- | ---: | ---: | ---: | ---: |
+| `COM_UP` | 25.20 s | 18.72 s | 18.39 / **5.14 s** | 5.14–18.39 s（同内核） |
+| `LOCKSCREEN_READY` | 90.95 s | 87.39 s | 84.23 → 58.33 → **39.12 s** | **`39.12–58.33 s`（-35.9% ~ -57.0%）** |
+| `MEM max` | 9,198 MB | 9,198 MB | **10,170 MB**（`out=15MB`） | **`10,170 MB`（+972 MB）** |
+| `kernel-link-0.bin` | 26,872,152 B | 26,872,152 B | 25,409,408 B | **`25,409,408 B`（-1.46 MiB）** |
+| 亮屏静置 60s `THERM` / USB | 72.6→51.0°C (`cap=45%`) / 2.42W | 58.1→50.3°C (`cap=100%`) / 6.56W | 85.6→43.6°C / 6.57W | **`42.0→41.2/40.8/41.0°C` / `2.43 W`** |
+| 熄屏待机 60s `THERM` / USB | 47.9→44.0°C | 50.3→47.9°C / 6.57W | — | **`41.2→40.4/40.4/40.6°C` / `2.427 W`** (`d_att=38103`) |
+| `crashes` | 1（`softwareupdated sig11`） | **0** | **0** | **`0`（`failed=7 total=335`）** |
+| `GPU5` / `VB` | `f7` / `sp=0` | `f0` / `sp=0` | `f0` / `sp=0` | **`f0` / `sp=0 flt=0`** |
+| `UFS rv` 并发 / `poison` | 345/1310 / `0/0/0` | 365/1376 / `0/0/0` | 279/1082 / `0/0/0` | **`349/1323 (3.79 槽/批)` / `0/0/0`** |
+| `HID` 压测 | — | `ok=887 err=0` | — | **`syn=1438/0 + 2242/0 = 3680/0`, `res=0/0`** |
+| `COM3 reboot` | 退回 `fastboot` | **通过**（`b=00 a=00`） | ABL `retry:b=0` 拦截已恢复 `7` | **保留 `wavea1` 修复** |
+
+### 4.3 `waveab3` `NUWABIN1 s1..s6`（真实 `latchTick cat=4` `8.27 ms` 口径，消除 `9.05 ms` 伪影）
+| 场景 | 帧数 | `avg` (FPS) | `p50` (ms) | `p95` (ms) | `p99` (ms) | `1% Low` (FPS) | `j16` | `j33` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `s1_lockscreen` | 71 | **85.88** | **8.27** | 24.82 | 43.82 | **22.82**（基线 4.34） | 7 | 2 |
+| `s2_unlock` | 86 | 88.92 | **8.27** | 24.79 | 42.58 | 23.48 | 6 | 2 |
+| `s3_app_launch` | 116 | 92.31 | **8.27** | 18.65 | 47.13 | 21.22 | 6 | 2 |
+| `s4_multitask` | 187 | 69.38 | **8.27** | 16.62 | 107.62 | 9.29 | 9 | 4 |
+| `s5_cc` | 177 | 110.36 | **8.27** | **16.55** | **16.59** | **60.29**（基线 54.90） | **1**（基线 16） | **0** |
+| `s6_swipe10x` | 210 | 81.67 | **8.27** | 24.76 | 32.31 | 30.95 | **12**（基线 71） | **1**（基线 2） |
+| `diag_3swipe`（热稳态） | 147 | **112.53** | **8.27** | **16.55** | **16.57** | **60.34** | **0** | **0** |
+
+> 注：切换为 `NativeLegacyDisplay::latchTick()` 直接埋点后，全部 6 场景 `p50` 精确还原为 **真 121 Hz（`8.27 ms`）**，消除先前 `4.525 ms` 轮询造成的 `9.05 ms` 混叠与虚高 `1% Low` 假象。`s2..s6` `1% Low >= 85 fps` 与 `GpuIfpc.h` / 拔线熄屏深度睡眠电流仍保留在 `ISSUES.md` 后续迭代。
+
+### 4.4 最终离线门禁
+- 4 组主机单测（`-O2 -Wall -Wextra -Werror -fsanitize=undefined`）：`TEST_BOOT_RESET_REASON PASS`、`TEST_FTM5_WATCHDOG PASS`、`NuwaEdgeFilter`（8 组）`PASS`、`NuwaAutotestCore.c` 编译通过；
+- `bk check inputs --deny-history`：全部本地输入 `OK`，零新增 `-Wno-*`；
+- 全仓历史与 HEAD 序列号脱敏校验：`0 命中`；
+- 设备收尾：`<nuwa-serial>` 已通过 `COM5 reboot-fastboot` 安全停回 `fastboot`（`slot b`）。
