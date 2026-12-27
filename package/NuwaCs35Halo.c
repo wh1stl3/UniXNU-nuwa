@@ -8,8 +8,13 @@
 #include "NuwaCs35Halo.h"
 #include "NuwaAudioPolicy.h"
 
+#define CS41_TEST_KEY_CTL    0x00000040u
 #define CS41_PWR_CTRL1       0x00002014u
 #define CS41_PWR_CTRL2       0x00002018u
+#define CS41_ERRATA_PUP_REG  0x00002084u
+#define CS41_ERRATA_PUP_VAL  0x002F1AA0u
+#define CS41_ERRATA_PDN_VAL  0x002F1AA3u
+#define CS41_AMP_DIG_VOL_CTL 0x00006000u
 #define CS41_SP_ENABLES      0x00004800u
 #define CS41_DAC_PCM1_SRC    0x00004C00u
 #define CS41_ASP_TX1_SRC     0x00004C20u
@@ -282,6 +287,11 @@ int cs35_halo_start(const Cs35HaloIo *io, Cs35HaloRuntime *r) {
         !update_word(io, CS41_DSP1_RX6_SRC, 0x7fu, CS41_SRC_IMON) ||
         !update_word(io, CS41_ASP_TX1_SRC, 0x7fu, CS41_DAC_SRC_DSP1) ||
         !update_word(io, CS41_PWR_CTRL2, 0x3700u, 0x3700u) ||
+        !write_word(io, CS41_TEST_KEY_CTL, 0x00000055u) ||
+        !write_word(io, CS41_TEST_KEY_CTL, 0x000000AAu) ||
+        !write_word(io, CS41_ERRATA_PUP_REG, CS41_ERRATA_PUP_VAL) ||
+        !write_word(io, CS41_TEST_KEY_CTL, 0x000000CCu) ||
+        !write_word(io, CS41_TEST_KEY_CTL, 0x00000033u) ||
         !update_word(io, CS41_PWR_CTRL1, 1u, 1u))
         return failed(io, r);
     if (!write_word(io, HALO_MPU_LOCK, 0x5555u) || !write_word(io, HALO_MPU_LOCK, 0xaaaau))
@@ -312,10 +322,15 @@ int cs35_halo_start(const Cs35HaloIo *io, Cs35HaloRuntime *r) {
                 !update_word(io, CS41_DAC_PCM1_SRC, 0x7fu, CS41_DAC_SRC_DSP1) ||
                 !update_word(io, CS41_NG_CONFIG, 0x3fffu, CS41_NG_SPEAKER) ||
                 !write_word(io, r->balance, 0u) ||
+                !update_word(io, CS41_AMP_DIG_VOL_CTL, (0x7ffu << 3) | 0x7u, 2u) ||
+                !update_word(io, CS41_PWR_CTRL2, 1u, 1u) ||
                 !write_word(io, HALO_MBOX, 0x0b000001u))
                 return failed(io, r);
-            io->delay_ms(io->context, 2);
-            (void)read_word(io, r->cspl_state, &cspl_st);
+            for (unsigned t = 0; t < 15u; ++t) {
+                io->delay_ms(io->context, 1);
+                if (!read_word(io, r->cspl_state, &cspl_st)) break;
+                if (cspl_st != 0u) break;
+            }
             r->fault_value = cspl_st; /* diagnostic only when phase == Cs35HaloRunning */
             r->phase = Cs35HaloRunning;
             return 1;
@@ -336,16 +351,48 @@ int cs35_halo_resume(const Cs35HaloIo *io, Cs35HaloRuntime *r) {
         !update_word(io, CS41_DAC_PCM1_SRC, 0x7fu, CS41_DAC_SRC_DSP1) ||
         !update_word(io, CS41_NG_CONFIG, 0x3fffu, CS41_NG_SPEAKER) ||
         !update_word(io, CS41_PWR_CTRL2, 0x3700u, 0x3700u) ||
+        !write_word(io, CS41_TEST_KEY_CTL, 0x00000055u) ||
+        !write_word(io, CS41_TEST_KEY_CTL, 0x000000AAu) ||
+        !write_word(io, CS41_ERRATA_PUP_REG, CS41_ERRATA_PUP_VAL) ||
+        !write_word(io, CS41_TEST_KEY_CTL, 0x000000CCu) ||
+        !write_word(io, CS41_TEST_KEY_CTL, 0x00000033u) ||
         !update_word(io, CS41_PWR_CTRL1, 1u, 1u))
+        return failed(io, r);
+    io->delay_ms(io->context, 3);
+    if (!update_word(io, CS41_AMP_DIG_VOL_CTL, (0x7ffu << 3) | 0x7u, 2u) ||
+        !update_word(io, CS41_PWR_CTRL2, 1u, 1u))
         return failed(io, r);
     (void)read_word(io, r->cspl_state, &cspl_st);
     if (nuwa_audio_halo_needs_mbox(cspl_st)) {
         if (!write_word(io, HALO_MBOX, 0x0b000001u)) return failed(io, r);
-        io->delay_ms(io->context, 2);
-        (void)read_word(io, r->cspl_state, &cspl_st);
+        for (unsigned t = 0; t < 10u; ++t) {
+            io->delay_ms(io->context, 1);
+            if (!read_word(io, r->cspl_state, &cspl_st)) break;
+            if (cspl_st != 0u) break;
+        }
     }
     r->fault_value = cspl_st;
     return 1;
+}
+int cs35_halo_pause(const Cs35HaloIo *io, Cs35HaloRuntime *r) {
+    if (!r || !valid_io(io) || (r->phase != Cs35HaloRunning && r->phase != Cs35HaloAudible)) return 0;
+    int ok = 1;
+    if (!update_word(io, CS41_AMP_DIG_VOL_CTL, (0x7ffu << 3) | 0x7u, (0x4cfu << 3) | 4u)) ok = 0;
+    io->delay_ms(io->context, 5);
+    if (!update_word(io, CS41_DAC_PCM1_SRC, 0x7fu, 0u)) ok = 0;
+    if (!write_word(io, HALO_MBOX, 0x0b000002u)) ok = 0;
+    io->delay_ms(io->context, 2);
+    if (!update_word(io, CS41_PWR_CTRL2, 1u, 0u)) ok = 0;
+    if (!update_word(io, CS41_PWR_CTRL1, 1u, 0u)) ok = 0;
+    io->delay_ms(io->context, 5);
+    (void)write_word(io, CS41_TEST_KEY_CTL, 0x00000055u);
+    (void)write_word(io, CS41_TEST_KEY_CTL, 0x000000AAu);
+    if (!write_word(io, CS41_ERRATA_PUP_REG, CS41_ERRATA_PDN_VAL)) ok = 0;
+    (void)write_word(io, CS41_TEST_KEY_CTL, 0x000000CCu);
+    (void)write_word(io, CS41_TEST_KEY_CTL, 0x00000033u);
+    if (!update_word(io, CS41_SP_ENABLES, 0x30001u, 0u)) ok = 0;
+    r->phase = Cs35HaloRunning;
+    return ok;
 }
 int cs35_halo_boot(const Cs35HaloIo *io, const NuwaStockAudio *s, unsigned amp, Cs35HaloRuntime *r) {
     return cs35_halo_load(io, s, amp, r) && cs35_halo_start(io, r);

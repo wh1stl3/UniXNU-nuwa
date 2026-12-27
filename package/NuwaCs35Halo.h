@@ -33,6 +33,7 @@ typedef struct {
 int cs35_halo_load(const Cs35HaloIo *, const NuwaStockAudio *, unsigned amp, Cs35HaloRuntime *);
 int cs35_halo_start(const Cs35HaloIo *, Cs35HaloRuntime *);
 int cs35_halo_resume(const Cs35HaloIo *, Cs35HaloRuntime *);
+int cs35_halo_pause(const Cs35HaloIo *, Cs35HaloRuntime *);
 int cs35_halo_boot(const Cs35HaloIo *, const NuwaStockAudio *, unsigned amp, Cs35HaloRuntime *);
 int cs35_halo_check(const Cs35HaloIo *, Cs35HaloRuntime *);
 int cs35_halo_output(const Cs35HaloIo *, Cs35HaloRuntime *);

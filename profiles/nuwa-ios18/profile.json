@@ -619,6 +619,18 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaAudioGuard.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaAudioShutdownCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCs35l41.h",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaAudioRetry.h",
           "kind": "source"
         },

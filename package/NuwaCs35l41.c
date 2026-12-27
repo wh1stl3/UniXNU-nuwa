@@ -3,7 +3,7 @@
  * QUP2 SE0 I2C (0x00880000, gpio0/gpio1), 0x40 (bottom, cirrus,right-channel-amp, reset gpio183, slot 1 / right)
  * and 0x42 (top/receiver, reset gpio182, slot 0 / left).
  * 16-bit stereo I2S from SECONDARY_MI2S_RX as clock slave with the internal DSP bypassed. Registers and values are 32-bit big-endian. */
-#include "ShengCs35l43.h"
+#include "NuwaCs35l41.h"
 
 #define CS41_DEVID                0x00000000u
 #define CS41_REVID                0x00000004u
@@ -15,6 +15,8 @@
 #define CS41_PLL_CLK_CTRL         0x00002C04u
 #define CS41_GLOBAL_CLK_CTRL      0x00002C0Cu
 #define CS41_TST_FS_MON0          0x00002D10u
+#define CS41_BSTCVRT_VCTRL1       0x00003800u
+#define CS41_BSTCVRT_VCTRL2       0x00003804u
 #define CS41_BSTCVRT_PEAK_CUR     0x00003808u
 #define CS41_BSTCVRT_COEFF        0x00003810u
 #define CS41_BSTCVRT_SLOPE        0x00003814u
@@ -82,7 +84,9 @@ unsigned cs35_init_program(Cs35Step *out, unsigned slot)
     w(&p, CS41_IRQ1_MASK2, 0xffffffffu);
     w(&p, CS41_IRQ1_MASK3, 0xffffffffu);
     w(&p, CS41_IRQ1_MASK4, 0xffffffffu);
-    /* DTS boost config: internal boost, 1000 nH, 15 uF, 4000 mA peak ((4000-1600)/50 + 0x10 = 0x40), BST_EN 2. */
+    /* DTS boost config: internal boost, Class-H tracking on, target 0, 1000 nH, 15 uF, 4000 mA peak (0x40), BST_EN 2. */
+    u(&p, CS41_BSTCVRT_VCTRL1, 0x000000ffu, 0u);
+    u(&p, CS41_BSTCVRT_VCTRL2, 0x00000001u, 1u);
     u(&p, CS41_BSTCVRT_COEFF, 0x0000ffffu, 0x00002424u);
     u(&p, CS41_BSTCVRT_SLOPE, 0x0000ff03u, 0x00007500u);
     u(&p, CS41_BSTCVRT_PEAK_CUR, 0x0000007fu, 0x00000040u);
@@ -102,11 +106,19 @@ unsigned cs35_init_program(Cs35Step *out, unsigned slot)
     u(&p, CS41_PLL_CLK_CTRL, 0x00000800u, 0x00000000u);
     u(&p, CS41_PLL_CLK_CTRL, 0x00000010u, 0x00000010u);
     w(&p, CS41_TST_FS_MON0, 52u | (84u << 12));
-    /* Bypass DSP: ASP RX1 -> DACPCM1, channel slot, analog gain, 0 dB digital volume. */
+    /* Bypass DSP: ASP RX1 -> DACPCM1, channel slot, analog gain, 0 dB digital volume + 2 ms soft ramp (OEM mixer_paths). */
     u(&p, CS41_DAC_PCM1_SRC, 0x0000007fu, 0x08u);
     u(&p, CS41_SP_FRAME_RX_SLOT, 0x0000003fu, slot);
     u(&p, CS41_AMP_GAIN_CTRL, 0x000003e0u, CS35_GAIN_DB << 5);
-    u(&p, CS41_AMP_DIG_VOL_CTRL, 0x000007ffu << 3, 0u);
+    u(&p, CS41_AMP_DIG_VOL_CTRL, (0x000007ffu << 3) | 0x7u, 2u);
+    return p.n;
+}
+
+unsigned cs35_gain_program(Cs35Step *out, unsigned gain_db)
+{
+    if (!out || gain_db > 20u) return 0u;
+    P p = {out, 0};
+    u(&p, CS41_AMP_GAIN_CTRL, 0x000003e0u, gain_db << 5);
     return p.n;
 }
 
@@ -128,6 +140,9 @@ unsigned cs35_power_up_program(Cs35Step *out)
 unsigned cs35_power_down_program(Cs35Step *out)
 {
     P p = {out, 0};
+    u(&p, CS41_AMP_DIG_VOL_CTRL, (0x000007ffu << 3) | 0x7u, (0x4cfu << 3) | 4u);
+    d(&p, 5);
+    u(&p, CS41_DAC_PCM1_SRC, 0x0000007fu, 0u);
     u(&p, CS41_PWR_CTRL2, 1u, 0u);
     u(&p, CS41_PWR_CTRL1, 1u, 0u);
     d(&p, 5);
@@ -136,7 +151,7 @@ unsigned cs35_power_down_program(Cs35Step *out)
     unlock(&p);
     w(&p, 0x00002084u, 0x002F1AA3u);
     lock(&p);
-    u(&p, CS41_SP_ENABLES, 1u << 16, 0u);
+    u(&p, CS41_SP_ENABLES, 0x00030001u, 0u);
     return p.n;
 }
 

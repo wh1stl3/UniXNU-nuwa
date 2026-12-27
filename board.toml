@@ -100,6 +100,8 @@ text_fixups = [
   "dyld_shared_cache_arm64e.11,260eb14,8516fd97,20008052",
   # D64AP (22G100) CoreBrightness!_CBU_IsSliderCommitTelemetrySupported: return 0 (prevent NSNumber objectForKey:@"NitsPhysical" SIGABRT without ALS)
   "dyld_shared_cache_arm64e.17,6983b50,28008052,08008052",
+  # D64AP (22G100) MediaExperience!_vaemSetDeviceVolume+0x17c: always arm 1s BottomUpVolumeChange suppression timer (#2)
+  "dyld_shared_cache_arm64e.07,1d36db4,c1060054,1f2003d5",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []

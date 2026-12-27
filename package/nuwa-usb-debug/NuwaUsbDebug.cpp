@@ -53,6 +53,7 @@ uint32_t nuwa_panel_measure_te_us(void);
 uint32_t nuwa_panel_read_vsync_reg(void);
 int nuwa_panel_set_mode(uint32_t newMode);
 void nuwa_panel_get_regs(uint32_t dsiRegs[7], uint32_t teRegs[9]);
+void nuwa_audio_reboot_quiesce(int atomic_ctx) __attribute__((weak_import));
 void nuwa_panel_measure_timing(uint32_t *wrPerUs, uint32_t *wrActUs, uint32_t *rdPerUs, uint32_t *vInit);
 uint32_t nuwa_panel_measure_dsi_busy_us(void);
 void nuwa_panel_get_dispcc(uint32_t out[12]);
@@ -2943,6 +2944,9 @@ static void executeReboot(uint32_t action) {
 	/* Capture lockless DRAM last-hang snapshot before dropping USB / PSCI reset. */
 	nuwa_lasthang_capture_lockless(action == 2u ? NUWA_LH_REASON_REBOOT_FASTBOOT : NUWA_LH_REASON_REBOOT);
 
+	/* Soft-mute & shut down CS35L41 amps (PDN_DONE + RESET_N low) before PSCI reset (#26). */
+	if (::nuwa_audio_reboot_quiesce) ::nuwa_audio_reboot_quiesce(0);
+
 	/* Quiesce DWC3 before rebooting so host sees clean USB disconnect. */
 	if (gDwc3) {
 		wr32(gDwc3, kDctl, rd32(gDwc3, kDctl) & ~(1u << 31));
@@ -3339,6 +3343,7 @@ extern "C" void nuwa_panic_reboot_fastboot(void) {
 			}
 		}
 	}
+	if (::nuwa_audio_reboot_quiesce) ::nuwa_audio_reboot_quiesce(1);
 	register uint64_t x0 __asm__("x0") = 0xc4000012ULL; /* PSCI_1_1_FN64_SYSTEM_RESET2 */
 	register uint64_t x1 __asm__("x1") = 0;             /* SYSTEM_WARM_RESET */
 	register uint64_t x2 __asm__("x2") = 0;

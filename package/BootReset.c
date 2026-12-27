@@ -9,9 +9,8 @@
 #include <kern/sched.h>
 #include <pexpert/pexpert.h>
 #include "BootResetCore.h"
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "BootPower.h"
-#endif
+extern void nuwa_audio_reboot_quiesce(int atomic_ctx) __attribute__((weak_import));
 
 // Physical windows from the sheng devicetree (spmi@c400000 reg, reg-names core/chnls/obsrvr/cnfg).
 enum {SpmiCore = 0xc400000, SpmiCoreSize = 0x3000, SpmiObsrvr = 0xc440000, SpmiChnls = 0xc500000, SpmiCnfg = 0xc42d000, SpmiCnfgSize = 0x4000};
@@ -34,9 +33,9 @@ static uint64_t psci(uint64_t fid, uint64_t a1) {
   return x0;
 }
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static int platform_off_available, platform_reset_available;
 static int platform_power_invoke(uint32_t fid) {
+  if (nuwa_audio_reboot_quiesce) nuwa_audio_reboot_quiesce(1);
   const int64_t status = (int64_t)psci(fid, 0);
   // A completed PSCI transition never returns to this kernel.
   IOLog("[power] PSCI %x returned %lld\n", fid, (long long)status);
@@ -57,7 +56,6 @@ void boot_reset_install_platform(void) {
   IOLog("[power] platform handler %s off=%d reset=%d\n",
         installed ? "installed" : "retained", platform_off_available, platform_reset_available);
 }
-#endif
 
 // ml_io_map hands out permanent mappings (io_submap, KMA_PERMANENT) that ml_io_unmap cannot free: its kmem_free on kernel_map panics with the
 // map lock held (int-105 hung launchd that way). Mappings that are unmapped again must be unmappable ones (flags 7 = VM_WIMG_IO).
@@ -212,6 +210,7 @@ int boot_reset_bootloader(char *text, unsigned cap) {
   snprintf(text, cap, "reset: cell %02x -> %02x rc=%d", before, after, rc);
   unmap_all(&m);
   if (rc) return 10 + rc;
+  if (nuwa_audio_reboot_quiesce) nuwa_audio_reboot_quiesce(0);
   psci(PsciSystemReset, 0);
   return 99;   // SYSTEM_RESET returned
 }
