@@ -5,9 +5,9 @@
 
 ## 一、总览与最终集成镜像
 
-本轮保持 `#11` `sensors=0` 稳定基线不变，集中攻克并实机验收通过 `nuwa/ISSUES.md` 的 4 项高价值目标（`#5`、`#8`、`#9`、`#13`）：
+本轮保持 `#11` `sensors=0` 稳定基线不变，实机验收通过并关闭 `#5`、`#8`、`#13`；`#9`（`LaunchServices` 持久化）因实机复核桌面仍仅剩设置和电话，已干净回退并重新挂回 `nuwa/ISSUES.md`：
 
-- **最终集成镜像**：`.cache/vendor_boot_ios18_s9_final_v2.img`（`96 MiB` / `100,663,296 B`，ramdisk `53,294,120 B`，SHA-256 `dd18b5f5111dc10256805a68ee9d333a4b29e5344a0ef227a5e62fa88566b8b8`）
+- **当前推荐稳定镜像**：`.cache/vendor_boot_ios18_s8_13_sleep_wifi.img`（`96 MiB` / `100,663,296 B`，ramdisk `53,292,272 B`，SHA-256 `12f598e131372220211abba4c382404a36ad7af06760adf970a89d65ffc098ed`）
 - **Rootfs overlay**：`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=26234765 addon_bytes=22695920 trust_bytes=82540`
 - **真 `arm64e` `NativeAdrenoMetal`**：`MACHO magic=0xfeedfacf cputype=0x100000c cpusubtype=0x80000002`（`PAC: 506 blr, 105 br, 0 x30 left`），`CDHash=d3e0fad54c7444ab178c14dbca651bda19347a96`
 
@@ -42,18 +42,12 @@
 | 120s 熄屏温度（CPU/GPU/DDR） | `39.6 / 39.2 / 39.0°C` | **`35.7 / 35.3 / 35.0°C`** | **直降 `-3.9 ~ -4.0°C`** |
 | 3 轮熄屏/亮屏唤醒 | 通过 | **`HID st=5 cid=3640 irq=1`、`WIFI sta=6`、`GPU5 f0`、`crashes=0`** | 零回归 |
 
-### 3. `#9` 安全的延迟 `LaunchServices` 持久化与开机时间压缩
+### 3. `#9` 延迟 `LaunchServices` 持久化（**已回退，重新挂回 `ISSUES.md`**）
 
-- 新增 `package/NuwaLsPersistPolicy.h`、`patches/xnu-11417/nuwa-ls-persist-safe.patch` 及 `NuwaUsbDebug.cpp` 后台核验线程 `lsPersistWorker`（`vnode_open` 严格使用 `FWRITE` 而非 `O_WRONLY`）；
-- 先在 `s9_final` 测得 `22G100` 完整实机真值：`apps=40`、`.csstore = 9,760,768 B`（`9.31 MiB`）；
-- 按真值精准校准为：`!nuwa-ls-drop=1 && ls-store-ready-v3 存在 && .csstore >= 6 MiB` 才跳过清理（`st=-2`）；延迟落盘要求 `apps >= 38` 且 `.csstore >= 6 MiB` 连续 2 次稳定。
-
-| 轮次（`s9_final_v2`） | `COM_UP` | `LOCKSCREEN_READY` | `LS_PERSIST` | 崩溃数 |
-| --- | ---: | ---: | --- | ---: |
-| 基线（`s5_nmopt`） | `24.75 s` | `90.49 s` | 无持久化 | `0` |
-| Boot 1（重建 + 延迟落盘） | `0.62 s` (首启) | `57.41 s` | `st=2050 → apps=40 cs=9760768 mk=1` | `0` |
-| **Boot 2（冷重启 #1）** | **`19.22 s`** | **`44.16 s`（-51.2%）** | **`st=-2 init_cs=9760768 apps=40 cs=8646656 mk=1`** | **`0`** |
-| **Boot 3（冷重启 #2）** | **`19.20 s`** | **`44.17 s`（-51.2%）** | **`st=-2 init_cs=9449260 apps=40 cs=8646656 mk=1`** | **`0`** |
+- 曾在 `s9_final_v2` 尝试仅在 `!nuwa-ls-drop=1 && ls-store-ready-v3 存在 && .csstore >= 6 MiB` 且锁屏后确认 `/Applications` `apps >= 38` 连续稳定时跳过清理（`st=-2`）；
+- 虽实测冷启耗时降至 `44.16 s`，但 **用户实机复核发现桌面仍只剩「设置」和「电话」**；
+- 同时抓到确凿证据：Boot 1 重建后 `.csstore` 为 `9,760,768 B`（`9.31 MiB`），Boot 2 复用（`st=-2`）后缩水为 **`8,646,656 B`**（且 `/Applications` 挂载目录计数 `apps=40` 并非 `lsd` 实际注册数），证实问题在 iOS 18 `lsd` 复用旧 `.csstore` 时的卷/App 校验剔除，而非单纯落盘竞态；
+- 已干净回退 `nuwa-ls-persist-safe.patch`、`NuwaLsPersistPolicy.h` 与 `NuwaUsbDebug.cpp` 相关代码，并刷回 `s8_13_sleep_wifi` 恢复完整系统 App。
 
 ### 4. `#13` Wi-Fi `kDisassociate` 周期重关联与自动加入优化
 
