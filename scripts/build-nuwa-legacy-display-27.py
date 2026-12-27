@@ -648,6 +648,17 @@ if os.environ.get('NUWA_STOCK_AUDIO_DIR') and not halo_meta.get('available'):
     raise SystemExit(f'Halo DSP firmware requested via NUWA_STOCK_AUDIO_DIR={halo_fw_dir} but not available!')
 compile_c(HALO_OUT / 'NuwaStockAudioData.c', HALO_OUT / 'NuwaStockAudioData.o', extra=('-I', str(KITS)))
 hw_objects.append(HALO_OUT / 'NuwaStockAudioData.o')
+SNS_OUT = OUT / 'nuwa-stock-sensors'
+sns_cfg_dir = Path(os.environ.get('NUWA_STOCK_SENSORS_DIR') or (ROOT / '.cache/nuwa-stock-sensors/odm_extracted/config'))
+sns_info = run(['python3', ROOT / 'scripts/prepare-nuwa-stock-sensors.py',
+                '--cfg-dir', sns_cfg_dir, '--out', SNS_OUT / 'NuwaStockSensorsData.c'], text=True)
+print('ODM sensors:', sns_info.strip())
+compile_c(SNS_OUT / 'NuwaStockSensorsData.c', SNS_OUT / 'NuwaStockSensorsData.o', extra=('-I', str(KITS / 'sensors')))
+hw_objects.append(SNS_OUT / 'NuwaStockSensorsData.o')
+compile_c(KITS / 'sensors/SensorsPack.c', OUT / 'SensorsPack.o', extra=('-I', str(KITS / 'sensors')))
+compile_c(KITS / 'sensors/SensorsRpc.c', OUT / 'SensorsRpc.o', extra=('-I', str(KITS / 'sensors')))
+hw_objects.append(OUT / 'SensorsPack.o')
+hw_objects.append(OUT / 'SensorsRpc.o')
 compile_c(PLAT_BUS / 'MhiBoot.c', OUT / 'MhiBoot.o')
 hw_objects.append(OUT / 'MhiBoot.o')
 ioa2_sources = []
@@ -1212,7 +1223,7 @@ sources = [
     )),
     KITS / 'FatVolume.c',
     PLAT_IPC / 'QcomMdt.c',
-    PLAT_IPC / 'QcomQrtr.c',
+    KITS / 'QcomQrtr.c',
     KITS / 'ShengQrtr.c',
     PLAT_IPC / 'QcomSmem.c',
     PLAT_IPC / 'QcomSmp2p.c',
@@ -1255,6 +1266,7 @@ sources = [
     KITS / 'NuwaCs35Halo.h',
     KITS / 'NuwaStockAudio.h',
     ROOT / 'scripts/prepare-nuwa-stock-audio.py',
+    ROOT / 'scripts/prepare-nuwa-stock-sensors.py',
     KITS / 'GeniI2c.c',
     KITS / 'GeniI2c.h',
     ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c',

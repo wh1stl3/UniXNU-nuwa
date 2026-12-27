@@ -695,6 +695,10 @@
           "kind": "source"
         },
         {
+          "path": "scripts/prepare-nuwa-stock-sensors.py",
+          "kind": "source"
+        },
+        {
           "path": "package/sensors",
           "kind": "source"
         },
@@ -752,6 +756,10 @@
         },
         {
           "path": "package/ShengGpr.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/QcomQrtr.c",
           "kind": "source"
         },
         {

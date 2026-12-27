@@ -1603,24 +1603,34 @@ volatile int32_t gPdUp, gPdReply, gPdResult;
 ShengAdspChannel *gSharedRpcCh = nullptr;
 ShengAdspChannel *gAudioPdCh = nullptr;
 void (*gSensorRpcRx)(void *, const uint8_t *, uint32_t) = nullptr;
+void (*gSensorRpcState)(void *, int) = nullptr;
 extern "C" ShengAdspChannel *nuwa_fastrpc_channel(void) {
     return __atomic_load_n(&gSharedRpcCh, __ATOMIC_ACQUIRE);
+}
+extern "C" int nuwa_fastrpc_up(void) {
+    return __atomic_load_n(&gPdUp, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 extern "C" void nuwa_fastrpc_set_rx(void (*fn)(void *, const uint8_t *, uint32_t)) {
     __atomic_store_n(&gSensorRpcRx, fn, __ATOMIC_RELEASE);
 }
-void audioPdState(void *, int up) {
+extern "C" void nuwa_fastrpc_set_state(void (*fn)(void *, int)) {
+    __atomic_store_n(&gSensorRpcState, fn, __ATOMIC_RELEASE);
+}
+void audioPdState(void *ctx, int up) {
     __atomic_store_n(&gPdUp, up ? 1 : 0, __ATOMIC_RELEASE);
     native_audio_pd[1] = up ? 1 : 0;
     if (up) {
         ShengAdspChannel *ch = __atomic_load_n(&gAudioPdCh, __ATOMIC_ACQUIRE);
         if (ch) __atomic_store_n(&gSharedRpcCh, ch, __ATOMIC_RELEASE);
     }
+    auto stfn = __atomic_load_n(&gSensorRpcState, __ATOMIC_ACQUIRE);
+    if (stfn) stfn(ctx, up);
 }
 void audioPdReceive(void *ctx, const uint8_t *data, uint32_t length) {
     __atomic_fetch_add(&native_audio_pd[2], 1, __ATOMIC_RELAXED);
     auto sfn = __atomic_load_n(&gSensorRpcRx, __ATOMIC_ACQUIRE);
     if (sfn) sfn(ctx, data, length);
+    if (data && length && data[0] == 2u) return;
     int32_t result = 0;
     if (!nuwa_audio_pd_result(data, length, &result)) {
         __atomic_fetch_add(&native_audio_pd[5], 1, __ATOMIC_RELAXED);

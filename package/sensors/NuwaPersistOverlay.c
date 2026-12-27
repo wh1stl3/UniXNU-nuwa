@@ -4,18 +4,45 @@
 #include <string.h>
 
 static void normalize_path(const char *in, char out[NUWA_PERSIST_OV_MAX_PATH]) {
-    size_t j = 0u;
     if (!in || !in[0]) {
         out[0] = '/';
         out[1] = '\0';
         return;
     }
-    if (in[0] != '/') out[j++] = '/';
-    for (size_t i = 0u; in[i] && j + 1u < NUWA_PERSIST_OV_MAX_PATH; ++i) {
-        if (in[i] == '/' && j > 0u && out[j - 1u] == '/') continue;
-        out[j++] = in[i];
+    /* Split into path components while resolving "." and "..". */
+    const char *seg_ptr[32];
+    size_t seg_len[32];
+    uint32_t depth = 0u;
+    const char *p = in;
+    while (*p) {
+        while (*p == '/') ++p;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != '/') ++p;
+        size_t len = (size_t)(p - start);
+        if (len == 1u && start[0] == '.') continue;
+        if (len == 2u && start[0] == '.' && start[1] == '.') {
+            if (depth > 0u) --depth;
+            continue;
+        }
+        if (depth < 32u) {
+            seg_ptr[depth] = start;
+            seg_len[depth] = len;
+            ++depth;
+        }
     }
-    while (j > 1u && out[j - 1u] == '/') --j;
+    size_t j = 0u;
+    if (depth == 0u) {
+        out[0] = '/';
+        out[1] = '\0';
+        return;
+    }
+    for (uint32_t i = 0u; i < depth; ++i) {
+        if (j + 1u + seg_len[i] >= NUWA_PERSIST_OV_MAX_PATH) break;
+        out[j++] = '/';
+        memcpy(out + j, seg_ptr[i], seg_len[i]);
+        j += seg_len[i];
+    }
     out[j] = '\0';
 }
 
@@ -179,7 +206,7 @@ int nuwa_ov_write(NuwaPersistOverlay *ov, const char *path,
     const int idx = alloc_entry(ov, norm);
     if (idx < 0) return -28;
     NuwaPersistOvEntry *e = &ov->entries[idx];
-    if (append && existing < 0) {
+    if ((append || !truncate_first) && existing < 0) {
         (void)seed_from_ro(ov, norm, e);
     }
     if (truncate_first && !append) {
@@ -187,12 +214,19 @@ int nuwa_ov_write(NuwaPersistOverlay *ov, const char *path,
     }
     e->is_dir = 0u;
     e->dead = 0u;
+    if (len == 0u && !truncate_first) {
+        /* Opening with "r+"/"a" must preserve existing contents. */
+        ++ov->write_ops;
+        return 0;
+    }
     const size_t base = append ? (size_t)e->size : 0u;
     if (len > NUWA_PERSIST_OV_MAX_FILE || base > NUWA_PERSIST_OV_MAX_FILE - len) return -27;
     int rc = ensure_cap(ov, e, base + len);
     if (rc != 0) return rc;
     if (len > 0u) memcpy(e->data + base, src, len);
-    e->size = (uint32_t)(base + len);
+    if (truncate_first || append || (uint32_t)(base + len) > e->size) {
+        e->size = (uint32_t)(base + len);
+    }
     ++ov->write_ops;
     return 0;
 }

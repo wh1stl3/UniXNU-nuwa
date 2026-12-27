@@ -150,6 +150,7 @@ extern volatile int32_t nuwa_hid_rpt_last_err;
 void nuwa_charge_auth_status_row(char *buf, size_t cap);
 void nuwa_battery_diag_row(char *buf, size_t cap);
 extern volatile int32_t native_qrtr_stats[16];
+extern char native_qrtr_text[96];
 void nuwa_ucsi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_sleep_status_row(char *buf, size_t cap);
 void nuwa_video_status_row(char *buf, size_t cap);
@@ -1720,11 +1721,12 @@ static void dumpStatusToUsb() {
 				logRingPush(brow, strlen(brow));
 				logRingPush("\r\n", 2);
 			}
-			char qrow[128];
-			snprintf(qrow, sizeof(qrow), "QRTR st=%d rx=%d tx=%d lr=%d la=%d bad=%d un=%d\r\n",
+			char qrow[192];
+			snprintf(qrow, sizeof(qrow), "QRTR st=%d rx=%d tx=%d lr=%d la=%d bad=%d un=%d svc=%.64s\r\n",
 			         (int)native_qrtr_stats[0], (int)native_qrtr_stats[1], (int)native_qrtr_stats[4],
 			         (int)native_qrtr_stats[6], (int)native_qrtr_stats[7],
-			         (int)native_qrtr_stats[3], (int)native_qrtr_stats[12]);
+			         (int)native_qrtr_stats[3], (int)native_qrtr_stats[12],
+			         native_qrtr_text[0] ? native_qrtr_text : "-");
 			logRingPush(qrow, strlen(qrow));
 		}
 		if (1) {

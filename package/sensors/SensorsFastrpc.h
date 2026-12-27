@@ -28,16 +28,16 @@ extern "C" {
 #define SFRPC_A_IN0_OFF        0x0400u
 #define SFRPC_A_OUT0_OFF       0x0500u
 #define SFRPC_A_REQ_OFF        0x2000u
-#define SFRPC_A_REQ_CAP        0x4000u  /* 16 KiB */
-#define SFRPC_A_PBUF_OFF       0x6000u
+#define SFRPC_A_REQ_CAP        0x10000u /* 64 KiB (fits largest nuwa ODM json 29 KiB) */
+#define SFRPC_A_PBUF_OFF       0x12000u
 #define SFRPC_A_PBUF_CAP       0x10000u /* 64 KiB */
-#define SFRPC_A_WINDOW_SIZE    0x20000u /* 128 KiB */
+#define SFRPC_A_WINDOW_SIZE    0x30000u /* 192 KiB */
 
-#define SFRPC_B_META_OFF       0x20000u
-#define SFRPC_B_IN0_OFF        0x20400u
-#define SFRPC_B_URI_OFF        0x20480u
-#define SFRPC_B_OUT0_OFF       0x20500u
-#define SFRPC_B_OUT1_OFF       0x20600u
+#define SFRPC_B_META_OFF       0x30000u
+#define SFRPC_B_IN0_OFF        0x30400u
+#define SFRPC_B_URI_OFF        0x30480u
+#define SFRPC_B_OUT0_OFF       0x30500u
+#define SFRPC_B_OUT1_OFF       0x30600u
 #define SFRPC_B_OUT1_CAP       0x0100u  /* 256 B */
 #define SFRPC_B_WINDOW_SIZE    0x1000u  /* 4 KiB */
 #define SFRPC_TOTAL_WINDOW_SIZE 0x40000u /* 256 KiB */

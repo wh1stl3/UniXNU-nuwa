@@ -109,7 +109,7 @@ void sheng_qrtr_start(void)
     static const ShengAdspClient client = {linkState, linkReceive};
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
-    gChannel = sheng_adsp_channel("IPCRTR", 1024, 8, 0, &client, NULL);
+    gChannel = sheng_adsp_channel("IPCRTR", 2048, 12, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
 }
 

@@ -202,6 +202,7 @@ def main() -> int:
     modules = assemble_tree(ctx)
     env = build_env(ctx, modules)
     env['NUWA_STOCK_AUDIO_DIR'] = str(BOARD_ROOT / '.cache/nuwa-stock-audio')
+    env['NUWA_STOCK_SENSORS_DIR'] = str(BOARD_ROOT / '.cache/nuwa-stock-sensors/odm_extracted/config')
     sync_private_copy(UPSTREAM_ROOT / 'drivers/GopFramebuffer', ctx.tree / 'drivers/GopFramebuffer')
     sync_private_copy(UPSTREAM_ROOT / 'drivers/NativeIOA2Audio', ctx.tree / 'drivers/NativeIOA2Audio')
     patch_nuwa_ioa2_speaker_inputs(ctx.tree / 'drivers/NativeIOA2Audio/src/NativeIOA2Audio.cpp')
