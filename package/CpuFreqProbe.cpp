@@ -49,6 +49,7 @@ extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_imp
 extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern void nuwa_panel_set_ar_div(uint32_t div) __attribute__((weak_import));
+extern void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1) __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
@@ -673,6 +674,9 @@ void setLevel(unsigned d, unsigned at) {
         for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, level);
     w.voted = (int)level;
     w.votedKHz = levelKHz(gLevels[d], at);
+    if (&nuwa_trace_event_export) {
+        nuwa_trace_event_export(2u, 1u, (uint32_t)((d << 16) | (level & 0xffffu)), w.votedKHz);
+    }
 }
 
 void governorThread(void *, wait_result_t) {
@@ -901,6 +905,7 @@ void governorThread(void *, wait_result_t) {
             __atomic_store_n(&nuwa_therm_cpu_cap_pct, minCpuCapPct, __ATOMIC_RELAXED);
             __atomic_store_n(&nuwa_therm_gpu_max_lvl, gpuLvl, __ATOMIC_RELAXED);
         }
+        bool anyLevelChanged = false;
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -914,6 +919,7 @@ void governorThread(void *, wait_result_t) {
                 w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
                 cur[d] = l.count - 1;
                 setLevel(d, cur[d]);
+                anyLevelChanged = true;
                 ready[d] = true;
             }
             const unsigned nonTurboMax = l.count - 1;
@@ -1024,14 +1030,14 @@ void governorThread(void *, wait_result_t) {
                 }
             }
             if (want > cur[d]) {
-                cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
+                cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d]; anyLevelChanged = true;
             } else if (want < cur[d]) {
                 downNs[d] += ns;
                 const uint64_t downHoldNs = gThermalLegacy
                     ? 64000000ull
                     : nuwa_cpufreq_down_hold_ns(displayOn ? 1 : 0, boost ? 1 : 0, heavyFraming ? 1 : 0, frameIdle250ms ? 1 : 0);
                 if ((cur[d] == l.count && !boostAllowed) || thermalUrgent || downNs[d] >= downHoldNs) {
-                    cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
+                    cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d]; anyLevelChanged = true;
                 }
             } else {
                 downNs[d] = 0;
@@ -1042,6 +1048,16 @@ void governorThread(void *, wait_result_t) {
             rec.vote_mhz[d] = (uint16_t)(levelKHz(l, cur[d]) / 1000);
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
+        }
+        if (anyLevelChanged) refreshRow();
+        if (&nuwa_trace_event_export && displayOn &&
+            (heavyFraming || boost || framing || busy[1] >= 150u || busy[2] >= 150u)) {
+            const uint32_t b12 = (uint32_t)(((busy[1] & 0xffffu) << 16) | (busy[2] & 0xffffu));
+            const uint64_t mhzPack =
+                ((uint64_t)(gSnapshot.domain[0].stateKHz / 1000u) << 32) |
+                ((uint64_t)(gSnapshot.domain[1].stateKHz / 1000u) << 16) |
+                (uint64_t)(gSnapshot.domain[2].stateKHz / 1000u);
+            nuwa_trace_event_export(2u, 2u, b12, mhzPack);
         }
         uint32_t wantTier = sheng_cpufreq_mem_tier(
             displayOn ? 1 : 0, heavyFraming ? 1 : 0, boost ? 1 : 0,

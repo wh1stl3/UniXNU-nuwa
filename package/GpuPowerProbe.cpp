@@ -2168,6 +2168,7 @@ extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import))
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_last_display_wait;
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
+void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1) __attribute__((weak_import));
 }
 uint64_t gpuBusyTicks() {
     ShengGmuIo &io = gColdDevice.io;
@@ -2180,12 +2181,17 @@ uint64_t gpuBusyTicks() {
 }
 bool gpuVote(unsigned level) {
     unsigned bw = 1;
+    const unsigned prevLevel = native_gpu_perf_vote[0];
     level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;
     const uint32_t vote[3] = {1, level, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;
     if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error) return false;
     native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
+    if (&nuwa_trace_event_export) {
+        const uint32_t mhz = level <= 8u ? kGpuMHz[level] : 0u;
+        nuwa_trace_event_export(3u, 1u, (uint32_t)(((prevLevel & 0xffu) << 8) | (level & 0xffu)), mhz);
+    }
     return true;
 }
 /* Drop DDR bandwidth vote to 0 while display is off & GPU idle so memory self-refresh can engage. */
@@ -2314,10 +2320,17 @@ void gpuDcvsThread(void *, wait_result_t) {
                              gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR));
         if (ifpcFlag(kIfpcFlagEnabled)) {
             uint32_t gxSt = 3u;
+            static uint32_t sLastGxSt = 0xffffffffu;
             if (!gmuRdAt(nullptr, SHENG_GMU_REG_GX_STATUS, &gxSt)) {
                 native_gpu_ifpc[2] = gxSt;
                 if (gxSt & 3u) native_gpu_ifpc[3] = native_gpu_ifpc[3] + 1u;
                 else native_gpu_ifpc[4] = native_gpu_ifpc[4] + 1u;
+                if (gxSt != sLastGxSt) {
+                    sLastGxSt = gxSt;
+                    if (&nuwa_trace_event_export) {
+                        nuwa_trace_event_export(3u, 3u, gxSt, native_gpu_ifpc[6]);
+                    }
+                }
             }
         }
         ++seen;
@@ -2429,11 +2442,18 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (ifpcFlag(kIfpcFlagEnabled) && ifpcFlag(kIfpcFlagLoadKeepalive)) {
             const uint32_t busyPm = sumNs ? (uint32_t)((sumBusy * 1000ull) / sumNs) : 0u;
             const bool pausedNow = ifpcFlag(kIfpcFlagPaused);
+            const bool interactiveGpu = active || lightActive ||
+                                        (dispOn && (t < touchEnd || t < wakeEnd || bestDispAgeNs <= 500000000ull));
             const bool wantPause = sheng_gpu_ifpc_should_pause(
-                cur, floor, busyPm, (active || lightActive) ? 1 : 0, dispOn ? 0 : 1,
+                cur, floor, busyPm, interactiveGpu ? 1 : 0, dispOn ? 0 : 1,
                 quiet, pausedNow ? 1 : 0) != 0;
-            if (wantPause && !pausedNow) ifpcPauseForLoad();
-            else if (!wantPause && pausedNow) ifpcResumeFromLoad();
+            if (wantPause && !pausedNow) {
+                ifpcPauseForLoad();
+                if (&nuwa_trace_event_export) nuwa_trace_event_export(3u, 2u, 1u, quiet / 1000ull);
+            } else if (!wantPause && pausedNow) {
+                ifpcResumeFromLoad();
+                if (&nuwa_trace_event_export) nuwa_trace_event_export(3u, 2u, 0u, quiet / 1000ull);
+            }
         }
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);

@@ -40,6 +40,7 @@ volatile uint32_t nuwa_hid_stage = 0u;
 }
 
 extern "C" void nuwa_panel_touch_wake(void) __attribute__((weak_import));
+extern "C" void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1) __attribute__((weak_import));
 static void (*volatile gTouchSink)(void *);
 static void *volatile gTouchSinkContext;
 static IOLock *gTouchPublishLock = nullptr;
@@ -496,6 +497,16 @@ void publishContacts(unsigned count, const int *ids, const int *xs, const int *y
     native_touch_seq = native_touch_seq + 1u;
     gKeepalive.lastPublishAbs = mach_absolute_time();
     if (lk) IOLockUnlock(lk);
+    if (&nuwa_trace_event_export) {
+        uint32_t mask = 0u;
+        for (unsigned i = 0; i < count && i < 12u; ++i) {
+            mask |= (1u << (static_cast<unsigned>(ids[i]) & 31u));
+        }
+        const uint64_t xy = count > 0u
+            ? ((static_cast<uint64_t>(static_cast<uint32_t>(xs[0])) << 16) | (static_cast<uint32_t>(ys[0]) & 0xffffu))
+            : 0ull;
+        nuwa_trace_event_export(1u, 1u, mask, xy);
+    }
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) {
         sink(gTouchSinkContext);
     }
