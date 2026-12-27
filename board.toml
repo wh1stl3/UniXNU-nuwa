@@ -138,6 +138,7 @@ kernel_args = [
   "ca-triple-buffer=1",
   "ca-free-wakeup=1",
   "camera=1",
+  "sensors=0",
 ]
 # Boot-menu Tools entry (id = "tools", action = "tools") for reading the firmware's exported log.
 tools = true

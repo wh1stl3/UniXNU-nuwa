@@ -16,7 +16,7 @@
       "target": "addons/NativeAdrenoMetal.bundle/Info.plist",
       "mode": 420,
       "size": 622,
-      "sha256": "826d9cd33b776048fa1b061f7363c380b450555e4fc0a27fcdf7c02831a832d9",
+      "sha256": "fcc04e4436cf7b0d1400b6f3867e61d334870fe28622124ccfbcfbff41c0a046",
       "required": true,
       "sign_cdhash": false
     },
@@ -25,19 +25,19 @@
       "source": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
       "target": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
       "mode": 493,
-      "size": 16079376,
-      "sha256": "ddc57da2628d4909bdb1a9ce48e85b5499507b9e2476c2a432d43d11f4016347",
+      "size": 16377040,
+      "sha256": "945a76fbf7a3eea4ab76c39d80c50f889ff5e94db2ec298a14956a37307993f4",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "9cc888b33885d3ccdb90967e97d345242d43620b"
+      "cdhash": "f0a49cbd167863b3f534a5c0dc2d44e8fa1622b7"
     },
     {
       "subsystem": "gpu-nativemetal",
       "source": "addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
       "target": "addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
       "mode": 420,
-      "size": 2020,
-      "sha256": "1c8430df024de865cb75bc11d4319450b5e7788b990581ae12c96b3aaa489a8d",
+      "size": 2024,
+      "sha256": "a8feefd586096cec86cdac7be4f960d3cd133dfd84bd483f7810e1d37f50c6bc",
       "required": true,
       "sign_cdhash": false
     },
@@ -46,8 +46,8 @@
       "source": "addons/NativeAdrenoMetal.bundle/gpu-build.json",
       "target": "addons/NativeAdrenoMetal.bundle/gpu-build.json",
       "mode": 420,
-      "size": 1047,
-      "sha256": "692b39ef52343e0db18bffc812f8e497958fdfec7b2b6ed54397969b9aaa1914",
+      "size": 1054,
+      "sha256": "1d8a5c19f287d888530e70f5b4d17726299bd225a582fd0bfed2e48bb1fdf927",
       "required": true,
       "sign_cdhash": false
     },
@@ -276,8 +276,8 @@
       "source": "addons/NativeAdrenoMetal.bundle/air-cache.nmpack",
       "target": "addons/NativeAdrenoMetal.bundle/air-cache.nmpack",
       "mode": 420,
-      "size": 28107310,
-      "sha256": "633d6a149d5756b7fdd2cdb3b6ee0c2b791973929e484025683416ba3f7aac39",
+      "size": 26234765,
+      "sha256": "6f5d4566d993b58f3d01e9a2fd6756af2bd550a3b0feeca934bebcac30fb119f",
       "required": true,
       "sign_cdhash": false
     },
