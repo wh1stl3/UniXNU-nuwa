@@ -25,11 +25,11 @@ static const char policy_watchdogd[]="<key>com.apple.watchdogd</key><true/>";
 // cycle of synchronous XPC waits. A disabled job makes its Mach service lookups fail instead of hang.
 // disable-jobs=<label>[,<label>...] (restricted label characters, bounded length).
 static const char policy_tail[]="</dict></plist>\n";
-// Keep locationd and CommCenter isolated; allow IDS/AMS engagement/ADID by default for Apple ID / iCloud.
+// Keep locationd isolated; allow CommCenter (noncellular variant on no-baseband boards) so SpringBoard stops
+// resetting the idle auto-lock timer at 1 Hz via TelephonyManager:UpdateSB (#19). Allow IDS/AMS/ADID by default.
 // Pass nuwa-ids=0 to isolate identityservicesd explicitly if needed.
 static const char lite_ids_job[]="com.apple.identityservicesd";
 static const char lite_jobs[]=
- "com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,com.apple.mobile.softwareupdated,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"

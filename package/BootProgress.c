@@ -248,6 +248,7 @@ static void bar(unsigned row, const char *text, uint32_t color, uint32_t backgro
   bp_line_bg(&display,row,text,color,background);
 }
 static void draw(unsigned now) {
+  if (enabled == 3) return;
   const struct bp_core *visible=started ? &render_snapshot : &state;
   char b[BP_COLS];
   uint64_t tcr, ttbr0, ttbr1, sctlr;
@@ -515,6 +516,7 @@ static void draw(unsigned now) {
 // A framebuffer write must never delay timer acknowledgement. The monitor
 // renders a bounded snapshot without holding the recorder lock across pixels.
 static void refresh(unsigned now) {
+  if (enabled == 3) return;
   if (__atomic_exchange_n(&render_busy,1,__ATOMIC_ACQUIRE)) return;
   if (resume_after && boot_progress_display_owned && !display.bound && display.frame &&
       now >= __atomic_load_n(&last_scanout_at,__ATOMIC_RELAXED)+resume_after) {
@@ -561,8 +563,9 @@ int boot_progress_prepare_scanout(void) {
   }
   boot_progress_display_owned=1;
   __atomic_store_n(&last_scanout_at,seconds(),__ATOMIC_RELAXED);
-  if (enabled == 3 && display.bound) bp_bar_erase(&display);
-  display.bound=0;
+  if (enabled != 3) {
+    display.bound=0;
+  }
   bp_pulse_close(&pulse);
   bp_pulse_leave(&pulse);
   __atomic_store_n(&render_busy,0,__ATOMIC_RELEASE);
@@ -592,7 +595,7 @@ void boot_progress_init(void) {
   __asm__ volatile("mrs %0,cntfrq_el0" : "=r"(boot_progress_frequency));
   if (!boot_progress_frequency) return;
   boot_progress_epoch=ticks(); state.limit=120; state.stall=30;
-  state.continuous=opt==2; enabled=opt;
+  state.continuous=(opt==2 || opt==3); enabled=opt;
   display.bar_drawn_px=~0U; display.bar_permille=0u;
   PE_parse_boot_argn("build-tag",build_tag,sizeof(build_tag));build_tag[sizeof(build_tag)-1]=0;
   if (PE_parse_boot_argn("boot-diag-resume",&resume_after,sizeof(resume_after)) && (resume_after<5 || resume_after>3600)) resume_after=0;
@@ -792,7 +795,7 @@ void boot_progress_irq(uint64_t pc,uint64_t psr,uint64_t sp) {
   boot_progress_poll();
 }
 void boot_progress_poll(void) {
-  if (!enabled || state.frozen || !take()) return;
+  if (!enabled || enabled == 3 || state.frozen || !take()) return;
   unsigned now=seconds();
   unsigned offline=native_virtio_ready && !native_ufs_blocks_published;
   unsigned reason=bp_poll(&state,now,
