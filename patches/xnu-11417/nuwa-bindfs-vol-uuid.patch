@@ -28,7 +28,7 @@ index 682971d..f69f809 100644
  	native_ls_store_status = removed * 1000 + looked;
 +	if (looked > 0) {
 +		vnode_t cvp = NULLVP;
-+		if (!vnode_open(marker, O_CREAT | O_WRONLY, 0644, 0, &cvp, ctx)) {
++		if (!vnode_open(marker, O_CREAT | FWRITE, 0644, 0, &cvp, ctx)) {
 +			vnode_close(cvp, FWRITE, ctx);
 +		}
 +	}
