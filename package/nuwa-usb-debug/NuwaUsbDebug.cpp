@@ -165,6 +165,7 @@ int nuwa_adsp_mic_test(uint32_t durationMs, uint32_t *outFrames, uint32_t *outPe
 extern volatile uint32_t nuwa_therm_cpu_cap_pct;
 extern volatile uint32_t nuwa_therm_gpu_max_lvl;
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
 extern volatile uint32_t native_cpuss_llcc[11] __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern volatile int32_t native_backlight_stats[16];
@@ -1686,6 +1687,15 @@ static void dumpStatusToUsb() {
 			         native_gpu_llcc[8], native_gpu_llcc[9], native_gpu_llcc[10], native_gpu_llcc[11],
 			         native_gpu_llcc[12], native_gpu_llcc[13], native_gpu_llcc[14]);
 			logRingPush(lrow, strlen(lrow));
+		}
+		if (&native_gpu_ifpc[0] != nullptr) {
+			char irow[192];
+			snprintf(irow, sizeof(irow),
+			         "IFPC req=%u st=%u gx=0x%x off=%u on=%u fw=%u ret=%u fail=%u ito=%u reg=%u pr=%u/%u\r\n",
+			         native_gpu_ifpc[0], native_gpu_ifpc[1], native_gpu_ifpc[2], native_gpu_ifpc[3],
+			         native_gpu_ifpc[4], native_gpu_ifpc[5], native_gpu_ifpc[6], native_gpu_ifpc[7],
+			         native_gpu_ifpc[8], native_gpu_ifpc[9], native_gpu_ifpc[10], native_gpu_ifpc[11]);
+			logRingPush(irow, strlen(irow));
 		}
 		if (&native_cpuss_llcc[0] != nullptr) {
 			char crow[192];

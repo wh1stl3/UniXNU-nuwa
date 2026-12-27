@@ -575,6 +575,10 @@
           "kind": "source"
         },
         {
+          "path": "package/GpuIfpc.h",
+          "kind": "source"
+        },
+        {
           "path": "package/GpuPowerBoard.h",
           "kind": "source"
         },
