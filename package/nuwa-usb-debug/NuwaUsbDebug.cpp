@@ -61,6 +61,9 @@ int nuwa_panel_set_mdp_cfg(uint32_t srcSel, uint32_t hidDiv, uint32_t *outEstKhz
 void nuwa_wifi_scan_now(char *buf, size_t cap);
 uint32_t nuwa_touch_disp_on(void) __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
+extern volatile uint32_t native_touch_cost[9] __attribute__((weak_import));
+extern volatile uint32_t nuwa_touch_diag[4] __attribute__((weak_import));
+extern "C" void nuwa_touch_request_recover(void) __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 }
 
@@ -1618,7 +1621,7 @@ static void dumpStatusToUsb() {
 		if (1) {
 			char hrow[192];
 			snprintf(hrow, sizeof(hrow),
-			         "HID  st=%u syn=%u/%u ev=%u/%u res=%x/%x tf=%u tc=%u thr=%u rec=%u/%u/%u/%u dp=%u\r\n",
+			         "HID  st=%u syn=%u/%u ev=%u/%u res=%x/%x tf=%u tc=%u thr=%u rec=%u/%u/%u/%u dp=%u poll=%u irq=%u cid=%04x wd=%u/%u\r\n",
 			         __atomic_load_n(&nuwa_hid_stage, __ATOMIC_RELAXED),
 			         __atomic_load_n(&nuwa_hid_rpt_ok, __ATOMIC_RELAXED),
 			         __atomic_load_n(&nuwa_hid_rpt_err, __ATOMIC_RELAXED),
@@ -1633,7 +1636,12 @@ static void dumpStatusToUsb() {
 			         &native_touch_irq_stats ? native_touch_irq_stats[1] : 0u,
 			         &native_touch_irq_stats ? native_touch_irq_stats[2] : 0u,
 			         &native_touch_irq_stats ? native_touch_irq_stats[3] : 0u,
-			         (&nuwa_touch_disp_on != nullptr) ? nuwa_touch_disp_on() : 1u);
+			         (&nuwa_touch_disp_on != nullptr) ? nuwa_touch_disp_on() : 1u,
+			         &native_touch_cost ? native_touch_cost[0] : 0u,
+			         &nuwa_touch_diag ? nuwa_touch_diag[0] : 0u,
+			         &nuwa_touch_diag ? nuwa_touch_diag[1] : 0u,
+			         &nuwa_touch_diag ? nuwa_touch_diag[2] : 0u,
+			         &nuwa_touch_diag ? nuwa_touch_diag[3] : 0u);
 			logRingPush(hrow, strlen(hrow));
 		}
 		if (&native_flash_stats[0] != nullptr) {
@@ -1842,7 +1850,7 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "pong nuwa-usb-debug\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "help") == 0) {
-		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
+		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|touch-recover|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
@@ -2546,6 +2554,15 @@ static void handleBulkCmd(const char *cmd) {
 			}
 			const char *end = "\r\n=== END PREV_LOG ===\r\n";
 			logRingPush(end, strlen(end));
+		}
+	} else if (strcmp(cmd, "touch-recover") == 0) {
+		if (&nuwa_touch_request_recover != nullptr) {
+			nuwa_touch_request_recover();
+			const char *r = "OK touch-recover\r\n";
+			logRingPush(r, strlen(r));
+		} else {
+			const char *r = "ERR no touch\r\n";
+			logRingPush(r, strlen(r));
 		}
 	} else if (strcmp(cmd, "!!!FB") == 0) {
 		nuwa_lasthang_capture_lockless(NUWA_LH_REASON_OOB_FASTBOOT);

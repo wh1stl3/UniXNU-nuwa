@@ -157,3 +157,21 @@
   - 现场：`HID st=5 syn=0/0 ev=0/655 res=ffffffff/0 tf=719 tc=0 thr=655 rec=0/0/0/0 dp=1`
   - 伴随：`PSCI mode=2 ready=1 att=381 pd=379`、`THERM 38.6/38.5/39.0°C`、`GPU5 f0`、`VB sp=0`
   - 分析：前段真指触摸正常（`tf=719`、`ev=0/655`），静置进入 `PSCI mode=2` 后停止上报；因 `nuwa-ftm5-wd` 默认 `0`，未触发自动重布防。后续若在 `waveab4` 复现，将定向排查 `PSCI mode=2` 下 FTM5 停报原因（避免重新引入 `waveab2` 导致 `WriteFile failed` 的 `rpmhEnableRails`/`0x20000029` 改动）。
+
+---
+
+## 6. `waveab5` 亮屏触摸看门狗/自愈与诊断修复
+
+- **现象与根因**：`waveab4` 复现真指停报（`tf=566` 冻结、`rec=0/0/0/0`、`dp=1`、`PSCI mode=1`、`BTN`/`DISP`/`GPU` 全正常），确认为 FTM5 控制器静默复位/掉 SPI4 模式后因 `nuwa-ftm5-wd=0` 无法自愈。
+- **改动（仅 3 个源码文件，命中 `xnu-objects` 缓存，零 `-Wno-*`）**：
+  - `package/NuwaFtm5Core.h`：`NUWA_FTM5_HEALTH_IDLE_TICKS` `2500 → 1250`（~5s 健康检查）。
+  - `package/NuwaFtm5Touch.cpp`（对照 `pubglite55-UniXNU-nuwa` `ee26f18` / `39127f7`）：新增 `nuwa_touch_diag[4]` 与 `nuwa_touch_request_recover()`；修复 `rpmhEnableRails()` TCS 2 IRQ 掩码；`ftsStartSensing()` 写入 `0x20000029=0x02` 显式开启 INT；`ftsHardwareReset()` 轮询等待 `0x03` 复位完成；默认启用 `ftm5Wd=1u`；`wasDark` 亮屏唤醒走 `ftsRecoverController()`；接入 `gTouchForceRecover` 与 `wdAct` 自愈。
+  - `package/nuwa-usb-debug/NuwaUsbDebug.cpp`：`HID` 行追加 `poll=/irq=/cid=/wd=`；新增 `touch-recover` 命令。
+- **主机单测**：`TEST_FTM5_WATCHDOG_WAVEAB5 PASS`（`-O2 -Wall -Wextra -Werror -fsanitize=undefined`）。
+- **构建产物**：`.cache/vendor_boot_ios18_waveab5.img`（`96 MiB` / `100,663,296 B`，ramdisk `54,085,104 B`，SHA-256 `7195176017edb7ad26512121fe6767d5193a7af611fe15f067164fd7a513883c`）。
+- **实机 `COM5` 自动化验收（`<nuwa-serial>`，`slot b`）**：
+  - 冷启：`COM_UP=15.27s`、`LOCKSCREEN_READY=80.01s flips=92`、`crashes=0 failed=9 total=294`、`MEM max=10170MB`、`GPU5 f0`、`VB sp=0 flt=0`、`ADDN files=39 wr=0 same=39 fail=0`、`THERM 48.3/47.1/47.7°C`、`BAT pct=100% mv=4474 ma=502`。
+  - 15s 静置观测：`poll` `1210→1311→1410→1511`、`irq=1`、`cid=3640`、`wd=11/0→12/0→13/0→14/0`（每 ~5s 正常健康检查，零误恢复、零 `WriteFile failed`）。
+  - `COM5 touch-recover`：返回 `OK touch-recover`，`after_recover: ev=0/33 res=ffffffff/0 tf=46 tc=0 thr=33 rec=0/1/0/1 dp=1 poll=1669 irq=1 cid=3640 wd=14/1`（真指触摸即时响应）。
+  - 2 轮 `COM5 key power` 熄屏 5s/亮屏唤醒：`round1_dark dp=0 → round1_wake rec=1/2/0/1 dp=1 poll=1739`、`round2_dark dp=0 → round2_wake rec=2/3/0/1 dp=1 poll=1810`（均 `cid=3640`、`irq=1`、零 `WriteFile failed`）。
+  - 设备当前保持在 `waveab5` 桌面运行（满电 `100%` 插 USB），供人工复测真指触摸。

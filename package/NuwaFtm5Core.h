@@ -17,7 +17,7 @@ enum {
     NUWA_FTM5_HID_MAX_X = 30480,
     NUWA_FTM5_HID_MAX_Y = 20320,
     NUWA_FTM5_CHIP_ID_0 = 0x36,
-    NUWA_FTM5_HEALTH_IDLE_TICKS = 2500, /* ~10s at 4ms awake idle poll */
+    NUWA_FTM5_HEALTH_IDLE_TICKS = 1250, /* ~5s at 4ms awake idle poll */
     NUWA_FTM5_STUCK_IRQ_LIMIT = 64,     /* ~256ms of IRQ-low with empty FIFO */
     NUWA_FTM5_RECOVER_COOLDOWN = 500,   /* ~2s minimum between watchdog recoveries */
 };
