@@ -167,6 +167,8 @@ static inline uint32_t sheng_d0_framing_cap_khz(
 {
     if (!enabled || (!framing && !gold_shed_level) || d2_busy_pm < 500u || non_turbo_max_khz < 1500000u)
         return non_turbo_max_khz;
+    if (!d2_clipped && !d2_severe_clip && !p_lmh_active && gold_shed_level == 0u)
+        return non_turbo_max_khz;
     uint32_t cap = 1344000u;
     if (d2_severe_clip) cap = 902400u;
     else if (d2_clipped || p_lmh_active) cap = 1017600u;
@@ -188,6 +190,8 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     unsigned gold_shed_level)
 {
     if (!enabled || (!framing && !gold_shed_level) || d2_busy_pm < 500u || non_turbo_max_khz < 2000000u)
+        return non_turbo_max_khz;
+    if (!d2_clipped && gold_shed_level == 0u && (p_hot_mc == THERMAL_NONE || p_hot_mc < 76000))
         return non_turbo_max_khz;
     uint32_t base = cap_khz ? cap_khz : 2323200u;
     if (base < 2188800u) base = 2188800u;
@@ -250,7 +254,8 @@ static inline uint32_t sheng_gold_shed_update(
     }
     const uint8_t init_level = (shed_mode == 2u) ? 2u : 1u;
     if (!st->active) {
-        if (framing && d2_busy_pm >= 500u && (d2_clipped || d1_hot_cores >= 3u)) {
+        (void)d1_hot_cores;
+        if (framing && d2_busy_pm >= 500u && d2_clipped) {
             st->active = init_level;
             st->stage2_clip_armed = 0u;
             st->hold_ns = 1000000000ull;
@@ -418,7 +423,7 @@ static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
                 out.down = 0u;
             } else if (cur > min_active && peak * 100ull <= (uint64_t)mhz_table[cur - 1u] * 85ull) {
                 out.down = down + 1u;
-                if (out.down >= 4u + hold) {
+                if (out.down >= 8u + hold) {
                     out.want = cur - 1u;
                     out.reason = 3u;
                 }
