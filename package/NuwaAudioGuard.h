@@ -14,8 +14,8 @@
 
 #define NUWA_AG_ONE             (1LL << 30)
 #define NUWA_AG_FULL_SCALE      32768
-#define NUWA_AG_DRC_THRESH      16423u  /* -6.0 dBFS in int16 amplitude */
-#define NUWA_AG_DRC_CEILING     30920u  /* -0.5 dBFS zero-clip ceiling */
+#define NUWA_AG_DRC_THRESH      14636u  /* -7.0 dBFS in int16 amplitude */
+#define NUWA_AG_DRC_CEILING     25900u  /* -2.0 dBFS zero-clip ceiling (prevents resonant buzz @ +18 dB analog gain) */
 #define NUWA_AG_DEPOP_FRAMES    480u    /* 10 ms @ 48 kHz */
 #define NUWA_AG_RMS_FRAMES      9600u   /* 0.2 s */
 #define NUWA_AG_FAST_FRAMES     144000u /* 3 s */

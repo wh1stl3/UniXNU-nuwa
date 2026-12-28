@@ -110,7 +110,7 @@ unsigned cs35_init_program(Cs35Step *out, unsigned slot)
     u(&p, CS41_DAC_PCM1_SRC, 0x0000007fu, 0x08u);
     u(&p, CS41_SP_FRAME_RX_SLOT, 0x0000003fu, slot);
     u(&p, CS41_AMP_GAIN_CTRL, 0x000003e0u, CS35_GAIN_DB << 5);
-    u(&p, CS41_AMP_DIG_VOL_CTRL, (0x000007ffu << 3) | 0x7u, 2u);
+    u(&p, CS41_AMP_DIG_VOL_CTRL, (0x000007ffu << 3) | 0x7u, 1u);
     return p.n;
 }
 
@@ -125,7 +125,8 @@ unsigned cs35_gain_program(Cs35Step *out, unsigned gain_db)
 unsigned cs35_power_up_program(Cs35Step *out)
 {
     P p = {out, 0};
-    u(&p, CS41_SP_ENABLES, 1u << 16, 1u << 16);
+    u(&p, CS41_SP_ENABLES, 0x00030001u, 0x00030001u);
+    u(&p, CS41_DAC_PCM1_SRC, 0x0000007fu, 0x08u);
     unlock(&p);
     w(&p, 0x00002084u, 0x002F1AA0u);
     lock(&p);
@@ -133,6 +134,7 @@ unsigned cs35_power_up_program(Cs35Step *out)
     d(&p, 5);
     r(&p, CS41_IRQ1_STATUS1);
     w(&p, CS41_IRQ1_STATUS1, CS41_PUP_DONE);
+    u(&p, CS41_AMP_DIG_VOL_CTRL, (0x000007ffu << 3) | 0x7u, 1u);
     u(&p, CS41_PWR_CTRL2, 1u, 1u);
     return p.n;
 }

@@ -1951,7 +1951,15 @@ void audioThread(void *, wait_result_t) {
     if (!openGraphs()) return;
     stage(56);
 #ifdef NUWA_AUDIO_CS35L41
-    bootHaloAmps();
+    {
+        /* Default to clean DSP-bypass + NuwaAudioGuard (Q30 HPF + DRC + peak limiter + power guard).
+         * Uncalibrated CS35L41 Halo DSP CSPL (missing /persist/audio factory CAL_R / fast-usecase deltas)
+         * causes quiet-then-loud threshold jumps on ringtones and long tones (#1). Opt-in via nuwa-halo=1. */
+        int haloEn = 0;
+        PE_parse_boot_argn("nuwa-halo", &haloEn, sizeof(haloEn));
+        if (haloEn == 1) bootHaloAmps();
+        else IOLog("[nuwa-halo] disabled by default (DSP bypass + NuwaAudioGuard active; opt-in nuwa-halo=1)\n");
+    }
 #endif
     if (gAudio.toneMs) playTone();
     if (gAudio.mode & 4) micBringUp();

@@ -81,3 +81,22 @@
 3. **`#2` 首次冷启手拖亮度**：真机冷启后首次用手指下拉控制中心拖动亮度条，确认音量条不再跳变回记忆音量（本轮自动化滑动未能确认 CC 亮度条坐标命中 `bl` 变化）。
 4. **`#14` 实体蓝牙耳机 / AirPods**：连接实体 A2DP 耳机播歌、SCO 通话与 AirPods 开盖弹窗体验。
 5. **`#10` 高载插电旁路供电**：接高功率 PD/PPS 充电器在高负载/游戏场景下核对 `CHG act=1` 触发及温升表现。
+
+## 5. 2026-12-28 实耳与 `COM5 snap` 视觉复核追加更新
+
+- **最新开机镜像**：`.cache/vendor_boot_ios18_audio_bypass_fix.img`（`96 MiB`，SHA-256 `4f80deec05a43efdbfab444bbe43a79103bd2ffc123c14bb21f9f24e9e724590`）。
+- **`#1`（外放破音 / 铃声与长音起音偏小、调大突变）**：
+  - 用户复核确认长音与默认铃声起音偏小，部分铃声不自恢复，需手动调大音量越过阈值才突变变大、调回仍偏大。
+  - **已修复并刷机（待实耳复核）**：
+    - `package/AudioProbe.cpp`：将未校准的 CS35L41 Halo DSP 改为 opt-in（`nuwa-halo=1`，默认 `0`），切回纯净 **DSP-bypass + `NuwaAudioGuard.h`**；
+    - `package/NuwaAudioGuard.h`：`NUWA_AG_DRC_THRESH` `16423→14636`（`-7.0 dBFS`）、`NUWA_AG_DRC_CEILING` `30920→25900`（`-2.0 dBFS`）；
+    - `package/NuwaCs35l41.c`：修复 `cs35_power_up_program()` 漏恢复 `CS41_SP_ENABLES=0x30001u`、`CS41_DAC_PCM1_SRC=0x08u`、`CS41_AMP_DIG_VOL_CTRL=1u`（`1 ms` 软斜坡）；
+    - `package/NuwaCs35Halo.c`：opt-in Halo 模式下移除 `cs35_halo_pause()` 中重置包络的 `HALO_MBOX=0x0b000002u`，并将恢复软斜坡缩至 `1 ms`。
+  - 实机遥测：`SPK amps=3 pll=0 err=0 halo=0/0/0/0`、`AUDIO st=60 rc=0 mic=1 ioa2=1/2 vol=100 pk=713`、`crashes=0`、`LAST_HANG none`、`HID poll=0`、`UCSI poll=5/0ms`、`IFPC fail=0`。
+- **`#2`（冷启首次拖亮度条音量条跳回记忆音量）**：
+  - 使用 `COM5 snap`（`360×800`）定位控制中心精确坐标（亮度 `x=872, y=1136..1672`、音量 `x=1168, y=1136..1672`）完成 A/B 实证：
+    - 记忆音量 ~10%：`snap_repro_before.png`（`~32%`）→ `snap_repro_after.png`（`~10%`）；
+    - 记忆音量 ~78%（`snap_fix2_vol.png`）：`snap_check_before.png`（`~32%`）→ `snap_check_after.png`（`~78%`）；
+    - `publishService()` 前移至 `1.3s`（`st=50`）：`snap_early_before.png`（`~32%`）→ `snap_early_after.png`（`~78%`），且导致 `ADSP st=-51`（已撤回）。
+  - 结论：`1d36db4`（Fix A）、`1d93310`（Fix C，已撤回）与早发布（Fix B，已撤回）均未消除该跳变；已将 `#2` 连同上述实图证据重新记入 `nuwa/ISSUES.md`，后续排查 `MediaExperience` / `MPVolumeController` 冷启默认 `~32%` 初始路由对齐。
+

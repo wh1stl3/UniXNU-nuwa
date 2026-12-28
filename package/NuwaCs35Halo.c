@@ -358,10 +358,11 @@ int cs35_halo_resume(const Cs35HaloIo *io, Cs35HaloRuntime *r) {
         !write_word(io, CS41_TEST_KEY_CTL, 0x00000033u) ||
         !update_word(io, CS41_PWR_CTRL1, 1u, 1u))
         return failed(io, r);
-    io->delay_ms(io->context, 3);
-    if (!update_word(io, CS41_AMP_DIG_VOL_CTL, (0x7ffu << 3) | 0x7u, 2u) ||
+    io->delay_ms(io->context, 2);
+    if (!update_word(io, CS41_AMP_DIG_VOL_CTL, (0x7ffu << 3) | 0x7u, 1u) ||
         !update_word(io, CS41_PWR_CTRL2, 1u, 1u))
         return failed(io, r);
+    io->delay_ms(io->context, 2);
     (void)read_word(io, r->cspl_state, &cspl_st);
     if (nuwa_audio_halo_needs_mbox(cspl_st)) {
         if (!write_word(io, HALO_MBOX, 0x0b000001u)) return failed(io, r);
@@ -380,7 +381,8 @@ int cs35_halo_pause(const Cs35HaloIo *io, Cs35HaloRuntime *r) {
     if (!update_word(io, CS41_AMP_DIG_VOL_CTL, (0x7ffu << 3) | 0x7u, (0x4cfu << 3) | 4u)) ok = 0;
     io->delay_ms(io->context, 5);
     if (!update_word(io, CS41_DAC_PCM1_SRC, 0x7fu, 0u)) ok = 0;
-    if (!write_word(io, HALO_MBOX, 0x0b000002u)) ok = 0;
+    /* Keep Halo CSPL running state intact across idle pause so subsequent ringtone/lock-sound
+     * wakes do not suffer a slow CSPL envelope re-ramp from quiet to loud (#1). */
     io->delay_ms(io->context, 2);
     if (!update_word(io, CS41_PWR_CTRL2, 1u, 0u)) ok = 0;
     if (!update_word(io, CS41_PWR_CTRL1, 1u, 0u)) ok = 0;
