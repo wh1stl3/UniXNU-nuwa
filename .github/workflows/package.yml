@@ -1,0 +1,74 @@
+name: Package nuwa (Layer 2 - workflow_dispatch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_profile:
+        description: "OS profile defined in board.toml"
+        required: true
+        default: "ios-18.6.2-22G100"
+        type: choice
+        options:
+          - ios-18.6.2-22G100
+      build_variant:
+        description: "Build variant"
+        required: true
+        default: "DEVELOPMENT"
+        type: choice
+        options:
+          - DEVELOPMENT
+          - RELEASE
+      check_only:
+        description: "Run scripts/package.sh --check only (no proprietary artifacts required)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package (${{ inputs.os_profile }} / ${{ inputs.build_variant }})
+    runs-on: macos-14
+    env:
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+    steps:
+      - name: Checkout UniXNU-nuwa
+        uses: actions/checkout@v4
+        with:
+          path: nuwa/UniXNU-nuwa
+
+      - name: Checkout UniXNU upstream
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU-upstream
+
+      - name: Show instructions for proprietary inputs
+        run: |
+          echo "See nuwa/UniXNU-nuwa/proprietary-files.txt and docs/llm-build-and-flash.md"
+          echo "Set fork secret UNIXNU_UNIQUE_CHIP_ID before running full packaging."
+
+      - name: Validate scripts/package.sh contract
+        working-directory: nuwa/UniXNU-nuwa
+        run: |
+          chmod +x scripts/package.sh
+          if [ "${{ inputs.check_only }}" = "true" ]; then
+            bash -n scripts/package.sh
+            python3 ../../UniXNU-upstream/scripts/porting-record.py check --device .
+          else
+            scripts/package.sh --os "${{ inputs.os_profile }}" --no-deps
+          fi
+
+      - name: Upload package artifacts (short retention)
+        if: ${{ inputs.check_only == false && success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuwa-${{ inputs.os_profile }}-${{ inputs.build_variant }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            nuwa/UniXNU-nuwa/.cache/vendor_boot*.img
+            nuwa/UniXNU-nuwa/.cache/package.manifest.json

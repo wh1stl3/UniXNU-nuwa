@@ -280,6 +280,7 @@ dtb_node = [
 
 [package]
 unixnu = "../../UniXNU-upstream"
+boot_partition_bytes = 100663296
 
 [package.defconfig]
-"ios-27.0.1-24A446" = "nuwa_ios27_defconfig"
+"ios-18.6.2-22G100" = "nuwa_ios18_defconfig"

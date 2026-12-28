@@ -1,4 +1,9 @@
 # Required firmware inputs: relative path | source | SHA-256 | consumer
 # Fill each entry from this board's firmware package.
-# Vendor inputs stay out of this repository; they are checked out locally under uefi-nuwa/Binaries.
+# Vendor inputs stay out of this repository; extract them locally into .cache/ or uefi-nuwa/Binaries/.
 Binaries/nuwa/** | https://github.com/Project-Silicium/Device-Binaries path=nuwa commit=4648d229f9bedf0d17ba6fe2bebd3fc6fb01422d tree=d8512b51f264cb4dc2114a788066a80fb77cf8b8 (333 files; the repository declares no licence and the upstream origin of the binaries is unverified) | 6cff995a23b458bcbee0518dbe9b9d74eeea388e410b17413c913a361e702cab (SHA-256 of the sorted per-file sha256sum manifest) | uefi-nuwa Platforms/Xiaomi/nuwaPkg/Include/{APRIORI,DXE,RAW}.inc
+.cache/ios18-runtime/{KernelCache,DeviceTree,StaticTrustCache,Cryptex1,SystemTrustCache} | Official Apple iOS 18.6.2 (22G100) IPSW for iPhone14,3 / D64AP (public download, not bundled) | verified by IPSW manifest | board.toml [ipsw] / unixnu release
+.cache/nuwa-stock-audio/** | Official Xiaomi nuwa ROM payload.bin (read-only extraction, not bundled) | verified locally per extraction | AudioProbe / CS35L41 (optional nuwa-halo=1)
+.cache/nuwa-stock-sensors/** | Official Xiaomi nuwa ROM payload.bin (read-only extraction, not bundled) | verified locally per extraction | QcomQshSensors (optional sensors=2)
+.cache/vpu-test/vpu30_4v.mbn | Official Xiaomi nuwa ROM payload.bin (read-only extraction, not bundled) | verified locally per extraction | QcomIris VPU30 overlay
+.cache/overlays/{gpu-nativemetal,wireless,video,camera,system}/** | Built from source (wh1stl3/NativeMetal arm64e, Ath12kWifi, etc.) or extracted from local IPSW/ROM (not bundled) | verified by profiles/nuwa-ios18/overlay-manifest.json | scripts/assemble_rootfs_overlay.py

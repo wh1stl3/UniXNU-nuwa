@@ -1,0 +1,34 @@
+# UniXNU-nuwa (Xiaomi 13 Pro / SM8550 / iOS 18.6.2 22G100)
+
+> LLM 入口：面向自动化代理与新贡献者的精简构建/刷机/排错索引。完整步骤见 `docs/llm-build-and-flash.md`，支持状态真值见 `porting.toml`。
+
+## 仓库与分支
+- Device repo: `wh1stl3/UniXNU-nuwa`
+  - `main`: iOS 18.6.2 (`22G100` / `iPhone14,3` / `D64AP`) — 默认活动分支
+  - `ios-16.7.16-20h392`: iOS 16 历史冻结基线
+  - `feat/ios-27.0.1-24a446`: iOS 27 冻结基线
+- Companion repos: `UniXNU` (基座 `UniXNU-upstream`), `UniXNU-sm8550-common`, `uefi-nuwa` (`Mu-Silicium` `nuwaPkg`)
+- Proprietary inputs: 绝不入库，见 `proprietary-files.txt`（公开 IPSW + 小米官方 OTA + `Project-Silicium/Device-Binaries`）
+
+## 核心文档
+- [README.md](README.md): 设备概览、子系统状态表与常用命令
+- [docs/llm-build-and-flash.md](docs/llm-build-and-flash.md): 三仓布局、IPSW/OTA 提取、GitHub Actions 与本地 `buildkit` 构建、`slot b` 刷机与回退 Android 流程
+- [docs/verification-ios18.md](docs/verification-ios18.md): 当前 iOS 18.6.2 `22G100` 实机验收基线与 4 轨性能数据
+- [porting.toml](porting.toml): 官方 14 区域移植状态与证据清单
+- [docs/nuwa-ios18-20x9-display-ui-geometry.md](docs/nuwa-ios18-20x9-display-ui-geometry.md): 20:9 (`1284x2856`) UI 几何补丁规格
+- [docs/nuwa-ios18-camera-bringup-plan.md](docs/nuwa-ios18-camera-bringup-plan.md): 4 镜头供电/GPIO/DTBO 规格
+- [docs/nuwa-ios18-sensors-fastrpc-progress.md](docs/nuwa-ios18-sensors-fastrpc-progress.md): ADSP Sensors FastRPC 诊断
+
+## 硬红线
+- 仅操作 `nuwa` 设备且**只刷 `slot b`**（`scripts/flash_nuwa_slotb.ps1`），严禁触碰 `slot a`（Android 回退槽位）。
+- 严禁提交固件、IPSW、序列号、MAC、BSSID、Wi-Fi SSID 或 Apple ID 凭证。
+- 严禁新增 `-Wno-*`，严禁修改只读上游 `UniXNU/` 与 `buildkit/`。
+- 刷机前必须核验 `product == nuwa`、镜像 SHA-256 与 `<= 96 MiB` 分区上限（`100663296` 字节）、电量 `>= 25%`。
+
+## 常用校验与构建入口
+- 官方记录校验: `python3 ../UniXNU/scripts/porting-record.py check --device .`
+- 官方打包脚本: `scripts/package.sh`（读取 `board.toml [package]`）
+- CI Layer 1: `.github/workflows/ci.yml`（零专有文件门禁）
+- CI Layer 2: `.github/workflows/package.yml`（`workflow_dispatch` 打包模板）
+- 安全刷机 (`slot b`): `powershell -ExecutionPolicy Bypass -File scripts/flash_nuwa_slotb.ps1 -Image <vendor_boot.img> -WaitPort`
+- 回退 Android: `fastboot set_active a && fastboot reboot`

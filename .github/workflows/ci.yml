@@ -1,0 +1,68 @@
+name: CI (Layer 1 - No Proprietary Inputs)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host-checks:
+    name: Host tests, porting-record, and hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout UniXNU-nuwa
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-nuwa
+
+      - name: Checkout UniXNU upstream validator
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+
+      - name: Install clang and python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang python3
+
+      - name: Validate porting.toml against official schema
+        run: |
+          python3 UniXNU/scripts/porting-record.py check --device UniXNU-nuwa
+
+      - name: Run all 10 host C unit tests (ASan + UBSan + -Werror)
+        working-directory: UniXNU-nuwa
+        run: |
+          set -euo pipefail
+          run_test() {
+            local name="$1"; shift
+            echo "=== ${name} ==="
+            clang -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage -Ipackage/nuwa-touch "$@" -o /tmp/nuwa_ci_test
+            /tmp/nuwa_ci_test
+          }
+          run_test test_battery_wake_policy_host tests/test_battery_wake_policy_host.c
+          run_test test_nuwa_audio_guard_host tests/test_nuwa_audio_guard_host.c package/NuwaCs35l41.c -lm
+          run_test test_nuwa_audio_shutdown_host tests/test_nuwa_audio_shutdown_host.c
+          run_test test_nuwa_bt_sleep_policy_host tests/test_nuwa_bt_sleep_policy_host.c
+          run_test test_nuwa_button_core_host tests/test_nuwa_button_core_host.c
+          run_test test_nuwa_charge_policy_host tests/test_nuwa_charge_policy_host.c package/ShengBattmgr.c
+          run_test test_nuwa_ftm5_irq_host tests/test_nuwa_ftm5_irq_host.c
+          run_test test_nuwa_haptics_host tests/test_nuwa_haptics_host.c
+          run_test test_nuwa_rest_policy_host tests/test_nuwa_rest_policy_host.c
+          run_test test_nuwa_touch_edge_host tests/test_nuwa_touch_edge_host.c
+          rm -f /tmp/nuwa_ci_test
+
+      - name: Hygiene and privacy checks
+        working-directory: UniXNU-nuwa
+        run: |
+          set -euo pipefail
+          if git grep -nE '(-Wno-[a-z0-9-]+)' -- 'package/' 'tests/' 'scripts/' ':!scripts/build-nuwa-legacy-display-27.py'; then
+            echo "Note: review any -Wno-* flags above."
+          fi
+          ! git ls-files | grep -E '\.(img|bin|mbn|elf|ipsw|dmg|dylib)$'
+          echo "HYGIENE_OK"
