@@ -2250,6 +2250,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     const bool thermalCapEn = bootArg("gpu-dcvs-thermal", 1) != 0;
     sheng_gpu_thermal_state gpuThermal = {};
     unsigned lastThermalCap = kGpuTop;
+    uint32_t slewThermLevel = 0u, slewThermPend = 0u, slewThermCount = 0u;
+    uint64_t slewThermDropMs = 0ull, slewCapStepMs = 0ull;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
     uint32_t sel = 0;
     io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), &sel);
@@ -2393,8 +2395,15 @@ void gpuDcvsThread(void *, wait_result_t) {
                 uint64_t thermNowNs = 0;
                 absolutetime_to_nanoseconds(mach_absolute_time(), &thermNowNs);
                 if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull)) {
-                    lastThermalCap = sheng_gpu_thermal_cap_level(&gpuThermal, tsnap.gpu_mc, tsnap.pressure_level,
-                                                                 kGpuTop, thermalCapEn ? 1 : 0);
+                    const uint64_t thermNowMs = thermNowNs / 1000000ull;
+                    slewThermLevel = nuwa_thermal_level_slew_step(
+                        slewThermLevel, tsnap.pressure_level,
+                        &slewThermPend, &slewThermCount, &slewThermDropMs, thermNowMs);
+                    const unsigned rawCap = sheng_gpu_thermal_cap_level(&gpuThermal, tsnap.gpu_mc, slewThermLevel,
+                                                                        kGpuTop, thermalCapEn ? 1 : 0);
+                    lastThermalCap = nuwa_opp_cap_slew_step(
+                        lastThermalCap, rawCap, 1u, kGpuTop,
+                        slewThermLevel >= 3u ? 1 : 0, &slewCapStepMs, thermNowMs);
                 }
             }
         }

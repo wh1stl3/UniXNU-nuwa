@@ -103,18 +103,17 @@ def ensure_unlocked_home(sp, max_attempts: int = 5) -> dict:
         time.sleep(0.8)
 
     for attempt in range(1, max_attempts + 1):
-        # Unlock swipe from bottom edge (twice on first attempt to exit lockscreen/app)
-        send_fire(sp, "swipe 720 3080 720 1100 220", 0.9)
+        # Unlock strictly via `key home` per context-brief.md (2026-12-28).
+        send_fire(sp, "key home 100", 0.9)
         if attempt == 1:
-            send_fire(sp, "swipe 720 3080 720 1100 220", 0.9)
+            send_fire(sp, "key home 100", 0.9)
         s0 = get_disp_state(sp)
         time.sleep(0.6)
         s1 = get_disp_state(sp)
         delta_flips = (s1["flips"] - s0["flips"]) if (s0["flips"] >= 0 and s1["flips"] >= 0) else -1
         print(f"Home gate attempt {attempt}: slp={s1['slp']} req={s1['req']} dbv={s1['dbv']} idle_flips_0.6s={delta_flips}")
         if s1["slp"] == 0 and s1["req"] > 0 and 0 <= delta_flips < 10:
-            # One gentle swipe home to ensure page 1 / home view
-            send_fire(sp, "swipe 720 3080 720 1200 200", 0.6)
+            send_fire(sp, "key home 100", 0.6)
             return s1
         if s1["slp"] == 1 or s1["req"] <= 0:
             send_fire(sp, "key power 80", 1.2)

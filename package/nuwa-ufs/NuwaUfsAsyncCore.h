@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Pure C11 core for ShengUfs Stage-1 cross-thread async concurrency (#33).
+// Provides:
+//   - Lockless CAS 31-slot bitmap allocator with write fairness cap (<= 16 writes, >= 15 reads, slot 31 reserved for panic)
+//   - Poisoned-slot isolation (timed-out/fatal slots never return to free_mask -> no late-DMA UAF)
+//   - O(1) ISR async completion harvest (atomic clear from active_async_mask -> zero duplicate wakeups)
+//   - Response validation matrix (OCS, UPIU type/tag, residual, SCSI CHECK/BUSY/TASK_SET_FULL)
+//   - Bounded burst error log limiter
+//   - Multi-chunk request group tracker (guarantees callback runs only after ALL in-flight chunks finish)
+
+#ifndef NUWA_UFS_ASYNC_CORE_H
+#define NUWA_UFS_ASYNC_CORE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NUWA_UFS_POOL_SLOTS          31u
+#define NUWA_UFS_PANIC_SLOT          31u
+#define NUWA_UFS_POOL_MASK           0x7fffffffu
+#define NUWA_UFS_WRITE_CAP           16u
+#define NUWA_UFS_ADAPTIVE_SPIN_SLOTS 6u
+#define NUWA_UFS_MAX_BUSY_RETRIES    6u
+#define NUWA_UFS_LOG_BURST           16u
+
+enum nuwa_ufs_res {
+	NUWA_UFS_RES_OK         = 0,
+	NUWA_UFS_RES_RETRY_BUSY = 1,
+	NUWA_UFS_RES_IO_ERR     = 2,
+	NUWA_UFS_RES_FATAL      = 3,
+};
+
+struct nuwa_ufs_pool {
+	volatile uint32_t free_mask;
+	volatile uint32_t write_inflight;
+	volatile uint32_t active_async_mask;
+	volatile uint32_t pending_async_mask;
+	volatile uint32_t poisoned_mask;
+	volatile uint32_t host_poisoned;
+	volatile uint32_t err_log_count;
+};
+
+struct nuwa_ufs_req_group {
+	uint32_t          total_chunks;
+	volatile uint32_t done_chunks;
+	volatile int32_t  first_err;
+};
+
+static inline void nuwa_ufs_pool_init(struct nuwa_ufs_pool *p, uint32_t usable_slots) {
+	if (!p) return;
+	if (usable_slots > NUWA_UFS_POOL_SLOTS) usable_slots = NUWA_UFS_POOL_SLOTS;
+	const uint32_t mask = (usable_slots == 32u) ? 0xffffffffu : ((1u << usable_slots) - 1u);
+	__atomic_store_n(&p->free_mask, mask & NUWA_UFS_POOL_MASK, __ATOMIC_RELEASE);
+	__atomic_store_n(&p->write_inflight, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p->active_async_mask, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p->pending_async_mask, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p->poisoned_mask, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p->host_poisoned, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p->err_log_count, 0u, __ATOMIC_RELEASE);
+}
+
+// Returns slot in [0..30], or -1 if host poisoned / pool empty / write cap reached.
+static inline int nuwa_ufs_pool_try_take(struct nuwa_ufs_pool *p, bool is_write) {
+	if (!p) return -1;
+	if (__atomic_load_n(&p->host_poisoned, __ATOMIC_ACQUIRE) != 0u) return -1;
+
+	if (is_write) {
+		uint32_t w = __atomic_load_n(&p->write_inflight, __ATOMIC_ACQUIRE);
+		for (;;) {
+			if (w >= NUWA_UFS_WRITE_CAP) return -1;
+			if (__atomic_compare_exchange_n(&p->write_inflight, &w, w + 1u, false,
+			                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				break;
+			}
+		}
+	}
+
+	uint32_t avail = __atomic_load_n(&p->free_mask, __ATOMIC_ACQUIRE);
+	for (;;) {
+		const uint32_t pool_avail = avail & NUWA_UFS_POOL_MASK;
+		if (pool_avail == 0u) {
+			if (is_write) __atomic_fetch_sub(&p->write_inflight, 1u, __ATOMIC_ACQ_REL);
+			return -1;
+		}
+		const int slot = __builtin_ctz(pool_avail);
+		const uint32_t bit = 1u << (uint32_t)slot;
+		if (__atomic_compare_exchange_n(&p->free_mask, &avail, avail & ~bit, false,
+		                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			if (__atomic_load_n(&p->host_poisoned, __ATOMIC_ACQUIRE) != 0u) {
+				__atomic_fetch_or(&p->free_mask, bit, __ATOMIC_RELEASE);
+				if (is_write) __atomic_fetch_sub(&p->write_inflight, 1u, __ATOMIC_ACQ_REL);
+				return -1;
+			}
+			return slot;
+		}
+	}
+}
+
+static inline void nuwa_ufs_pool_give(struct nuwa_ufs_pool *p, int slot, bool is_write) {
+	if (!p || slot < 0 || (uint32_t)slot >= NUWA_UFS_POOL_SLOTS) return;
+	const uint32_t bit = 1u << (uint32_t)slot;
+	if ((__atomic_load_n(&p->poisoned_mask, __ATOMIC_ACQUIRE) & bit) == 0u) {
+		__atomic_fetch_or(&p->free_mask, bit, __ATOMIC_RELEASE);
+	}
+	if (is_write) {
+		__atomic_fetch_sub(&p->write_inflight, 1u, __ATOMIC_ACQ_REL);
+	}
+}
+
+// Poison a timed-out or fatally stuck entry: NEVER return it to free_mask (prevents late-DMA UAF).
+static inline void nuwa_ufs_pool_poison_slot(struct nuwa_ufs_pool *p, int slot, bool is_write) {
+	if (!p || slot < 0 || (uint32_t)slot >= 32u) return;
+	const uint32_t bit = 1u << (uint32_t)slot;
+	__atomic_fetch_or(&p->poisoned_mask, bit, __ATOMIC_RELEASE);
+	__atomic_fetch_and(&p->active_async_mask, ~bit, __ATOMIC_RELEASE);
+	__atomic_fetch_and(&p->free_mask, ~bit, __ATOMIC_RELEASE);
+	if (is_write) {
+		__atomic_fetch_sub(&p->write_inflight, 1u, __ATOMIC_ACQ_REL);
+	}
+}
+
+static inline void nuwa_ufs_pool_mark_async_active(struct nuwa_ufs_pool *p, int slot) {
+	if (!p || slot < 0 || (uint32_t)slot >= 32u) return;
+	__atomic_fetch_or(&p->active_async_mask, 1u << (uint32_t)slot, __ATOMIC_RELEASE);
+}
+
+// ISR/watchdog helper: atomically removes completed bits from active_async_mask and adds to pending.
+// Guarantees each completed slot is harvested & woken EXACTLY once.
+static inline uint32_t nuwa_ufs_isr_harvest_async(struct nuwa_ufs_pool *p, uint32_t utrldbr) {
+	if (!p) return 0u;
+	uint32_t active = __atomic_load_n(&p->active_async_mask, __ATOMIC_ACQUIRE);
+	for (;;) {
+		const uint32_t done = active & ~utrldbr;
+		if (done == 0u) return 0u;
+		if (__atomic_compare_exchange_n(&p->active_async_mask, &active, active & ~done, false,
+		                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			__atomic_fetch_or(&p->pending_async_mask, done, __ATOMIC_RELEASE);
+			return done;
+		}
+	}
+}
+
+static inline uint32_t nuwa_ufs_take_pending_async(struct nuwa_ufs_pool *p) {
+	if (!p) return 0u;
+	return __atomic_exchange_n(&p->pending_async_mask, 0u, __ATOMIC_ACQ_REL);
+}
+
+// Watchdog mutual-exclusion claim (P0-2): atomically clears active bit and returns true ONLY if
+// watchdog won the race against hostInterrupt()/nuwa_ufs_isr_harvest_async().
+static inline bool nuwa_ufs_pool_claim_timeout(struct nuwa_ufs_pool *p, int entry) {
+	if (!p || entry < 0 || (uint32_t)entry >= 32u) return false;
+	const uint32_t bit = 1u << (uint32_t)entry;
+	return (__atomic_fetch_and(&p->active_async_mask, ~bit, __ATOMIC_ACQ_REL) & bit) != 0u;
+}
+
+static inline enum nuwa_ufs_res nuwa_ufs_validate_response_ex(uint32_t ocs,
+                                                              uint8_t upiu_type,
+                                                              uint8_t upiu_flags,
+                                                              uint8_t upiu_lun,
+                                                              uint8_t upiu_tag,
+                                                              uint8_t expected_tag,
+                                                              uint8_t upiu_resp,
+                                                              uint8_t scsi_status,
+                                                              uint32_t residual) {
+	if (ocs != 0u) {
+		return NUWA_UFS_RES_IO_ERR;
+	}
+	if ((upiu_type & 0x3fu) != 0x21u) { /* UPIU_TRANSACTION_RESPONSE */
+		return NUWA_UFS_RES_FATAL;
+	}
+	if (upiu_tag != expected_tag) {
+		return NUWA_UFS_RES_FATAL;
+	}
+	if (upiu_lun != 0u) {
+		return NUWA_UFS_RES_FATAL;
+	}
+	if (upiu_resp != 0u) {
+		return NUWA_UFS_RES_IO_ERR;
+	}
+	if (scsi_status == 0x08u || scsi_status == 0x28u) { /* BUSY or TASK SET FULL */
+		return NUWA_UFS_RES_RETRY_BUSY;
+	}
+	if (scsi_status == 0x02u) { /* CHECK CONDITION: do NOT poison host */
+		return NUWA_UFS_RES_IO_ERR;
+	}
+	if (scsi_status != 0u || residual != 0u || (upiu_flags & 0x60u) != 0u) {
+		return NUWA_UFS_RES_IO_ERR;
+	}
+	return NUWA_UFS_RES_OK;
+}
+
+static inline enum nuwa_ufs_res nuwa_ufs_validate_response(uint32_t ocs,
+                                                           uint8_t upiu_type,
+                                                           uint8_t upiu_tag,
+                                                           uint8_t expected_tag,
+                                                           uint8_t upiu_resp,
+                                                           uint8_t scsi_status,
+                                                           uint32_t residual) {
+	return nuwa_ufs_validate_response_ex(ocs, upiu_type, 0u, 0u, upiu_tag, expected_tag,
+	                                     upiu_resp, scsi_status, residual);
+}
+
+#define NUWA_UFS_CB_RING_CAP 64u
+#define NUWA_UFS_CB_RING_MASK (NUWA_UFS_CB_RING_CAP - 1u)
+
+struct nuwa_ufs_cb_item {
+	void (*cb)(void *ctx, int status);
+	void *ctx;
+	int status;
+};
+
+struct nuwa_ufs_cb_ring {
+	struct nuwa_ufs_cb_item items[NUWA_UFS_CB_RING_CAP];
+	uint32_t head;
+	uint32_t tail;
+};
+
+static inline void nuwa_ufs_cb_ring_init(struct nuwa_ufs_cb_ring *r) {
+	if (!r) return;
+	r->head = 0u;
+	r->tail = 0u;
+}
+
+static inline bool nuwa_ufs_cb_ring_push(struct nuwa_ufs_cb_ring *r,
+                                         void (*cb)(void *, int), void *ctx, int status) {
+	if (!r || !cb) return false;
+	const uint32_t next = (r->head + 1u) & NUWA_UFS_CB_RING_MASK;
+	if (next == r->tail) return false;
+	r->items[r->head].cb = cb;
+	r->items[r->head].ctx = ctx;
+	r->items[r->head].status = status;
+	r->head = next;
+	return true;
+}
+
+static inline bool nuwa_ufs_cb_ring_pop(struct nuwa_ufs_cb_ring *r, struct nuwa_ufs_cb_item *out) {
+	if (!r || !out || r->head == r->tail) return false;
+	*out = r->items[r->tail];
+	r->tail = (r->tail + 1u) & NUWA_UFS_CB_RING_MASK;
+	return true;
+}
+
+static inline bool nuwa_ufs_should_log_err(struct nuwa_ufs_pool *p) {
+	if (!p) return false;
+	uint32_t c = __atomic_load_n(&p->err_log_count, __ATOMIC_RELAXED);
+	for (;;) {
+		if (c >= NUWA_UFS_LOG_BURST) return false;
+		if (__atomic_compare_exchange_n(&p->err_log_count, &c, c + 1u, false,
+		                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			return true;
+		}
+	}
+}
+
+static inline void nuwa_ufs_req_group_init(struct nuwa_ufs_req_group *g, uint32_t total_chunks) {
+	if (!g) return;
+	g->total_chunks = total_chunks;
+	__atomic_store_n(&g->done_chunks, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g->first_err, 0, __ATOMIC_RELEASE);
+}
+
+// Returns true ONLY when the final chunk completes (ensuring caller never frees DMA buffers early).
+static inline bool nuwa_ufs_req_group_chunk_done(struct nuwa_ufs_req_group *g, int32_t err) {
+	if (!g) return true;
+	if (err != 0) {
+		int32_t expected = 0;
+		__atomic_compare_exchange_n(&g->first_err, &expected, err, false,
+		                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+	}
+	const uint32_t done = __atomic_fetch_add(&g->done_chunks, 1u, __ATOMIC_ACQ_REL) + 1u;
+	return done >= g->total_chunks;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NUWA_UFS_ASYNC_CORE_H */

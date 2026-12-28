@@ -222,7 +222,19 @@
           "kind": "patched-source"
         },
         {
+          "path": "package/nuwa-ufs/NuwaUfsAsyncCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "patches/components/ShengUfs-nuwa-async-queue.patch",
+          "kind": "patched-source"
+        },
+        {
           "path": "patches/components/RamBlock-nuwa-ufs4-zerocopy.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/components/RamBlock-nuwa-async-io.patch",
           "kind": "patched-source"
         },
         {
@@ -552,6 +564,10 @@
         },
         {
           "path": "package/AppleARMBacklight.cpp",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaWakeRampPolicy.h",
           "kind": "source"
         },
         {
@@ -888,6 +904,10 @@
         },
         {
           "path": "package/WifiScanPolicy.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaWifiScanCursor.h",
           "kind": "source"
         },
         {

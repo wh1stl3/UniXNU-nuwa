@@ -119,6 +119,16 @@ def main() -> int:
         'NativeUfs.cpp',
         'native_ufs_store_read_desc',
     )
+    shutil.copy2(
+        BOARD_ROOT / 'package/nuwa-ufs/NuwaUfsAsyncCore.h',
+        ctx.tree / 'drivers/ShengUfs/NuwaUfsAsyncCore.h',
+    )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/ShengUfs',
+        BOARD_ROOT / 'patches/components/ShengUfs-nuwa-async-queue.patch',
+        'NativeUfs.cpp',
+        'native_ufs_store_desc_async',
+    )
     sync_private_copy(UPSTREAM_ROOT / 'drivers/RamBlock', ctx.tree / 'drivers/RamBlock')
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',
@@ -147,6 +157,12 @@ def main() -> int:
         BOARD_ROOT / 'patches/components/RamBlock-nuwa-ufs4-zerocopy.patch',
         'NativeRamBlock.cpp',
         'native_ufs_store_read_desc',
+    )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/RamBlock',
+        BOARD_ROOT / 'patches/components/RamBlock-nuwa-async-io.patch',
+        'NativeRamBlock.cpp',
+        'native_ufs_store_desc_async',
     )
     bss_script = ctx.tree / 'scripts/build-sheng-source-storage.py'
     if bss_script.is_symlink():

@@ -1,0 +1,449 @@
+diff -ruN /tmp/ufs_w2_v4/ShengUfs_orig/CompletionWait.h /tmp/ufs_w2_v4/ShengUfs_new/CompletionWait.h
+--- a/CompletionWait.h
++++ b/CompletionWait.h
+@@ -26,7 +26,7 @@
+ // Adaptive spin cutoff (migrated from caihong v110): under deep queue depth (>= 6 concurrent
+ // UFS slots busy), drop spin budget to 0 so waiting threads block immediately on the completion
+ // IRQ instead of burning CPU cycles and starving other cores, while keeping QD=1 polling fast.
+-static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 16;
++static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 6;
+ static inline uint64_t ufsAdaptiveSpinTicks (uint64_t baseSpinTicks, uint32_t busySlots)
+ {
+   return busySlots >= kUfsAdaptiveSpinBusySlots ? 0ULL : baseSpinTicks;
+diff -ruN /tmp/ufs_w2_v4/ShengUfs_orig/NativeUfs.cpp /tmp/ufs_w2_v4/ShengUfs_new/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -45,6 +45,7 @@
+ #include "RootDiagnostics.h"
+ #include "TransferPoll.h"
+ #include "CompletionWait.h"
++#include "NuwaUfsAsyncCore.h"
+ #include "SmmuTakeover.h"
+ #include "WriteBooster.h"
+ 
+@@ -1203,6 +1204,74 @@
+   __atomic_fetch_add (&gWaitRange[ufsWaitRange (ns / 1000)], 1, __ATOMIC_RELAXED);
+ }
+ 
++// Stage-1 cross-thread true async state (#33) + read-only MCQ probe.
++// P0-1/P1-4: gOutstanding is sync-only; async slots enter active_async_mask ONLY after hostWrite(0x58).
++// P0-2: watchdog claims timeouts via nuwa_ufs_pool_claim_timeout() CAS mutual exclusion.
++// P0-3: ufs-completion harvests hardware slots & pushes callbacks to ufs-cb thread (never inline).
++static uint32_t gUfsCapReg = 0, gUfsMcqCapReg = 0, gUfsVerReg = 0;
++static bool gAsyncEnabled = true;
++static struct nuwa_ufs_pool gAsyncPool = {};
++static volatile uint32_t gAsyncStarted = 0;
++static volatile uint32_t gAsyncPendingEv = 0;
++static volatile uint32_t gAsyncCbEv = 0;
++static IOLock *gAsyncCbLock = nullptr;
++static struct nuwa_ufs_cb_ring gAsyncCbRing = {};
++static volatile uint64_t gAsyncSubmitted = 0, gAsyncCompleted = 0, gAsyncWatchdogHits = 0, gAsyncRetries = 0;
++static volatile uint64_t gAsyncTimeouts = 0, gAsyncFallback = 0;
++
++struct UfsAsyncReq {
++  struct nuwa_ufs_req_group group;
++  volatile uint32_t inUse;
++  void (*cb) (void *ctx, int status);
++  void *ctx;
++  uint32_t totalBlocks;
++  bool isWrite;
++};
++
++struct UfsAsyncSlot {
++  UfsAsyncReq *req;
++  UfsSlot hw;
++  bool pooled;
++  bool isWrite;
++  bool fua;
++  uint64_t lba;
++  uint32_t blocks;
++  IOMemoryDescriptor *desc;
++  uint64_t descOff;
++  unsigned prds;
++  unsigned retries;
++  uint64_t deadline;
++};
++
++static constexpr unsigned kAsyncMaxReqs = 16;
++static UfsAsyncReq gAsyncReqs[kAsyncMaxReqs];
++static UfsAsyncSlot gAsyncSlots[kSlots];
++static volatile uint32_t gAsyncSlotActive[kSlots];
++
++static void asyncWorkerThread (void *, wait_result_t);
++static void asyncCbThread (void *, wait_result_t);
++static void asyncWatchdogThread (void *, wait_result_t);
++
++static void ensureAsyncThreads (void)
++{
++  if (!gAsyncEnabled || !gIrqMode) return;
++  uint32_t expected = 0;
++  if (!__atomic_compare_exchange_n (&gAsyncStarted, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
++  uint32_t arg = 1;
++  PE_parse_boot_argn ("native-ufs-async", &arg, sizeof (arg));
++  if (!arg) { gAsyncEnabled = false; return; }
++  nuwa_ufs_pool_init (&gAsyncPool, NUWA_UFS_POOL_SLOTS);
++  nuwa_ufs_cb_ring_init (&gAsyncCbRing);
++  gAsyncCbLock = IOLockAlloc ();
++  if (!gAsyncCbLock) { gAsyncEnabled = false; return; }
++  thread_t t1 = nullptr, t2 = nullptr, t3 = nullptr;
++  if (kernel_thread_start (asyncWorkerThread, nullptr, &t1) == KERN_SUCCESS && t1) thread_deallocate (t1);
++  else { gAsyncEnabled = false; return; }
++  if (kernel_thread_start (asyncCbThread, nullptr, &t2) == KERN_SUCCESS && t2) thread_deallocate (t2);
++  else { gAsyncEnabled = false; return; }
++  if (kernel_thread_start (asyncWatchdogThread, nullptr, &t3) == KERN_SUCCESS && t3) thread_deallocate (t3);
++}
++
+ static void hostInterrupt (void *)
+ {
+   if (read32 (gHost.hc, 0x20) & 1) {
+@@ -1211,7 +1280,11 @@
+   }
+   __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
+   __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
+-  uint32_t done = __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & ~read32 (gHost.hc, 0x58);
++  const uint32_t dbr = read32 (gHost.hc, 0x58);
++  if (nuwa_ufs_isr_harvest_async (&gAsyncPool, dbr)) {
++    thread_wakeup ((event_t) (uintptr_t) &gAsyncPendingEv);
++  }
++  uint32_t done = __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & ~dbr;
+   const uint64_t now = done ? mach_absolute_time () : 0;
+   while (done) {
+     const unsigned entry = static_cast<unsigned> (__builtin_ctz (done));
+@@ -1884,7 +1957,11 @@
+         gHost.ready = false;
+         return false;
+       }
++      gUfsCapReg = read32 (gHost.hc, 0x00);
++      gUfsMcqCapReg = read32 (gHost.hc, 0x04);
++      gUfsVerReg = read32 (gHost.hc, 0x08);
+       hostEnableInterrupt ();
++      ensureAsyncThreads ();
+       hostConfigureAutoHibern8 ();
+       hostConfigureWriteBooster ();
+       return true;
+@@ -2175,7 +2252,8 @@
+ }
+ 
+ static IOReturn hostDescIssue (const UfsSlot &slot, uint64_t lba, uint32_t blocks, IOMemoryDescriptor *desc,
+-                               uint64_t descOff, bool isWrite, bool fua, unsigned prds, uint64_t *deadline, uint32_t *scsi)
++                               uint64_t descOff, bool isWrite, bool fua, unsigned prds, uint64_t *deadline, uint32_t *scsi,
++                               bool isAsync = false)
+ {
+   const uint32_t bytes = blocks * 4096U;
+   if (!prds || prds > kMaxPrds || bytes > kXferMax) return kIOReturnBadArgument;
+@@ -2213,7 +2291,7 @@
+   ufsCoherentRelease ();
+   if (!hostInterruptMode ()) hostWrite (0x20, 1);
+   clock_interval_to_deadline (isWrite ? 15000000U : 10000000U, kMicrosecondScale, deadline);
+-  __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
++  if (!isAsync) __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+   gSlotOpcode[slot.index] = ucd[16];
+   __atomic_store_n (&gSlotIssuedAt[slot.index], mach_absolute_time (), __ATOMIC_RELAXED);
+   hostWrite (0x58, slot.bit);
+@@ -2258,7 +2336,7 @@
+     off += ch;
+   }
+   static constexpr unsigned kPipe = 16;
+-  const unsigned slotCap = isWrite ? 8U : kPipe;
++  const unsigned slotCap = isWrite ? NUWA_UFS_WRITE_CAP : kPipe;
+   uint32_t done = 0;
+   int ok = 1;
+   while (done < blocks && ok) {
+@@ -2314,6 +2392,278 @@
+   return ok;
+ }
+ 
++namespace {
++static void asyncEnqueueCb (void (*cb) (void *, int), void *ctx, int err)
++{
++  if (!cb) return;
++  for (;;) {
++    IOLockLock (gAsyncCbLock);
++    const bool ok = nuwa_ufs_cb_ring_push (&gAsyncCbRing, cb, ctx, err);
++    IOLockUnlock (gAsyncCbLock);
++    if (ok) {
++      thread_wakeup ((event_t) (uintptr_t) &gAsyncCbEv);
++      return;
++    }
++    thread_wakeup ((event_t) (uintptr_t) &gAsyncCbEv);
++    IODelay (10);
++  }
++}
++
++static void asyncArmAfterDoorbell (const UfsSlot &slot)
++{
++  nuwa_ufs_pool_mark_async_active (&gAsyncPool, static_cast<int> (slot.entry));
++  __asm__ volatile ("dsb sy" ::: "memory");
++  const uint32_t dbrAfter = read32 (gHost.hc, 0x58);
++  if ((dbrAfter & slot.bit) == 0U) {
++    if (nuwa_ufs_isr_harvest_async (&gAsyncPool, dbrAfter)) {
++      thread_wakeup ((event_t) (uintptr_t) &gAsyncPendingEv);
++    }
++  }
++}
++
++static void asyncFinishSlot (unsigned idx, int err)
++{
++  UfsAsyncSlot &as = gAsyncSlots[idx];
++  UfsAsyncReq *req = as.req;
++  const bool isWrite = as.isWrite;
++  const UfsSlot hw = as.hw;
++  const bool pooled = as.pooled;
++  __atomic_store_n (&gSlotIssuedAt[hw.index], 0ULL, __ATOMIC_RELEASE);
++  __atomic_store_n (&gAsyncSlotActive[idx], 0U, __ATOMIC_RELEASE);
++  as.req = nullptr;
++  as.desc = nullptr;
++  as.deadline = 0ULL;
++  if (err == -ETIMEDOUT) {
++    nuwa_ufs_pool_poison_slot (&gAsyncPool, static_cast<int> (hw.entry), isWrite);
++    __atomic_fetch_add (&gAsyncTimeouts, 1, __ATOMIC_RELAXED);
++  } else {
++    if (isWrite) __atomic_fetch_sub (&gAsyncPool.write_inflight, 1U, __ATOMIC_ACQ_REL);
++    hostSlotGive (hw, pooled);
++  }
++  __atomic_fetch_add (&gAsyncCompleted, 1, __ATOMIC_RELAXED);
++  if (isWrite && err == 0) __atomic_fetch_add (&gZcWrOps, 1, __ATOMIC_RELAXED);
++  else if (!isWrite && err == 0) __atomic_fetch_add (&gZcRdOps, 1, __ATOMIC_RELAXED);
++  if (req && nuwa_ufs_req_group_chunk_done (&req->group, err)) {
++    void (*cb) (void *, int) = req->cb;
++    void *ctx = req->ctx;
++    const int finalErr = __atomic_load_n (&req->group.first_err, __ATOMIC_ACQUIRE);
++    req->cb = nullptr;
++    req->ctx = nullptr;
++    __atomic_store_n (&req->inUse, 0U, __ATOMIC_RELEASE);
++    asyncEnqueueCb (cb, ctx, finalErr);
++  }
++}
++
++static void asyncProcessSlot (unsigned idx)
++{
++  if (idx >= kSlots || !__atomic_load_n (&gAsyncSlotActive[idx], __ATOMIC_ACQUIRE)) return;
++  UfsAsyncSlot &as = gAsyncSlots[idx];
++  const volatile uint32_t *utrd = reinterpret_cast<const volatile uint32_t *> (as.hw.utrd);
++  const volatile uint8_t *rsp = as.hw.ucd + kRspOffset;
++  if (gUfsCoherent) {
++    ufsCoherentAcquire ();
++  } else {
++    if (!gListUncached) cacheCivac (as.hw.utrd, 32);
++    cacheCivac (as.hw.ucd + kRspOffset, 64);
++    ufsCoherentAcquire ();
++  }
++  const uint32_t ocs = utrd[2] & 0xffU;
++  const uint8_t upiuType = rsp[0];
++  const uint8_t upiuFlags = rsp[1];
++  const uint8_t upiuLun = rsp[2];
++  const uint8_t upiuTag = rsp[3];
++  const uint8_t upiuResp = rsp[6];
++  const uint8_t scsiSt = rsp[7];
++  const uint32_t residual = (static_cast<uint32_t> (rsp[12]) << 24) | (static_cast<uint32_t> (rsp[13]) << 16) |
++                            (static_cast<uint32_t> (rsp[14]) << 8) | static_cast<uint32_t> (rsp[15]);
++  const enum nuwa_ufs_res res = nuwa_ufs_validate_response_ex (ocs, upiuType, upiuFlags, upiuLun,
++                                                               upiuTag, static_cast<uint8_t> (as.hw.entry),
++                                                               upiuResp, scsiSt, residual);
++  if (res == NUWA_UFS_RES_RETRY_BUSY && as.retries < NUWA_UFS_MAX_BUSY_RETRIES) {
++    as.retries++;
++    __atomic_fetch_add (&gAsyncRetries, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add (&gBusyRetries, 1, __ATOMIC_RELAXED);
++    uint32_t scsiDummy = 0;
++    as.deadline = 0ULL;
++    if (hostDescIssue (as.hw, as.lba, as.blocks, as.desc, as.descOff, as.isWrite, as.fua,
++                       as.prds, &as.deadline, &scsiDummy, true) == kIOReturnSuccess) {
++      asyncArmAfterDoorbell (as.hw);
++      return;
++    }
++    asyncFinishSlot (idx, -EIO);
++    return;
++  }
++  if (res != NUWA_UFS_RES_OK) {
++    if (nuwa_ufs_should_log_err (&gAsyncPool)) {
++      IOLog ("ShengUfs async err: slot=%u lba=%llu wr=%d ocs=%u type=0x%x flg=0x%x lun=%u tag=%u/%u resp=%u scsi=0x%x res=%u\n",
++             idx, static_cast<unsigned long long> (as.lba), as.isWrite ? 1 : 0, ocs, upiuType, upiuFlags,
++             upiuLun, upiuTag, as.hw.entry, upiuResp, scsiSt, residual);
++    }
++    asyncFinishSlot (idx, -EIO);
++    return;
++  }
++  asyncFinishSlot (idx, 0);
++}
++
++static void asyncWorkerThread (void *, wait_result_t)
++{
++  thread_set_thread_name (current_thread (), "ufs-completion");
++  for (;;) {
++    uint32_t pending = nuwa_ufs_take_pending_async (&gAsyncPool);
++    if (!pending) {
++      assert_wait ((event_t) (uintptr_t) &gAsyncPendingEv, THREAD_UNINT);
++      pending = nuwa_ufs_take_pending_async (&gAsyncPool);
++      if (!pending) {
++        thread_block (THREAD_CONTINUE_NULL);
++        continue;
++      }
++      clear_wait (current_thread (), THREAD_AWAKENED);
++    }
++    while (pending) {
++      const unsigned idx = static_cast<unsigned> (__builtin_ctz (pending));
++      pending &= pending - 1U;
++      asyncProcessSlot (idx);
++    }
++  }
++}
++
++static void asyncCbThread (void *, wait_result_t)
++{
++  thread_set_thread_name (current_thread (), "ufs-cb");
++  for (;;) {
++    struct nuwa_ufs_cb_item item = {};
++    IOLockLock (gAsyncCbLock);
++    const bool got = nuwa_ufs_cb_ring_pop (&gAsyncCbRing, &item);
++    IOLockUnlock (gAsyncCbLock);
++    if (!got) {
++      assert_wait ((event_t) (uintptr_t) &gAsyncCbEv, THREAD_UNINT);
++      IOLockLock (gAsyncCbLock);
++      const bool got2 = nuwa_ufs_cb_ring_pop (&gAsyncCbRing, &item);
++      IOLockUnlock (gAsyncCbLock);
++      if (!got2) {
++        thread_block (THREAD_CONTINUE_NULL);
++        continue;
++      }
++      clear_wait (current_thread (), THREAD_AWAKENED);
++    }
++    if (item.cb) item.cb (item.ctx, item.status);
++  }
++}
++
++static void asyncWatchdogThread (void *, wait_result_t)
++{
++  thread_set_thread_name (current_thread (), "ufs-watchdog");
++  for (;;) {
++    IOSleep (500);
++    if (!gHost.ready || gHostPanic) continue;
++    const uint32_t dbr = read32 (gHost.hc, 0x58);
++    const uint32_t missed = nuwa_ufs_isr_harvest_async (&gAsyncPool, dbr);
++    if (missed) {
++      __atomic_fetch_add (&gAsyncWatchdogHits, static_cast<uint64_t> (__builtin_popcount (missed)), __ATOMIC_RELAXED);
++      thread_wakeup ((event_t) (uintptr_t) &gAsyncPendingEv);
++    }
++    const uint64_t now = mach_absolute_time ();
++    uint32_t active = __atomic_load_n (&gAsyncPool.active_async_mask, __ATOMIC_ACQUIRE);
++    while (active) {
++      const unsigned idx = static_cast<unsigned> (__builtin_ctz (active));
++      active &= active - 1U;
++      if (idx >= kSlots || !__atomic_load_n (&gAsyncSlotActive[idx], __ATOMIC_ACQUIRE)) continue;
++      const uint64_t dl = __atomic_load_n (&gAsyncSlots[idx].deadline, __ATOMIC_ACQUIRE);
++      if (dl && now > dl && nuwa_ufs_pool_claim_timeout (&gAsyncPool, static_cast<int> (idx))) {
++        asyncFinishSlot (idx, -ETIMEDOUT);
++      }
++    }
++  }
++}
++}  // namespace
++
++extern "C" int native_ufs_store_desc_async (int isWriteIn, uint64_t rel, uint32_t blocks,
++                                            IOMemoryDescriptor *desc, uint64_t descOff,
++                                            int cached, void (*cb) (void *ctx, int status), void *ctx)
++{
++  const bool isWrite = isWriteIn != 0;
++  const bool fua = isWrite && !cached;
++  if (!gAsyncEnabled || !gAsyncStarted || !gIrqMode || gHostPanic ||
++      !gUfsCoherent || !gZeroCopy || !gHost.ready || gHost.poisoned ||
++      !gStoreRegionBlocks || !desc || !blocks || !cb) {
++    return -ENOTSUP;
++  }
++  if (isWrite && storeMode () != 2) return -ENOTSUP;
++  if (rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel) return -EINVAL;
++  const uint64_t baseLba = gStoreRegionFirst + rel;
++  if (!hostInWindow (baseLba, blocks)) return -EINVAL;
++  if (blocks > 256U) return -ENOTSUP;
++  const unsigned prds = hostBuildPrdsFromDesc (desc, descOff, static_cast<uint64_t> (blocks) * 4096ULL, nullptr);
++  if (!prds) return -EINVAL;
++  if (isWrite) {
++    uint32_t w = __atomic_load_n (&gAsyncPool.write_inflight, __ATOMIC_ACQUIRE);
++    for (;;) {
++      if (w >= NUWA_UFS_WRITE_CAP) { __atomic_fetch_add (&gAsyncFallback, 1, __ATOMIC_RELAXED); return -EAGAIN; }
++      if (__atomic_compare_exchange_n (&gAsyncPool.write_inflight, &w, w + 1U, false,
++                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
++    }
++  }
++  UfsSlot slot = {};
++  bool pooled = false;
++  if (!hostSlotTryTake (&slot, &pooled)) {
++    if (isWrite) __atomic_fetch_sub (&gAsyncPool.write_inflight, 1U, __ATOMIC_ACQ_REL);
++    __atomic_fetch_add (&gAsyncFallback, 1, __ATOMIC_RELAXED);
++    return -EAGAIN;
++  }
++  UfsAsyncReq *req = nullptr;
++  for (unsigned i = 0; i < kAsyncMaxReqs; ++i) {
++    uint32_t exp = 0;
++    if (__atomic_compare_exchange_n (&gAsyncReqs[i].inUse, &exp, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++      req = &gAsyncReqs[i];
++      break;
++    }
++  }
++  if (!req) {
++    hostSlotGive (slot, pooled);
++    if (isWrite) __atomic_fetch_sub (&gAsyncPool.write_inflight, 1U, __ATOMIC_ACQ_REL);
++    __atomic_fetch_add (&gAsyncFallback, 1, __ATOMIC_RELAXED);
++    return -EAGAIN;
++  }
++  nuwa_ufs_req_group_init (&req->group, 1U);
++  req->cb = cb;
++  req->ctx = ctx;
++  req->totalBlocks = blocks;
++  req->isWrite = isWrite;
++  UfsAsyncSlot &as = gAsyncSlots[slot.entry];
++  as.req = req;
++  as.hw = slot;
++  as.pooled = pooled;
++  as.isWrite = isWrite;
++  as.fua = fua;
++  as.lba = baseLba;
++  as.blocks = blocks;
++  as.desc = desc;
++  as.descOff = descOff;
++  as.prds = prds;
++  as.retries = 0;
++  __atomic_store_n (&as.deadline, 0ULL, __ATOMIC_RELEASE);
++  __atomic_store_n (&gAsyncSlotActive[slot.entry], 1U, __ATOMIC_RELEASE);
++  __atomic_fetch_add (&gDirectCommands, 1, __ATOMIC_RELAXED);
++  __atomic_fetch_add (&gAsyncSubmitted, 1, __ATOMIC_RELAXED);
++  uint32_t scsiDummy = 0;
++  if (hostDescIssue (slot, baseLba, blocks, desc, descOff, isWrite, fua, prds, &as.deadline, &scsiDummy, true) != kIOReturnSuccess) {
++    __atomic_store_n (&gAsyncSlotActive[slot.entry], 0U, __ATOMIC_RELEASE);
++    as.req = nullptr;
++    as.desc = nullptr;
++    as.deadline = 0ULL;
++    req->cb = nullptr;
++    req->ctx = nullptr;
++    __atomic_store_n (&req->inUse, 0U, __ATOMIC_RELEASE);
++    hostSlotGive (slot, pooled);
++    if (isWrite) __atomic_fetch_sub (&gAsyncPool.write_inflight, 1U, __ATOMIC_ACQ_REL);
++    __atomic_fetch_add (&gAsyncFallback, 1, __ATOMIC_RELAXED);
++    return -EIO;
++  }
++  // P0-1: mark active ONLY AFTER hostWrite(0x58) + dsb sy, then check dbrAfter to prevent lost wakeups.
++  asyncArmAfterDoorbell (slot);
++  return 0;
++}
++
+ extern "C" int native_ufs_store_sync (void)
+ {
+   if (storeMode () != 2 || !gStoreRegionBlocks) return 0;
+@@ -3380,7 +3730,7 @@
+   }
+   snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
+             "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
+-            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x rv=%llu/%llu wv=%llu/%llu zc=%llu/%llu",
++            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x rv=%llu/%llu wv=%llu/%llu zc=%llu/%llu cap=0x%x mcq=0x%x ver=0x%x aq=%llu/%llu/%llu/%llu",
+             count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
+             __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
+             static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
+@@ -3395,7 +3745,8 @@
+             __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
+             __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
+             __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED),
+-            count (gReadvBatches), count (gReadvOps), count (gWritevBatches), count (gWritevOps), count (gZcRdOps), count (gZcWrOps));
++            count (gReadvBatches), count (gReadvOps), count (gWritevBatches), count (gWritevOps), count (gZcRdOps), count (gZcWrOps), gUfsCapReg, gUfsMcqCapReg, gUfsVerReg,
++            count (gAsyncSubmitted), count (gAsyncCompleted), count (gAsyncWatchdogHits), count (gAsyncFallback));
+   if (gHost.poisoned && gPoisonSnapshot[0]) {
+     size_t len = strlen (out);
+     if (len + 1 < size) snprintf (out + len, size - len, " %s", gPoisonSnapshot);

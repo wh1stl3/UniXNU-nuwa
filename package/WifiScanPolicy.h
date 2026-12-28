@@ -88,4 +88,14 @@ static inline bool sheng_wifi_scan_on_air(const struct sheng_wifi_air *air, enum
 {
     return sheng_wifi_scan_on_air_ex(air, link, link_ms, held, mhz, count, now_ms, 0u);
 }
+
+// Sparse WPS cache rescan guard (#36): while joined with <= 4 held BSSIDs, allow one full-band
+// on-air scan per SHENG_WIFI_RESCAN_MS even if foreground tile traffic keeps data_active true.
+static inline bool sheng_wifi_sparse_wps_rescan(uint32_t bss_count, enum sheng_wifi_link link, uint64_t link_ms,
+                                                uint64_t last_hw_scan_ms, uint64_t now_ms)
+{
+    if (bss_count > 4u || link != ShengWifiLinkUp || link_ms < SHENG_WIFI_LINK_SETTLE_MS) return false;
+    if (!last_hw_scan_ms) return true;
+    return now_ms >= last_hw_scan_ms && (now_ms - last_hw_scan_ms) >= SHENG_WIFI_RESCAN_MS;
+}
 #endif

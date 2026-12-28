@@ -29,6 +29,7 @@ extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
 extern "C" void nuwa_thermal_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_touch_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_backlight_prewake(void) __attribute__((weak_import));
 extern "C" void nuwa_spmi_lock(void);
 extern "C" void nuwa_spmi_unlock(void);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
@@ -271,6 +272,7 @@ void buttonsThread(void *, wait_result_t) {
         if (missed) {
             __atomic_store_n(&nuwa_buttons_ext[3], db.missed_clicks, __ATOMIC_RELAXED);
             if (missed & kReportPower) {
+                if (&nuwa_backlight_prewake) nuwa_backlight_prewake();
                 nuwa_cpufreq_display_power(true);
                 nuwa_gpu_display_power(true);
                 if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);
@@ -297,6 +299,7 @@ void buttonsThread(void *, wait_result_t) {
                 if (released & (1u << bit)) db.last_release_ns[bit] = now;
             }
             if (newlyPressed & kReportPower) {
+                if (&nuwa_backlight_prewake) nuwa_backlight_prewake();
                 nuwa_cpufreq_display_power(true);
                 nuwa_gpu_display_power(true);
                 if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);
@@ -359,6 +362,7 @@ extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *co
 
 // A synthetic press for unattended tests: the mask (report 2 bits) is held for `ms` milliseconds, then released. Returns false without a sink.
 extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) {
+    if ((mask & kReportPower) && &nuwa_backlight_prewake) nuwa_backlight_prewake();
     void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
     if (!sink) return false;
     sink(gSinkContext, mask);

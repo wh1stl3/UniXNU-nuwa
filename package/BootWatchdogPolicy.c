@@ -164,16 +164,7 @@ static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
    }
   }
  }
- /* Warm-boot fast path: if timed seed already exists, skip redundant 11-dir mkdir/chown/chmod loop. */
- const char *timed_seed_chk="/private/var/db/timed/Library/Preferences/com.apple.timed.plist";
- if(copyout(timed_seed_chk,scratch,strlen(timed_seed_chk)+1)==0) {
-  struct open_args to={.path=scratch,.flags=O_RDONLY|O_NOFOLLOW,.mode=0};
-  if(open(p,&to,&res_chk)==0) {
-   struct close_args cl={.fd=res_chk};
-   (void)sys_close(p,&cl,&res_chk);
-   return;
-  }
- }
+ /* Always ensure locationd and timed directories/plists idempotently (even on warm boot). */
  static const struct {
   const char *path;
   uid_t uid;
@@ -247,7 +238,7 @@ static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
  for(unsigned i=0;i<sizeof(seeds)/sizeof(seeds[0]);++i) {
   int32_t result=0;
   if(copyout(seeds[i].path,scratch,strlen(seeds[i].path)+1)!=0)continue;
-  struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,.mode=0644};
+  struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,.mode=0600};
   if(open(p,&op,&result)==0) {
    int tfd=result;
    if(copyout(seeds[i].xml,scratch+0x100,seeds[i].len)==0) {
@@ -256,7 +247,7 @@ static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
     (void)write(p,&wr,&written);
    }
    struct fchown_args ow={.fd=tfd,.uid=seeds[i].uid,.gid=seeds[i].gid};
-   struct fchmod_args md_arg={.fd=tfd,.mode=0644};
+   struct fchmod_args md_arg={.fd=tfd,.mode=0600};
    struct close_args cl={.fd=tfd};
    (void)fchown(p,&ow,&result);
    (void)fchmod(p,&md_arg,&result);

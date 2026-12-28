@@ -29,6 +29,7 @@
 #include <pexpert/pexpert.h>
 #include "GeniI2c.h"
 #include "LidClamshell.h"
+#include "NuwaWakeRampPolicy.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -79,52 +80,120 @@ volatile uint32_t gLastLit = kPanelDefaultLevel;
 volatile uint32_t gPanelTarget = kPanelDefaultLevel;
 volatile uint32_t gPanelSeq = 0;
 volatile uint32_t gPanelSleepReq = 0;
+volatile uint32_t gPanelPreWakeReq = 0;
 volatile uint32_t gPanelVblankWakeReq = 0;
 volatile uint32_t gPanelWorkerStarted = 0;
 volatile uint64_t gLastPublishAbs = 0;
 
+uint64_t panelNowMs() {
+    uint64_t ns = 0ull;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    return ns / 1000000ull;
+}
+
+int panelWakeHardware() {
+    int wrc = -1;
+    for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+        wrc = nuwa_panel_sleep(false);
+        if (wrc == 0) break;
+        IOSleep(10);
+    }
+    if (wrc != 0) native_backlight_stats[5] = native_backlight_stats[5] + 1;
+    return wrc;
+}
+
 void panelDsiWorker(void *, wait_result_t) {
     uint32_t seenSeq = 0u;
     uint32_t sentLevel = 0xffffffffu;
+    struct nuwa_wake_ramp ramp;
+    nuwa_wake_ramp_init(&ramp);
+    uint64_t preWakeAtMs = 0ull;
     for (;;) {
         const uint32_t curSeq = __atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE);
         const uint32_t sleepReq = __atomic_exchange_n(&gPanelSleepReq, 0u, __ATOMIC_ACQ_REL);
-        if (curSeq == seenSeq && !sleepReq) {
+        const uint32_t preWakeReq = __atomic_exchange_n(&gPanelPreWakeReq, 0u, __ATOMIC_ACQ_REL);
+        uint64_t nowMs = panelNowMs();
+        if (sleepReq && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && &nuwa_panel_sleep) {
+            (void)nuwa_panel_sleep(true);
+            nuwa_wake_ramp_on_panel_sleep(&ramp);
+            preWakeAtMs = 0ull;
+            sentLevel = 0u;
+            continue;
+        }
+        if (preWakeReq && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) &&
+            &nuwa_panel_sleep && (&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping())) {
+            if (panelWakeHardware() == 0) {
+                sentLevel = 0u;
+                nuwa_wake_ramp_on_panel_wake(&ramp, panelNowMs());
+                preWakeAtMs = panelNowMs();
+            }
+            continue;
+        }
+        const uint32_t want = __atomic_load_n(&gPanelTarget, __ATOMIC_ACQUIRE);
+        if (preWakeAtMs != 0ull && (want > 0u || __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE))) {
+            preWakeAtMs = 0ull;
+        }
+        if (preWakeAtMs != 0ull && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && want == 0u &&
+            (nowMs >= preWakeAtMs) && (nowMs - preWakeAtMs) >= 2000ull && &nuwa_panel_sleep) {
+            (void)nuwa_panel_sleep(true);
+            nuwa_wake_ramp_on_panel_sleep(&ramp);
+            preWakeAtMs = 0ull;
+            sentLevel = 0u;
+            continue;
+        }
+        const bool needStep = (ramp.active != 0u) || (ramp.pending_wake != 0u && want > 0u);
+        const bool needVblank = (want > 0u && __atomic_load_n(&gPanelVblankWakeReq, __ATOMIC_ACQUIRE) != 0u);
+        if (curSeq == seenSeq && !needStep && !needVblank && preWakeAtMs == 0ull) {
             assert_wait((event_t)&gPanelSeq, THREAD_UNINT);
             if (__atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE) == seenSeq &&
-                __atomic_load_n(&gPanelSleepReq, __ATOMIC_ACQUIRE) == 0u) {
+                __atomic_load_n(&gPanelSleepReq, __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&gPanelPreWakeReq, __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&gPanelVblankWakeReq, __ATOMIC_ACQUIRE) == 0u) {
                 thread_block(THREAD_CONTINUE_NULL);
             } else {
                 clear_wait(current_thread(), THREAD_AWAKENED);
             }
             continue;
         }
-        if (sleepReq && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && &nuwa_panel_sleep) {
-            (void)nuwa_panel_sleep(true);
-            sentLevel = 0u;
-            continue;
-        }
         seenSeq = curSeq;
-        const uint32_t want = __atomic_load_n(&gPanelTarget, __ATOMIC_ACQUIRE);
-        if (want == sentLevel && !__atomic_load_n(&gPanelVblankWakeReq, __ATOMIC_ACQUIRE)) continue;
         if (want > 0u && &nuwa_panel_sleep && (&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping())) {
-            int wrc = -1;
-            for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
-                wrc = nuwa_panel_sleep(false);
-                if (wrc == 0) break;
-                IOSleep(10);
+            if (panelWakeHardware() == 0) {
+                sentLevel = 0u;
+                nuwa_wake_ramp_on_panel_wake(&ramp, panelNowMs());
+                preWakeAtMs = 0ull;
             }
-            if (wrc != 0) native_backlight_stats[5] = native_backlight_stats[5] + 1;
         }
-        if (nuwa_panel_level && nuwa_panel_level(want) == 0) {
-            sentLevel = want;
-            native_backlight_stats[2] = (int32_t)want;
-            native_backlight_stats[15] = native_backlight_stats[15] + 1;
-        } else {
-            native_backlight_stats[5] = native_backlight_stats[5] + 1;
+        nowMs = panelNowMs();
+        uint32_t nextDelayMs = 0u;
+        const uint32_t stepLevel = nuwa_wake_ramp_step(&ramp, want, nowMs, &nextDelayMs);
+        if (stepLevel != sentLevel) {
+            if (nuwa_panel_level && nuwa_panel_level(stepLevel) == 0) {
+                sentLevel = stepLevel;
+                native_backlight_stats[2] = (int32_t)stepLevel;
+                native_backlight_stats[15] = native_backlight_stats[15] + 1;
+            } else {
+                native_backlight_stats[5] = native_backlight_stats[5] + 1;
+            }
         }
-        if (want > 0u && __atomic_exchange_n(&gPanelVblankWakeReq, 0u, __ATOMIC_ACQ_REL)) {
+        if (stepLevel > 0u && __atomic_exchange_n(&gPanelVblankWakeReq, 0u, __ATOMIC_ACQ_REL)) {
             if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);
+        }
+        uint32_t waitMs = nextDelayMs;
+        if (waitMs == 0u && preWakeAtMs != 0ull && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && want == 0u) {
+            const uint64_t age = (nowMs >= preWakeAtMs) ? (nowMs - preWakeAtMs) : 2000ull;
+            waitMs = (age < 2000ull) ? static_cast<uint32_t>(2000ull - age) : 1u;
+        }
+        if (waitMs > 0u) {
+            uint64_t deadline = 0ull;
+            clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+            assert_wait_deadline((event_t)&gPanelSeq, THREAD_UNINT, deadline);
+            if (__atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE) != seenSeq ||
+                __atomic_load_n(&gPanelSleepReq, __ATOMIC_ACQUIRE) != 0u ||
+                __atomic_load_n(&gPanelPreWakeReq, __ATOMIC_ACQUIRE) != 0u) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+            }
         }
     }
 }
@@ -834,6 +903,14 @@ extern "C" void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, in
     if (lastReq) *lastReq = (uint32_t)native_backlight_request[0];
     if (lastWr) *lastWr = (uint32_t)native_backlight_stats[2];
     if (hz120Rc) *hz120Rc = 3;
+}
+
+extern "C" void nuwa_backlight_prewake(void) {
+    if (gPanel && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) &&
+        &nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()) {
+        __atomic_store_n(&gPanelPreWakeReq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gPanelSeq);
+    }
 }
 
 extern "C" void nuwa_backlight_force(uint32_t level) {

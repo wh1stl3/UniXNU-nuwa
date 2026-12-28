@@ -1,0 +1,77 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -56,6 +56,7 @@
+ int native_ufs_store_writev(const NativeUfsStoreWriteRun *, uint32_t, int) __attribute__((weak_import));
+ int native_ufs_store_read_desc(uint64_t, uint32_t, IOMemoryDescriptor *, uint64_t) __attribute__((weak_import));
+ int native_ufs_store_write_desc(uint64_t, uint32_t, IOMemoryDescriptor *, uint64_t, int) __attribute__((weak_import));
++int native_ufs_store_desc_async(int, uint64_t, uint32_t, IOMemoryDescriptor *, uint64_t, int, void (*)(void *, int), void *) __attribute__((weak_import));
+ int native_ufs_store_sync(void) __attribute__((weak_import));
+ unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
+ // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
+@@ -723,6 +724,66 @@
+   if (direct) {
+     ++inflight;
+     IOLockUnlock(gate);
++    // True cross-thread async zero-copy path for reads only (#33 Stage 1).
++    // Writes stay on directReadWrite() (now 16-slot zero-copy) to avoid cross-thread IORWLockUnlock.
++    const bool outReq = buffer->getDirection() == kIODirectionOut;
++    if (!outReq && &native_ufs_store_desc_async && (block * 512 & 4095) == 0 &&
++        (bytes & 4095) == 0 && bytes >= 4096 && bytes <= 1048576) {
++      const uint64_t first = (block * 512) / 4096;
++      const uint32_t pages = static_cast<uint32_t>(bytes / 4096);
++      bool okAsync = overlay.active && first + pages <= overlay.pages;
++      for (uint32_t i = 0; okAsync && i < pages; ++i) {
++        if (!overlay.has(first + i)) okAsync = false;
++      }
++      if (okAsync) {
++        struct AsyncBioCtx {
++          volatile uint32_t inUse;
++          NativeRamBlock *self;
++          IOStorageCompletion comp;
++          uint64_t bytes, entered;
++          uint32_t pages;
++        };
++        static AsyncBioCtx sCtxPool[32];
++        AsyncBioCtx *ac = nullptr;
++        for (unsigned i = 0; i < 32; ++i) {
++          uint32_t exp = 0;
++          if (__atomic_compare_exchange_n(&sCtxPool[i].inUse, &exp, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            ac = &sCtxPool[i];
++            break;
++          }
++        }
++        if (ac) {
++          ac->self = this;
++          ac->comp = *completion;
++          ac->bytes = bytes;
++          ac->entered = entered;
++          ac->pages = pages;
++          const int arc = native_ufs_store_desc_async(
++              0, persist::pageBlock(overlay.pages, first), pages, buffer, 0, 0,
++              [](void *p, int err) {
++                AsyncBioCtx *c = static_cast<AsyncBioCtx *>(p);
++                NativeRamBlock *self = c->self;
++                const IOReturn st = (err == 0) ? kIOReturnSuccess : kIOReturnIOError;
++                const uint64_t actual = (st == kIOReturnSuccess) ? c->bytes : 0;
++                if (st == kIOReturnSuccess) __atomic_fetch_add(&native_data_persist_loaded, c->pages, __ATOMIC_RELAXED);
++                const uint64_t spent = mach_absolute_time() - c->entered;
++                __atomic_fetch_add(&native_data_io_reads, 1, __ATOMIC_RELAXED);
++                __atomic_fetch_add(&native_data_io_read_bytes, c->bytes, __ATOMIC_RELAXED);
++                __atomic_fetch_add(&native_data_io_read_ticks, spent, __ATOMIC_RELAXED);
++                __atomic_fetch_add(&native_ram_block_reads, 1, __ATOMIC_RELAXED);
++                if (st) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
++                IOStorageCompletion comp = c->comp;
++                __atomic_store_n(&c->inUse, 0U, __ATOMIC_RELEASE);
++                IOLockLock(self->gate);
++                if (!--self->inflight && !self->online) IOLockWakeup(self->gate, &self->inflight, false);
++                IOLockUnlock(self->gate);
++                comp.action(comp.target, comp.parameter, st, actual);
++              }, ac);
++          if (arc == 0) return kIOReturnSuccess;
++          __atomic_store_n(&ac->inUse, 0U, __ATOMIC_RELEASE);
++        }
++      }
++    }
+     uint64_t done = 0, waited = gated - entered;
+     const IOReturn result = directReadWrite(buffer, block * 512, bytes, &done, &waited);
+     const uint64_t spent = mach_absolute_time() - entered;

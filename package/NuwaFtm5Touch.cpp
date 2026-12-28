@@ -48,6 +48,7 @@ extern "C" void nuwa_panel_touch_wake(void) __attribute__((weak_import));
 extern "C" void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1) __attribute__((weak_import));
 extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
 extern "C" void nuwa_cpufreq_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_backlight_prewake(void) __attribute__((weak_import));
 extern "C" void nuwa_gpu_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_thermal_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_cpufreq_wake(void) __attribute__((weak_import));
@@ -980,6 +981,7 @@ void touchThread(void *, wait_result_t) {
                     }
                 }
                 if (emitWake) {
+                    if (&nuwa_backlight_prewake) nuwa_backlight_prewake();
                     if (&nuwa_cpufreq_display_power) nuwa_cpufreq_display_power(true);
                     if (&nuwa_gpu_display_power) nuwa_gpu_display_power(true);
                     if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);

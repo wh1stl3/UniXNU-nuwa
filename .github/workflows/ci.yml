@@ -57,6 +57,10 @@ jobs:
           run_test test_nuwa_haptics_host tests/test_nuwa_haptics_host.c
           run_test test_nuwa_rest_policy_host tests/test_nuwa_rest_policy_host.c
           run_test test_nuwa_touch_edge_host tests/test_nuwa_touch_edge_host.c
+          run_test test_nuwa_wake_ramp_host tests/test_nuwa_wake_ramp_host.c
+          run_test test_nuwa_wifi_scan_cursor_host tests/test_nuwa_wifi_scan_cursor_host.c
+          run_test test_nuwa_ufs_async_host tests/test_nuwa_ufs_async_host.c -Ipackage/nuwa-ufs -pthread
+          run_test test_nuwa_perf_thermal_policy_host tests/test_nuwa_perf_thermal_policy_host.c
           rm -f /tmp/nuwa_ci_test
 
       - name: Hygiene and privacy checks

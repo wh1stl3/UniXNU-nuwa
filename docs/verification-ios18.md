@@ -5,8 +5,8 @@
 ## 镜像与构建基线
 
 - 目标机型：Xiaomi 13 Pro (`nuwa` / `SM8550`)，OS 配置：`ios-18.6.2-22G100`（`iPhone14,3` / `D64AP`）
-- 当前干净镜像：`.cache/vendor_boot_ios18_wave2_final.img`（`96 MiB`，SHA-256 `4975a2e3c8cfc943eb7761ec4741470277c61503bdfc50ee46a879af4464bb9a`）
-- GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（`CDHash=2546b2ef56b0cc384ee9a82d269ffdd5213e732e`，`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=26234765`）
+- 当前干净镜像：`.cache/vendor_boot_ios18_w3_perf.img`（`96 MiB`，SHA-256 `7ef749e869cea16dcb1316acfd55c8710e3ef81752ea6b4a1464cdeed08f776c`）
+- GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（PR `#138` A740 片上 GMEM 提升默认开启，`CDHash=29b6be6b9e9d404d3682e1b44a6433cca0cbe2f6`，`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=26234765`）
 - 验证槽位：仅 `slot b`（`<nuwa-serial>`，严禁触碰 `slot a`）
 
 ## 已实机闭环核心指标
@@ -35,7 +35,14 @@
 
 （注：`settings_repeat` `trace-dump` 在串口收尾时超时，实时 `COM5 fps` 采样完整记录。）
 
-## 主机 C 单测门禁（ASan+UBSan+`-Wall -Wextra -Werror`，12/12 `PASS`）
+## 2026-12-28 下一轮推进补充验收（Wave 1 `#41`/`#36` + Wave 2 `#33` + Wave 3 `#35`）
+
+- **`#41` 熄屏 ≥3s 唤醒渐亮**：`NuwaWakeRampPolicy.h` + `NuwaPanelProbe.cpp`（`DISPON` 前显式 `DBV=0`）+ `AppleARMBacklight.cpp`（电源键/TTW 提前异步预唤醒 + 200 ms Q16 二次 ease-out 斜坡 + 2s 兜底重睡）。实机验证 `<3s` 与 `>5s` 熄/亮屏：`PANEL slp=0/2/2/0 dbv=555/328`、`slp_err=0`、`cpy=0`、`SLEEP spur=0 rc=0`。
+- **`#33` UFS 4.0 阶段 1 真异步并发**：`NuwaUfsAsyncCore.h` + `ShengUfs-nuwa-async-queue.patch` + `RamBlock-nuwa-async-io.patch`（`hostWrite(0x58)` 后置 `mark_async_active` + `dbrAfter` 补收割、同步 `gOutstanding` 分离、看门狗 CAS 互斥、独立 `ufs-cb` 回调线程解耦、读真异步 / 写 16 槽零拷贝、`kUfsAdaptiveSpinBusySlots=6`）。实机 **`aq=22006/22006/2/0`**、`zc=22020/30837`、`poison=0/0/0`、`coh=1/1`、`DATA er=0`、`COM5` 上线 **`23.5s`**；只读实测硬件寄存器 **`cap=0x3587031f`（`MCQS=0`）、`mcq=0x0`、`ver=0x400`**。
+- **`#36` R1+R2 Wi-Fi 定位链**：`NuwaLocationdShim.m` 源码化重编落盘验证 **`[nuwa-loc] pid=66 uid=0 cls=1 hooked=2 loc_en=1 wifi_loc=1 wifi_svc=1`**；`WifiNet.cpp` `kChannelsInfo (207)` + 16 槽带锁游标 + 稀疏缓存防饿死重扫 + `caller_tag` 保留后 **`bss=3→10`、`sc=10/0/t3:0/pc:8/air:2/r11:94/p:44`**；设置定位开关开启、地图状态栏亮起实心白色定位箭头（`➤`），蓝点收敛待后续排查 WPS 响应。
+- **`#35` Wave 3 性能与 120s 深度睡眠**：启用 `NativeMetal` PR `#138`（`GPUL=644/0/0/0`）+ `ThermalPolicy.h` 平滑热控/OPP 滑翔器。4 轨 `HOME_SWIPE10X_post_w3` `REPEAT` **`avg=107.91 fps`（较 `99.94` +8.0%）、`p50=8.27 ms`、`p95=16.55 ms`、`p99=16.82 ms`（较 `33.11` 砍半）、`1%low=59.46 fps`、`seg#8=115.2 fps` 且 `>=3x=0.0%`**。120s 熄屏深度睡眠 `SLEEP st=1 phase=1 entries=2 pwr_wakes=2 asleep_ms=182679 spur=0 rc=0`、`THERM 40.8/41.2/41.0°C`、`BAT 100% / 4462 mV / ma=0`、`crashes=0`、`LAST_HANG none`。
+
+## 主机 C 单测门禁（ASan+UBSan+`-Wall -Wextra -Werror`，16/16 `PASS`）
 
 - `test_battery_wake_policy_host.c`
 - `test_nuwa_audio_guard_host.c`（链接 `package/NuwaCs35l41.c -lm`）
@@ -49,3 +56,7 @@
 - `test_nuwa_haptics_host.c`
 - `test_nuwa_rest_policy_host.c`
 - `test_nuwa_touch_edge_host.c`
+- `test_nuwa_wake_ramp_host.c`
+- `test_nuwa_wifi_scan_cursor_host.c`
+- `test_nuwa_ufs_async_host.c`（`-Ipackage/nuwa-ufs -pthread`）
+- `test_nuwa_perf_thermal_policy_host.c`

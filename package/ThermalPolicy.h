@@ -464,4 +464,101 @@ static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
     return out;
 }
 
+/* Wave 3 (#35): Smooth thermal pressure level slew with 2-sample debounce for L1..2 rise,
+ * 500 ms cooldown step-down (-1 level), and zero-delay jump for L3+ safety emergencies. */
+static inline uint32_t nuwa_thermal_level_slew_step(
+    uint32_t current_level,
+    uint32_t raw_level,
+    uint32_t *pending_level,
+    uint32_t *pending_count,
+    uint64_t *last_drop_ms,
+    uint64_t now_ms)
+{
+    if (raw_level >= 3u) {
+        if (pending_level) *pending_level = raw_level;
+        if (pending_count) *pending_count = 0u;
+        return (raw_level > current_level) ? raw_level : current_level;
+    }
+    if (raw_level > current_level) {
+        if (pending_level && pending_count) {
+            if (*pending_level == raw_level) {
+                (*pending_count)++;
+            } else {
+                *pending_level = raw_level;
+                *pending_count = 1u;
+            }
+            if (*pending_count >= 2u) {
+                *pending_count = 0u;
+                return raw_level;
+            }
+            return current_level;
+        }
+        return raw_level;
+    }
+    if (pending_count) *pending_count = 0u;
+    if (pending_level) *pending_level = raw_level;
+    if (raw_level < current_level) {
+        if (last_drop_ms && *last_drop_ms != 0ull && now_ms >= *last_drop_ms &&
+            (now_ms - *last_drop_ms) < 500ull) {
+            return current_level;
+        }
+        if (last_drop_ms) *last_drop_ms = now_ms;
+        return current_level - 1u;
+    }
+    return current_level;
+}
+
+/* Wave 3 (#35): +/-1 OPP per 500 ms smooth cap glider (emergency drops immediately to target). */
+static inline uint32_t nuwa_opp_cap_slew_step(
+    uint32_t current_cap,
+    uint32_t target_cap,
+    uint32_t floor_opp,
+    uint32_t top_opp,
+    int emergency,
+    uint64_t *last_step_ms,
+    uint64_t now_ms)
+{
+    if (floor_opp > top_opp) floor_opp = top_opp;
+    if (target_cap < floor_opp) target_cap = floor_opp;
+    if (target_cap > top_opp) target_cap = top_opp;
+    if (current_cap < floor_opp) current_cap = floor_opp;
+    if (current_cap > top_opp) current_cap = top_opp;
+    if (emergency && target_cap < current_cap) {
+        if (last_step_ms) *last_step_ms = now_ms;
+        return target_cap;
+    }
+    if (target_cap == current_cap) return current_cap;
+    if (last_step_ms && *last_step_ms != 0ull && now_ms >= *last_step_ms &&
+        (now_ms - *last_step_ms) < 500ull) {
+        return current_cap;
+    }
+    if (last_step_ms) *last_step_ms = now_ms;
+    return (target_cap < current_cap) ? (current_cap - 1u) : (current_cap + 1u);
+}
+
+/* Wave 3 (#35): Record a GPU DCVS sample, clearing stale history after a >=50 ms idle gap
+ * so the first active frame's busy% is never diluted by idle polling windows. */
+static inline void nuwa_gpu_dcvs_span_record(
+    uint64_t *busy_hist,
+    uint64_t *ns_hist,
+    unsigned hist_len,
+    unsigned *hist_idx,
+    uint64_t span_ns,
+    uint64_t busy_ns)
+{
+    if (!busy_hist || !ns_hist || !hist_idx || hist_len == 0u) return;
+    if (span_ns >= 50000000ull) {
+        for (unsigned i = 0u; i < hist_len; ++i) {
+            busy_hist[i] = 0ull;
+            ns_hist[i] = 16000000ull;
+        }
+        *hist_idx = 0u;
+    }
+    if (busy_ns > span_ns) busy_ns = span_ns;
+    const unsigned idx = (*hist_idx) % hist_len;
+    busy_hist[idx] = busy_ns;
+    ns_hist[idx] = span_ns ? span_ns : 16000000ull;
+    *hist_idx = (idx + 1u) % hist_len;
+}
+
 #endif

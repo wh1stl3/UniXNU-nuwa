@@ -502,6 +502,15 @@ extern "C" int nuwa_panel_sleep(bool sleep) {
                 }
             }
             if (rc == 0) {
+                /* Force DBV=0 before DISPON (0x29) so the panel never flashes the prior brightness. */
+                const nuwa_panel::DcsCmd cmdZero = nuwa_panel::makeBrightnessCmd(0u);
+                rc = sendSequence(dsi, &cmdZero, 1u);
+                if (rc == 0) {
+                    gLastLevel = 0u;
+                    nuwa_panel_stats[26] = 0u;
+                }
+            }
+            if (rc == 0) {
                 rc = sendSequence(dsi, &cmdOn, 1u);
             }
             if (rc == 0) {
