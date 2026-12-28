@@ -2290,7 +2290,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             } else {
                 thread_block(THREAD_CONTINUE_NULL);
             }
-        } else if (boostAbs && &native_hid_input_events && cur < kGpuTop) {
+        } else if (boostAbs && &native_hid_input_events) {
             const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&gGpuDcvsWantInputWake, 1u, __ATOMIC_SEQ_CST);
             const uint32_t hidNow = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];

@@ -1,0 +1,48 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7569,5 +7569,37 @@
+ 	native_gpu_addon_files = (int)count;
+ 	vfs_context_t ctx = vfs_context_current();
++	/* Warm-boot .addon-digest fast-path (#9): skip 39x inflate + 69 MiB APFS readback
++	 * when NGPUADD2 digest matches /private/var/ngpu/.addon-digest and key files exist. */
++	uint64_t nuwa_digest = 14695981039346656037ULL;
++	for (uint64_t di = 0; di < bytes; di += 16ULL) {
++		nuwa_digest ^= (uint64_t)addon[di];
++		nuwa_digest *= 1099511628211ULL;
++	}
++	nuwa_digest ^= total; nuwa_digest *= 1099511628211ULL;
++	nuwa_digest ^= (uint64_t)count; nuwa_digest *= 1099511628211ULL;
++	char stamp_want[64], stamp_have[64];
++	int stamp_len = snprintf(stamp_want, sizeof(stamp_want), "NGPUADD2:%u:%llu:%016llx\n",
++	    count, (unsigned long long)total, (unsigned long long)nuwa_digest);
++	if (stamp_len > 0 && (size_t)stamp_len < sizeof(stamp_want)) {
++		vnode_t svp = NULLVP;
++		if (!vnode_open("/private/var/ngpu/.addon-digest", O_RDONLY, 0, 0, &svp, ctx) && svp) {
++			int resid = 0;
++			memset(stamp_have, 0, sizeof(stamp_have));
++			int rderr = vn_rdwr(UIO_READ, svp, stamp_have, (int)stamp_len, 0, UIO_SYSSPACE, 0,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			vnode_close(svp, FREAD, ctx);
++			if (!rderr && resid == 0 && !memcmp(stamp_have, stamp_want, (size_t)stamp_len)) {
++				vnode_t chk = NULLVP;
++				if (!vnode_open("/private/var/ngpu/addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
++				    O_RDONLY, 0, 0, &chk, ctx) && chk) {
++					vnode_close(chk, FREAD, ctx);
++					native_gpu_addon_same = (int)count;
++					native_gpu_addon_written = 0;
++					return;
++				}
++			}
++		}
++	}
+ 	char path[192];
+ 	at = 24;
+ 	for (uint32_t i = 0; i < count; ++i) {
+@@ -7601,3 +7633,7 @@
+ 		at += (packed + 7) & ~7ULL;
+ 	}
++	if (native_gpu_addon_failed == 0 && stamp_len > 0 && (size_t)stamp_len < sizeof(stamp_want)) {
++		(void)native_gpu_addon_write("/private/var/ngpu/.addon-digest",
++		    (const uint8_t *)stamp_want, (uint64_t)stamp_len, 0644, ctx);
++	}
+ }

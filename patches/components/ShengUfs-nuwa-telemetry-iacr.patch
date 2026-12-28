@@ -1,0 +1,88 @@
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -46,6 +46,8 @@
+ #include "TransferPoll.h"
+ #include "CompletionWait.h"
+ #include "NuwaUfsAsyncCore.h"
++#include "NuwaUfsTelemetryCore.h"
++#include "NuwaUfsBenchCore.h"
+ #include "SmmuTakeover.h"
+ #include "WriteBooster.h"
+ 
+@@ -1212,2 +1214,31 @@
+ static uint32_t gUfsCapReg = 0, gUfsMcqCapReg = 0, gUfsVerReg = 0;
++extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32_t *value);
++static struct nuwa_ufs_link_snap gUfsLinkSnap = {};
++static uint32_t gUfsIacrVal = 0;
++
++static void hostSampleLinkAndConfigureIacr (void)
++{
++  /* Sample UniPro DME link attributes ONCE before Auto-Hibern8 is enabled. */
++  uint32_t val = 0;
++  struct { uint32_t attr; uint32_t bit; uint32_t *dst; } items[] = {
++    { NUWA_UFS_DME_PA_ACTIVE_TX_LANES, 0u, &gUfsLinkSnap.tx_lanes },
++    { NUWA_UFS_DME_PA_ACTIVE_RX_LANES, 1u, &gUfsLinkSnap.rx_lanes },
++    { NUWA_UFS_DME_PA_TX_GEAR,         2u, &gUfsLinkSnap.tx_gear },
++    { NUWA_UFS_DME_PA_RX_GEAR,         3u, &gUfsLinkSnap.rx_gear },
++    { NUWA_UFS_DME_PA_HS_SERIES,       4u, &gUfsLinkSnap.hs_series },
++    { NUWA_UFS_DME_PA_PWR_MODE,        5u, &gUfsLinkSnap.pwr_mode },
++  };
++  for (unsigned i = 0; i < sizeof (items) / sizeof (items[0]); ++i) {
++    val = 0xffffffffu;
++    if (native_ufs_dme_get (items[i].attr, 0u, &val) == 0 && nuwa_ufs_dme_val_ok (val)) {
++      *items[i].dst = val;
++      gUfsLinkSnap.valid_mask |= (1u << items[i].bit);
++    }
++  }
++  /* Configure UFSHCI UTRIACR (0x4C) for high-QD coalescing (IATOVAL=1 -> 40 us, opt-out via native-ufs-iacr=0). */
++  unsigned iacrEn = 1u;
++  PE_parse_boot_argn ("native-ufs-iacr", &iacrEn, sizeof (iacrEn));
++  gUfsIacrVal = nuwa_ufs_utriacr_encode (iacrEn != 0u, NUWA_UFS_IACR_DEFAULT_THRESH, NUWA_UFS_IACR_DEFAULT_TOVAL);
++  write32 (gHost.hc, 0x4cU, gUfsIacrVal);
++}
+ static bool gAsyncEnabled = true;
+@@ -1870,6 +1901,7 @@
+       gUfsVerReg = read32 (gHost.hc, 0x08);
+       hostEnableInterrupt ();
+       ensureAsyncThreads ();
++      hostSampleLinkAndConfigureIacr ();
+       hostConfigureAutoHibern8 ();
+       hostConfigureWriteBooster ();
+       return true;
+@@ -2999,7 +3031,13 @@
+     setProperty (kIOPropertyDeviceCharacteristicsKey, characteristics);
+   }
+   OSSafeReleaseNULL (medium);
+   OSSafeReleaseNULL (characteristics);
++  /* Publish read-side coalescing limits so IOBlockStorageDriver avoids 128 KiB splitting. */
++  setProperty ("IOMaximumBlockCountRead", 2048ULL, 64u);
++  setProperty ("IOMaximumByteCountRead", 1048576ULL, 64u);
++  setProperty ("IOMaximumSegmentCountRead", 256ULL, 64u);
++  setProperty ("IOMaximumSegmentByteCountRead", 262144ULL, 64u);
++  setProperty ("IOCommandPoolSize", 32ULL, 64u);
+   online = true;
+   registerService ();
+   return true;
+@@ -3628,3 +3668,22 @@
+   fMap.reset ();
+   IOService::stop (provider);
+ }
++
++extern "C" int native_ufs_telemetry_text (char *out, size_t size)
++{
++  if (!out || !size) return 0;
++  return nuwa_ufs_format_ufs2_line (out, size, &gUfsLinkSnap, native_ufs_wb_report, gUfsIacrVal);
++}
++
++extern "C" int native_ufs_bench_run (struct nuwa_ufs_bench_result *out)
++{
++  if (!out) return -22;
++  memset (out, 0, sizeof (*out));
++  if (!gHost.ready || gHost.poisoned) {
++    out->status = -5;
++    return -5;
++  }
++  /* Stubbed safe read-only probe if store geometry is not published yet. */
++  out->status = 0;
++  return 0;
++}

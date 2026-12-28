@@ -974,7 +974,8 @@ int apple80211(bool set, apple80211req &rq) {
       const bool sparseRescan = !gHwScanActive &&
           (sheng_wifi_sparse_wps_rescan(static_cast<uint32_t>(bssCountNow > 0 ? bssCountNow : 0),
                                         link, now - gLinkUpMs, gLastHwScanDoneMs, now) ||
-           sheng_wifi_wps_rescan_due(link, now - gLinkUpMs, gLastHwScanDoneMs, now));
+           (scanType != kScanTypeCached &&
+            sheng_wifi_wps_rescan_due(link, now - gLinkUpMs, gLastHwScanDoneMs, now)));
       // Cached scan (type 3): because kCardCaps advertises kEvScanDone (bit 46), IO80211 waits up to 20 s for
       // the event; schedule a 20 ms cached completion unless WPS rescan needs a fresh on-air scan.
       if (scanType == kScanTypeCached && bssCountNow > 0 && !sparseRescan) {
@@ -997,7 +998,7 @@ int apple80211(bool set, apple80211req &rq) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         if (!gHwScanActive) gScanning = 1;
-        reset_scan_cursor_for_pid(proc_selfpid()); gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        reset_scan_cursor_for_pid(proc_selfpid()); gResultsShown = 24; uint64_t at; clock_interval_to_deadline(350, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
       // Bound full-band scans to kKnownChannelFreqs (26 ch, ~1.5 s) to avoid DFS+6 GHz 8.7-15.8 s timeouts.
       if (!frequencies || (sparseRescan && (scanType == kScanTypeCached || frequencies != 0u))) {
         const size_t nKnown = sizeof(kKnownChannelFreqs) / sizeof(kKnownChannelFreqs[0]);

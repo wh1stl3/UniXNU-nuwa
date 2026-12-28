@@ -137,3 +137,6 @@ nuwa-jetsam-4k-guard.patch
 nuwa-x3-dual-gate-sched.patch
 nuwa-vm-preheat-64k.patch
 nuwa-connectivity-tg-isolation.patch
+nuwa-perf-strip-dev-overhead.patch
+nuwa-arm64-tlbirange.patch
+nuwa-addon-digest-fastpath.patch

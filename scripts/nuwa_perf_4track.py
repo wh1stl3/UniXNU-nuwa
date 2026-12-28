@@ -227,6 +227,32 @@ def analyze_trace(label: str, doc: dict, seg_gap_ms: float = 200.0, tail_ms: flo
     for idx, st in per_seg:
         if st["n"] > 0:
             print(f"    seg#{idx}: n={st['n']} avg={st['avg_fps']:.1f}fps p50={st['p50_ms']:.2f}ms max={st['max_ms']:.2f}ms 1x={st['pct_1x']}% 2x={st['pct_2x']}% >=3x={st['pct_3x']}%")
+    # Correlate 2x/3x long frames with nearest prior gpu / cpu_dvfs events
+    gpu_evs = sorted((e["ts"], e.get("name", ""), e.get("args", {})) for e in evs if e["cat"] == "gpu")
+    dvfs_evs = sorted((e["ts"], e.get("name", ""), e.get("args", {})) for e in evs if e["cat"] == "cpu_dvfs")
+    slow_frames = []
+    for i in range(1, len(dpu)):
+        dt_ms = (dpu[i] - dpu[i - 1]) / 1000.0
+        if 9.5 < dt_ms <= 150.0:
+            t_cur = dpu[i]
+            g_last = None
+            for gt, gn, ga in gpu_evs:
+                if gt <= t_cur:
+                    g_last = (round((t_cur - gt) / 1000.0, 1), gn, ga)
+                else:
+                    break
+            d_last = None
+            for dt_ts, dn, da in dvfs_evs:
+                if dt_ts <= t_cur:
+                    d_last = (round((t_cur - dt_ts) / 1000.0, 1), dn, da)
+                else:
+                    break
+            slow_frames.append((round(dt_ms, 2), g_last, d_last))
+    if slow_frames:
+        top_slow = sorted(slow_frames, key=lambda x: x[0], reverse=True)[:5]
+        print(f"  SLOW_FRAMES(9.5..150ms): count={len(slow_frames)} top5:")
+        for dt_ms, gl, dl in top_slow:
+            print(f"    dt={dt_ms:.2f}ms gpu={gl} dvfs={dl}")
     return res
 
 
@@ -290,6 +316,46 @@ def run_home_swipe10x(sp, out_path: Path | None) -> tuple[dict, dict, dict]:
     return doc, st0, st1
 
 
+def run_today_swipe(sp, out_path: Path | None) -> tuple[dict, dict, dict]:
+    """Swipe from Home page 1 into Today View and scroll vertically."""
+    send_fire(sp, "key home 100", 0.6)
+    st0 = get_disp_state(sp)
+    send_fire(sp, "trace-start", 0.15)
+    # Enter Today View
+    send_fire(sp, "swipe 200 1600 1240 1600 260", 0.90)
+    # Scroll up/down inside Today View
+    for i in range(4):
+        if i % 2 == 0:
+            send_fire(sp, "swipe 720 2200 720 900 260", 0.75)
+        else:
+            send_fire(sp, "swipe 720 900 720 2200 260", 0.75)
+    # Exit back to Home
+    send_fire(sp, "swipe 1240 1600 200 1600 260", 0.80)
+    send_fire(sp, "trace-stop", 0.15)
+    doc = dump_trace(sp, out_path)
+    st1 = get_disp_state(sp)
+    return doc, st0, st1
+
+
+def run_app_library_swipe(sp, out_path: Path | None) -> tuple[dict, dict, dict]:
+    """Swipe past last Home page into App Library and page back/forth."""
+    send_fire(sp, "key home 100", 0.6)
+    # Advance to page 2 (assuming 2 home pages; extra swipe hits App Library)
+    send_fire(sp, "swipe 1180 1600 260 1600 220", 0.55)
+    st0 = get_disp_state(sp)
+    send_fire(sp, "trace-start", 0.15)
+    for i in range(6):
+        if i % 2 == 0:
+            send_fire(sp, "swipe 1180 1600 260 1600 240", 0.85)
+        else:
+            send_fire(sp, "swipe 260 1600 1180 1600 240", 0.85)
+    send_fire(sp, "trace-stop", 0.15)
+    doc = dump_trace(sp, out_path)
+    st1 = get_disp_state(sp)
+    send_fire(sp, "key home 100", 0.5)
+    return doc, st0, st1
+
+
 def run_app_launch(sp, app_name: str, count: int, out_path: Path | None) -> tuple[dict, dict, dict]:
     x, y = SAFE_APPS[app_name]
     st0 = get_disp_state(sp)
@@ -306,7 +372,7 @@ def run_app_launch(sp, app_name: str, count: int, out_path: Path | None) -> tupl
 def main() -> int:
     ap = argparse.ArgumentParser(description="nuwa 4-track NUWABIN1 perf benchmark")
     ap.add_argument("--port", default="COM3")
-    ap.add_argument("--mode", choices=["default", "home", "app-launch", "app-scroll"], default="default")
+    ap.add_argument("--mode", choices=["default", "home", "today", "app-library", "app-launch", "app-scroll"], default="default")
     ap.add_argument("--app", choices=sorted(SAFE_APPS.keys()), default="settings")
     ap.add_argument("--launches", type=int, default=5)
     ap.add_argument("--out-dir", default="")
@@ -330,6 +396,22 @@ def main() -> int:
             print("THERM_AFTER_SWIPE:", parse_line(sw1["raw"], "THERM "))
             analyze_trace(f"HOME_SWIPE10X_{args.tag}", doc_sw, seg_gap_ms=200.0, tail_ms=550.0)
             print_long_gaps(f"HOME_SWIPE10X_{args.tag}", doc_sw)
+
+        if args.mode == "today":
+            td_path = (out_dir / f"trace_{args.tag}_today.json") if out_dir else None
+            doc_td, td0, td1 = run_today_swipe(sp, td_path)
+            print(f"IFPC_DELTA_TODAY: {ifpc_delta(td0['ifpc'], td1['ifpc'])}")
+            print("THERM_AFTER_TODAY:", parse_line(td1["raw"], "THERM "))
+            analyze_trace(f"TODAY_VIEW_{args.tag}", doc_td, seg_gap_ms=200.0, tail_ms=550.0)
+            print_long_gaps(f"TODAY_VIEW_{args.tag}", doc_td)
+
+        if args.mode == "app-library":
+            al_path = (out_dir / f"trace_{args.tag}_app_library.json") if out_dir else None
+            doc_al, al0, al1 = run_app_library_swipe(sp, al_path)
+            print(f"IFPC_DELTA_APPLIB: {ifpc_delta(al0['ifpc'], al1['ifpc'])}")
+            print("THERM_AFTER_APPLIB:", parse_line(al1["raw"], "THERM "))
+            analyze_trace(f"APP_LIBRARY_{args.tag}", doc_al, seg_gap_ms=200.0, tail_ms=550.0)
+            print_long_gaps(f"APP_LIBRARY_{args.tag}", doc_al)
 
         if args.mode == "app-scroll":
             sc_path = (out_dir / f"trace_{args.tag}_scroll_{args.app}.json") if out_dir else None

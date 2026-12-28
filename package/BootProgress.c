@@ -27,6 +27,63 @@ extern int proc_selfpid(void);
 #include "BootProgressDisplay.h"
 #include "BootProgressPulse.h"
 #include "BootProgressLifecycle.h"
+#include "NuwaBootTimingCore.h"
+
+struct nuwa_bt_table gNuwaBootTiming;
+
+static uint64_t nuwa_bt_now_cntpct(void) {
+  uint64_t v = 0ULL;
+  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+  return v;
+}
+
+void nuwa_boot_timing_mark(uint16_t phase, uint16_t flags, const char *name) {
+  if (!gNuwaBootTiming.cntfrq) {
+    uint64_t frq = 0ULL;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    gNuwaBootTiming.cntfrq = frq;
+    if (!gNuwaBootTiming.epoch_cntpct) gNuwaBootTiming.epoch_cntpct = nuwa_bt_now_cntpct();
+  }
+  (void)nuwa_bt_record(&gNuwaBootTiming, nuwa_bt_now_cntpct(), phase, flags, name);
+}
+
+int nuwa_boot_timing_dump(char *buf, size_t cap) {
+  if (!gNuwaBootTiming.cntfrq) {
+    uint64_t frq = 0ULL;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    gNuwaBootTiming.cntfrq = frq;
+  }
+  return nuwa_bt_format_table(&gNuwaBootTiming, buf, cap);
+}
+
+static void nuwa_bt_mark_daemon_once(int pid, const char *name) {
+  static uint32_t seen_mask = 0u;
+  static const char *const kDaemons[] = {
+    "launchd", "logd", "UserEventAgent", "amfid", "trustd",
+    "containermanagerd", "lsd", "backboardd", "SpringBoard",
+    "installd", "iconservicesagent",
+  };
+  if (pid == 1) {
+    uint32_t bit = 1u << 0;
+    if (!(__atomic_fetch_or(&seen_mask, bit, __ATOMIC_RELAXED) & bit)) {
+      nuwa_boot_timing_mark(NUWA_BT_PHASE_STAGE1, 0u, "exec:launchd");
+    }
+    return;
+  }
+  if (!name || !name[0]) return;
+  for (unsigned i = 1u; i < sizeof(kDaemons) / sizeof(kDaemons[0]); ++i) {
+    if (!strcmp(name, kDaemons[i])) {
+      uint32_t bit = 1u << i;
+      if (!(__atomic_fetch_or(&seen_mask, bit, __ATOMIC_RELAXED) & bit)) {
+        char label[NUWA_BT_NAME_LEN];
+        snprintf(label, sizeof(label), "exec:%s", kDaemons[i]);
+        uint16_t ph = (i >= 7u) ? NUWA_BT_PHASE_STAGE2 : NUWA_BT_PHASE_STAGE1;
+        nuwa_boot_timing_mark(ph, 0u, label);
+      }
+      return;
+    }
+  }
+}
 static struct bp_exits exit_records,exit_snapshot;
 static unsigned exit_lock,exit_dropped;
 // Every process name that was exec'd, with its starts, its exits and the second of its first start. The exit records keep only failed exits,
@@ -583,6 +640,7 @@ void boot_progress_handoff_complete(void) {
     __asm__ volatile("yield" ::: "memory");
   }
   boot_progress_display_owned=1;
+  nuwa_boot_timing_mark(NUWA_BT_PHASE_STAGE1, 1u, "bar_handoff");
   if (enabled == 3 && display.bound) bp_bar_erase(&display);
   display.bound=0;
   __atomic_store_n(&last_scanout_at,seconds(),__ATOMIC_RELAXED);
@@ -601,6 +659,9 @@ void boot_progress_init(void) {
   __asm__ volatile("mrs %0,cntfrq_el0" : "=r"(boot_progress_frequency));
   if (!boot_progress_frequency) return;
   boot_progress_epoch=ticks(); state.limit=120; state.stall=30;
+  gNuwaBootTiming.epoch_cntpct = boot_progress_epoch;
+  gNuwaBootTiming.cntfrq = boot_progress_frequency;
+  nuwa_boot_timing_mark(NUWA_BT_PHASE_STAGE1, 0u, "xnu_bp_init");
   state.continuous=(opt==2 || opt==3); enabled=opt;
   display.bar_drawn_px=~0U; display.bar_permille=0u;
   PE_parse_boot_argn("build-tag",build_tag,sizeof(build_tag));build_tag[sizeof(build_tag)-1]=0;
@@ -656,7 +717,13 @@ void boot_progress_stage(const char *text) {
   if (&boot_log_startup_stage) boot_log_startup_stage(0, text);
   if (!enabled || !take()) return;
   if (enabled == 3) {
-    if (native_ufs_blocks_published) bp_bar_step(&display, 220u);
+    static unsigned ufs_marked = 0u;
+    if (native_ufs_blocks_published) {
+      if (!__atomic_exchange_n(&ufs_marked, 1u, __ATOMIC_RELAXED)) {
+        nuwa_boot_timing_mark(NUWA_BT_PHASE_STAGE1, 0u, "ufs_published");
+      }
+      bp_bar_step(&display, 220u);
+    }
     release();
     return;
   }
@@ -675,6 +742,7 @@ void boot_progress_process_stage(int pid,const char *name,const char *text) {
   if (&boot_log_startup_stage) boot_log_startup_stage(pid, text);
   if(!enabled || !take())return;
   if (enabled == 3) {
+    nuwa_bt_mark_daemon_once(pid, name);
     if (pid == 1) bp_bar_step(&display, 380u);
     else if (name && (!strcmp(name, "logd") || !strcmp(name, "UserEventAgent"))) bp_bar_step(&display, 540u);
     else if (name && !strcmp(name, "backboardd")) bp_bar_step(&display, 740u);

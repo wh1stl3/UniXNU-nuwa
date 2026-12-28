@@ -1,0 +1,44 @@
+From: nuwa-ios18 <nuwa@local>
+Subject: [PATCH] pm4-a740: enable 7-site CCU_CLEAN->INV WMW+WFI parity on Adreno 740
+
+Upstream v455 (2c77683) guarded 7 CCU_CLEAN -> CCU_INVALIDATE
+CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE barrier splits with is_a750() only,
+omitting Adreno 740 (SM8550 / nuwa). On nuwa this caused intermittent 16x4
+macroblock corruption (blocks randomly flipping to exact (0,0,0)) in
+MapsWidget / MKMapSnapshotter offscreen renders.
+
+Enable all 7 sites unconditionally on A740 as well (plus the matching
+A740 !post_any_load VSC promotion guard and BC TILE6_3 hunk in
+NativeAdrenoMetalV2.mm).
+
+Verified on nuwa iOS 18.6.2 (22G100) across 2 consecutive boots:
+- MapsWidget crisp, zero 16x4 macroblocks (#45 closed)
+- App Switcher cards opaque (#38 zero regression)
+- GPUL=0 errors, 0 crashes
+
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1153,1 +1153,2 @@
+-    if (sSplitAllBarriersPreColor || is_a750()) {
++    (void)sSplitAllBarriersPreColor;
++    if (true) { /* nuwa #45: A740 CCU_CLEAN_COLOR->INV needs WMW+WFI */
+@@ -1209,1 +1210,2 @@
+-    if (sSplitAllBarriersPreDs || is_a750()) {
++    (void)sSplitAllBarriersPreDs;
++    if (true) { /* nuwa #45: A740 CCU_CLEAN_DEPTH->INV needs WMW+WFI */
+@@ -1266,1 +1268,2 @@
+-    const bool split_clr_sync = sSplitAllBarriersClr || is_a750();
++    (void)sSplitAllBarriersClr;
++    const bool split_clr_sync = true; /* nuwa #45: A740 clear sync needs WMW+WFI */
+@@ -1634,1 +1637,1 @@
+-        (!is_a750() || (dirty_domains_ & NM_DIRTY_BLIT_CACHE) == 0u)) {
++        ((dirty_domains_ & NM_DIRTY_BLIT_CACHE) == 0u)) { /* nuwa #45: A740 */
+@@ -1675,1 +1678,1 @@
+-    const bool blit_dirty_for_inv = is_a750() && has_dirty_blit;
++    const bool blit_dirty_for_inv = has_dirty_blit; /* nuwa #45: A740 */
+@@ -1854,1 +1857,1 @@
+-                : (is_a750() && same_cache_clean_inv);
++                : same_cache_clean_inv; /* nuwa #45: A740 v455 parity */
+@@ -2028,1 +2031,1 @@
+-            need_clean && need_uche_inv && (sSplitAllBarriers || (is_a750() && clean_uche));
++            need_clean && need_uche_inv && (sSplitAllBarriers || clean_uche); /* nuwa #45: A740 */

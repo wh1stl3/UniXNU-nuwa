@@ -123,11 +123,25 @@ def main() -> int:
         BOARD_ROOT / 'package/nuwa-ufs/NuwaUfsAsyncCore.h',
         ctx.tree / 'drivers/ShengUfs/NuwaUfsAsyncCore.h',
     )
+    shutil.copy2(
+        BOARD_ROOT / 'package/nuwa-ufs/NuwaUfsTelemetryCore.h',
+        ctx.tree / 'drivers/ShengUfs/NuwaUfsTelemetryCore.h',
+    )
+    shutil.copy2(
+        BOARD_ROOT / 'package/nuwa-ufs/NuwaUfsBenchCore.h',
+        ctx.tree / 'drivers/ShengUfs/NuwaUfsBenchCore.h',
+    )
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/ShengUfs',
         BOARD_ROOT / 'patches/components/ShengUfs-nuwa-async-queue.patch',
         'NativeUfs.cpp',
         'native_ufs_store_desc_async',
+    )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/ShengUfs',
+        BOARD_ROOT / 'patches/components/ShengUfs-nuwa-telemetry-iacr.patch',
+        'NativeUfs.cpp',
+        'native_ufs_telemetry_text',
     )
     sync_private_copy(UPSTREAM_ROOT / 'drivers/RamBlock', ctx.tree / 'drivers/RamBlock')
     apply_patch_in_private_dir(

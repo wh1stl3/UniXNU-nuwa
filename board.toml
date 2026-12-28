@@ -64,6 +64,7 @@ volume = "NUWAESP"
 loader = "firmware"
 title = "UniXNU"
 size_mib = 185
+timeout = 1
 panic_screen = true
 text_fixups = [
   # D64AP (iPhone 13 Pro Max, 22G100) UIKitCore dictation storm fixes (from pubglite55-UniXNU-nuwa):

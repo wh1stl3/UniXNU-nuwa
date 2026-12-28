@@ -9,8 +9,8 @@
 
 /* Active touch/scroll floor & cooldown windows (eliminates 64 ms transient frequency dips). */
 #define NUWA_CPUFREQ_TOUCH_FLOOR_PCT     75u
-#define NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT  50u
-#define NUWA_CPUFREQ_TOUCH_BOOST_MS      300u          /* 300 ms touch boost window */
+#define NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT  65u
+#define NUWA_CPUFREQ_TOUCH_BOOST_MS      500u          /* 500 ms touch boost window (#43) */
 #define NUWA_CPUFREQ_COOLDOWN_NS         600000000ULL  /* >= 600 ms post-touch cooldown for scroll inertia */
 #define NUWA_CPUFREQ_FRAME_IDLE_NS       250000000ULL  /* >= 250 ms without display flips before quiet idle */
 #define NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS 200000000ULL  /* hold OPP >= 200 ms while display is actively flipping */

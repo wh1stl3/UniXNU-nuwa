@@ -776,6 +776,7 @@ extern void sheng_usb_probe(void) __attribute__((weak_import));
 extern "C" void sheng_ethernet_probe(void) __attribute__((weak_import));   // macOS builds only (ShengEthernet.cpp)
 extern "C" void sheng_software_aes_probe(void) __attribute__((weak_import));   // macOS builds only (SoftwareAesProbe.cpp)
 extern "C" void nuwa_usb_debug_install(void);
+extern "C" void nuwa_boot_timing_mark(uint16_t phase, uint16_t flags, const char *name) __attribute__((weak_import));
 extern void sheng_adsp_probe(void);
 extern void sheng_battery_probe(void);
 extern void sheng_audio_probe(void);
@@ -800,8 +801,10 @@ extern "C" int boot_kthread_report_nth(const char *prefix, unsigned nth, char *n
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
 void native_legacy_display_late_probe(void) {
+    if (nuwa_boot_timing_mark) nuwa_boot_timing_mark(1u, 0u, "late_probe_enter");
     // Bring up COM3 CDC-ACM debug serial as early as possible.
     nuwa_usb_debug_install();
+    if (nuwa_boot_timing_mark) nuwa_boot_timing_mark(1u, 0u, "usb_debug_done");
     // First: AppleImage4's start already waits for an IOAESAccelerator, holding its expert lock (SoftwareAesProbe.cpp).
     if (sheng_software_aes_probe) sheng_software_aes_probe();
     native_keystore_probe();
@@ -811,9 +814,10 @@ void native_legacy_display_late_probe(void) {
     if (sheng_board_clock_probe) sheng_board_clock_probe();
     if (sheng_gpu_pool_probe) sheng_gpu_pool_probe();
     sheng_gpu_power_probe();
-    for (unsigned tick = 0; tick < 32 && !native_gpu_probe_done && native_gpu_metal_stage < 5; ++tick) {
-        IOSleep(250);
+    for (unsigned tick = 0; tick < 800 && !native_gpu_probe_done && native_gpu_metal_stage < 5; ++tick) {
+        IOSleep(10);
     }
+    if (nuwa_boot_timing_mark) nuwa_boot_timing_mark(1u, 0u, "gpu_wait_done");
     if (sheng_video_probe) sheng_video_probe();
     native_touch_probe();
     sheng_wifi_probe();

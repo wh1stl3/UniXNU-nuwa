@@ -6,7 +6,7 @@
 
 --- a/osfmk/kern/thread_group.c
 +++ b/osfmk/kern/thread_group.c
-@@ -869,5 +869,175 @@
+@@ -869,5 +869,177 @@
  		thread_mark_thread_group_hierarchy_resolved(t);
  	}
  }
@@ -153,8 +153,10 @@
 +
 +#if CONFIG_SCHED_EDGE && __AMP__
 +	/* Steer non-audio connectivity daemons to E cluster after task_unlock().
++	 * Keep wifid/bluetoothd non-BG QoS eligible for P-cores (#44 Settings cold launch).
 +	 * Guard against early-boot NULL pset_array[c] (sched_edge_tg_preferred_cluster_change). */
-+	if (nuwa_conn_tg_e_only != 0 && strcmp(name, "coreaudiod") != 0) {
++	if (nuwa_conn_tg_e_only != 0 && strcmp(name, "coreaudiod") != 0 &&
++	    strcmp(name, "wifid") != 0 && strcmp(name, "bluetoothd") != 0) {
 +		extern processor_set_t pset_array[MAX_PSETS];
 +		const int nclusters = ml_get_cluster_count();
 +		bool psets_ready = (nclusters > 0 && nclusters <= MAX_PSETS);

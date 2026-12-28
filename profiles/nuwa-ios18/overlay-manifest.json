@@ -26,10 +26,10 @@
       "target": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
       "mode": 493,
       "size": 16393792,
-      "sha256": "e259fd67731cf814357e152d4acf1330116128c1ec1e6c53f769e15173f994a1",
+      "sha256": "d71193e59807e47918e53662c472c2c3e775aeeafc19db23ae54a1e0c07ea492",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "29b6be6b9e9d404d3682e1b44a6433cca0cbe2f6"
+      "cdhash": "486b121a23f25a751a79b175cefc8886016a2cfa"
     },
     {
       "subsystem": "gpu-nativemetal",
@@ -77,11 +77,11 @@
       "source": "bluetooth-lib/libNuwaAppleID.dylib",
       "target": "bluetooth-lib/libNuwaAppleID.dylib",
       "mode": 493,
-      "size": 293797,
-      "sha256": "bed00420ad7264ed7d1569bc165d62e07d78eeb08cded1af9f059fb63df9e680",
+      "size": 244336,
+      "sha256": "fa47ed8f94397e1b3a99974a2c69bd49f8d7452e6604bd80f7512b97e1dba9c9",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "0f74e383174989e16746dae0fb106ce88ec3ac46"
+      "cdhash": "41a27c6b64728887f54806598342d3dfd2614d74"
     },
     {
       "subsystem": "system",

@@ -3392,9 +3392,53 @@ static void nuwa_install_hooks(void) {
 
 static void nuwa_install_akd_aps_hook(void);
 
+static bool nuwa_image_may_need_hooks(const struct mach_header *mh) {
+    if (!mh) return true;
+    Dl_info info = {};
+    if (!dladdr(mh, &info) || !info.dli_fname || !info.dli_fname[0]) {
+        return true;
+    }
+    const char *path = info.dli_fname;
+    /* Skip unrelated PreferenceBundles and non-account bundles loaded during
+     * Preferences / Settings cold launch (#44). */
+    static const char *const kTargetSubs[] = {
+        "AuthKit",
+        "AppleAccount",
+        "AppleMediaServices",
+        "Accounts",
+        "StoreServices",
+        "iTunesStore",
+        "AppStore",
+        "MobileStore",
+        "CommerceKit",
+        "FairPlay",
+        "ADI",
+        "CoreADI",
+        "Security",
+        "CFNetwork",
+        "Foundation",
+        "AppleID",
+        "SetupAssistant",
+        "akd",
+        "accountsd",
+        "appleaccountd",
+        "appstored",
+        "itunesstored",
+        "amsaccountsd",
+        "amsengagementd",
+        "mobileactivationd",
+        "storekitd",
+        "libNuwaAppleID",
+    };
+    for (size_t i = 0; i < sizeof(kTargetSubs) / sizeof(kTargetSubs[0]); ++i) {
+        if (strstr(path, kTargetSubs[i]) != NULL) return true;
+    }
+    return false;
+}
+
 static void nuwa_image_added(const struct mach_header *mh, intptr_t slide) {
-    (void)mh;
     (void)slide;
+    if (!nuwa_image_may_need_hooks(mh)) return;
     nuwa_install_hooks();
     const char *p = getprogname();
     if (p && !strcmp(p, "akd")) nuwa_install_akd_aps_hook();

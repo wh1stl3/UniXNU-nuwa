@@ -210,6 +210,20 @@ extern uint8_t *volatile boot_log_prev __attribute__((weak_import));
 extern volatile uint32_t boot_log_prev_bytes __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 extern void native_ufs_stats_text(char *out, size_t size) __attribute__((weak_import));
+extern int native_ufs_telemetry_text(char *out, size_t size) __attribute__((weak_import));
+extern int nuwa_boot_timing_dump(char *out, size_t size) __attribute__((weak_import));
+struct nuwa_ufs_bench_result_dbg {
+	int status;
+	uint32_t seq_qd1_mbs;
+	uint32_t seq_qd16_mbs;
+	uint32_t rand4k_qd1_iops;
+	uint32_t rand4k_qd1_avg_us;
+	uint32_t rand4k_qd1_p99_us;
+	uint32_t rand4k_qd16_iops;
+	uint32_t rand4k_qd16_avg_us;
+	uint32_t errors;
+};
+extern int native_ufs_bench_run(struct nuwa_ufs_bench_result_dbg *out) __attribute__((weak_import));
 extern unsigned native_legacy_clients_dump(char *out, unsigned cap) __attribute__((weak_import));
 struct NativeAdrenoOpenRecord { char name[20]; uint32_t type, macf, res, attach, foreign; };
 struct NativeAdrenoClientRecord { char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal; };
@@ -769,7 +783,24 @@ enum PendingOp : uint8_t {
 	kPendCrash,
 	kPendTraceDump,
 	kPendProcs,
+	kPendUfsBench,
 };
+static volatile uint32_t gUfsBenchRunning = 0u;
+
+static void ufsBenchThreadMain(void *, wait_result_t) {
+	struct nuwa_ufs_bench_result_dbg res = {};
+	int rc = (&native_ufs_bench_run != nullptr) ? native_ufs_bench_run(&res) : -95;
+	char row[256];
+	snprintf(row, sizeof(row),
+	         "UFS_BENCH rc=%d st=%d seq1=%uMB/s seq16=%uMB/s "
+	         "r4k1=%uIOPS(avg=%uus,p99=%uus) r4k16=%uIOPS(avg=%uus) err=%u\r\n",
+	         rc, res.status, res.seq_qd1_mbs, res.seq_qd16_mbs,
+	         res.rand4k_qd1_iops, res.rand4k_qd1_avg_us, res.rand4k_qd1_p99_us,
+	         res.rand4k_qd16_iops, res.rand4k_qd16_avg_us, res.errors);
+	logRingPush(row, strlen(row));
+	__atomic_store_n(&gUfsBenchRunning, 0u, __ATOMIC_RELEASE);
+	thread_terminate(current_thread());
+}
 static volatile uint8_t gPendOp = kPendNone;
 static char     gPendPath[256] = {};
 static uint64_t gPendOff = 0;
@@ -1220,6 +1251,29 @@ static void runPendingOp() {
 	case kPendKlog:        execKlog(gPendLen); break;
 	case kPendCrash:       execCrash(); break;
 	case kPendTraceDump:   execTraceDump(); break;
+	case kPendUfsBench: {
+		if (&native_ufs_bench_run == nullptr) {
+			const char *e = "UFS_BENCH unavailable\r\n";
+			logRingPush(e, strlen(e));
+			break;
+		}
+		if (__atomic_exchange_n(&gUfsBenchRunning, 1u, __ATOMIC_ACQ_REL) != 0u) {
+			const char *e = "UFS_BENCH busy\r\n";
+			logRingPush(e, strlen(e));
+			break;
+		}
+		thread_t th = nullptr;
+		if (kernel_thread_start(ufsBenchThreadMain, nullptr, &th) == KERN_SUCCESS) {
+			thread_deallocate(th);
+			const char *m = "UFS_BENCH started\r\n";
+			logRingPush(m, strlen(m));
+		} else {
+			__atomic_store_n(&gUfsBenchRunning, 0u, __ATOMIC_RELEASE);
+			const char *e = "UFS_BENCH thread_start failed\r\n";
+			logRingPush(e, strlen(e));
+		}
+		break;
+	}
 	case kPendProcs: {
 		const char *hdr = "=== PROCS BEGIN ===\r\n";
 		logRingPush(hdr, strlen(hdr));
@@ -1541,6 +1595,14 @@ static void dumpStatusToUsb() {
 				native_ufs_stats_text(ubuf, sizeof(ubuf));
 				if (ubuf[0]) {
 					logRingPush(ubuf, strlen(ubuf));
+					logRingPush("\r\n", 2u);
+				}
+			}
+			if (&native_ufs_telemetry_text != nullptr) {
+				char u2[256];
+				u2[0] = '\0';
+				if (native_ufs_telemetry_text(u2, sizeof(u2)) > 0 && u2[0]) {
+					logRingPush(u2, strlen(u2));
 					logRingPush("\r\n", 2u);
 				}
 			}
@@ -2336,6 +2398,17 @@ static void handleBulkCmd(const char *cmd) {
 		} else {
 			const char *e = "ERR usage: key <power|volup|voldown|home> [ms]\r\n"; logRingPush(e, strlen(e));
 		}
+	} else if (strcmp(cmd, "boot-time") == 0) {
+		if (&nuwa_boot_timing_dump != nullptr) {
+			char btbuf[3072];
+			int bn = nuwa_boot_timing_dump(btbuf, sizeof(btbuf));
+			if (bn > 0) logRingPush(btbuf, static_cast<size_t>(bn));
+		} else {
+			const char *e = "BOOT_TIME unavailable\r\n";
+			logRingPush(e, strlen(e));
+		}
+	} else if (strcmp(cmd, "ufs-bench") == 0) {
+		__atomic_store_n(&gPendOp, kPendUfsBench, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "snap") == 0 || strcmp(cmd, "snap preview") == 0) {
 		__atomic_store_n(&gPendOp, kPendSnapPreview, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "snap full") == 0) {

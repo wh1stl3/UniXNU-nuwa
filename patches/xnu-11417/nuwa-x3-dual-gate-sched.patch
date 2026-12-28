@@ -180,7 +180,7 @@
 +		}
 +	}
  	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
-@@ -2989,3 +3137,21 @@
+@@ -2989,3 +3137,23 @@
  		bool avoid_processor     = !is_yielding && SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, *reason);
 +#if __AMP__
 +		if (!avoid_processor && !is_yielding && nuwa_prime_policy_en != 0 &&
@@ -193,7 +193,9 @@
 +				const uint64_t now_ns = nuwa_sched_now_ns();
 +				const uint32_t eff_pri = nuwa_sched_eff_pri(thread);
 +				if (nuwa_prime_upmig_ok_k((uint32_t)processor->cpu_id, eff_pri,
-+				    nuwa_sched_is_panel_dark(), nuwa_sched_is_compute_burst(now_ns))) {
++				    nuwa_sched_is_panel_dark(),
++				    nuwa_sched_is_compute_burst(now_ns) ||
++				    (nuwa_sched_is_touch_boost(now_ns) && eff_pri >= 46u))) {
 +					avoid_processor = true;
 +					os_atomic_inc(&nuwa_sched_diag[2], relaxed);
 +				}
@@ -202,7 +204,7 @@
 +#endif
  
  		bool ok_to_run_realtime_thread = sched_ok_to_run_realtime_thread(pset, processor, true);
-@@ -6006,3 +6173,34 @@
+@@ -6006,3 +6175,34 @@
  					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
 +#if __AMP__
 +						if (nuwa_prime_policy_en != 0 && pset->pset_type == PSET_AMP_P &&
@@ -219,7 +221,7 @@
 +							const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
 +							const uint64_t avail_idle = non_avoided_idle_map ? non_avoided_idle_map : idle_map;
 +							if ((uint32_t)processor->cpu_id == (uint32_t)sheng_edge_prime_cpu) {
-+								const bool prime_res = (role < 3u) && gpu_l;
++								const bool prime_res = (role < 2u) && gpu_l;
 +								if ((avail_idle & ~prime_bit) != 0ULL &&
 +								    (dark || nuwa_prime_bg_blocked_k(eff_pri, burst) ||
 +								     (!burst && eff_pri < 37u && role < 2u) || prime_res)) {
@@ -237,7 +239,7 @@
 +#endif
  						return processor;
  					}
-@@ -6197,8 +6404,9 @@
+@@ -6197,8 +6406,9 @@
  		/*
  		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
  		 */
@@ -248,7 +250,7 @@
 +			pset->cpu_preferred_last_chosen = cpuid;
  			return processor;
  		}
-@@ -6753,5 +6961,22 @@
+@@ -6753,5 +6963,22 @@
  	if (SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, check_reason)) {
  		return check_reason | AST_PREEMPT;
  	}

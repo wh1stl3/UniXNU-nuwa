@@ -43,7 +43,7 @@ kind = "device"
 reference = "docs/verification-ios18.md"
 command = "python3 ../UniXNU-upstream/scripts/porting-record.py check --device . && COM5 status"
 revision = "fe4a08421e31a97cb37cb81749147f9e7c447561"
-result = "Booted vendor_boot_ios18_w3_bb_p1.img (SHA-256 b25b9cbce612d8a6cf9e40fb8e2e07b446b29f0ce284a7302453823edcc43fbd) on slot b (BB off, crashes=0, LAST_HANG none, GPUL=1243/0/0/0)."
+result = "Booted vendor_boot_ios18_w123_all.img (SHA-256 dc6e7b6c5e92d8a92081c3d3fc5922cf29815ecb9c7fef0177c690d9e920bbe9) on slot b (2x boot verified: ADDN files=39 wr=0 same=39 fail=0, #45/#44 closed, #38 opaque, HOME_SWIPE10X REPEAT avg=113.11fps p99=16.59ms THERM=50.1->56.9C, boot-time stage1=45.0s stage2=22.9s, SLEEP asleep_ms=135814 spur=0 rc=0, crashes=0, LAST_HANG none, GPUL=982/0/0/0)."
 
 [[area]]
 id = "firmware"
