@@ -26,6 +26,7 @@ struct nuwa_battery_notify_state {
     int charging;
     int fully_charged;
     int critical;
+    int charge_inhibited;
     int percent;
     int voltage_mv;
     int temperature_valid;
@@ -61,7 +62,8 @@ static inline int nuwa_battery_should_notify(struct nuwa_battery_notify_state *s
                s->status_known != st->status_known ||
                s->charging != st->charging ||
                s->fully_charged != st->fully_charged ||
-               s->critical != st->critical) {
+               s->critical != st->critical ||
+               s->charge_inhibited != st->charge_inhibited) {
         notify = 1;
     } else if (s->adapter_family != st->adapter_family ||
                s->adapter_watts != st->adapter_watts ||
@@ -88,6 +90,7 @@ static inline int nuwa_battery_should_notify(struct nuwa_battery_notify_state *s
         st->charging = s->charging;
         st->fully_charged = s->fully_charged;
         st->critical = s->critical;
+        st->charge_inhibited = s->charge_inhibited;
         st->percent = s->percent;
         st->voltage_mv = s->voltage_mv;
         st->temperature_valid = s->temperature_valid;

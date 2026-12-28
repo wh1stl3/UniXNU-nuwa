@@ -11,6 +11,7 @@
 #include "BootResetCore.h"
 #include "BootPower.h"
 extern void nuwa_audio_reboot_quiesce(int atomic_ctx) __attribute__((weak_import));
+extern void nuwa_battery_prepare_reboot(void) __attribute__((weak_import));
 
 // Physical windows from the sheng devicetree (spmi@c400000 reg, reg-names core/chnls/obsrvr/cnfg).
 enum {SpmiCore = 0xc400000, SpmiCoreSize = 0x3000, SpmiObsrvr = 0xc440000, SpmiChnls = 0xc500000, SpmiCnfg = 0xc42d000, SpmiCnfgSize = 0x4000};
@@ -210,6 +211,7 @@ int boot_reset_bootloader(char *text, unsigned cap) {
   snprintf(text, cap, "reset: cell %02x -> %02x rc=%d", before, after, rc);
   unmap_all(&m);
   if (rc) return 10 + rc;
+  if (nuwa_battery_prepare_reboot) nuwa_battery_prepare_reboot();
   if (nuwa_audio_reboot_quiesce) nuwa_audio_reboot_quiesce(0);
   psci(PsciSystemReset, 0);
   return 99;   // SYSTEM_RESET returned

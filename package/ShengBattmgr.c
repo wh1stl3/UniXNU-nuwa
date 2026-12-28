@@ -42,6 +42,8 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
     [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, 0x2a, 0},
+    [BmSmartChg] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SMART_CHG, 0},
+    [BmChgSuspendBatt] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_CHG_SUSPEND_BATT, 0},
 };
 #define NO_CYCLE 0xff
 
@@ -107,11 +109,37 @@ static void advance(ShengBattmgr *b)
     skip_to_wanted(b);
 }
 
+void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
+{
+    if (!b) return;
+    if (limit_pct != 0u) {
+        if (limit_pct < 60u) limit_pct = 60u;
+        if (limit_pct > 95u) limit_pct = 95u;
+    }
+    if (limit_pct == b->smart_chg_want_limit) return;
+    b->smart_chg_want_limit = limit_pct;
+    b->smart_chg_faulted = 0u;
+    b->smart_chg_tries = 0u;
+    b->smart_chg_disable_stage = 0u;
+    b->smart_chg_due = 1u;
+}
+
+void sheng_battmgr_set_batt_suspend(ShengBattmgr *b, int suspend)
+{
+    if (!b) return;
+    const uint8_t want = suspend ? 1u : 0u;
+    if (want == b->batt_susp_want) return;
+    b->batt_susp_want = want;
+    b->batt_susp_faulted = 0u;
+    b->batt_susp_tries = 0u;
+    b->batt_susp_due = 1u;
+}
+
 void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 {
     if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
     b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
-    b->slow_due = slow || !(b->valid & (1u << BmFull));
+    b->slow_due = slow || !(b->valid & (UINT64_C(1) << BmFull));
     b->cursor = 0;
     b->in_flight = 0;
     skip_to_wanted(b);
@@ -119,7 +147,8 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
-    if (b->in_flight || b->limit_in_flight || b->mtbf_read_in_flight || b->mtbf_in_flight || b->keyboard_in_flight >= 0) return 0;
+    if (b->in_flight || b->limit_in_flight || b->mtbf_read_in_flight || b->mtbf_in_flight ||
+        b->smart_chg_in_flight || b->batt_susp_in_flight || b->keyboard_in_flight >= 0) return 0;
     if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
         header(out, SHENG_BATTMGR_OP_BOARD_SET);
         put32(out + 12, 0);
@@ -128,6 +157,39 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->keyboard_in_flight = b->keyboard_wanted;
         b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
         b->keyboard_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->batt_susp_due && !b->batt_susp_faulted) {
+        header(out, SHENG_BATTMGR_OP_BOARD_SET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_CHG_SUSPEND_BATT);
+        put32(out + 20, b->batt_susp_want ? 1u : 0u);
+        b->batt_susp_pending_val = b->batt_susp_want ? 1u : 0u;
+        b->batt_susp_in_flight = 1u;
+        b->batt_susp_due = 0u;
+        b->batt_susp_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->smart_chg_due && !b->smart_chg_faulted) {
+        uint32_t payload = 0u;
+        if (b->smart_chg_want_limit > 0u) {
+            const uint32_t flag = (b->smart_chg_mode == 2u) ? SHENG_SMART_CHG_GLOBAL_ENABLE : SHENG_SMART_CHG_NAV_ENABLE;
+            payload = (b->smart_chg_want_limit << 16) | flag;
+        } else if (b->smart_chg_disable_stage == 0u) {
+            payload = (b->smart_chg_mode == 2u) ? SHENG_SMART_CHG_GLOBAL_DISABLE : SHENG_SMART_CHG_NAV_DISABLE;
+            b->smart_chg_disable_stage = 1u;
+        } else {
+            payload = 0u;
+            b->smart_chg_disable_stage = 2u;
+        }
+        header(out, SHENG_BATTMGR_OP_BOARD_SET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_SMART_CHG);
+        put32(out + 20, payload);
+        b->smart_chg_pending_val = payload;
+        b->smart_chg_in_flight = 1u;
+        b->smart_chg_due = 0u;
+        b->smart_chg_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->limit_due) {
@@ -298,10 +360,28 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         b->timeouts++;
         return;
     }
+    if (b->batt_susp_in_flight) {
+        b->batt_susp_in_flight = 0u;
+        b->batt_susp_result = -60;
+        b->chg_wr_err++;
+        if (b->batt_susp_tries >= 3u) b->batt_susp_faulted = 1u;
+        else b->batt_susp_due = 1u;
+        b->timeouts++;
+        return;
+    }
+    if (b->smart_chg_in_flight) {
+        b->smart_chg_in_flight = 0u;
+        b->smart_chg_result = -60;
+        b->chg_wr_err++;
+        if (b->smart_chg_tries >= 3u) b->smart_chg_faulted = 1u;
+        else b->smart_chg_due = 1u;
+        b->timeouts++;
+        return;
+    }
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
     b->last_timeout = b->cursor;
-    b->valid &= ~(1u << b->cursor);
+    b->valid &= ~(UINT64_C(1) << b->cursor);
     advance(b);
     finish(b);
 }
@@ -359,6 +439,47 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
             b->mtbf_in_flight = 0;
             return BmAnswer;
         }
+        if (b->batt_susp_in_flight && prop == SHENG_BATTMGR_CHG_SUSPEND_BATT) {
+            b->batt_susp_result = (int32_t)le32(data + 20);
+            b->batt_susp_in_flight = 0u;
+            if (!b->batt_susp_result) {
+                b->batt_susp_active = b->batt_susp_pending_val ? 1u : 0u;
+                b->chg_wr_ok++;
+                b->batt_susp_tries = 0u;
+                sheng_battmgr_refresh(b, 0);
+            } else {
+                b->errors++;
+                b->chg_wr_err++;
+                if (b->batt_susp_tries >= 3u) b->batt_susp_faulted = 1u;
+                else b->batt_susp_due = 1u;
+            }
+            return BmAnswer;
+        }
+        if (b->smart_chg_in_flight && prop == SHENG_BATTMGR_SMART_CHG) {
+            b->smart_chg_result = (int32_t)le32(data + 20);
+            b->smart_chg_in_flight = 0u;
+            if (!b->smart_chg_result) {
+                b->chg_wr_ok++;
+                if (b->smart_chg_want_limit > 0u) {
+                    b->smart_chg_applied_limit = b->smart_chg_want_limit;
+                    if (b->smart_chg_mode == 0u) b->smart_chg_mode = 1u;
+                    b->smart_chg_tries = 0u;
+                } else {
+                    b->smart_chg_applied_limit = 0u;
+                    if (b->smart_chg_disable_stage == 2u) {
+                        b->smart_chg_mode = 0u;
+                        b->smart_chg_disable_stage = 0u;
+                    }
+                }
+                sheng_battmgr_refresh(b, 0);
+            } else {
+                b->errors++;
+                b->chg_wr_err++;
+                if (b->smart_chg_tries >= 3u) b->smart_chg_faulted = 1u;
+                else b->smart_chg_due = 1u;
+            }
+            return BmAnswer;
+        }
         if (b->keyboard_in_flight < 0 || prop != SHENG_BATTMGR_KEYBOARD_PLUGIN) {
             b->ignored++; return BmIgnored;
         }
@@ -385,11 +506,38 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     b->responses++;
     if (result) {
         b->errors++;
-        b->valid &= ~(1u << b->cursor);
+        b->valid &= ~(UINT64_C(1) << b->cursor);
     } else {
         b->value[b->cursor] = (int32_t)value;
-        b->valid |= 1u << b->cursor;
-        b->charge_known |= (1u << b->cursor) & ((1u << BmStatus) | (1u << BmUsbOnline));
+        b->valid |= UINT64_C(1) << b->cursor;
+        b->charge_known |= (UINT64_C(1) << b->cursor) & ((UINT64_C(1) << BmStatus) | (UINT64_C(1) << BmUsbOnline));
+        if (b->cursor == BmSmartChg) {
+            if (b->smart_chg_want_limit > 0u && value == 0u && !b->smart_chg_faulted) {
+                if (b->smart_chg_mode == 1u && b->smart_chg_tries < 3u) {
+                    /* NAV enable read back 0 -> fall back to GLOBAL enable (0x11) */
+                    b->smart_chg_mode = 2u;
+                    b->smart_chg_due = 1u;
+                } else if (b->smart_chg_tries < 3u) {
+                    b->smart_chg_due = 1u;
+                } else {
+                    b->smart_chg_faulted = 1u;
+                }
+            } else if (b->smart_chg_want_limit == 0u && value != 0u && !b->smart_chg_faulted) {
+                if (b->smart_chg_disable_stage == 1u) {
+                    b->smart_chg_due = 1u; /* Stage 2: write 0 */
+                } else if (b->smart_chg_tries < 3u) {
+                    b->smart_chg_due = 1u;
+                } else {
+                    b->smart_chg_faulted = 1u;
+                }
+            }
+        } else if (b->cursor == BmChgSuspendBatt) {
+            b->batt_susp_active = (value != 0u) ? 1u : 0u;
+            if ((b->batt_susp_want != b->batt_susp_active) && !b->batt_susp_faulted) {
+                if (b->batt_susp_tries < 3u) b->batt_susp_due = 1u;
+                else b->batt_susp_faulted = 1u;
+            }
+        }
     }
     advance(b);
     return finish(b) ? BmCycleDone : BmAnswer;
@@ -431,9 +579,17 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     s->charge_known = capacityKnown || full > 0;
     s->charging = s->external && status == 1;
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
+    s->charge_inhibited = 0;
     s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
     s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
+    if (s->external && b->batt_susp_active) {
+        s->charge_inhibited = 1;
+        if (s->current_ma <= 150) s->charging = 0;
+    } else if (s->external && b->smart_chg_applied_limit > 0u && s->percent >= (int)b->smart_chg_applied_limit) {
+        s->charge_inhibited = 1;
+        if (s->current_ma <= 150) s->charging = 0;
+    }
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;

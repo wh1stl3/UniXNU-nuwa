@@ -271,6 +271,70 @@ static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
  }
 }
 
+static void nuwa_ensure_purplebuddy_complete(proc_t p, uint64_t scratch) {
+ /* Self-heal ForceNoBuddy=true in mobile/root com.apple.purplebuddy.plist so bluetoothd,
+  * audioaccessoryd, and sharingd never stall on buddyHasNotCompleted=true (AirPods popup / #14).
+  * Uses only scratch + 0x000..0x3ff and skips writes if ForceNoBuddy is already present. */
+ static const char xml[] =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+  "<plist version=\"1.0\"><dict>"
+  "<key>ForceNoBuddy</key><true/>"
+  "<key>SetupDone</key><true/>"
+  "<key>SetupFinishedAllSteps</key><true/>"
+  "<key>SetupVersion</key><integer>27</integer>"
+  "<key>UserChoseLanguage</key><true/>"
+  "<key>SetupLastExit</key><date>2026-01-01T00:00:00Z</date>"
+  "<key>daemonizeNeedsToRun</key><false/>"
+  "</dict></plist>\n";
+ static const struct { const char *path; uid_t uid; gid_t gid; } targets[] = {
+  { "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist", 501, 501 },
+  { "/private/var/root/Library/Preferences/com.apple.purplebuddy.plist", 0, 0 },
+ };
+ const size_t xlen = sizeof(xml) - 1;
+ for (unsigned i = 0; i < 2; ++i) {
+  int32_t res = 0;
+  int need_write = 1;
+  if (copyout(targets[i].path, scratch, strlen(targets[i].path) + 1) != 0) continue;
+  struct open_args ro = { .path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0 };
+  if (open(p, &ro, &res) == 0) {
+   int fd = res;
+   char buf[384];
+   memset(buf, 0, sizeof(buf));
+   struct read_args rd = { .fd = fd, .cbuf = scratch + 0x100, .nbyte = 383 };
+   user_ssize_t got = 0;
+   if (read(p, &rd, &got) == 0 && got > 0) {
+    if ((size_t)got > sizeof(buf) - 1) got = (user_ssize_t)(sizeof(buf) - 1);
+    if (copyin(scratch + 0x100, buf, (size_t)got) == 0) {
+     buf[got] = 0;
+     for (user_ssize_t j = 0; j + 12 <= got; ++j) {
+      if (memcmp(buf + j, "ForceNoBuddy", 12) == 0) { need_write = 0; break; }
+     }
+    }
+   }
+   struct close_args cl = { .fd = fd };
+   (void)sys_close(p, &cl, &res);
+  }
+  if (!need_write) continue;
+  if (copyout(targets[i].path, scratch, strlen(targets[i].path) + 1) != 0) continue;
+  struct open_args wo = { .path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644 };
+  if (open(p, &wo, &res) == 0) {
+   int fd = res;
+   if (xlen <= 0x300 && copyout(xml, scratch + 0x100, xlen) == 0) {
+    struct write_args wr = { .fd = fd, .cbuf = scratch + 0x100, .nbyte = xlen };
+    user_ssize_t written = 0;
+    (void)write(p, &wr, &written);
+   }
+   struct fchown_args ow = { .fd = fd, .uid = targets[i].uid, .gid = targets[i].gid };
+   struct fchmod_args md = { .fd = fd, .mode = 0644 };
+   struct close_args cl = { .fd = fd };
+   (void)fchown(p, &ow, &res);
+   (void)fchmod(p, &md, &res);
+   (void)sys_close(p, &cl, &res);
+  }
+ }
+}
+
 static int append_job(const char **cursor) {return append_job_state(cursor,1);}
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
@@ -294,6 +358,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   printf("sheng setup flags reset failed: %d\n",error);
   return error;
  }
+ if(setup!=1 && reset!=2) nuwa_ensure_purplebuddy_complete(p,scratch);
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));

@@ -767,6 +767,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaChargePolicy.h",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaUcsi.c",
           "kind": "source"
         },

@@ -54,6 +54,11 @@ uint32_t nuwa_panel_read_vsync_reg(void);
 int nuwa_panel_set_mode(uint32_t newMode);
 void nuwa_panel_get_regs(uint32_t dsiRegs[7], uint32_t teRegs[9]);
 void nuwa_audio_reboot_quiesce(int atomic_ctx) __attribute__((weak_import));
+void nuwa_battery_prepare_reboot(void) __attribute__((weak_import));
+void nuwa_chg_ctrl_row(char *buf, size_t cap) __attribute__((weak_import));
+int nuwa_chg_set_bypass_mode(uint32_t mode) __attribute__((weak_import));
+int nuwa_chg_set_limit_soc(uint32_t lim) __attribute__((weak_import));
+int nuwa_chg_set_bypass_floor(uint32_t flr) __attribute__((weak_import));
 void nuwa_panel_measure_timing(uint32_t *wrPerUs, uint32_t *wrActUs, uint32_t *rdPerUs, uint32_t *vInit);
 uint32_t nuwa_panel_measure_dsi_busy_us(void);
 void nuwa_panel_get_dispcc(uint32_t out[12]);
@@ -1742,6 +1747,15 @@ static void dumpStatusToUsb() {
 				logRingPush(brow, strlen(brow));
 				logRingPush("\r\n", 2);
 			}
+			if (nuwa_chg_ctrl_row) {
+				char chgrow[192];
+				chgrow[0] = '\0';
+				nuwa_chg_ctrl_row(chgrow, sizeof(chgrow));
+				if (chgrow[0]) {
+					logRingPush(chgrow, strlen(chgrow));
+					logRingPush("\r\n", 2);
+				}
+			}
 			char qrow[192];
 			snprintf(qrow, sizeof(qrow), "QRTR st=%d rx=%d tx=%d lr=%d la=%d bad=%d un=%d svc=%.64s\r\n",
 			         (int)native_qrtr_stats[0], (int)native_qrtr_stats[1], (int)native_qrtr_stats[4],
@@ -2604,6 +2618,32 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "OK reboot-fastboot\r\n";
 		logRingPush(r, strlen(r));
 		__atomic_store_n(&gRebootAction, 2u, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "chg-status") == 0) {
+		char r[192];
+		r[0] = '\0';
+		if (nuwa_chg_ctrl_row) nuwa_chg_ctrl_row(r, sizeof(r));
+		if (r[0]) { logRingPush(r, strlen(r)); logRingPush("\r\n", 2); }
+		else { const char *m = "ERR no chg ctrl\r\n"; logRingPush(m, strlen(m)); }
+	} else if (strncmp(cmd, "chg-bypass ", 11) == 0) {
+		unsigned v = (unsigned)(cmd[11] >= '0' && cmd[11] <= '9' ? cmd[11] - '0' : 99);
+		int rc = nuwa_chg_set_bypass_mode ? nuwa_chg_set_bypass_mode(v) : -1;
+		char r[64];
+		snprintf(r, sizeof(r), "OK chg-bypass=%u rc=%d\r\n", v, rc);
+		logRingPush(r, strlen(r));
+	} else if (strncmp(cmd, "chg-limit ", 10) == 0) {
+		unsigned v = 0;
+		for (const char *p = cmd + 10; *p >= '0' && *p <= '9'; ++p) v = v * 10u + (unsigned)(*p - '0');
+		int rc = nuwa_chg_set_limit_soc ? nuwa_chg_set_limit_soc(v) : -1;
+		char r[64];
+		snprintf(r, sizeof(r), "OK chg-limit=%u rc=%d\r\n", v, rc);
+		logRingPush(r, strlen(r));
+	} else if (strncmp(cmd, "chg-floor ", 10) == 0) {
+		unsigned v = 0;
+		for (const char *p = cmd + 10; *p >= '0' && *p <= '9'; ++p) v = v * 10u + (unsigned)(*p - '0');
+		int rc = nuwa_chg_set_bypass_floor ? nuwa_chg_set_bypass_floor(v) : -1;
+		char r[64];
+		snprintf(r, sizeof(r), "OK chg-floor=%u rc=%d\r\n", v, rc);
+		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "reboot") == 0) {
 		const char *r = "OK reboot\r\n";
 		logRingPush(r, strlen(r));
@@ -2944,6 +2984,8 @@ static void executeReboot(uint32_t action) {
 	/* Capture lockless DRAM last-hang snapshot before dropping USB / PSCI reset. */
 	nuwa_lasthang_capture_lockless(action == 2u ? NUWA_LH_REASON_REBOOT_FASTBOOT : NUWA_LH_REASON_REBOOT);
 
+	/* Restore charging before PSCI reset if bypass/limit was active (#10). */
+	if (nuwa_battery_prepare_reboot) nuwa_battery_prepare_reboot();
 	/* Soft-mute & shut down CS35L41 amps (PDN_DONE + RESET_N low) before PSCI reset (#26). */
 	if (::nuwa_audio_reboot_quiesce) ::nuwa_audio_reboot_quiesce(0);
 

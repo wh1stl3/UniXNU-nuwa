@@ -29,7 +29,35 @@ extern "C" {
 #include "ShengBattmgr.h"
 #include "ShengChargeAuth.h"
 #include "NuwaBatteryPolicy.h"
+#include "NuwaChargePolicy.h"
 #include "NuwaFastChargeGuard.h"
+}
+extern "C" volatile int32_t native_thermal_now[8] __attribute__((weak_import));
+extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
+namespace {
+volatile uint32_t gChgModeReq = 2u; /* NUWA_BYPASS_MODE_AUTO_GAME */
+volatile uint32_t gChgLimitReq = 0u;
+volatile uint32_t gChgFloorReq = 30u;
+volatile uint32_t gChgCfgSeq = 0u;
+volatile uint32_t gChgRebootReq = 0u;
+volatile uint32_t gChgRebootDone = 0u;
+volatile uint32_t gChgDiagMode = 2u;
+volatile uint32_t gChgDiagAct = 0u;
+volatile uint32_t gChgDiagReason = 0u;
+volatile uint32_t gChgDiagLimit = 0u;
+volatile uint32_t gChgDiagFloor = 30u;
+volatile uint32_t gChgDiagScMode = 0u;
+volatile uint32_t gChgDiagScLim = 0u;
+volatile uint32_t gChgDiagScRb = 0u;
+volatile uint32_t gChgDiagBsAct = 0u;
+volatile uint32_t gChgDiagBsRb = 0u;
+volatile uint32_t gChgDiagSusp = 0u;
+volatile uint32_t gChgDiagWrOk = 0u;
+volatile uint32_t gChgDiagWrErr = 0u;
+volatile uint32_t gChgDiagScFlt = 0u;
+volatile uint32_t gChgDiagBsFlt = 0u;
+volatile uint32_t gChgDiagEnt = 0u;
+volatile uint32_t gChgDiagEx = 0u;
 }
 
 extern "C" void qcom_dwc3_vbus(int) __attribute__((weak_import));
@@ -104,6 +132,10 @@ class ShengBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     ShengChargeAuth auth;
     struct NuwaFcGuard fcGuard;
+    NuwaChargePolicyConfig chgCfg;
+    NuwaChargePolicyState chgState;
+    NuwaChargePolicyAction chgLastAct;
+    uint32_t lastChgCfgSeq = 0u;
     struct nuwa_battery_notify_state notifyState = {};
     bool chargeAuthEnabled = true;
     bool cableKnown = false, cableConnected = false, usbDisconnected = false;
@@ -257,10 +289,11 @@ class ShengBattery : public IOPMPowerSource {
         setBatteryInstalled(s.present);
         if (s.external_known) {
             setExternalConnected(s.external);
-            setExternalChargeCapable(s.external);
+            setExternalChargeCapable(s.external && !s.charge_inhibited);
             // powerd reads AppleRawExternalConnected to decide whether displayed capacity may rise while charging.
             flag("AppleRawExternalConnected", s.external);
         }
+        flag("BypassCharging", chgState.bypass_active != 0u);
         if (s.external_known && s.status_known) setIsCharging(s.charging);
         setAtCriticalLevel(s.critical);
         setCurrentCapacity((unsigned)s.percent);
@@ -342,6 +375,66 @@ class ShengBattery : public IOPMPowerSource {
                        : ((bm.valid >> BmUsbType) & 1u) ? bm.value[BmUsbType] : -1;
         __atomic_store_n(&gBattmgrPort, port, __ATOMIC_RELAXED);
     }
+    void evaluateChargePolicy() {
+        const uint32_t seq = __atomic_load_n(&gChgCfgSeq, __ATOMIC_ACQUIRE);
+        if (seq != lastChgCfgSeq) {
+            lastChgCfgSeq = seq;
+            chgCfg.bypass_mode = __atomic_load_n(&gChgModeReq, __ATOMIC_RELAXED);
+            chgCfg.limit_soc = nuwa_chg_clamp_limit(__atomic_load_n(&gChgLimitReq, __ATOMIC_RELAXED));
+            chgCfg.bypass_floor = nuwa_chg_clamp_floor(__atomic_load_n(&gChgFloorReq, __ATOMIC_RELAXED));
+        }
+        if (__atomic_load_n(&gChgRebootReq, __ATOMIC_ACQUIRE)) {
+            sheng_battmgr_set_batt_suspend(&bm, 0);
+            sheng_battmgr_set_charge_limit(&bm, 0u);
+            __atomic_store_n(&gChgRebootDone, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+        ShengBatterySnapshot s;
+        sheng_battmgr_snapshot(&bm, &s);
+        int32_t max_soc = 0;
+        if (&native_thermal_now) {
+            static const unsigned kSocIdx[4] = {0u, 1u, 2u, 4u};
+            for (unsigned k = 0; k < 4u; ++k) {
+                const int32_t mc = __atomic_load_n(&native_thermal_now[kSocIdx[k]], __ATOMIC_RELAXED);
+                if (mc > -100000 && mc > max_soc) max_soc = mc;
+            }
+        }
+        const int gpu_busy = (&native_gpu_dcvs) ? (int)__atomic_load_n(&native_gpu_dcvs[4], __ATOMIC_RELAXED) : 0;
+        const int port = ((bm.valid >> BmUsbAdapter) & UINT64_C(1)) ? bm.value[BmUsbAdapter]
+                       : ((bm.valid >> BmUsbType) & UINT64_C(1)) ? bm.value[BmUsbType] : 0;
+        NuwaChargePolicyInput in = {
+            s.external,
+            s.charge_known ? s.percent : -1,
+            isAwake() ? 0 : 1,
+            s.adapter_mv,
+            s.adapter_watts,
+            s.adapter_ma,
+            port,
+            gpu_busy,
+            max_soc,
+            s.temperature_valid ? s.temperature : 0
+        };
+        nuwa_chg_policy_step(&chgCfg, &chgState, &in, &chgLastAct);
+        sheng_battmgr_set_charge_limit(&bm, chgLastAct.want_smart_chg_limit);
+        sheng_battmgr_set_batt_suspend(&bm, chgLastAct.want_batt_suspend ? 1 : 0);
+        __atomic_store_n(&gChgDiagMode, chgCfg.bypass_mode, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagAct, chgState.bypass_active, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagReason, chgState.last_reason, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagLimit, chgCfg.limit_soc, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagFloor, chgCfg.bypass_floor, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagScMode, bm.smart_chg_mode, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagScLim, bm.smart_chg_applied_limit, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagScRb, ((bm.valid >> BmSmartChg) & UINT64_C(1)) ? (uint32_t)bm.value[BmSmartChg] : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagBsAct, bm.batt_susp_active, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagBsRb, ((bm.valid >> BmChgSuspendBatt) & UINT64_C(1)) ? (uint32_t)bm.value[BmChgSuspendBatt] : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagSusp, ((bm.valid >> BmInputSuspend) & UINT64_C(1)) ? (uint32_t)bm.value[BmInputSuspend] : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagWrOk, bm.chg_wr_ok, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagWrErr, bm.chg_wr_err, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagScFlt, bm.smart_chg_faulted, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagBsFlt, bm.batt_susp_faulted, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagEnt, chgState.entries, __ATOMIC_RELAXED);
+        __atomic_store_n(&gChgDiagEx, chgState.exits, __ATOMIC_RELAXED);
+    }
     void handle(int result) {
         if (result == BmCycleDone) {
             lastCycleMs = chargeNowMs();
@@ -373,6 +466,7 @@ class ShengBattery : public IOPMPowerSource {
                 } else {
                     __atomic_store_n(&gBatLastRefreshMs, kRefreshMs, __ATOMIC_RELAXED);
                 }
+                evaluateChargePolicy();
             }
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
@@ -544,6 +638,20 @@ public:
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
         auth.single_cell = 1u;
         nuwa_fc_guard_init(&fcGuard);
+        nuwa_chg_policy_init(&chgState, &chgCfg);
+        memset(&chgLastAct, 0, sizeof(chgLastAct));
+        {
+            uint32_t v = 0;
+            if (PE_parse_boot_argn("chg-bypass", &v, sizeof v) && v <= 2u) chgCfg.bypass_mode = v;
+            if (PE_parse_boot_argn("chg-limit", &v, sizeof v)) chgCfg.limit_soc = nuwa_chg_clamp_limit(v);
+            if (PE_parse_boot_argn("chg-bypass-floor", &v, sizeof v)) chgCfg.bypass_floor = nuwa_chg_clamp_floor(v);
+            __atomic_store_n(&gChgModeReq, chgCfg.bypass_mode, __ATOMIC_RELAXED);
+            __atomic_store_n(&gChgLimitReq, chgCfg.limit_soc, __ATOMIC_RELAXED);
+            __atomic_store_n(&gChgFloorReq, chgCfg.bypass_floor, __ATOMIC_RELAXED);
+            __atomic_store_n(&gChgDiagMode, chgCfg.bypass_mode, __ATOMIC_RELAXED);
+            __atomic_store_n(&gChgDiagLimit, chgCfg.limit_soc, __ATOMIC_RELAXED);
+            __atomic_store_n(&gChgDiagFloor, chgCfg.bypass_floor, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&gChargeAuthEnabled, (uint32_t)auth.enabled, __ATOMIC_RELAXED);
         __atomic_store_n(&gChargeAuthOnline, 0u, __ATOMIC_RELAXED);
         uint32_t ma = 0;
@@ -645,4 +753,69 @@ extern "C" void nuwa_battery_diag_row(char *buf, size_t cap) {
              (unsigned)__atomic_load_n(&gBatNotified, __ATOMIC_RELAXED),
              (unsigned)__atomic_load_n(&gBatSuppressed, __ATOMIC_RELAXED),
              (unsigned)__atomic_load_n(&gBatLastRefreshMs, __ATOMIC_RELAXED));
+}
+
+extern "C" int nuwa_chg_set_bypass_mode(uint32_t mode) {
+    if (mode > 2u) return -22;
+    __atomic_store_n(&gChgModeReq, mode, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gChgCfgSeq, 1u, __ATOMIC_RELEASE);
+    IOInterruptEventSource *ev = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (ev) ev->interruptOccurred(nullptr, nullptr, 0);
+    return 0;
+}
+extern "C" int nuwa_chg_set_limit_soc(uint32_t lim) {
+    if (lim != 0u && (lim < 60u || lim > 95u)) return -22;
+    __atomic_store_n(&gChgLimitReq, lim, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gChgCfgSeq, 1u, __ATOMIC_RELEASE);
+    IOInterruptEventSource *ev = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (ev) ev->interruptOccurred(nullptr, nullptr, 0);
+    return 0;
+}
+extern "C" int nuwa_chg_set_bypass_floor(uint32_t flr) {
+    if (flr < NUWA_BYPASS_FLOOR_MIN || flr > NUWA_SMART_CHG_MAX_SOC) return -22;
+    __atomic_store_n(&gChgFloorReq, flr, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gChgCfgSeq, 1u, __ATOMIC_RELEASE);
+    IOInterruptEventSource *ev = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (ev) ev->interruptOccurred(nullptr, nullptr, 0);
+    return 0;
+}
+extern "C" void nuwa_battery_prepare_reboot(void) {
+    if (!__atomic_load_n(&gChgDiagAct, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&gChgDiagBsAct, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&gChgDiagScLim, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&gChgRebootDone, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gChgRebootReq, 1u, __ATOMIC_RELEASE);
+    IOInterruptEventSource *ev = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (ev) ev->interruptOccurred(nullptr, nullptr, 0);
+    for (unsigned i = 0; i < 50u && !__atomic_load_n(&gChgRebootDone, __ATOMIC_ACQUIRE); ++i) {
+        IOSleep(5);
+    }
+}
+extern "C" void nuwa_chg_ctrl_row(char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    static const char *const kModes[] = {"off", "man", "auto"};
+    static const char *const kRsns[] = {"none", "manual", "auto_game", "limit", "low_soc", "unplug", "screen_off", "low_pwr", "off"};
+    const uint32_t mode = __atomic_load_n(&gChgDiagMode, __ATOMIC_RELAXED);
+    const uint32_t rsn = __atomic_load_n(&gChgDiagReason, __ATOMIC_RELAXED);
+    const uint32_t flr = __atomic_load_n(&gChgDiagFloor, __ATOMIC_RELAXED);
+    const uint32_t exit_flr = flr > (NUWA_BYPASS_FLOOR_MIN + NUWA_BYPASS_HYST_PCT) ? flr - NUWA_BYPASS_HYST_PCT : NUWA_BYPASS_FLOOR_MIN;
+    snprintf(buf, cap,
+             "CHG mode=%u(%s) act=%u rsn=%s lim=%u flr=%u/%u sc=%u(%u%%,rb=0x%x) bs=%u(rb=%u) susp=%u wr=%u/%u flt=%u/%u ent=%u/%u",
+             mode, mode < 3u ? kModes[mode] : "?",
+             __atomic_load_n(&gChgDiagAct, __ATOMIC_RELAXED),
+             rsn < 9u ? kRsns[rsn] : "?",
+             __atomic_load_n(&gChgDiagLimit, __ATOMIC_RELAXED),
+             flr, exit_flr,
+             __atomic_load_n(&gChgDiagScMode, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagScLim, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagScRb, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagBsAct, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagBsRb, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagSusp, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagWrOk, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagWrErr, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagScFlt, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagBsFlt, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagEnt, __ATOMIC_RELAXED),
+             __atomic_load_n(&gChgDiagEx, __ATOMIC_RELAXED));
 }

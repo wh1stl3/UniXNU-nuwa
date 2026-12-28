@@ -67,6 +67,7 @@ struct qbt_stats {
      * tx_refused: writes an idle UART did not take. */
     uint64_t clock_reverts, tx_refused;
     uint64_t coex_clamps, coex_restores;
+    uint64_t acl_tx_pkts, acl_rx_pkts, acl_tx_bytes, sco_tx_pkts, sco_rx_pkts;
     struct qbt_discovery_stats discovery;
 };
 struct qbt_info {

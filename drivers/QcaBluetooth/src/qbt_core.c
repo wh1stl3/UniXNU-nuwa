@@ -529,6 +529,8 @@ int qbt_transmit(struct qbt *q, const uint8_t *p, size_t n) {
                 q->in_frame.have = 0;
                 q->in_frame.need = (t == 3u) ? 3u : 4u;
                 q->in_frame.body = 0;
+                if (t == 2u) q->stats.acl_tx_pkts++;
+                else if (t == 3u) q->stats.sco_tx_pkts++;
                 tx_ring_push(q, &t, 1u);
             } else {
                 /* Pass invalid H4 type byte through unchanged so qbt_step reports -EPROTO as before. */
@@ -575,6 +577,7 @@ int qbt_transmit(struct qbt *q, const uint8_t *p, size_t n) {
                 size_t take = n - i;
                 if (take > q->in_frame.body) take = q->in_frame.body;
                 tx_ring_push(q, p + i, take);
+                if (q->in_frame.type == 2u) q->stats.acl_tx_bytes += take;
                 i += take;
                 q->in_frame.body -= (unsigned)take;
                 if (!q->in_frame.body) q->in_frame.type = 0;

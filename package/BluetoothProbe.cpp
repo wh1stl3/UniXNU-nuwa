@@ -522,6 +522,13 @@ void worker(void *,wait_result_t) {
         }
         uint64_t t=nowNs(nullptr);
         const bool wantSleep = (__atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE) != 0u);
+        /* Screen-off A2DP wake-race fix (#14/#28): if incoming ACL/TX woke the UART while
+         * sleep_quiesced stayed true, clear sleep_quiesced so qbt_deadline & GENI timers run
+         * until transport drains again, then re-gate after NUWA_REST_BEAT_MS (250 ms). */
+        if (wantSleep && bt.sleep_quiesced && !bt.gated && bt.powered) {
+            bt.sleep_quiesced = false;
+            bt.sleep_next_retry_ns = t + 250000000ULL;
+        }
         if (wantSleep && !bt.sleep_quiesced) {
             if (!bt.powered || bt.gated) {
                 bt.sleep_quiesced = true;
@@ -533,7 +540,7 @@ void worker(void *,wait_result_t) {
                     bt.sleep_next_retry_ns = 0u;
                 } else {
                     ++bt.sleep_retries;
-                    bt.sleep_next_retry_ns = t + 200000000ULL; /* retry every 200ms on -EBUSY */
+                    bt.sleep_next_retry_ns = t + 250000000ULL; /* NUWA_REST_BEAT_MS retry on -EBUSY */
                 }
             }
         } else if (!wantSleep && (bt.sleep_quiesced || bt.sleep_next_retry_ns != 0u)) {
@@ -569,9 +576,12 @@ void worker(void *,wait_result_t) {
             native_bluetooth_discovery[17]=stats.discovery.le_extended_reports;
             health=t+1000000000ULL;
         }
-        uint64_t deadline=bt.sleep_quiesced?UINT64_MAX:(bt.powered?qbt_deadline(bt.core):UINT64_MAX);
-        uint64_t geni=(!bt.sleep_quiesced && bt.powered && !bt.gated)?qbt_geni_deadline(&bt.geni):UINT64_MAX;
-        if(geni<deadline)deadline=geni;if(!bt.sleep_quiesced && health<deadline)deadline=health;if(!bt.sleep_quiesced && closeAt && closeAt<deadline)deadline=closeAt;
+        uint64_t deadline=(bt.sleep_quiesced && (!bt.powered || bt.gated))?UINT64_MAX:(bt.powered?qbt_deadline(bt.core):UINT64_MAX);
+        uint64_t geni=(!(bt.sleep_quiesced && (!bt.powered || bt.gated)) && bt.powered && !bt.gated)?qbt_geni_deadline(&bt.geni):UINT64_MAX;
+        if(geni<deadline)deadline=geni;
+        if(!(bt.sleep_quiesced && (!bt.powered || bt.gated)) && health<deadline)deadline=health;
+        if(!(bt.sleep_quiesced && (!bt.powered || bt.gated)) && closeAt && closeAt<deadline)deadline=closeAt;
+        if(wantSleep && !bt.sleep_quiesced && bt.sleep_next_retry_ns && bt.sleep_next_retry_ns<deadline)deadline=bt.sleep_next_retry_ns;
         if(!deadline){thread_yield_to_preemption();continue;}
         waitUntil(nullptr,deadline);
     }
@@ -627,11 +637,24 @@ extern "C" void nuwa_bt_status_row(char *buf, size_t cap) {
     const uint64_t pwr = __atomic_load_n(&native_bluetooth_stats[20], __ATOMIC_RELAXED);
     const uint32_t inq = __atomic_load_n(&native_bluetooth_discovery[15], __ATOMIC_RELAXED);
     const uint32_t le = __atomic_load_n(&native_bluetooth_discovery[16], __ATOMIC_RELAXED);
+    const uint32_t lext = __atomic_load_n(&native_bluetooth_discovery[17], __ATOMIC_RELAXED);
+    uint64_t acl_tx = 0, acl_b = 0, sco_tx = 0, rx_drop = 0;
+    if (bt.core) {
+        struct qbt_stats qs;
+        qbt_get_stats(bt.core, &qs);
+        acl_tx = qs.acl_tx_pkts;
+        acl_b = qs.acl_tx_bytes;
+        sco_tx = qs.sco_tx_pkts;
+    }
     if (!st) snprintf(buf, cap, "BT off (st=0)");
-    else snprintf(buf, cap, "BT st=%llu rc=%lld baud=%llu pwr=%#llx tx=%llu rx=%llu inq=%u le=%u",
+    else snprintf(buf, cap, "BT st=%llu rc=%lld baud=%llu pwr=%#llx tx=%llu rx=%llu inq=%u le=%u lext=%u acl=%llu/%lluB sco=%llu drop=%llu ibs=%llu/%llu",
                   static_cast<unsigned long long>(st), static_cast<long long>(rc),
                   static_cast<unsigned long long>(baud), static_cast<unsigned long long>(pwr),
-                  static_cast<unsigned long long>(tx), static_cast<unsigned long long>(rx), inq, le);
+                  static_cast<unsigned long long>(tx), static_cast<unsigned long long>(rx), inq, le, lext,
+                  static_cast<unsigned long long>(acl_tx), static_cast<unsigned long long>(acl_b),
+                  static_cast<unsigned long long>(sco_tx), static_cast<unsigned long long>(rx_drop),
+                  static_cast<unsigned long long>(__atomic_load_n(&native_bluetooth_ibs[0], __ATOMIC_RELAXED)),
+                  static_cast<unsigned long long>(__atomic_load_n(&native_bluetooth_ibs[2], __ATOMIC_RELAXED)));
 }
 
 extern "C" void sheng_bluetooth_probe(void) {
