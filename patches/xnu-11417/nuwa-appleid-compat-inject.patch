@@ -6,7 +6,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index e5a9563..a1d2c90 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -1333,6 +1333,68 @@ grade:
+@@ -1333,6 +1333,91 @@ grade:
  	}
  #endif
  
@@ -28,6 +28,7 @@ index e5a9563..a1d2c90 100644
 +				if (vn_getpath(imgp->ip_vp, fpath, &flen) == 0) {
 +					static const char *const fuxi_appleid_targets[] = {
 +						"/usr/libexec/mobileactivationd",
++						"/usr/libexec/appleaccountd",
 +						"/System/Library/PrivateFrameworks/AuthKit.framework/akd",
 +						"/System/Library/Frameworks/Accounts.framework/accountsd",
 +						"/System/Library/PrivateFrameworks/AppleAccount.framework/Support/appleaccountd",
@@ -54,6 +55,28 @@ index e5a9563..a1d2c90 100644
 +							"/Preferences.app/Preferences",
 +							"/MobileStore.app/MobileStore",
 +							"/Podcasts.app/Podcasts",
++							"/Weather.app/Weather",
++							"/WeatherWidget.appex/WeatherWidget",
++							"/WeatherPoster.appex/WeatherPoster",
++							"/weatherd",
++							"/com.apple.weatherkit.authservice",
++							"/Music.app/Music",
++							"/itunescloudd",
++							"/Maps.app/Maps",
++							"/Stocks.app/Stocks",
++							"/StocksWidget.appex/StocksWidget",
++							"/Books.app/Books",
++							"/bookassetd",
++							"/bookdatastored",
++							"/AppleTV.app/AppleTV",
++							"/TV.app/TV",
++							"/Tips.app/Tips",
++							"/tipsd",
++							"/Translate.app/Translate",
++							"/translationd",
++							"/amsengagementd",
++							"/storekitd",
++							"/storebookkeeperd",
 +							"/jetpackassetd",
 +						};
 +						size_t nlen = strlen(fpath);

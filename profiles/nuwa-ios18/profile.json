@@ -202,6 +202,14 @@
           "kind": "patched-source"
         },
         {
+          "path": "patches/components/ShengUfs-nuwa-ufs4-zerocopy.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/components/RamBlock-nuwa-ufs4-zerocopy.patch",
+          "kind": "patched-source"
+        },
+        {
           "path": "package/nuwa-ramblock/NuwaDataDelta.h",
           "kind": "source"
         },
@@ -692,6 +700,10 @@
         },
         {
           "path": "package/NuwaPanelCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaPanelLtpoPolicy.h",
           "kind": "source"
         },
         {

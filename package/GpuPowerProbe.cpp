@@ -2438,12 +2438,12 @@ void gpuDcvsThread(void *, wait_result_t) {
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             down = 0;
         }
-        idlePoll = dispOn && idle && cur == floor && t >= touchEnd && t >= wakeEnd && dispAgeNs >= 500000000ull;
+        idlePoll = dispOn && idle && cur == floor && t >= touchEnd && t >= wakeEnd && dispAgeNs >= 1500000000ull;
         if (ifpcFlag(kIfpcFlagEnabled) && ifpcFlag(kIfpcFlagLoadKeepalive)) {
             const uint32_t busyPm = sumNs ? (uint32_t)((sumBusy * 1000ull) / sumNs) : 0u;
             const bool pausedNow = ifpcFlag(kIfpcFlagPaused);
             const bool interactiveGpu = active || lightActive ||
-                                        (dispOn && (t < touchEnd || t < wakeEnd || bestDispAgeNs <= 500000000ull));
+                                        (dispOn && (t < touchEnd || t < wakeEnd || bestDispAgeNs <= 1500000000ull));
             const bool wantPause = sheng_gpu_ifpc_should_pause(
                 cur, floor, busyPm, interactiveGpu ? 1 : 0, dispOn ? 0 : 1,
                 quiet, pausedNow ? 1 : 0) != 0;

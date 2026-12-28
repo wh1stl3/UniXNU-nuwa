@@ -21,6 +21,7 @@
 #include <sys/sysctl.h>
 #include <stdint.h>
 #include "NuwaPanelCore.h"
+#include "NuwaPanelLtpoPolicy.h"
 
 // Layout:
 //   [0] stage (0 off, 1 surveyed, 2 DCS sent, 3 TE sync adjusted; negative: -1 map fail, -2 DSI0 off, -3 timeout)
@@ -319,12 +320,34 @@ static volatile uint32_t gPanelSleepInCnt = 0u;
 static volatile uint32_t gPanelSleepOutCnt = 0u;
 static volatile int32_t gPanelSleepErr = 0;
 static volatile uint32_t gPanelArDiv = 1u;
+static volatile uint32_t gPanelArHwPaused = 0u;
+static IOSimpleLock *gArLock = nullptr;
+static struct nuwa_ltpo_state gLtpoState = {0, 0, 0, 0, 1u, 0u, 0u};
 static int gSysctlPanelHz = 121;
 SYSCTL_INT(_hw, OID_AUTO, unixnu_panel_hz, CTLFLAG_RD, &gSysctlPanelHz, 0, "nuwa panel refresh Hz");
 
 extern "C" bool nuwa_panel_is_sleeping(void) {
     return __atomic_load_n(&gPanelSleeping, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&gPanelOff, __ATOMIC_ACQUIRE);
+}
+
+static inline void panelArWriteLocked(uint32_t div) {
+    if (__atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE) || nuwa_panel_is_sleeping()) return;
+    if (div != 1u && div != 2u && div != 4u && div != 12u) div = 1u;
+    if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) == div) return;
+    volatile uint32_t *intf = __atomic_load_n(&gIntf, __ATOMIC_ACQUIRE);
+    if (!intf) return;
+    const uint32_t cur = mmioRd(intf, nuwa_panel::kTearAutorefresh);
+    if (!(cur & (1u << 31))) return; /* only modulate when autorefresh is already enabled */
+    const uint32_t next = (cur & ~0xffffu) | div;
+    mmioWr(intf, nuwa_panel::kTearAutorefresh, next);
+    __atomic_store_n(&gPanelArDiv, div, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t panelNowNs(void) {
+    uint64_t ns = 0ull;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
 }
 
 extern "C" void nuwa_panel_sleep_stats(uint32_t *sleeping, uint32_t *inCnt, uint32_t *outCnt, int32_t *errOut) {
@@ -336,28 +359,54 @@ extern "C" void nuwa_panel_sleep_stats(uint32_t *sleeping, uint32_t *inCnt, uint
 
 /* Fast (< 1 us) INTF_TEAR_AUTOREFRESH_CONFIG divider helper for 120 -> 60 -> 30 Hz static idle drop. */
 extern "C" void nuwa_panel_set_ar_div(uint32_t div) {
-    if (nuwa_panel_is_sleeping()) return;
+    if (nuwa_panel_is_sleeping() || __atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE)) return;
     static int sDropEn = -1;
+    static int sAllow10 = 0;
     if (sDropEn < 0) {
-        unsigned v = 0u;
+        unsigned v = 0u, m = 0u;
         PE_parse_boot_argn("nuwa-dpu-idle-drop", &v, sizeof v);
+        PE_parse_boot_argn("nuwa-panel-ltpo-min", &m, sizeof m);
+        sAllow10 = (m == 10u) ? 1 : 0;
         sDropEn = v ? 1 : 0;
+        if (!gArLock) gArLock = IOSimpleLockAlloc();
+        nuwa_ltpo_init(&gLtpoState, static_cast<uint32_t>(sAllow10));
     }
-    if (!sDropEn) return;
-    if (div != 1u && div != 2u && div != 4u) div = 1u;
-    if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) == div) return;
-    volatile uint32_t *intf = __atomic_load_n(&gIntf, __ATOMIC_ACQUIRE);
-    if (!intf) return;
-    const uint32_t cur = mmioRd(intf, nuwa_panel::kTearAutorefresh);
-    if (!(cur & (1u << 31))) return; /* only modulate when autorefresh is already enabled */
-    const uint32_t next = (cur & ~0xffffu) | div;
-    mmioWr(intf, nuwa_panel::kTearAutorefresh, next);
-    __atomic_store_n(&gPanelArDiv, div, __ATOMIC_RELEASE);
+    if (!sDropEn || !gArLock) return;
+    const uint32_t dbv = nuwa_panel_stats[26];
+    const uint64_t nowNs = panelNowNs();
+    IOSimpleLockLock(gArLock);
+    gLtpoState.hw_paused = __atomic_load_n(&gPanelArHwPaused, __ATOMIC_RELAXED);
+    uint32_t want = nuwa_ltpo_clamp_div(div, static_cast<uint32_t>(sAllow10));
+    if (want == NUWA_LTPO_DIV_10HZ && !nuwa_ltpo_auto_bd23_allowed(dbv, 0u)) {
+        want = NUWA_LTPO_DIV_30HZ;
+    }
+    if (want == NUWA_LTPO_DIV_120HZ) {
+        (void)nuwa_ltpo_note_touch(&gLtpoState, nowNs);
+    } else {
+        gLtpoState.cur_div = want;
+    }
+    panelArWriteLocked(want);
+    IOSimpleLockUnlock(gArLock);
+}
+
+extern "C" void nuwa_panel_note_flip(void) {
+    if (nuwa_panel_is_sleeping() || __atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE) || !gArLock) return;
+    const uint64_t nowNs = panelNowNs();
+    IOSimpleLockLock(gArLock);
+    const uint32_t want = nuwa_ltpo_note_flip(&gLtpoState, nowNs);
+    panelArWriteLocked(want);
+    IOSimpleLockUnlock(gArLock);
 }
 
 extern "C" void nuwa_panel_touch_wake(void) {
-    if (nuwa_panel_is_sleeping()) return;
-    if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) != 1u) {
+    if (nuwa_panel_is_sleeping() || __atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE)) return;
+    if (gArLock) {
+        const uint64_t nowNs = panelNowNs();
+        IOSimpleLockLock(gArLock);
+        const uint32_t want = nuwa_ltpo_note_touch(&gLtpoState, nowNs);
+        panelArWriteLocked(want);
+        IOSimpleLockUnlock(gArLock);
+    } else if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) != 1u) {
         nuwa_panel_set_ar_div(1u);
     }
 }
@@ -375,6 +424,7 @@ extern "C" int nuwa_panel_sleep(bool sleep) {
         return err;
     }
     IOLockLock(gDsiLock);
+    __atomic_store_n(&gPanelArHwPaused, 1u, __ATOMIC_RELEASE);
     volatile uint32_t *dsi = gDsi;
     volatile uint32_t *intf = __atomic_load_n(&gIntf, __ATOMIC_ACQUIRE);
     int rc = 0;
@@ -470,6 +520,7 @@ extern "C" int nuwa_panel_sleep(bool sleep) {
         }
     }
     __atomic_store_n(&gPanelSleepErr, rc, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPanelArHwPaused, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(gDsiLock);
     return rc;
 }

@@ -73,20 +73,12 @@ static void nuwa_diag_write_line(const char *fmt, ...) {
         buf[len++] = '\n';
         buf[len] = '\0';
     }
-    os_unfair_lock_lock(&gDiagLock);
     const char *dp = getprogname();
-    int fd = -1;
-    if (dp && !strcmp(dp, "akd")) {
-        fd = open("/private/var/mobile/Library/Caches/com.apple.akd/nuwa_appleid_diag.log",
+    /* Skip synchronous diag file I/O in UI apps (e.g. Preferences) to prevent scroll hitches. */
+    if (!dp || strcmp(dp, "akd") != 0) return;
+    os_unfair_lock_lock(&gDiagLock);
+    int fd = open("/private/var/mobile/Library/Caches/com.apple.akd/nuwa_appleid_diag.log",
                   O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
-    } else {
-        fd = open(NUWA_DIAG_LOG_PATH,
-                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
-        if (fd < 0) {
-            fd = open("/private/var/mobile/Library/Caches/com.apple.AppleAccount/nuwa_appleid_diag.log",
-                      O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
-        }
-    }
     if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -397,11 +389,74 @@ static NSString *nuwa_anisette_base_url(void) {
     return urlStr;
 }
 
-/* Synchronous loopback GET via NSURLSession (nx789j inject_store26.m rw_sync_http_request pattern). */
+/* Raw POSIX loopback GET (bypasses UI App ATS -1022) with fallback to NSURLSession for non-loopback URLs. */
 static NSData *nuwa_http_get_sync(NSString *urlStr, int timeout_ms, long *statusOut) {
     if (statusOut) *statusOut = 0;
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) return nil;
+    if ([url.scheme isEqualToString:@"http"] &&
+        ([url.host isEqualToString:@"127.0.0.1"] || [url.host isEqualToString:@"localhost"])) {
+        int port = url.port ? url.port.intValue : 80;
+        NSString *path = url.path.length ? url.path : @"/";
+        if (url.query.length) path = [path stringByAppendingFormat:@"?%@", url.query];
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return nil;
+        int sec = timeout_ms < 1000 ? 1 : (timeout_ms + 999) / 1000;
+        struct timeval tv = {sec, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            close(fd);
+            return nil;
+        }
+        char hdr[512];
+        int hl = snprintf(hdr, sizeof(hdr),
+                          "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUser-Agent: RedwoodAnisette/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+                          path.UTF8String ?: "/", port);
+        if (hl > 0) (void)send(fd, hdr, (size_t)hl, 0);
+        NSMutableData *resp = [NSMutableData data];
+        char buf[2048];
+        ssize_t n;
+        while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+            [resp appendBytes:buf length:(NSUInteger)n];
+        }
+        close(fd);
+        NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+        NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
+        if (r.location == NSNotFound) return nil;
+        NSString *head = [[NSString alloc] initWithBytes:resp.bytes length:r.location encoding:NSUTF8StringEncoding];
+        long code = 0;
+        if (head.length >= 12) {
+            NSArray<NSString *> *parts = [[head componentsSeparatedByString:@"\r\n"].firstObject componentsSeparatedByString:@" "];
+            if (parts.count >= 2) code = parts[1].integerValue;
+        }
+        if (statusOut) *statusOut = code;
+        NSData *body = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
+        if (head && [head.lowercaseString containsString:@"transfer-encoding: chunked"]) {
+            NSMutableData *dec = [NSMutableData data];
+            const uint8_t *p = (const uint8_t *)body.bytes;
+            size_t left = body.length, off = 0;
+            while (off < left) {
+                const uint8_t *nl = (const uint8_t *)memchr(p + off, '\n', left - off);
+                if (!nl) break;
+                size_t ll = (size_t)(nl - (p + off));
+                char sz[32] = {};
+                memcpy(sz, p + off, MIN(ll, sizeof(sz) - 1));
+                unsigned long clen = strtoul(sz, NULL, 16);
+                off = (size_t)(nl - p) + 1;
+                if (clen == 0 || clen > left - off) break;
+                [dec appendBytes:p + off length:clen];
+                off += clen;
+                if (off + 2 <= left && p[off] == '\r' && p[off + 1] == '\n') off += 2;
+            }
+            body = dec;
+        }
+        return (code == 200 && body.length > 0) ? body : nil;
+    }
     NSTimeInterval reqTimeout = timeout_ms < 600 ? 0.6 : (double)timeout_ms / 1000.0;
     NSURLSessionConfiguration *sconf = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     sconf.timeoutIntervalForRequest = reqTimeout;
@@ -1605,27 +1660,8 @@ static id nuwa_ns_sess_data_task_auth(id self, SEL _cmd, NSURLRequest *req) {
 }
 
 static void nuwa_sapd_log(NSString *msg) {
-    if (!msg.length) return;
-    NSData *payload = [msg dataUsingEncoding:NSUTF8StringEncoding];
-    if (!payload.length) return;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return;
-    struct timeval tv = {2, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(8099);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-        char hdr[256];
-        int hl = snprintf(hdr, sizeof(hdr),
-                          "POST /log HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-                          (unsigned long)payload.length);
-        (void)send(fd, hdr, (size_t)hl, 0);
-        (void)send(fd, payload.bytes, payload.length, 0);
-    }
-    close(fd);
+    (void)msg;
+    /* Legacy :8099 sapd logger retired; signing now goes directly to redwood_anisetted 127.0.0.1:6969. */
 }
 
 static NSDictionary *nuwa_fpengine_get_json(NSString *path) {
@@ -1850,25 +1886,40 @@ static BOOL nuwa_ams_promise_finish_err(id self, SEL _cmd, NSError *err) {
     return ((BOOL (*)(id, SEL, NSError *))gOrigAmsPromiseFinishErr)(self, _cmd, err);
 }
 
+static uint64_t gSapBackoffUntilMs = 0;
+static uint32_t gSapFailStreak = 0;
+static inline uint64_t nuwa_now_ms(void) {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
 static NSData *nuwa_sapd_sign(NSData *payload) {
     if (!payload) return nil;
+    uint64_t now = nuwa_now_ms();
+    if (now < gSapBackoffUntilMs) return nil;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
-    struct timeval tv = {20, 0};
+    struct timeval tv = {12, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(8099);
+    addr.sin_port = htons(6969);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        os_log(gLog, "NuwaMescal: sapd connect(127.0.0.1:8099) failed errno=%d", errno);
+        uint32_t shift = gSapFailStreak < 3u ? gSapFailStreak : 3u;
+        gSapBackoffUntilMs = now + (2000ULL << shift);
+        if (gSapFailStreak < 16u) gSapFailStreak++;
+        if (gSapFailStreak <= 3u) {
+            os_log(gLog, "NuwaMescal: anisetted /sign connect(127.0.0.1:6969) failed errno=%d", errno);
+        }
         close(fd);
         return nil;
     }
     char hdr[256];
     int hl = snprintf(hdr, sizeof(hdr),
-                      "POST /sign HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                      "POST /sign HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
                       (unsigned long)payload.length);
     send(fd, hdr, (size_t)hl, 0);
     if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
@@ -1881,11 +1932,378 @@ static NSData *nuwa_sapd_sign(NSData *payload) {
     close(fd);
     NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
     NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
-    if (r.location == NSNotFound) return nil;
+    if (r.location == NSNotFound) {
+        gSapBackoffUntilMs = now + 2000ULL;
+        return nil;
+    }
     NSString *statusLine = [[NSString alloc] initWithBytes:resp.bytes length:MIN((NSUInteger)32, r.location) encoding:NSUTF8StringEncoding];
-    if (![statusLine containsString:@"200"]) return nil;
+    if (![statusLine containsString:@"200"]) {
+        uint32_t shift = gSapFailStreak < 3u ? gSapFailStreak : 3u;
+        gSapBackoffUntilMs = now + (2000ULL << shift);
+        if (gSapFailStreak < 16u) gSapFailStreak++;
+        return nil;
+    }
     NSData *sig = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
-    return sig.length > 0 ? sig : nil;
+    if (sig.length > 0) {
+        gSapFailStreak = 0;
+        gSapBackoffUntilMs = 0;
+        return sig;
+    }
+    return nil;
+}
+
+static IMP gOrigMescalSyncSign = NULL;
+static BOOL gHookedMescalSyncSign = NO;
+static id nuwa_mescal_sync_sign(id self, SEL _cmd, id data, NSInteger type, id bag, NSError **err) {
+    NSData *sig = [data isKindOfClass:NSData.class] ? nuwa_sapd_sign((NSData *)data) : nil;
+    if (sig.length > 0) {
+        if (err) *err = nil;
+        return sig;
+    }
+    return gOrigMescalSyncSign ? ((id (*)(id, SEL, id, NSInteger, id, NSError **))gOrigMescalSyncSign)(self, _cmd, data, type, bag, err) : nil;
+}
+
+static NSString *nuwa_storefront(void) {
+    static NSString *sStorefront = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *txt = [NSString stringWithContentsOfFile:@"/private/var/hakios_sapd/storefront.txt"
+                                                  encoding:NSUTF8StringEncoding error:nil];
+        txt = [txt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        sStorefront = txt.length > 0 ? txt : @"143465-19,29";
+    });
+    return sStorefront;
+}
+
+static BOOL gHookedSf1 = NO, gHookedSf2 = NO, gHookedSf3 = NO, gHookedSf4 = NO, gHookedSf5 = NO;
+static BOOL gHookedRemSig1 = NO, gHookedRemSig2 = NO, gHookedAcdMoc = NO, gHookedMreqUrl = NO;
+static IMP gOrigSf1 = NULL, gOrigSf2 = NULL, gOrigSf3 = NULL, gOrigSf4 = NULL, gOrigSf5 = NULL;
+static IMP gOrigAcdMoc = NULL, gOrigMreqUrl = NULL;
+
+static id nuwa_sf_fallback0(id self, SEL _cmd) {
+    id was = gOrigSf1 ? ((id (*)(id, SEL))gOrigSf1)(self, _cmd) : nil;
+    return was ?: nuwa_storefront();
+}
+static id nuwa_sf_fallback1_media(id self, SEL _cmd, id mt) {
+    id was = gOrigSf2 ? ((id (*)(id, SEL, id))gOrigSf2)(self, _cmd, mt) : nil;
+    return was ?: nuwa_storefront();
+}
+static id nuwa_sf_cached(id self, SEL _cmd) {
+    id was = gOrigSf3 ? ((id (*)(id, SEL))gOrigSf3)(self, _cmd) : nil;
+    return was ?: nuwa_storefront();
+}
+static id nuwa_sf_fixed(id self, SEL _cmd, id mt) {
+    id was = gOrigSf4 ? ((id (*)(id, SEL, id))gOrigSf4)(self, _cmd, mt) : nil;
+    return was ?: nuwa_storefront();
+}
+static id nuwa_sf_active(id self, SEL _cmd, id mt) {
+    id was = gOrigSf5 ? ((id (*)(id, SEL, id))gOrigSf5)(self, _cmd, mt) : nil;
+    return was ?: nuwa_storefront();
+}
+static BOOL nuwa_no_remote_signing(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
+
+static id nuwa_acd_moc(id self, SEL _cmd) {
+    static int ran = 0;
+    id ctx = gOrigAcdMoc ? ((id (*)(id, SEL))gOrigAcdMoc)(self, _cmd) : nil;
+    if (__atomic_exchange_n(&ran, 1, __ATOMIC_ACQ_REL) == 0) {
+        Class initCls = objc_getClass("ACDDatabaseInitializer");
+        if (initCls) {
+            id alloc = ((id (*)(id, SEL))objc_msgSend)((id)initCls, sel_registerName("alloc"));
+            id initr = alloc ? ((id (*)(id, SEL, id))objc_msgSend)(alloc, sel_registerName("initWithDatabaseConnection:"), self) : nil;
+            if (initr) {
+                ((void (*)(id, SEL))objc_msgSend)(initr, sel_registerName("_addiTunesStoreAccountType"));
+                NSError *err = nil;
+                (void)((BOOL (*)(id, SEL, NSError **))objc_msgSend)(self, sel_registerName("saveWithError:"), &err);
+            }
+        }
+    }
+    return ctx;
+}
+
+static void nuwa_mreq_set_url(id self, SEL _cmd, NSURL *url) {
+    if (gOrigMreqUrl) ((void (*)(id, SEL, NSURL *))gOrigMreqUrl)(self, _cmd, url);
+    if (!url) return;
+    SEL ssoSel = sel_registerName("set_preventsAppSSO:");
+    if ([self respondsToSelector:ssoSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(self, ssoSel, YES);
+    }
+    NSString *host = url.host.lowercaseString;
+    if (host && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"])) {
+        SEL h3Sel = sel_registerName("setAssumesHTTP3Capable:");
+        if ([self respondsToSelector:h3Sel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(self, h3Sel, NO);
+        }
+    }
+}
+
+static id nuwa_acct_continue_block(id self, SEL _cmd, id (^block)(id, NSError *)) {
+    (void)_cmd;
+    if (block) ((void (^)(id, id))block)(self, nil);
+    Class promiseCls = objc_getClass("AMSPromise");
+    return promiseCls ? ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), nil) : nil;
+}
+static void nuwa_teach_account_promise(void) {
+    Class acctCls = objc_getClass("ACAccount");
+    if (!acctCls) return;
+    if (!class_getInstanceMethod(acctCls, sel_registerName("continueWithBlock:"))) {
+        class_addMethod(acctCls, sel_registerName("continueWithBlock:"), (IMP)nuwa_acct_continue_block, "@@:@?");
+    }
+    if (!class_getInstanceMethod(acctCls, sel_registerName("thenWithBlock:"))) {
+        class_addMethod(acctCls, sel_registerName("thenWithBlock:"), (IMP)nuwa_acct_continue_block, "@@:@?");
+    }
+}
+static BOOL gHookedAcctForMedia = NO, gHookedUpdateSf = NO, gHookedAddCookies4 = NO;
+static IMP gOrigAcctForMedia = NULL, gOrigUpdateSf = NULL, gOrigAddCookies4 = NULL;
+
+static id nuwa_acct_for_media(id self, SEL _cmd, id mediaType, BOOL updateSf) {
+    nuwa_teach_account_promise();
+    SEL localSel = sel_registerName("ams_localiTunesAccount");
+    id local = [self respondsToSelector:localSel] ? ((id (*)(id, SEL))objc_msgSend)(self, localSel) : nil;
+    Class promiseCls = objc_getClass("AMSPromise");
+    if (local && promiseCls) {
+        return ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), local);
+    }
+    return gOrigAcctForMedia ? ((id (*)(id, SEL, id, BOOL))gOrigAcctForMedia)(self, _cmd, mediaType, updateSf) : nil;
+}
+static id nuwa_update_sf(id self, SEL _cmd, id account) {
+    Class bpCls = objc_getClass("AMSBinaryPromise");
+    if (bpCls) {
+        return ((id (*)(id, SEL))objc_msgSend)((id)bpCls, sel_registerName("promiseWithSuccess"));
+    }
+    return gOrigUpdateSf ? ((id (*)(id, SEL, id))gOrigUpdateSf)(self, _cmd, account) : nil;
+}
+static void nuwa_add_cookies4(id self, SEL _cmd, id account, id client, id bag, BOOL cleanup) {
+    if (!account) return;
+    SEL isLocalSel = sel_registerName("ams_isLocalAccount");
+    if ([account respondsToSelector:isLocalSel] && ((BOOL (*)(id, SEL))objc_msgSend)(account, isLocalSel)) {
+        return;
+    }
+    if (gOrigAddCookies4) ((void (*)(id, SEL, id, id, id, BOOL))gOrigAddCookies4)(self, _cmd, account, client, bag, cleanup);
+}
+
+static BOOL gHookedRevPushDef = NO, gHookedRevPushTask = NO, gHookedEnvReach = NO, gHookedEnvWifi = NO, gHookedEnvWifiAct = NO, gHookedEnvConst = NO, gHookedEnvNetType = NO, gHookedMetalFmt = NO;
+static NSInteger nuwa_rev_push_disabled(id self, SEL _cmd) { (void)self; (void)_cmd; return 2; }
+static IMP gOrigRevPushTask = NULL;
+static id nuwa_rev_push_task_no(id self, SEL _cmd, id task) {
+    Class promiseCls = objc_getClass("AMSPromise");
+    Class boolCls = objc_getClass("AMSBoolean");
+    if (promiseCls && boolCls) {
+        id noObj = ((id (*)(id, SEL, BOOL))objc_msgSend)((id)boolCls, sel_registerName("booleanWithBool:"), NO);
+        id p = noObj ? ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), noObj) : nil;
+        if (p) return p;
+    }
+    return gOrigRevPushTask ? ((id (*)(id, SEL, id))gOrigRevPushTask)(self, _cmd, task) : nil;
+}
+
+static pthread_mutex_t gTokenMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gTokenCv = PTHREAD_COND_INITIALIZER;
+static char gApiToken[1536] = "";
+static _Thread_local int tInSessCreate = 0;
+
+static void nuwa_capture_api_token(NSData *data) {
+    if (!data || data.length < 40 || data.length > 65536) return;
+    NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    const char *body = str.UTF8String;
+    if (!body) return;
+    char best[1536] = "";
+    size_t bestLen = 0;
+    for (const char *p = body; *p; ++p) {
+        if (*p == '"') {
+            const char *end = strchr(p + 1, '"');
+            if (!end) break;
+            size_t len = (size_t)(end - p - 1);
+            if (len > bestLen && len < sizeof(best)) {
+                bestLen = len;
+                memcpy(best, p + 1, len);
+                best[len] = '\0';
+            }
+            p = end;
+        }
+    }
+    if (bestLen > 40) {
+        pthread_mutex_lock(&gTokenMu);
+        if (strcmp(gApiToken, best) != 0) {
+            strlcpy(gApiToken, best, sizeof(gApiToken));
+            pthread_cond_broadcast(&gTokenCv);
+        }
+        pthread_mutex_unlock(&gTokenMu);
+    }
+}
+
+static id nuwa_make_media_token(void) {
+    Class tokCls = objc_getClass("AMSMediaToken");
+    if (!tokCls) return nil;
+    char buf[1536] = "";
+    pthread_mutex_lock(&gTokenMu);
+    strlcpy(buf, gApiToken, sizeof(buf));
+    pthread_mutex_unlock(&gTokenMu);
+    NSString *tokStr = buf[0] ? [NSString stringWithUTF8String:buf] : @"redwood-media-token";
+    NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
+    typedef id (*alloc_fn_t)(id, SEL) __attribute__((ns_returns_retained));
+    typedef id (*init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, double, BOOL) __attribute__((ns_returns_retained));
+    id alloc = ((alloc_fn_t)objc_msgSend)((id)tokCls, sel_registerName("alloc"));
+    return alloc ? ((init_fn_t)objc_msgSend)(alloc, sel_registerName("initWithString:expirationDate:lifetime:valid:"), tokStr, exp, 36000.0, YES) : nil;
+}
+
+static IMP gOrigSessCreate5 = NULL, gOrigSessCreate4 = NULL, gOrigFetchMediaTok = NULL, gOrigMreqInit = NULL;
+static BOOL gHookedSessCreate5 = NO, gHookedSessCreate4 = NO, gHookedFetchMediaTok = NO, gHookedMreqInit = NO;
+
+static void nuwa_apply_req_flags(id req, NSURL *url) {
+    if (!req || !url) return;
+    SEL ssoSel = sel_registerName("set_preventsAppSSO:");
+    if ([req respondsToSelector:ssoSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(req, ssoSel, YES);
+    }
+    NSString *host = url.host.lowercaseString;
+    if (host && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"])) {
+        SEL h3Sel = sel_registerName("setAssumesHTTP3Capable:");
+        if ([req respondsToSelector:h3Sel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(req, h3Sel, NO);
+        }
+    }
+}
+
+static id nuwa_mreq_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSURL *url, NSUInteger policy, NSTimeInterval timeout) __attribute__((ns_returns_retained)) {
+    typedef id (*init_t)(__attribute__((ns_consumed)) id, SEL, NSURL *, NSUInteger, NSTimeInterval) __attribute__((ns_returns_retained));
+    id res = gOrigMreqInit ? ((init_t)gOrigMreqInit)(self, _cmd, url, policy, timeout) : nil;
+    if (res && url) nuwa_apply_req_flags(res, url);
+    return res;
+}
+
+static void nuwa_sess_create5(id self, SEL _cmd, id req, unsigned long long sp, id act, id h1, id h2) {
+    auto orig = (void (*)(id, SEL, id, unsigned long long, id, id, id))gOrigSessCreate5;
+    if (!orig) return;
+    if (tInSessCreate > 0) { orig(self, _cmd, req, sp, act, h1, h2); return; }
+    NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
+    bool wantTok = (u.absoluteString && [u.absoluteString containsString:@"apiToken"]);
+    id effH2 = h2;
+    if (wantTok && h2) {
+        void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+        effH2 = ^(id result, id error) {
+            if (result && [result respondsToSelector:sel_registerName("data")]) {
+                NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+                nuwa_capture_api_token(d);
+            }
+            origDone(result, error);
+        };
+    }
+    tInSessCreate++;
+    orig(self, _cmd, req, sp, act, h1, effH2);
+    tInSessCreate--;
+}
+
+static void nuwa_sess_create4(id self, SEL _cmd, id req, id act, id h1, id h2) {
+    auto orig = (void (*)(id, SEL, id, id, id, id))gOrigSessCreate4;
+    if (!orig) return;
+    if (tInSessCreate > 0) { orig(self, _cmd, req, act, h1, h2); return; }
+    NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
+    bool wantTok = (u.absoluteString && [u.absoluteString containsString:@"apiToken"]);
+    id effH2 = h2;
+    if (wantTok && h2) {
+        void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+        effH2 = ^(id result, id error) {
+            if (result && [result respondsToSelector:sel_registerName("data")]) {
+                NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+                nuwa_capture_api_token(d);
+            }
+            origDone(result, error);
+        };
+    }
+    tInSessCreate++;
+    orig(self, _cmd, req, act, h1, effH2);
+    tInSessCreate--;
+}
+
+static id nuwa_fetch_media_token(id self, SEL _cmd) {
+    auto orig = (id (*)(id, SEL))gOrigFetchMediaTok;
+    if (!orig) return nil;
+    const char *p = getprogname();
+    bool enableFallback = p && (!strcmp(p, "AppStore") || !strcmp(p, "Music") || !strcmp(p, "Podcasts"));
+    if (!enableFallback) return orig(self, _cmd);
+    Class mutCls = objc_getClass("AMSMutablePromise");
+    id ours = mutCls ? [[mutCls alloc] init] : nil;
+    id real = orig(self, _cmd);
+    if (!ours || !real || ![real respondsToSelector:sel_registerName("addFinishBlock:")]) return real;
+    void (^fin)(id, id) = ^(id result, id error) {
+        if (((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) return;
+        if (result) {
+            ((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
+            return;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            uint64_t endMs = nuwa_now_ms() + 12000ULL;
+            pthread_mutex_lock(&gTokenMu);
+            while (gApiToken[0] == '\0') {
+                uint64_t now = nuwa_now_ms();
+                if (now >= endMs) break;
+                uint64_t rem = endMs - now;
+                struct timespec rel = { (time_t)(rem / 1000ULL), (long)((rem % 1000ULL) * 1000000ULL) };
+                if (pthread_cond_timedwait_relative_np(&gTokenCv, &gTokenMu, &rel) != 0) break;
+            }
+            pthread_mutex_unlock(&gTokenMu);
+            if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
+                id made = nuwa_make_media_token();
+                if (made) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
+                } else {
+                    NSError *ferr = [error isKindOfClass:NSError.class] ? (NSError *)error
+                        : [NSError errorWithDomain:@"AMSErrorDomain" code:301 userInfo:@{NSLocalizedDescriptionKey: @"media token unavailable"}];
+                    ((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), ferr);
+                }
+            }
+        });
+    };
+    ((void (*)(id, SEL, id))objc_msgSend)(real, sel_registerName("addFinishBlock:"), fin);
+    return ours;
+}
+
+static BOOL gHookedFpVerify = NO, gHookedFpVerifyPrime = NO, gHookedFpExch = NO;
+static BOOL gHookedSsvPrimed = NO, gHookedSsvSig = NO, gHookedSsvSign = NO, gHookedSsvSignBlock = NO;
+static IMP gOrigSsvSig = NULL, gOrigSsvSign = NULL, gOrigSsvSignBlock = NULL;
+static BOOL nuwa_mescal_fp_verify_yes(id self, SEL _cmd, id sig, id data, NSError **err) {
+    (void)self; (void)_cmd; (void)sig; (void)data;
+    if (err) *err = nil;
+    return YES;
+}
+static BOOL nuwa_mescal_fp_verify_prime_yes(id self, SEL _cmd, id data, NSError **err) {
+    (void)self; (void)_cmd; (void)data;
+    if (err) *err = nil;
+    return YES;
+}
+static id nuwa_mescal_fp_exchange(id self, SEL _cmd, id data, NSError **err) {
+    (void)self; (void)_cmd; (void)data;
+    if (err) *err = [NSError errorWithDomain:@"AMSErrorDomain" code:204 userInfo:@{NSLocalizedDescriptionKey: @"SAP exchange handled by local signer"}];
+    return nil;
+}
+static BOOL nuwa_ssv_primed(id self, SEL _cmd) { (void)self; (void)_cmd; return YES; }
+static id nuwa_ssv_sig(id self, SEL _cmd, id data, NSError **err) {
+    NSData *sig = [data isKindOfClass:NSData.class] ? nuwa_sapd_sign((NSData *)data) : nil;
+    if (sig.length > 0) { if (err) *err = nil; return sig; }
+    return gOrigSsvSig ? ((id (*)(id, SEL, id, NSError **))gOrigSsvSig)(self, _cmd, data, err) : nil;
+}
+static id nuwa_ssv_sign(id self, SEL _cmd, id data, NSError **err) {
+    NSData *sig = [data isKindOfClass:NSData.class] ? nuwa_sapd_sign((NSData *)data) : nil;
+    if (sig.length > 0) { if (err) *err = nil; return sig; }
+    return gOrigSsvSign ? ((id (*)(id, SEL, id, NSError **))gOrigSsvSign)(self, _cmd, data, err) : nil;
+}
+static void nuwa_ssv_sign_block(id self, SEL _cmd, id data, void (^cb)(NSData *, NSError *)) {
+    if (cb && [data isKindOfClass:NSData.class]) {
+        NSData *sig = nuwa_sapd_sign((NSData *)data);
+        if (sig.length > 0) { cb(sig, nil); return; }
+    }
+    if (gOrigSsvSignBlock) ((void (*)(id, SEL, id, void (^)(NSData *, NSError *)))gOrigSsvSignBlock)(self, _cmd, data, cb);
+}
+static BOOL nuwa_env_yes(id self, SEL _cmd) { (void)self; (void)_cmd; return YES; }
+static BOOL nuwa_env_no(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
+static IMP gOrigEnvNetType = NULL;
+static NSInteger nuwa_env_net_type(id self, SEL _cmd) {
+    NSInteger orig = gOrigEnvNetType ? ((NSInteger (*)(id, SEL))gOrigEnvNetType)(self, _cmd) : 0;
+    return orig == 0 ? 1000 : orig;
+}
+static IMP gOrigMetalSetFmt = NULL;
+static void nuwa_metal_set_fmt(id self, SEL _cmd, NSUInteger fmt) {
+    if (fmt >= 550u && fmt <= 555u) fmt = 80u; /* BGRA8Unorm */
+    if (gOrigMetalSetFmt) ((void (*)(id, SEL, NSUInteger))gOrigMetalSetFmt)(self, _cmd, fmt);
 }
 
 static id nuwa_mescal_promise(id self, SEL _cmd, id data, NSInteger type, id bag) {
@@ -1912,9 +2330,10 @@ static id nuwa_mescal_sess_sign(id self, SEL _cmd, id data, id bag, NSError **er
     return ((id (*)(id, SEL, id, id, NSError **))gOrigMescalSessSign)(self, _cmd, data, bag, err);
 }
 
-static id nuwa_mescal_fp_init(id self, SEL _cmd, id type, id logKey, NSError **err) {
+static id nuwa_mescal_fp_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, id logKey, NSError **err) __attribute__((ns_returns_retained)) {
+    typedef id (*fp_init_t)(__attribute__((ns_consumed)) id, SEL, NSInteger, id, NSError **) __attribute__((ns_returns_retained));
     NSError *e = nil;
-    id res = ((id (*)(id, SEL, id, id, NSError **))gOrigMescalFpInit)(self, _cmd, type, logKey, &e);
+    id res = gOrigMescalFpInit ? ((fp_init_t)gOrigMescalFpInit)(self, _cmd, type, logKey, &e) : nil;
     if (res) {
         if (err) *err = e;
         return res;
@@ -1955,21 +2374,7 @@ static id nuwa_mescal_sess_sign_bag(id self, SEL _cmd, id data, id bag) {
 
 static void nuwa_pat_fetch(id self, SEL _cmd, dispatch_queue_t queue, id handler) {
     if (!handler) {
-        ((void (*)(id, SEL, dispatch_queue_t, id))gOrigPatFetch)(self, _cmd, queue, handler);
-        return;
-    }
-    struct {
-        void *isa;
-        int flags, reserved;
-        void *invoke;
-        struct {
-            unsigned long reserved, size;
-            void *rest[3];
-        } *descriptor;
-    } *b = (__bridge decltype(b))handler;
-    const char *sig = (b && (b->flags & (1 << 30))) ? (const char *)b->descriptor->rest[(b->flags & (1 << 25)) ? 2 : 0] : NULL;
-    if (!sig || strcmp(sig, "v24@?0@\"NSData\"8@\"NSError\"16") != 0) {
-        ((void (*)(id, SEL, dispatch_queue_t, id))gOrigPatFetch)(self, _cmd, queue, handler);
+        if (gOrigPatFetch) ((void (*)(id, SEL, dispatch_queue_t, id))gOrigPatFetch)(self, _cmd, queue, handler);
         return;
     }
     void (^done)(NSData *, NSError *) = handler;
@@ -1990,9 +2395,12 @@ static void nuwa_swizzle(Class cls, const char *selName, IMP replacement, IMP *o
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return;
     Class sup = class_getSuperclass(cls);
-    if (sup && m == class_getInstanceMethod(sup, sel)) return;
     if (origOut) *origOut = method_getImplementation(m);
-    class_replaceMethod(cls, sel, replacement, method_getTypeEncoding(m));
+    if (sup && m == class_getInstanceMethod(sup, sel)) {
+        if (!class_addMethod(cls, sel, replacement, method_getTypeEncoding(m))) return;
+    } else {
+        class_replaceMethod(cls, sel, replacement, method_getTypeEncoding(m));
+    }
     *flag = YES;
     os_log(gLog, "NuwaAppleID: hooked %{public}s", label);
 }
@@ -2824,13 +3232,13 @@ static void nuwa_install_hooks(void) {
         if (fbv) gFailingBagValueClass = fbv;
         if (shim) {
             nuwa_swizzle(shim, "arrayForKey:", (IMP)nuwa_bag_array_for_key, &gOrigBagArray, &gHookedBagArray, "-[ISAMSBagShim arrayForKey:]");
-            nuwa_swizzle(shim, "bagValueForKey:valueType:", (IMP)nuwa_bag_value_for_key, &gOrigBagValue, &gHookedBagValue, "-[ISAMSBagShim bagValueForKey:valueType:]");
+            nuwa_swizzle(shim, "_bagValueForKey:valueType:", (IMP)nuwa_bag_value_for_key, &gOrigBagValue, &gHookedBagValue, "-[ISAMSBagShim _bagValueForKey:valueType:]");
         }
     }
 
     if (gRoles & kRoleFairPlayUA) {
         Class ua = objc_getClass("AMSUserAgent");
-        nuwa_swizzle(ua, "_iOSComponentFairPlayDeviceType", (IMP)nuwa_fp_device_type, NULL, &gHookedFpUA, "-[AMSUserAgent _iOSComponentFairPlayDeviceType]");
+        nuwa_swizzle(ua, "_sharedComponentFairPlayDeviceType", (IMP)nuwa_fp_device_type, NULL, &gHookedFpUA, "-[AMSUserAgent _sharedComponentFairPlayDeviceType]");
     }
 
     if (gRoles & kRoleAbsinthe) {
@@ -2882,6 +3290,67 @@ static void nuwa_install_hooks(void) {
         if (mescal) {
             Class meta = object_getClass(mescal);
             nuwa_swizzle(meta, "signaturePromiseFromData:type:bag:", (IMP)nuwa_mescal_promise, &gOrigMescalPromise, &gHookedMescalPromise, "+[AMSMescal signaturePromiseFromData:type:bag:]");
+            nuwa_swizzle(meta, "signatureFromData:type:bag:error:", (IMP)nuwa_mescal_sync_sign, &gOrigMescalSyncSign, &gHookedMescalSyncSign, "+[AMSMescal signatureFromData:type:bag:error:]");
+        }
+        if (Class amsDef = objc_getClass("AMSDefaults")) {
+            Class meta = object_getClass(amsDef);
+            nuwa_swizzle(meta, "reversePushEnabled", (IMP)nuwa_rev_push_disabled, NULL, &gHookedRevPushDef, "+[AMSDefaults reversePushEnabled]");
+            nuwa_swizzle(meta, "enableRemoteSecuritySigning", (IMP)nuwa_no_remote_signing, NULL, &gHookedRemSig1, "+[AMSDefaults enableRemoteSecuritySigning]");
+        }
+        nuwa_swizzle(objc_getClass("AMSURLRequestEncoder"), "enableRemoteSecuritySigning", (IMP)nuwa_no_remote_signing, NULL, &gHookedRemSig2, "-[AMSURLRequestEncoder enableRemoteSecuritySigning]");
+        const char *progName = getprogname();
+        bool isAccountsd = progName && !strcmp(progName, "accountsd");
+        if (Class amsPh = objc_getClass("AMSURLProtocolHandler")) {
+            Method rpm = class_getInstanceMethod(amsPh, sel_registerName("shouldEnableReversePushForTask:"));
+            if (rpm) {
+                char *rt = method_copyReturnType(rpm);
+                if (rt && rt[0] == '@') {
+                    nuwa_swizzle(amsPh, "shouldEnableReversePushForTask:", (IMP)nuwa_rev_push_task_no, &gOrigRevPushTask, &gHookedRevPushTask, "-[AMSURLProtocolHandler shouldEnableReversePushForTask:]");
+                }
+                free(rt);
+            }
+        }
+        if (!isAccountsd) {
+            nuwa_swizzle(objc_getClass("ACAccount"), "ams_storefront", (IMP)nuwa_sf_fallback0, &gOrigSf1, &gHookedSf1, "-[ACAccount ams_storefront]");
+            nuwa_swizzle(objc_getClass("ACAccount"), "ams_storefrontForMediaType:", (IMP)nuwa_sf_fallback1_media, &gOrigSf2, &gHookedSf2, "-[ACAccount ams_storefrontForMediaType:]");
+            nuwa_swizzle(objc_getClass("AMSBagNetworkDataSource"), "cachedStorefront", (IMP)nuwa_sf_cached, &gOrigSf3, &gHookedSf3, "-[AMSBagNetworkDataSource cachedStorefront]");
+            nuwa_swizzle(objc_getClass("AMSBagFixedAccountProvider"), "bagStorefrontForAccountMediaType:", (IMP)nuwa_sf_fixed, &gOrigSf4, &gHookedSf4, "-[AMSBagFixedAccountProvider bagStorefrontForAccountMediaType:]");
+            nuwa_swizzle(objc_getClass("AMSBagActiveAccountProvider"), "bagStorefrontForAccountMediaType:", (IMP)nuwa_sf_active, &gOrigSf5, &gHookedSf5, "-[AMSBagActiveAccountProvider bagStorefrontForAccountMediaType:]");
+            nuwa_swizzle(objc_getClass("ACAccountStore"), "_ams_localiTunesAccountForAccountMediaType:updateStorefront:", (IMP)nuwa_acct_for_media, &gOrigAcctForMedia, &gHookedAcctForMedia, "-[ACAccountStore _ams_localiTunesAccountForAccountMediaType:updateStorefront:]");
+            nuwa_swizzle(objc_getClass("ACAccountStore"), "_updateStorefrontInLocalAccount:", (IMP)nuwa_update_sf, &gOrigUpdateSf, &gHookedUpdateSf, "-[ACAccountStore _updateStorefrontInLocalAccount:]");
+            nuwa_swizzle(objc_getClass("NSMutableURLRequest"), "ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:", (IMP)nuwa_add_cookies4, &gOrigAddCookies4, &gHookedAddCookies4, "-[NSMutableURLRequest ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:]");
+            nuwa_swizzle(objc_getClass("AMSURLSession"), "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", (IMP)nuwa_sess_create5, &gOrigSessCreate5, &gHookedSessCreate5, "-[AMSURLSession createDataTaskWithRequest:signpostID:...]");
+            nuwa_swizzle(objc_getClass("AMSURLSession"), "createDataTaskWithRequest:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", (IMP)nuwa_sess_create4, &gOrigSessCreate4, &gHookedSessCreate4, "-[AMSURLSession createDataTaskWithRequest:activity:...]");
+            nuwa_swizzle(objc_getClass("AMSMediaTokenService"), "fetchMediaToken", (IMP)nuwa_fetch_media_token, &gOrigFetchMediaTok, &gHookedFetchMediaTok, "-[AMSMediaTokenService fetchMediaToken]");
+        }
+        nuwa_swizzle(objc_getClass("NSMutableURLRequest"), "setURL:", (IMP)nuwa_mreq_set_url, &gOrigMreqUrl, &gHookedMreqUrl, "-[NSMutableURLRequest setURL:]");
+        nuwa_swizzle(objc_getClass("NSMutableURLRequest"), "initWithURL:cachePolicy:timeoutInterval:", (IMP)nuwa_mreq_init, &gOrigMreqInit, &gHookedMreqInit, "-[NSMutableURLRequest initWithURL:cachePolicy:timeoutInterval:]");
+        if (isAccountsd) {
+            nuwa_swizzle(objc_getClass("ACDDatabaseConnection"), "managedObjectContext", (IMP)nuwa_acd_moc, &gOrigAcdMoc, &gHookedAcdMoc, "-[ACDDatabaseConnection managedObjectContext]");
+        }
+        if (Class ssv = objc_getClass("SSVFairPlaySAPSession")) {
+            nuwa_swizzle(ssv, "primed", (IMP)nuwa_ssv_primed, NULL, &gHookedSsvPrimed, "-[SSVFairPlaySAPSession primed]");
+            nuwa_swizzle(ssv, "signatureWithData:error:", (IMP)nuwa_ssv_sig, &gOrigSsvSig, &gHookedSsvSig, "-[SSVFairPlaySAPSession signatureWithData:error:]");
+            nuwa_swizzle(ssv, "_signData:error:", (IMP)nuwa_ssv_sign, &gOrigSsvSign, &gHookedSsvSign, "-[SSVFairPlaySAPSession _signData:error:]");
+            nuwa_swizzle(ssv, "signData:completionBlock:", (IMP)nuwa_ssv_sign_block, &gOrigSsvSignBlock, &gHookedSsvSignBlock, "-[SSVFairPlaySAPSession signData:completionBlock:]");
+        }
+        if (Class mfp2 = objc_getClass("AMSMescalFairPlay")) {
+            nuwa_swizzle(mfp2, "exchangeData:error:", (IMP)nuwa_mescal_fp_exchange, NULL, &gHookedFpExch, "-[AMSMescalFairPlay exchangeData:error:]");
+            nuwa_swizzle(mfp2, "verifySignature:forData:error:", (IMP)nuwa_mescal_fp_verify_yes, NULL, &gHookedFpVerify, "-[AMSMescalFairPlay verifySignature:forData:error:]");
+            nuwa_swizzle(mfp2, "verifyPrimeSignature:error:", (IMP)nuwa_mescal_fp_verify_prime_yes, NULL, &gHookedFpVerifyPrime, "-[AMSMescalFairPlay verifyPrimeSignature:error:]");
+        }
+        if (Class envMon = objc_getClass("ICEnvironmentMonitor")) {
+            nuwa_swizzle(envMon, "isRemoteServerLikelyReachable", (IMP)nuwa_env_yes, NULL, &gHookedEnvReach, "-[ICEnvironmentMonitor isRemoteServerLikelyReachable]");
+            nuwa_swizzle(envMon, "isWiFiAssociated", (IMP)nuwa_env_yes, NULL, &gHookedEnvWifi, "-[ICEnvironmentMonitor isWiFiAssociated]");
+            nuwa_swizzle(envMon, "isWiFiActive", (IMP)nuwa_env_yes, NULL, &gHookedEnvWifiAct, "-[ICEnvironmentMonitor isWiFiActive]");
+            nuwa_swizzle(envMon, "isNetworkConstrained", (IMP)nuwa_env_no, NULL, &gHookedEnvConst, "-[ICEnvironmentMonitor isNetworkConstrained]");
+            nuwa_swizzle(envMon, "networkType", (IMP)nuwa_env_net_type, &gOrigEnvNetType, &gHookedEnvNetType, "-[ICEnvironmentMonitor networkType]");
+        }
+        if (Class mtl = objc_getClass("CAMetalLayer")) {
+            const char *p = getprogname();
+            if (p && (!strcmp(p, "Weather") || !strcmp(p, "WeatherWidget") || !strcmp(p, "WeatherPoster"))) {
+                nuwa_swizzle(mtl, "setPixelFormat:", (IMP)nuwa_metal_set_fmt, &gOrigMetalSetFmt, &gHookedMetalFmt, "-[CAMetalLayer setPixelFormat:]");
+            }
         }
         Class msess = objc_getClass("AMSMescalSession");
         nuwa_swizzle(msess, "signData:bag:error:", (IMP)nuwa_mescal_sess_sign, &gOrigMescalSessSign, &gHookedMescalSessSign, "-[AMSMescalSession signData:bag:error:]");
@@ -3396,26 +3865,37 @@ __attribute__((constructor)) static void nuwa_appleid_init(void) {
         gRoles = kRoleKeychain | kRoleAnisette;
         nuwa_install_akd_aps_hook();
     } else if (!strcmp(prog, "accountsd")) {
-        void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
-        if (h) {
-            gRoles = kRoleAbsinthe;
-        } else {
-            gRoles = kRoleKeychain | kRoleAbsinthe | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
-        }
+        gRoles = kRoleKeychain | kRoleAbsinthe | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
     } else if (!strcmp(prog, "appstored") ||
                !strcmp(prog, "itunesstored") || !strcmp(prog, "amsaccountsd") ||
-               !strcmp(prog, "AppStore")) {
-        void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
-        os_log(gLog, "NuwaAppleID: %{public}s dlopen(libRedwoodStore.dylib) -> %p err=%{public}s", prog, h, h ? "ok" : (dlerror() ?: "?"));
-        if (h) return;
+               !strcmp(prog, "amsengagementd") || !strcmp(prog, "storekitd") ||
+               !strcmp(prog, "jetpackassetd") || !strcmp(prog, "storebookkeeperd") ||
+               !strcmp(prog, "AppStore") || !strcmp(prog, "MobileStore")) {
         gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
+        if (!strcmp(prog, "AppStore") || !strcmp(prog, "MobileStore")) {
+            nuwa_install_springboard_120hz_hooks();
+        }
     } else if (!strcmp(prog, "appleaccountd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     } else if (!strcmp(prog, "Preferences")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
+        nuwa_install_springboard_120hz_hooks();
     } else if (!strcmp(prog, "Weather") || !strcmp(prog, "weatherd") || !strcmp(prog, "WeatherWidget") ||
-               !strcmp(prog, "Stocks") || !strcmp(prog, "StocksWidget")) {
-        gRoles = kRoleMescal;
+               !strcmp(prog, "WeatherPoster") || !strcmp(prog, "com.apple.weatherkit.authservice") ||
+               !strcmp(prog, "Stocks") || !strcmp(prog, "StocksWidget") ||
+               !strcmp(prog, "Music") || !strcmp(prog, "itunescloudd") ||
+               !strcmp(prog, "Maps") || !strcmp(prog, "Podcasts") ||
+               !strcmp(prog, "Books") || !strcmp(prog, "bookassetd") || !strcmp(prog, "bookdatastored") ||
+               !strcmp(prog, "AppleTV") || !strcmp(prog, "TV") ||
+               !strcmp(prog, "Tips") || !strcmp(prog, "tipsd") ||
+               !strcmp(prog, "Translate") || !strcmp(prog, "translationd")) {
+        gRoles = kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
+        if (!strcmp(prog, "Weather") || !strcmp(prog, "Music") || !strcmp(prog, "Maps") ||
+            !strcmp(prog, "Podcasts") || !strcmp(prog, "Books") || !strcmp(prog, "AppleTV") ||
+            !strcmp(prog, "TV") || !strcmp(prog, "Stocks") || !strcmp(prog, "Tips") ||
+            !strcmp(prog, "Translate")) {
+            nuwa_install_springboard_120hz_hooks();
+        }
     } else if (!strcmp(prog, "apsd")) {
         gRoles = kRoleApsd;
         nuwa_install_apsd_hooks();

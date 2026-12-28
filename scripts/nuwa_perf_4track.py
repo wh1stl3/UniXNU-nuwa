@@ -233,12 +233,48 @@ def analyze_trace(label: str, doc: dict, seg_gap_ms: float = 200.0, tail_ms: flo
 
 def ifpc_delta(a: dict, b: dict) -> str:
     parts = []
-    for k in ("off", "on", "fw", "ret", "pau", "res", "fail", "ito"):
+    for k in ("off", "on", "fw", "ret", "fail", "ito"):
         va = parse_int_prefix(a.get(k, ""), -1)
         vb = parse_int_prefix(b.get(k, ""), -1)
         if va >= 0 and vb >= 0:
             parts.append(f"{k}={vb - va:+d}")
+    pra = a.get("pr", "")
+    prb = b.get("pr", "")
+    if "/" in pra and "/" in prb:
+        try:
+            pa0, ra0 = (int(x, 0) for x in pra.split("/", 1))
+            pa1, ra1 = (int(x, 0) for x in prb.split("/", 1))
+            parts.append(f"pau={pa1 - pa0:+d} res={ra1 - ra0:+d}")
+        except ValueError:
+            pass
     return " ".join(parts)
+
+
+def run_app_scroll10x(sp, app_name: str, out_path: Path | None) -> tuple[dict, dict, dict]:
+    x, y = SAFE_APPS[app_name]
+    send_fire(sp, f"tap {x} {y} 60", 2.0)
+    st0 = get_disp_state(sp)
+    send_fire(sp, "trace-start", 0.15)
+    for i in range(10):
+        if i % 2 == 0:
+            send_fire(sp, "swipe 720 2200 720 900 260", 0.62)
+        else:
+            send_fire(sp, "swipe 720 900 720 2200 260", 0.62)
+    send_fire(sp, "trace-stop", 0.2)
+    doc = dump_trace(sp, out_path)
+    st1 = get_disp_state(sp)
+    return doc, st0, st1
+
+
+def print_long_gaps(label: str, doc: dict, threshold_ms: float = 150.0) -> None:
+    dpu_ts = sorted(e["ts"] / 1000.0 for e in doc.get("traceEvents", []) if e.get("cat") == "dpu")
+    if len(dpu_ts) < 2:
+        return
+    gaps = [round(dpu_ts[i] - dpu_ts[i - 1], 1) for i in range(1, len(dpu_ts)) if (dpu_ts[i] - dpu_ts[i - 1]) > threshold_ms]
+    if gaps:
+        print(f"  LONG_GAPS(>{threshold_ms:.0f}ms) [{label}]: count={len(gaps)} top={sorted(gaps, reverse=True)[:10]}")
+    else:
+        print(f"  LONG_GAPS(>{threshold_ms:.0f}ms) [{label}]: count=0")
 
 
 def run_home_swipe10x(sp, out_path: Path | None) -> tuple[dict, dict, dict]:
@@ -271,6 +307,7 @@ def run_app_launch(sp, app_name: str, count: int, out_path: Path | None) -> tupl
 def main() -> int:
     ap = argparse.ArgumentParser(description="nuwa 4-track NUWABIN1 perf benchmark")
     ap.add_argument("--port", default="COM3")
+    ap.add_argument("--mode", choices=["default", "home", "app-launch", "app-scroll"], default="default")
     ap.add_argument("--app", choices=sorted(SAFE_APPS.keys()), default="settings")
     ap.add_argument("--launches", type=int, default=5)
     ap.add_argument("--out-dir", default="")
@@ -287,19 +324,30 @@ def main() -> int:
             if ln:
                 print(ln)
 
-        sw_path = (out_dir / f"trace_{args.tag}_home_swipe10x.json") if out_dir else None
-        doc_sw, sw0, sw1 = run_home_swipe10x(sp, sw_path)
-        print(f"IFPC_DELTA_SWIPE: {ifpc_delta(sw0['ifpc'], sw1['ifpc'])}")
-        print("THERM_AFTER_SWIPE:", parse_line(sw1["raw"], "THERM "))
-        analyze_trace(f"HOME_SWIPE10X_{args.tag}", doc_sw, seg_gap_ms=200.0, tail_ms=550.0)
+        if args.mode in ("default", "home"):
+            sw_path = (out_dir / f"trace_{args.tag}_home_swipe10x.json") if out_dir else None
+            doc_sw, sw0, sw1 = run_home_swipe10x(sp, sw_path)
+            print(f"IFPC_DELTA_SWIPE: {ifpc_delta(sw0['ifpc'], sw1['ifpc'])}")
+            print("THERM_AFTER_SWIPE:", parse_line(sw1["raw"], "THERM "))
+            analyze_trace(f"HOME_SWIPE10X_{args.tag}", doc_sw, seg_gap_ms=200.0, tail_ms=550.0)
+            print_long_gaps(f"HOME_SWIPE10X_{args.tag}", doc_sw)
 
-        time.sleep(0.5)
-        ap_path = (out_dir / f"trace_{args.tag}_app_{args.app}.json") if out_dir else None
-        doc_ap, ap0, ap1 = run_app_launch(sp, args.app, args.launches, ap_path)
-        print(f"IFPC_DELTA_APP: {ifpc_delta(ap0['ifpc'], ap1['ifpc'])}")
-        print("THERM_AFTER_APP:", parse_line(ap1["raw"], "THERM "))
-        # App launch + home swipe form pairs (~1.8s + 0.9s). Segment on tap vs swipe gap > 400ms.
-        analyze_trace(f"APP_LAUNCH_{args.app.upper()}_{args.tag}", doc_ap, seg_gap_ms=1200.0, tail_ms=1500.0)
+        if args.mode == "app-scroll":
+            sc_path = (out_dir / f"trace_{args.tag}_scroll_{args.app}.json") if out_dir else None
+            doc_sc, sc0, sc1 = run_app_scroll10x(sp, args.app, sc_path)
+            print(f"IFPC_DELTA_SCROLL: {ifpc_delta(sc0['ifpc'], sc1['ifpc'])}")
+            print("THERM_AFTER_SCROLL:", parse_line(sc1["raw"], "THERM "))
+            analyze_trace(f"APP_SCROLL10X_{args.app.upper()}_{args.tag}", doc_sc, seg_gap_ms=200.0, tail_ms=550.0)
+            print_long_gaps(f"APP_SCROLL10X_{args.app.upper()}_{args.tag}", doc_sc)
+        elif args.mode in ("default", "app-launch"):
+            time.sleep(0.5)
+            ap_path = (out_dir / f"trace_{args.tag}_app_{args.app}.json") if out_dir else None
+            doc_ap, ap0, ap1 = run_app_launch(sp, args.app, args.launches, ap_path)
+            print(f"IFPC_DELTA_APP: {ifpc_delta(ap0['ifpc'], ap1['ifpc'])}")
+            print("THERM_AFTER_APP:", parse_line(ap1["raw"], "THERM "))
+            # App launch + home swipe form pairs (~1.8s + 0.9s). Segment on tap vs swipe gap > 400ms.
+            analyze_trace(f"APP_LAUNCH_{args.app.upper()}_{args.tag}", doc_ap, seg_gap_ms=1200.0, tail_ms=1500.0)
+            print_long_gaps(f"APP_LAUNCH_{args.app.upper()}_{args.tag}", doc_ap)
     finally:
         sp.close()
     return 0

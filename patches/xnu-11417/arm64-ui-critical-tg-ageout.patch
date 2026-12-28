@@ -338,13 +338,16 @@ diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
 index 5df48f1..fb6bbe8 100644
 --- a/osfmk/kern/thread_group.c
 +++ b/osfmk/kern/thread_group.c
-@@ -333,10 +333,37 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
+@@ -333,10 +333,40 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
  		    *(uint32_t*)(void*)&tg->tg_name[sizeof(uint32_t) * 2]
  		    );
  #endif /* defined(__LP64__) */
 +		if (strcmp(name, "WindowServer") == 0 || strcmp(name, "com.apple.WindowServer") == 0 ||
 +		    strcmp(name, "backboardd") == 0 || strcmp(name, "com.apple.backboardd") == 0 ||
-+		    strcmp(name, "SpringBoard") == 0 || strcmp(name, "com.apple.SpringBoard") == 0) {
++		    strcmp(name, "SpringBoard") == 0 || strcmp(name, "com.apple.SpringBoard") == 0 ||
++		    strcmp(name, "Preferences") == 0 || strcmp(name, "com.apple.Preferences") == 0 ||
++		    strcmp(name, "iconservicesagent") == 0 || strcmp(name, "com.apple.iconservices.iconservicesagent") == 0 ||
++		    strcmp(name, "MobileSafari") == 0 || strcmp(name, "MobileNotes") == 0) {
 +			thread_group_mark_ui_critical(tg);
 +		}
  	}

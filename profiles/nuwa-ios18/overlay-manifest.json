@@ -77,22 +77,22 @@
       "source": "bluetooth-lib/libNuwaAppleID.dylib",
       "target": "bluetooth-lib/libNuwaAppleID.dylib",
       "mode": 493,
-      "size": 269281,
-      "sha256": "9a9b2a617c71876e2aa7f8341e4468864ec51eef53f23172abef17c7a88a2ea9",
+      "size": 293797,
+      "sha256": "bed00420ad7264ed7d1569bc165d62e07d78eeb08cded1af9f059fb63df9e680",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "10d6ed8611fda427699b39a0f8aafaa98b672b00"
+      "cdhash": "0f74e383174989e16746dae0fb106ce88ec3ac46"
     },
     {
       "subsystem": "system",
       "source": "wifi-bin/redwood_anisetted",
       "target": "wifi-bin/redwood_anisetted",
       "mode": 493,
-      "size": 824864,
-      "sha256": "fc4c3c12722e5840b12e7e4bca407981617290d3646900dc96d69f0eb4cbe156",
+      "size": 1023219,
+      "sha256": "437055ee4fb6735d33fc4dea0bb58edf693b00a20b648c98b51dc17a7797f247",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "450cd4f35ef1807a75d21a7bd2e1a65fe4719bce"
+      "cdhash": "a63e3e62b13034b71b208019dd1196993f333549"
     },
     {
       "subsystem": "system",

@@ -113,6 +113,12 @@ def main() -> int:
         'RootCommands.h',
         'kReadPipe = 8',
     )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/ShengUfs',
+        BOARD_ROOT / 'patches/components/ShengUfs-nuwa-ufs4-zerocopy.patch',
+        'NativeUfs.cpp',
+        'native_ufs_store_read_desc',
+    )
     sync_private_copy(UPSTREAM_ROOT / 'drivers/RamBlock', ctx.tree / 'drivers/RamBlock')
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',
@@ -135,6 +141,12 @@ def main() -> int:
         BOARD_ROOT / 'patches/components/RamBlock-nuwa-data-deltas.patch',
         'NativeRamBlock.cpp',
         'nuwa_data_deltas_blob',
+    )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/RamBlock',
+        BOARD_ROOT / 'patches/components/RamBlock-nuwa-ufs4-zerocopy.patch',
+        'NativeRamBlock.cpp',
+        'native_ufs_store_read_desc',
     )
     bss_script = ctx.tree / 'scripts/build-sheng-source-storage.py'
     if bss_script.is_symlink():
