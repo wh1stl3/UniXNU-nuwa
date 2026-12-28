@@ -579,6 +579,15 @@ for stem in sens_c:
     adsp_objects.append(OUT / (stem + '.o'))
 compile_cpp(SENS / 'NuwaSensorProbe.cpp', OUT / 'NuwaSensorProbe.o', ('-I', str(KITS), '-I', str(SENS)))
 adsp_objects.append(OUT / 'NuwaSensorProbe.o')
+BB = KITS / 'baseband'
+bb_c = ('NuwaBasebandGate', 'NuwaModemQrtr', 'NuwaModemRmtfs', 'NuwaModemTftp')
+for stem in bb_c:
+    compile_c(BB / (stem + '.c'), OUT / (stem + '.o'), 'osfmk/DEVELOPMENT/startup.o.json',
+              ('-I', str(KITS), '-I', str(BB)))
+    adsp_objects.append(OUT / (stem + '.o'))
+compile_cpp(BB / 'NuwaBasebandProbe.cpp', OUT / 'NuwaBasebandProbe.o',
+            ('-I', str(KITS), '-I', str(BB), '-I', str(PLAT_IPC), '-I', str(PLAT_TZ)))
+adsp_objects.append(OUT / 'NuwaBasebandProbe.o')
 # ShengBattery's class is registered by BatteryProbe once the classes this file defines can be loaded:
 # the initializer leaves __mod_init_func and is called by name (as the sheng build does).
 battery_late = OUT / 'ShengBattery.late.o'
@@ -728,7 +737,7 @@ if ENABLE_QCA_BT:
         bt_sources += sorted((qca / directory).rglob('*.h'))
 
 hw_objects.append(OUT / 'NuwaVblank.o')
-stub_flags = ('-DNUWA_VBLANK=1', *stub_flags)
+stub_flags = ('-DNUWA_VBLANK=1', '-DNUWA_BASEBAND=1', *stub_flags)
 if BUILD == '22G100' and (ROOT / 'scripts/build-qcom-iris.py').is_file():
     stub_flags = ('-DNUWA_VIDEO=1', '-DNUWA_CAMERA=1', *stub_flags)
     # Video: SM8550 iris VPU (QcomIris), its clock/SMMU helpers, and VideoToolbox paravirtualized codecs.

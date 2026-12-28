@@ -43,7 +43,7 @@ kind = "device"
 reference = "docs/verification-ios18.md"
 command = "python3 ../UniXNU-upstream/scripts/porting-record.py check --device . && COM5 status"
 revision = "fe4a08421e31a97cb37cb81749147f9e7c447561"
-result = "Booted vendor_boot_ios18_w3_perf.img (SHA-256 7ef749e869cea16dcb1316acfd55c8710e3ef81752ea6b4a1464cdeed08f776c) on slot b (crashes=0, LAST_HANG none, GPUL=644/0/0/0)."
+result = "Booted vendor_boot_ios18_w3_bb_p1.img (SHA-256 b25b9cbce612d8a6cf9e40fb8e2e07b446b29f0ce284a7302453823edcc43fbd) on slot b (BB off, crashes=0, LAST_HANG none, GPUL=1243/0/0/0)."
 
 [[area]]
 id = "firmware"
@@ -62,9 +62,9 @@ next_action = ["Maintain manifest verification for new UEFI firmware updates."]
 [[area.evidence]]
 kind = "device"
 reference = "docs/verification-ios18.md"
-command = "powershell -File scripts/flash_nuwa_slotb.ps1 -Image .cache/vendor_boot_ios18_w3_perf.img -WaitPort"
-revision = "fe4a08421e31a97cb37cb81749147f9e7c447561"
-result = "Flashed slot b safely; COM5 enumerated in ~23.5s and reached iOS 18.6.2 lockscreen/home with LAST_HANG none."
+command = "powershell -File scripts/flash_nuwa_slotb.ps1 -Image .cache/vendor_boot_ios18_w3_bb_p1.img -WaitPort"
+revision = "67ea24ea49fbabbdca29b1bf68fe351aa86a7581"
+result = "Flashed slot b safely; COM5 enumerated in ~24.1s and reached iOS 18.6.2 lockscreen/home with LAST_HANG none."
 
 [[area]]
 id = "cpu"
@@ -78,12 +78,13 @@ paths = [
   "package/power/**",
   "tests/test_nuwa_rest_policy_host.c",
   "tests/test_nuwa_perf_thermal_policy_host.c",
+  "tests/test_nuwa_sched_policy_host.c",
 ]
 inputs = ["SM8550 3+4+1 EPSS DVFS tables", "PSCI v1.1 suspend states"]
-configuration = ["PSCI mode=1 active / mode=2 screen-off deep sleep", "NuwaCpuFreqPolicy smooth hold", "ThermalPolicy slew-rate clamping"]
-procedure = ["Run host policy tests and verify 8-core online + 120s screen-off deep sleep on device"]
-findings = ["All 8 cores online with heterogeneous scheduling, smooth thermal curve with slew-rate clamping + DCVS span tracking, and zero spurious wakes during 180s screen-off deep sleep."]
-completion = ["SLEEP st=1 phase=1 entries=2 pwr_wakes=2 asleep_ms=182679 spur=0 rc=0; THERM cpu=40.8C gpu=41.2C ddr=41.0C cap=100%/L8; BAT 100%/4462mV/ma=0."]
+configuration = ["PSCI mode=1 active / mode=2 screen-off deep sleep", "X3 dual-gate + AST_QUANTUM up-migrate + lsb_next rotation", "connectivity TG E-steering", "WI/quantum perfcontrol v7 boost", "ThermalPolicy slew-rate clamping"]
+procedure = ["Run host policy tests and verify 8-core online + 4-track NUWABIN1 + 120s screen-off deep sleep on device"]
+findings = ["Closed #42: landed X3 dual-gate, AST_QUANTUM Gold->Prime up-migrate, BG Prime isolation, priority-tiered lsb_next rotation, 64 KiB vm_object preheat, connectivity TG isolation (coreaudiod exempt), and WI/quantum v7 instant CPU/GPU boost (300ms touch / 200ms hold)."]
+completion = ["HOME_SWIPE10X_post_w12 REPEAT avg=108.69fps p50=8.27ms p95=16.58ms p99=16.63ms 1%low=60.11fps >=3x=0.0%; SLEEP st=1 phase=1 entries=2 pwr_wakes=2 asleep_ms=155308 spur=0 rc=0; THERM cpu=38.1C gpu=38.5C ddr=38.2C cap=100%/L8."]
 limits = ["Unplugged battery mA drain measurement remains open in ISSUES.md (#28/#20)."]
 next_action = ["Measure unplugged screen-off standby drain and tune background CPUMON (#32)."]
 
@@ -107,6 +108,13 @@ reference = "tests/test_nuwa_perf_thermal_policy_host.c"
 command = "clang -O0 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage tests/test_nuwa_perf_thermal_policy_host.c -o /tmp/t && setarch x86_64 -R /tmp/t"
 revision = "fe4a08421e31a97cb37cb81749147f9e7c447561"
 result = "TEST_NUWA_PERF_THERMAL_POLICY PASS (slew clamping + DCVS span)."
+
+[[area.evidence]]
+kind = "host"
+reference = "tests/test_nuwa_sched_policy_host.c"
+command = "clang -O0 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage tests/test_nuwa_sched_policy_host.c -o /tmp/t && setarch x86_64 -R /tmp/t"
+revision = "67ea24ea49fbabbdca29b1bf68fe351aa86a7581"
+result = "TEST_NUWA_SCHED_POLICY PASS (dual-gate, panel-dark invariant, up-migrate, rotation, WI, TG match, 100k fuzz)."
 
 [[area]]
 id = "memory"
@@ -315,9 +323,9 @@ paths = [
 inputs = ["QCN/WCN7850 Wi-Fi & BT firmware (local extraction)"]
 configuration = ["16-slot per-PID LRU scan cursor", "kChannelsInfo (207) native 26-ch table", "sparse WPS rescan", "BT -EBUSY sleep retry"]
 procedure = ["Verify Wi-Fi association, locationd shim injection, scan cursor/channels, BT telemetry, and sleep/wake recovery"]
-findings = ["Wi-Fi stays associated; BT survives deep sleep without drops; #36 R1+R2 verified locationd shim (pid=66 uid=0 cls=1 hooked=2 loc_en=1 wifi_loc=1 wifi_svc=1), Location Services UI ON, Maps status bar arrow active, and WIFI bss=3->8..10."]
-completion = ["WIFI bss=3->8..10 sc=10/0/t3:0/pc:8/air:2/r11:94/p:44; BT st=2 drop=0 ibs=8/8."]
-limits = ["Apple ID/iCloud login flow (#15) and Maps/Weather blue-dot WPS convergence (#36) remain open in ISSUES.md."]
+findings = ["Wi-Fi stays associated; BT survives deep sleep without drops; closed #36 Wi-Fi Location via NuwaLocationdShim, kChannelsInfo (207), (pid, req_key) 16-slot LRU cursor, bounded 26-ch scan, 20s periodic WPS rescan, IE 1/50 rates[], and ioctl 470/471/473/481/483 acceptance."]
+completion = ["WIFI bss=11 air=4 r11=72 rx=13677 err=0; Maps blue dot & live weather badge converged; BT st=2 drop=0 ibs=13/13."]
+limits = ["Apple ID/iCloud login flow (#15) remains open in ISSUES.md."]
 next_action = ["Complete Apple ID nac3 diagnostic verification (#15)."]
 
 [[area.evidence]]
@@ -476,13 +484,20 @@ result = "crashes=0, LAST_HANG none, IOKIT busy=0 (quiet), 4-track NUWABIN1 trac
 [[area]]
 id = "cellular"
 title = "SDX70 5G baseband"
-status = "planned"
+status = "host-verified"
 components = []
-paths = ["package/nuwa-usb-debug/NuwaUsbDebug.cpp"]
-inputs = ["SM8550 SDX70 modem documentation"]
-configuration = ["disabled (BB n/a)"]
-procedure = ["Not started"]
-findings = ["Baseband bringup is intentionally deferred behind core daily-driver stability (#22)."]
-completion = ["Not implemented."]
-limits = ["Requires dedicated CommCenter integration and carrier/SIM testing."]
-next_action = ["Plan optional opt-in baseband bringup after Waves 2 and 3."]
+paths = ["package/baseband/**", "package/nuwa-usb-debug/NuwaUsbDebug.cpp", "tests/test_nuwa_baseband_phase1_host.c"]
+inputs = ["SM8550 SDX70 modem read-only FAT16 & reserved-memory map"]
+configuration = ["baseband=0 default off (opt-in baseband=1)", "RAM-only RMTFS write sink", "strict IMEI/ICCID/IMSI redaction"]
+procedure = ["Run host ASan+UBSan baseband phase 1 test; verify baseband=0 BB off on device"]
+findings = ["Phase 1 read-only transport, QMI DMS/UIM/NAS decoders, and PII redaction landed with baseband=0 default verified (BB off, crashes=0, zero regression). Opt-in baseband=1 triggered TZ reset at MP_ASSIGN SMC call and reverted safely to baseband=0."]
+completion = ["TEST_NUWA_BASEBAND_PHASE1 PASS; baseband=0 BB off verified on slot b."]
+limits = ["baseband=1 live bringup blocked at MP_ASSIGN x5 ext-arg / cx.lvl+mss.lvl proxy rail voting (#22)."]
+next_action = ["Fix MP_ASSIGN x5/rail-vote handshake and wire SMEM 478/479/480 GLINK IPCRTR before re-testing baseband=1 (#22)."]
+
+[[area.evidence]]
+kind = "host"
+reference = "tests/test_nuwa_baseband_phase1_host.c"
+command = "clang -O0 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage -Ipackage/baseband tests/test_nuwa_baseband_phase1_host.c package/baseband/NuwaBasebandGate.c package/baseband/NuwaModemQrtr.c package/baseband/NuwaModemRmtfs.c package/baseband/NuwaModemTftp.c -o /tmp/t && setarch x86_64 -R /tmp/t"
+revision = "67ea24ea49fbabbdca29b1bf68fe351aa86a7581"
+result = "TEST_NUWA_BASEBAND_PHASE1 PASS (gate, non-overlap, TFTP sanitize, QMI DMS/UIM/NAS, zero PII slice leak)."

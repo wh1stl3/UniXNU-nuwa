@@ -767,6 +767,10 @@
           "kind": "source"
         },
         {
+          "path": "package/baseband",
+          "kind": "source"
+        },
+        {
           "path": "package/ShengAudioAbi.h",
           "kind": "source"
         },
@@ -872,6 +876,10 @@
         },
         {
           "path": "package/ThermalPolicy.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/power/NuwaSchedPolicy.h",
           "kind": "source"
         },
         {

@@ -728,7 +728,21 @@ void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
   uint64_t now = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &now);
   const size_t cleanIe = wifi_proto_clean_ie_len(b.ie, b.ie_len, sheng_wifi_scan_elements_room(requestBytes));
   sheng_wifi_scan_result_stamp(&r, b.ie, cleanIe, b.age_ms, now, requestBytes);
-  r.rate_count = 0;
+  // Populate supported rates (IE 1 & IE 50) for CoreWiFi/locationd completeness.
+  uint32_t rateCnt = 0u;
+  for (size_t off = 0u; off + 2u <= b.ie_len && rateCnt < 15u; ) {
+    const uint8_t id = b.ie[off];
+    const uint8_t elen = b.ie[off + 1u];
+    if (off + 2u + elen > b.ie_len) break;
+    if (id == 1u || id == 50u) {
+      for (uint8_t j = 0u; j < elen && rateCnt < 15u; ++j) {
+        const uint8_t mbps = static_cast<uint8_t>((b.ie[off + 2u + j] & 0x7fu) >> 1);
+        if (mbps > 0u) r.rates[rateCnt++] = mbps;
+      }
+    }
+    off += 2u + elen;
+  }
+  r.rate_count = rateCnt;
 }
 int copy_out(const apple80211req &rq, const void *src, size_t size) {
   if (rq.req_len == 0 || !rq.req_data) return EINVAL;
@@ -958,16 +972,17 @@ int apple80211(bool set, apple80211req &rq) {
       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
       const int bssCountNow = nw_wifi_bss_count();
       const bool sparseRescan = !gHwScanActive &&
-          sheng_wifi_sparse_wps_rescan(static_cast<uint32_t>(bssCountNow > 0 ? bssCountNow : 0),
-                                       link, now - gLinkUpMs, gLastHwScanDoneMs, now);
+          (sheng_wifi_sparse_wps_rescan(static_cast<uint32_t>(bssCountNow > 0 ? bssCountNow : 0),
+                                        link, now - gLinkUpMs, gLastHwScanDoneMs, now) ||
+           sheng_wifi_wps_rescan_due(link, now - gLinkUpMs, gLastHwScanDoneMs, now));
       // Cached scan (type 3): because kCardCaps advertises kEvScanDone (bit 46), IO80211 waits up to 20 s for
-      // the event; schedule a 20 ms cached completion unless sparse WPS cache needs a fresh on-air scan.
+      // the event; schedule a 20 ms cached completion unless WPS rescan needs a fresh on-air scan.
       if (scanType == kScanTypeCached && bssCountNow > 0 && !sparseRescan) {
         __atomic_fetch_add(&nuwa_wifi_scan_stats[2], 1u, __ATOMIC_RELAXED);
         reset_scan_cursor_for_pid(proc_selfpid()); gResultsShown = 24;
         if (!__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE)) {
           if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
-          gScanning = 1; gHwScanActive = false;
+          gScanning = 1;
           uint64_t at; clock_interval_to_deadline(20, kMillisecondScale, &at);
           thread_call_enter_delayed(gCachedScan, at);
         }
@@ -981,9 +996,14 @@ int apple80211(bool set, apple80211req &rq) {
         __atomic_fetch_add(&nuwa_wifi_scan_stats[3], 1u, __ATOMIC_RELAXED);
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanning = 1; gHwScanActive = false; reset_scan_cursor_for_pid(proc_selfpid()); gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
-      if (sparseRescan && (scanType == kScanTypeCached || frequencies != 0u)) {
-        frequencies = 0u; /* full 2.4+5 GHz scan to populate neighbor BSSIDs for WPS */
+        if (!gHwScanActive) gScanning = 1;
+        reset_scan_cursor_for_pid(proc_selfpid()); gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+      // Bound full-band scans to kKnownChannelFreqs (26 ch, ~1.5 s) to avoid DFS+6 GHz 8.7-15.8 s timeouts.
+      if (!frequencies || (sparseRescan && (scanType == kScanTypeCached || frequencies != 0u))) {
+        const size_t nKnown = sizeof(kKnownChannelFreqs) / sizeof(kKnownChannelFreqs[0]);
+        const size_t nCopy = nKnown < SHENG_WIFI_SCAN_FREQUENCIES ? nKnown : SHENG_WIFI_SCAN_FREQUENCIES;
+        for (size_t i = 0u; i < nCopy; ++i) mhz[i] = kKnownChannelFreqs[i];
+        frequencies = static_cast<uint32_t>(nCopy);
       }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
@@ -1070,7 +1090,8 @@ int apple80211(bool set, apple80211req &rq) {
       }
       return 0;
     }
-    case kLocale: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+    case kLocale: case kPowerSave: case kAuthType: case kCipherKey:
+    case 470: case 471: case 473: case 481: case 483: return 0;
     case 383: {
       // Apple80211SetProperty XML plist {key: value} (e.g. WifidEnumeratedInfra, IPConfigurationBusy).
       uint8_t head[512];
@@ -1157,7 +1178,8 @@ int apple80211(bool set, apple80211req &rq) {
     unsigned curAfter = 0u;
     bool got = false;
     if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
-    unsigned *curp = nuwa_scan_cursor_find_or_alloc(&gScanCursorTable, pid, nullptr);
+    unsigned *curp = nuwa_scan_cursor_find_or_alloc_key(
+        &gScanCursorTable, pid, static_cast<uint64_t>(rq.req_data), nullptr);
     do {
       if (!curp || *curp >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(*curp), &b)) {
         if (curp) *curp = 0u;

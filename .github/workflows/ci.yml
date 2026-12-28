@@ -61,6 +61,8 @@ jobs:
           run_test test_nuwa_wifi_scan_cursor_host tests/test_nuwa_wifi_scan_cursor_host.c
           run_test test_nuwa_ufs_async_host tests/test_nuwa_ufs_async_host.c -Ipackage/nuwa-ufs -pthread
           run_test test_nuwa_perf_thermal_policy_host tests/test_nuwa_perf_thermal_policy_host.c
+          run_test test_nuwa_sched_policy_host tests/test_nuwa_sched_policy_host.c
+          run_test test_nuwa_baseband_phase1_host tests/test_nuwa_baseband_phase1_host.c package/baseband/NuwaBasebandGate.c package/baseband/NuwaModemQrtr.c package/baseband/NuwaModemRmtfs.c package/baseband/NuwaModemTftp.c -Ipackage/baseband
           rm -f /tmp/nuwa_ci_test
 
       - name: Hygiene and privacy checks

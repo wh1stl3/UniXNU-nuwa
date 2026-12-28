@@ -134,3 +134,6 @@ nuwa-bindfs-vol-uuid.patch
 nuwa-bg-cpumon-2strike.patch
 nuwa-4k-vm-compressor-pageout.patch
 nuwa-jetsam-4k-guard.patch
+nuwa-x3-dual-gate-sched.patch
+nuwa-vm-preheat-64k.patch
+nuwa-connectivity-tg-isolation.patch

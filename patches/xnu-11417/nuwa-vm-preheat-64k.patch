@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Wave 1 (#42): Align vm_object preheat_min_bytes (32 KiB -> 64 KiB) with APFS
+# 64 KiB compressed block size (16x 4 KiB pages). Escape hatch: nuwa-preheat-min=32768.
+
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -6685,7 +6685,7 @@
+ #else /* !XNU_TARGET_OS_OSX */
+ unsigned int preheat_max_bytes = MAX_UPL_TRANSFER_BYTES;
+ #endif /* !XNU_TARGET_OS_OSX */
+-unsigned int preheat_min_bytes = (1024 * 32);
++TUNABLE_WRITEABLE(unsigned int, preheat_min_bytes, "nuwa-preheat-min", 1024 * 64);
+ 
+ 
+ __private_extern__ void

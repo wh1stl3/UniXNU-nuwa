@@ -822,6 +822,8 @@ void native_legacy_display_late_probe(void) {
     if (sheng_ethernet_probe) sheng_ethernet_probe();
     sheng_adsp_probe();
     if (nuwa_sensor_probe) nuwa_sensor_probe();
+    extern void nuwa_baseband_start(void) __attribute__((weak_import));
+    if (nuwa_baseband_start) nuwa_baseband_start();
     sheng_battery_probe();
     sheng_audio_probe();
     nuwa_haptics_probe();

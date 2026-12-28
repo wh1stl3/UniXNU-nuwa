@@ -51,6 +51,19 @@ void sheng_software_aes_probe(void) {}
 #ifndef NUWA_VIDEO
 void sheng_video_probe(void) {}
 #endif
+#ifndef NUWA_BASEBAND
+volatile int nuwa_baseband_ipcc_armed = 0;
+void nuwa_modem_ipcc_irq(uint32_t) {}
+void nuwa_baseband_start(void) {}
+void nuwa_baseband_status_row(char *buf, size_t cap) {
+    if (buf && cap > 0u) {
+        const char *msg = "BB off\r\n";
+        size_t i = 0u;
+        while (msg[i] && i + 1u < cap) { buf[i] = msg[i]; ++i; }
+        buf[i] = '\0';
+    }
+}
+#endif
 
 // Single-element strong overrides for unused BootLog.c weak rings (BootLogDefaults.o);
 // every read in BootLog.c is guarded by its corresponding count/rows/lines/errors == 0.

@@ -256,6 +256,7 @@ extern vnode_t rootvnode;
 char nuwa_usb_debug_row[96] = "";
 }
 
+extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) __attribute__((weak_import));
 namespace {
 
 /* Physical bases on SM8550 (nuwa). */
@@ -1812,7 +1813,13 @@ static void dumpStatusToUsb() {
 		} else {
 			logRingPush("CAM n/a\r\n", 9);
 		}
-		logRingPush("BB n/a\r\n", 8);
+		if (nuwa_baseband_status_row) {
+			char bbrow[192] = {};
+			nuwa_baseband_status_row(bbrow, sizeof(bbrow));
+			if (bbrow[0]) logRingPush(bbrow, strlen(bbrow));
+		} else {
+			logRingPush("BB off\r\n", 8);
+		}
 		logRingPush("GPU_DIAG n/a\r\n", 14);
 		{
 			static constexpr uint64_t kTsensBase[3] = { 0x0c271000ULL, 0x0c272000ULL, 0x0c273000ULL };

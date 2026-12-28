@@ -75,11 +75,34 @@ static void test_sparse_wps_rescan(void) {
 	assert(sheng_wifi_sparse_wps_rescan(3u, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS + 5000u, 10000u, 10000u + SHENG_WIFI_RESCAN_MS) == true);
 }
 
+static void test_per_key_cursor_and_wps_periodic(void) {
+	struct nuwa_scan_cursor_table tbl;
+	nuwa_scan_cursor_init(&tbl);
+	unsigned s1 = 99u, s2 = 99u;
+	unsigned *c1 = nuwa_scan_cursor_find_or_alloc_key(&tbl, 44, 0x1000ULL, &s1);
+	unsigned *c2 = nuwa_scan_cursor_find_or_alloc_key(&tbl, 44, 0x2000ULL, &s2);
+	assert(c1 != 0 && c2 != 0 && s1 != s2);
+	*c1 = 2u;
+	*c2 = 5u;
+	assert(*nuwa_scan_cursor_find_or_alloc_key(&tbl, 44, 0x1000ULL, 0) == 2u);
+	assert(*nuwa_scan_cursor_find_or_alloc_key(&tbl, 44, 0x2000ULL, 0) == 5u);
+	nuwa_scan_cursor_reset_pid(&tbl, 44);
+	assert(*nuwa_scan_cursor_find_or_alloc_key(&tbl, 44, 0x1000ULL, 0) == 0u);
+	assert(*nuwa_scan_cursor_find_or_alloc_key(&tbl, 44, 0x2000ULL, 0) == 0u);
+
+	assert(sheng_wifi_wps_rescan_due(ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS, 0u, 20000u) == true);
+	assert(sheng_wifi_wps_rescan_due(ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS - 1u, 0u, 20000u) == false);
+	assert(sheng_wifi_wps_rescan_due(ShengWifiLinkJoining, SHENG_WIFI_LINK_SETTLE_MS + 1000u, 0u, 20000u) == false);
+	assert(sheng_wifi_wps_rescan_due(ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS + 1000u, 10000u, 10000u + SHENG_WIFI_WPS_RESCAN_MS - 1u) == false);
+	assert(sheng_wifi_wps_rescan_due(ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS + 1000u, 10000u, 10000u + SHENG_WIFI_WPS_RESCAN_MS) == true);
+}
+
 int main(void) {
 	test_concurrent_pid_isolation();
 	test_lru_eviction();
 	test_wraparound_safety();
 	test_sparse_wps_rescan();
+	test_per_key_cursor_and_wps_periodic();
 	printf("test_nuwa_wifi_scan_cursor_host: PASS\n");
 	return 0;
 }

@@ -122,6 +122,8 @@ void wake(uint32_t bits) {
 }
 
 // ---- interrupts: acknowledge, record, wake ----
+extern "C" volatile int nuwa_baseband_ipcc_armed;
+extern "C" void nuwa_modem_ipcc_irq(uint32_t id);
 void ipccIrq(void *) {
     uint32_t bits = 0;
     for (unsigned n = 0; n < 32; ++n) {
@@ -131,6 +133,10 @@ void ipccIrq(void *) {
         if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
+        else if (__atomic_load_n(&nuwa_baseband_ipcc_armed, __ATOMIC_ACQUIRE) &&
+                 ((id >> 16) & 0xffffu) == 2u) {
+            nuwa_modem_ipcc_irq(id);
+        }
     }
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     if (bits) wake(bits);
@@ -159,6 +165,26 @@ void ring(uint32_t client, uint32_t signal) {wr(gIpcc, QCOM_IPCC_SEND, qcom_ipcc
 void kickAop(void *) {ring(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);}
 void kickGlink(void *) {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP);}
 void kickSmp2p() {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P);}
+
+extern "C" void sheng_adsp_ipcc_enable(uint32_t client, uint32_t signal) {
+    if (!gIpcc.va) return;
+    wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(client, signal));
+}
+
+extern "C" void sheng_adsp_ipcc_send(uint32_t client, uint32_t signal) {
+    if (!gIpcc.va) return;
+    ring(client, signal);
+}
+
+extern "C" int sheng_adsp_qmp_send(const char *msg) {
+    if (!msg || gQmp.state != QcomQmpOpen) return -1;
+    qcom_qmp_send(&gQmp, msg);
+    for (int i = 0; i < 100; ++i) {
+        if (qcom_qmp_step(&gQmp) == QcomQmpOpen) return 0;
+        IOSleep(10);
+    }
+    return -60;
+}
 
 // ---- SMEM helpers (allocation under the TCSR hardware mutex) ----
 bool lockSmem() {

@@ -5,7 +5,7 @@
 ## 镜像与构建基线
 
 - 目标机型：Xiaomi 13 Pro (`nuwa` / `SM8550`)，OS 配置：`ios-18.6.2-22G100`（`iPhone14,3` / `D64AP`）
-- 当前干净镜像：`.cache/vendor_boot_ios18_w3_perf.img`（`96 MiB`，SHA-256 `7ef749e869cea16dcb1316acfd55c8710e3ef81752ea6b4a1464cdeed08f776c`）
+- 当前干净镜像：`.cache/vendor_boot_ios18_w3_bb_p1.img`（`96 MiB`，SHA-256 `b25b9cbce612d8a6cf9e40fb8e2e07b446b29f0ce284a7302453823edcc43fbd`）
 - GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（PR `#138` A740 片上 GMEM 提升默认开启，`CDHash=29b6be6b9e9d404d3682e1b44a6433cca0cbe2f6`，`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=26234765`）
 - 验证槽位：仅 `slot b`（`<nuwa-serial>`，严禁触碰 `slot a`）
 
@@ -42,7 +42,7 @@
 - **`#36` R1+R2 Wi-Fi 定位链**：`NuwaLocationdShim.m` 源码化重编落盘验证 **`[nuwa-loc] pid=66 uid=0 cls=1 hooked=2 loc_en=1 wifi_loc=1 wifi_svc=1`**；`WifiNet.cpp` `kChannelsInfo (207)` + 16 槽带锁游标 + 稀疏缓存防饿死重扫 + `caller_tag` 保留后 **`bss=3→10`、`sc=10/0/t3:0/pc:8/air:2/r11:94/p:44`**；设置定位开关开启、地图状态栏亮起实心白色定位箭头（`➤`），蓝点收敛待后续排查 WPS 响应。
 - **`#35` Wave 3 性能与 120s 深度睡眠**：启用 `NativeMetal` PR `#138`（`GPUL=644/0/0/0`）+ `ThermalPolicy.h` 平滑热控/OPP 滑翔器。4 轨 `HOME_SWIPE10X_post_w3` `REPEAT` **`avg=107.91 fps`（较 `99.94` +8.0%）、`p50=8.27 ms`、`p95=16.55 ms`、`p99=16.82 ms`（较 `33.11` 砍半）、`1%low=59.46 fps`、`seg#8=115.2 fps` 且 `>=3x=0.0%`**。120s 熄屏深度睡眠 `SLEEP st=1 phase=1 entries=2 pwr_wakes=2 asleep_ms=182679 spur=0 rc=0`、`THERM 40.8/41.2/41.0°C`、`BAT 100% / 4462 mV / ma=0`、`crashes=0`、`LAST_HANG none`。
 
-## 主机 C 单测门禁（ASan+UBSan+`-Wall -Wextra -Werror`，16/16 `PASS`）
+## 主机 C 单测门禁（ASan+UBSan+`-Wall -Wextra -Werror`，18/18 `PASS`）
 
 - `test_battery_wake_policy_host.c`
 - `test_nuwa_audio_guard_host.c`（链接 `package/NuwaCs35l41.c -lm`）
@@ -60,3 +60,11 @@
 - `test_nuwa_wifi_scan_cursor_host.c`
 - `test_nuwa_ufs_async_host.c`（`-Ipackage/nuwa-ufs -pthread`）
 - `test_nuwa_perf_thermal_policy_host.c`
+- `test_nuwa_sched_policy_host.c`
+- `test_nuwa_baseband_phase1_host.c`（链接 `NuwaBasebandGate.c` / `NuwaModemQrtr.c` / `NuwaModemRmtfs.c` / `NuwaModemTftp.c`）
+
+## 2026-12-28 调度 / 定位蓝点 / 基带 Phase 1 补充验收
+
+- **`#42` 负载与多场景调度优化（已闭环）**：合批合入 XNU 11417 `nuwa-x3-dual-gate-sched.patch`、`nuwa-vm-preheat-64k.patch`、`nuwa-connectivity-tg-isolation.patch`（零头文件改动，`ml_get_cluster_count()` 护栏，`coreaudiod` 豁免绑 E 核），叠加 `package/power/NuwaSchedPolicy.h` 与 `CpuFreqProbe.cpp`/`GpuPowerProbe.cpp` perfcontrol v7 WI/quantum 瞬时 Boost（300 ms 触摸 / 200 ms 滞回 / 静止低帧不误抬频）。实测 `HOME_SWIPE10X_post_w12` `REPEAT` **`avg=108.69 fps`（+8.8% vs `99.94`）、`p50=8.27 ms`、`p95=16.58 ms`、`p99=16.63 ms`、`1%low=60.11 fps`、`1x=90.0%`、`seg#4/6/8/10=112.5–113.9 fps`（`>=3x=0.0%`）**；120s+ 深度睡眠 **`SLEEP asleep_ms=155308 spur=0 rc=0`、`THERM cpu=38.1C gpu=38.5C ddr=38.2C`、`PSCI pd_cpu=0/1726/1843/18812/16853/7511/7551/231`**。
+- **`#36` Wi-Fi 定位蓝点（已闭环）**：`WifiScanPolicy.h`（20s 周期有界 WPS 重扫）、`NuwaWifiScanCursor.h`（`(pid, req_key)` 16 槽 LRU 游标）、`WifiNet.cpp`（26 信道有界扫描、IE 1/50 `rates[]`、不覆盖活跃 `gHwScanActive`、`ioctl 470/471/473/481/483`）。实机地图**已收敛真实蓝点并加载实时天气角标**（`bss=11`、`air:4`、`r11:72`、`rx=13677`，不含任何位置隐私信息）。
+- **`#22` SDX70 5G 基带 Phase 1（代码与主机单测就绪，默认 `baseband=0`）**：合入 `package/baseband/`（只读传输层 + RAM-only RMTFS + 只读 TFTP + QMI DMS/UIM/NAS 解析 + IMEI/ICCID/IMSI 强脱敏）。实机 `baseband=0` 默认验证 `BB off`、`crashes=0`、`LAST_HANG none`、`ADSP/AUDIO/WIFI/BT/UFS` 零回归；临时开启 `baseband=1` 引导后约 ~35s 在 `MP_ASSIGN` SMC 调用处触发 TZ 复位回退 `fastboot`，已安全恢复 `board.toml` 与 `vendor_boot_ios18_w3_bb_p1.img`。

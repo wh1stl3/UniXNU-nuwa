@@ -10,9 +10,10 @@
 /* Active touch/scroll floor & cooldown windows (eliminates 64 ms transient frequency dips). */
 #define NUWA_CPUFREQ_TOUCH_FLOOR_PCT     75u
 #define NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT  50u
+#define NUWA_CPUFREQ_TOUCH_BOOST_MS      300u          /* 300 ms touch boost window */
 #define NUWA_CPUFREQ_COOLDOWN_NS         600000000ULL  /* >= 600 ms post-touch cooldown for scroll inertia */
 #define NUWA_CPUFREQ_FRAME_IDLE_NS       250000000ULL  /* >= 250 ms without display flips before quiet idle */
-#define NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS 250000000ULL  /* hold OPP >= 250 ms while display is actively flipping */
+#define NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS 200000000ULL  /* hold OPP >= 200 ms while display is actively flipping */
 #define NUWA_CPUFREQ_IDLE_DOWN_HOLD_NS   64000000ULL   /* fast step-down only once screen is genuinely static */
 
 /* Distinguish genuine heavy rendering from light 10-60 Hz animations/spinners/cursors
@@ -69,7 +70,7 @@ static inline uint32_t nuwa_cpufreq_domain_floor_pct(
     return pct;
 }
 
-/* Down-step hold window: hold OPPs >= 250 ms while display is actively flipping or boosted,
+/* Down-step hold window: hold OPPs >= 200 ms while display is actively flipping or boosted,
  * and drop back to 64 ms only when the display is off or static for >= 250 ms. */
 static inline uint64_t nuwa_cpufreq_down_hold_ns(
     int display_on,
@@ -81,6 +82,16 @@ static inline uint64_t nuwa_cpufreq_down_hold_ns(
         return NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS;
     }
     return NUWA_CPUFREQ_IDLE_DOWN_HOLD_NS;
+}
+
+/* Instant WI/overdue-frame boost gate: active only when screen is on. */
+static inline int nuwa_cpufreq_wi_boost_active(
+    int display_on,
+    int wi_boost,
+    int wi_overrun)
+{
+    if (!display_on) return 0;
+    return (wi_boost || wi_overrun) ? 1 : 0;
 }
 
 #endif /* NUWA_CPU_FREQ_POLICY_H */

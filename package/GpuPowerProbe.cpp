@@ -2238,6 +2238,7 @@ void gpuPerfTick(uint64_t busyTicks) {
 volatile bool gGpuDisplayPowered = true;
 static volatile uint32_t gGpuDcvsWakeSeq;
 static volatile uint32_t gGpuDcvsWantInputWake;
+extern "C" volatile uint64_t nuwa_wi_overrun_until_ns __attribute__((weak_import));
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
     unsigned floor = bootArg("gpu-dcvs-min", 1);
@@ -2414,11 +2415,16 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (!dispOn) {
             touchEnd = 0; wakeEnd = 0;
         }
+        uint64_t nowNsDcvs = 0ULL;
+        absolutetime_to_nanoseconds(t, &nowNsDcvs);
+        const uint64_t wiOvrUntil = (&nuwa_wi_overrun_until_ns)
+            ? __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_ACQUIRE) : 0ULL;
+        const bool wiOverrunActive = dispOn && (wiOvrUntil != 0ULL) && (nowNsDcvs < wiOvrUntil);
         const sheng_gpu_dcvs_decision dec = sheng_gpu_dcvs_decide(
             kGpuMHz, kGpuTop, cur, floor, activeFloor, thermalCap, down, hold,
             sumBusy, sumNs, runNs, need, peak, quiet,
             lightActive ? 1 : 0, (dispOn && spanActive) ? 1 : 0, displayBound ? 1 : 0,
-            (dispOn && t < touchEnd) ? 1 : 0, (dispOn && t < wakeEnd) ? 1 : 0);
+            (dispOn && (t < touchEnd || wiOverrunActive)) ? 1 : 0, (dispOn && t < wakeEnd) ? 1 : 0);
         unsigned want = dec.want, reason = dec.reason;
         down = dec.down;
         const bool rested = dec.rested != 0;

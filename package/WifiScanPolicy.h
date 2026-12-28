@@ -20,6 +20,7 @@
 #define SHENG_WIFI_HELD_MS 60000u
 #define SHENG_WIFI_LINK_SETTLE_MS 15000u
 #define SHENG_WIFI_RESCAN_MS 30000u
+#define SHENG_WIFI_WPS_RESCAN_MS 20000u
 #define SHENG_WIFI_DATA_QUIET_MS 5000u
 #define SHENG_WIFI_AIR_CHANNELS 64u
 
@@ -97,5 +98,16 @@ static inline bool sheng_wifi_sparse_wps_rescan(uint32_t bss_count, enum sheng_w
     if (bss_count > 4u || link != ShengWifiLinkUp || link_ms < SHENG_WIFI_LINK_SETTLE_MS) return false;
     if (!last_hw_scan_ms) return true;
     return now_ms >= last_hw_scan_ms && (now_ms - last_hw_scan_ms) >= SHENG_WIFI_RESCAN_MS;
+}
+
+// Periodic WPS rescan guard (#36): even when > 4 BSSIDs are cached and foreground map tiles
+// keep data_active true, allow one bounded on-air scan every SHENG_WIFI_WPS_RESCAN_MS (20 s)
+// so locationd receives fresh neighbor BSSIDs instead of stale cached timestamps.
+static inline bool sheng_wifi_wps_rescan_due(enum sheng_wifi_link link, uint64_t link_ms,
+                                             uint64_t last_hw_scan_ms, uint64_t now_ms)
+{
+    if (link != ShengWifiLinkUp || link_ms < SHENG_WIFI_LINK_SETTLE_MS) return false;
+    if (!last_hw_scan_ms) return true;
+    return now_ms >= last_hw_scan_ms && (now_ms - last_hw_scan_ms) >= SHENG_WIFI_WPS_RESCAN_MS;
 }
 #endif

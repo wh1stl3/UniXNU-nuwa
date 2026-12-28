@@ -9,7 +9,9 @@
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <kern/kern_types.h>
 #include <mach/mach_time.h>
+#include <machine/machine_routines.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
 #include "CpuFreqSnapshot.h"
@@ -18,8 +20,16 @@
 #include "ThermalPolicy.h"
 #include "NuwaCpuFreqPolicy.h"
 #include "NuwaCpussLlcc.h"
+#include "power/NuwaSchedPolicy.h"
 
 extern "C" {
+volatile uint32_t nuwa_sched_panel_dark = 0u;
+volatile uint64_t nuwa_sched_touch_boost_until_ns = 0ULL;
+volatile uint64_t nuwa_sched_compute_burst_until_ns = 0ULL;
+volatile uint64_t nuwa_wi_overrun_until_ns = 0ULL;
+volatile uint32_t nuwa_wi_overruns = 0u;
+extern void nuwa_gpu_dcvs_wake(void) __attribute__((weak_import));
+extern void nuwa_cpufreq_wake(void);
 char native_cpufreq_row[120];
 volatile uint32_t native_cpufreq_stage;
 volatile uint32_t native_cpuss_llcc[11];
@@ -140,6 +150,62 @@ struct Levels;
 static volatile bool gDisplayPowered = true;
 static volatile uint32_t gGovWakeSeq;
 static volatile uint32_t gGovWantInputWake;
+static struct nuwa_wi_frame_tracker gNuwaWiTracker = {};
+static volatile uint32_t gNuwaUiQuantumExpiries = 0u;
+static volatile uint32_t gNuwaWiBoostEn = 1u;
+static volatile uint64_t gNuwaLastWiWakeNs = 0ULL;
+
+static void nuwa_perfctl_wi_notify(perfcontrol_state_t /*unused*/,
+                                   perfcontrol_work_interval_t wi)
+{
+    if (!wi || __atomic_load_n(&gNuwaWiBoostEn, __ATOMIC_RELAXED) == 0u) return;
+    if (__atomic_load_n(&nuwa_sched_panel_dark, __ATOMIC_ACQUIRE) != 0u) return;
+    const int slot = nuwa_wi_classify_interactive(wi->create_flags);
+    if (slot < 0) return;
+    uint64_t nowNs = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    uint64_t startNs = 0ULL, finishNs = 0ULL, deadlineNs = 0ULL;
+    if (wi->start != 0ULL) absolutetime_to_nanoseconds(wi->start, &startNs);
+    if (wi->finish != 0ULL) absolutetime_to_nanoseconds(wi->finish, &finishNs);
+    if (wi->deadline != 0ULL) absolutetime_to_nanoseconds(wi->deadline, &deadlineNs);
+    const uint64_t frameTs = (finishNs != 0ULL) ? finishNs : nowNs;
+    const bool contRun = nuwa_wi_frame_run_update(&gNuwaWiTracker, slot, frameTs);
+    const bool overrun = nuwa_wi_is_overrun(startNs, frameTs, deadlineNs);
+    if (overrun && (contRun || slot == 0 || slot == 3)) {
+        const uint64_t until = nowNs + NUWA_WI_OVERRUN_BOOST_NS;
+        const uint64_t prevOvr = __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_RELAXED);
+        if (until > prevOvr) __atomic_store_n(&nuwa_wi_overrun_until_ns, until, __ATOMIC_RELEASE);
+        const uint64_t tbUntil = nowNs + NUWA_WI_TOUCH_BOOST_NS;
+        const uint64_t prevTb = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
+        if (tbUntil > prevTb) __atomic_store_n(&nuwa_sched_touch_boost_until_ns, tbUntil, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&nuwa_wi_overruns, 1u, __ATOMIC_RELAXED);
+        const uint64_t lastWk = __atomic_load_n(&gNuwaLastWiWakeNs, __ATOMIC_RELAXED);
+        if (nowNs >= lastWk && (nowNs - lastWk) >= 8000000ULL) {
+            __atomic_store_n(&gNuwaLastWiWakeNs, nowNs, __ATOMIC_RELAXED);
+            nuwa_cpufreq_wake();
+            if (&nuwa_gpu_dcvs_wake) nuwa_gpu_dcvs_wake();
+        }
+    }
+}
+
+static void nuwa_perfctl_state_update(perfcontrol_event event,
+                                      uint32_t /*cpu_id*/,
+                                      uint64_t /*timestamp*/,
+                                      uint32_t /*flags*/,
+                                      struct perfcontrol_thread_data *thr_data,
+                                      void * /*unused*/)
+{
+    if (event == QUANTUM_EXPIRY && thr_data != nullptr &&
+        thr_data->perfctl_class >= PERFCONTROL_CLASS_USER_INITIATED) {
+        __atomic_fetch_add(&gNuwaUiQuantumExpiries, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+static struct sched_perfcontrol_callbacks gNuwaPerfctlCbs = {
+    .version = SCHED_PERFCONTROL_CALLBACKS_VERSION_7,
+    .work_interval_notify = nuwa_perfctl_wi_notify,
+    .state_update = nuwa_perfctl_state_update,
+};
 static uint8_t gL3Index[kLutEntries];
 static uint32_t gL3KHz[kLutEntries];
 static unsigned gL3Count;
@@ -771,9 +837,31 @@ void governorThread(void *, wait_result_t) {
             }
         }
         const bool displayOn = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        uint64_t nowNsGov = 0ULL;
+        absolutetime_to_nanoseconds(t, &nowNsGov);
+        const uint32_t qexp = __atomic_exchange_n(&gNuwaUiQuantumExpiries, 0u, __ATOMIC_RELAXED);
+        static uint64_t sQexpBoostUntilNs = 0ULL;
+        if (displayOn && qexp >= 2u) {
+            sQexpBoostUntilNs = nowNsGov + NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS;
+        }
+        const uint64_t wiOvrUntil = __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_ACQUIRE);
+        const bool wiBoost = nuwa_cpufreq_wi_boost_active(
+            displayOn ? 1 : 0,
+            (sQexpBoostUntilNs != 0ULL && nowNsGov < sQexpBoostUntilNs) ? 1 : 0,
+            (wiOvrUntil != 0ULL && nowNsGov < wiOvrUntil) ? 1 : 0) != 0;
         const bool framing = displayOn && t < frameEnd;
-        const bool boost = displayOn && t < boostEnd;
+        const bool boost = displayOn && (t < boostEnd || wiBoost);
         prevBoost = boost;
+        if (!displayOn) {
+            __atomic_store_n(&nuwa_sched_touch_boost_until_ns, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&nuwa_sched_compute_burst_until_ns, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&nuwa_wi_overrun_until_ns, 0ULL, __ATOMIC_RELEASE);
+            sQexpBoostUntilNs = 0ULL;
+        } else if (boost) {
+            const uint64_t wantTb = nowNsGov + NUWA_WI_TOUCH_BOOST_NS;
+            const uint64_t curTb = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
+            if (wantTb > curTb) __atomic_store_n(&nuwa_sched_touch_boost_until_ns, wantTb, __ATOMIC_RELEASE);
+        }
         bool frameIdle250ms = true;
         if (displayOn) {
             uint64_t nowNsChk = 0;
@@ -817,6 +905,19 @@ void governorThread(void *, wait_result_t) {
         }
         uint32_t sumBusy = 0;
         for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
+        /* Arm sustained compute burst gate after >= 40 ms continuous bright P/Prime saturation. */
+        static uint64_t sSatNs = 0ULL;
+        if (displayOn && (busy[1] >= 850u || busy[2] >= 800u)) {
+            uint64_t dtSatNs = 0ULL;
+            absolutetime_to_nanoseconds(dt, &dtSatNs);
+            sSatNs += dtSatNs;
+            if (sSatNs >= 40000000ULL) {
+                __atomic_store_n(&nuwa_sched_compute_burst_until_ns,
+                                 nowNsGov + NUWA_WI_COMPUTE_BURST_NS, __ATOMIC_RELEASE);
+            }
+        } else {
+            sSatNs = 0ULL;
+        }
         const bool heavyFraming = sheng_cpufreq_heavy_framing(
             framing ? 1 : 0, boost ? 1 : 0, (uint32_t)busy[1], (uint32_t)busy[2], sumBusy) != 0;
         const bool quietIdle = nuwa_cpufreq_quiet_idle(
@@ -1247,6 +1348,12 @@ extern "C" void sheng_cpufreq_poll(void) {
 
 extern "C" void nuwa_cpufreq_display_power(bool on) {
     __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+    __atomic_store_n(&nuwa_sched_panel_dark, on ? 0u : 1u, __ATOMIC_RELEASE);
+    if (!on) {
+        __atomic_store_n(&nuwa_sched_touch_boost_until_ns, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&nuwa_sched_compute_burst_until_ns, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&nuwa_wi_overrun_until_ns, 0ULL, __ATOMIC_RELEASE);
+    }
     if (on) {
         __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
         thread_wakeup((event_t)&gGovWakeSeq);
@@ -1334,8 +1441,15 @@ static void runCpussLlcc() {
            st.bonus_ways, st.wrsc_en, st.already_active, st.activated, st.fail_code);
 }
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 400, frameMs = 100, framePct = 76, primeFramePct = 90, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = NUWA_CPUFREQ_TOUCH_BOOST_MS, frameMs = 100, framePct = 76, primeFramePct = 90, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 78, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+    unsigned wiBoostEn = 1;
+    PE_parse_boot_argn("nuwa-wi-boost", &wiBoostEn, sizeof(wiBoostEn));
+    __atomic_store_n(&gNuwaWiBoostEn, wiBoostEn ? 1u : 0u, __ATOMIC_RELEASE);
+    if (wiBoostEn) {
+        sched_perfcontrol_register_callbacks(&gNuwaPerfctlCbs, 0);
+        printf("[nuwa-cpufreq] registered perfcontrol WI/quantum callbacks (v7)\n");
+    }
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
