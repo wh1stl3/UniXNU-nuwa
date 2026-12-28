@@ -619,3 +619,31 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
 #undef HAS
 #undef V
 }
+
+int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah)
+{
+    if (full_mah <= 0 || design_mah <= 0) return 0;
+    const int64_t num = (int64_t)full_mah * 100 + (int64_t)design_mah / 2;
+    const int64_t pct = num / (int64_t)design_mah;
+    if (pct < 1) return 1;
+    if (pct > 100) return 100;
+    return (int)pct;
+}
+
+const char *sheng_battmgr_adapter_description(uint32_t adapter_family)
+{
+    switch (adapter_family) {
+    case 0xe000400au: /* kIOPSPowerAdapterFamilyUSBC / PD */
+    case 0xe0004009u: /* kIOPSFamilyCodeUSBTypeC */
+        return "pd charger";
+    case 0xe0004004u: /* kIOPSFamilyCodeUSBBrickID1000mA / DCP */
+    case 0xe0004005u: /* kIOPSFamilyCodeUSBBrickID2000mA */
+    case 0xe0004006u: /* kIOPSFamilyCodeUSBBrickID500mA */
+        return "usb charger";
+    case 0xe0004003u: /* kIOPSFamilyCodeUSBHost */
+    case 0xe0004002u: /* kIOPSFamilyCodeUSBHostSuspended */
+        return "usb host";
+    default:
+        return "unknown";
+    }
+}

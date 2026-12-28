@@ -107,6 +107,14 @@
           "kind": "patched-source"
         },
         {
+          "path": "patches/components/Adreno740-nuwa-gpu-ledger.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "package/common/NuwaGpuLedgerPolicy.h",
+          "kind": "source"
+        },
+        {
           "path": "scripts/apply-nuwa-ramblock-patch.py",
           "kind": "source"
         },
@@ -196,6 +204,14 @@
         {
           "path": "patches/components/Adreno740-nuwa-ubwc-mode.patch",
           "kind": "patched-source"
+        },
+        {
+          "path": "patches/components/Adreno740-nuwa-gpu-ledger.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "package/common/NuwaGpuLedgerPolicy.h",
+          "kind": "source"
         },
         {
           "path": "patches/components/RamBlock-nuwa-data-deltas.patch",

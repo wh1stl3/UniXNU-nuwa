@@ -159,6 +159,17 @@ int main(void)
 {
     test_battmgr_64bit_and_0x62_and_bypass();
     test_policy_and_fuzz();
+    /* AppleSmartBattery helper coverage (#32) */
+    assert(sheng_battmgr_max_capacity_percent(0, 4820) == 0);
+    assert(sheng_battmgr_max_capacity_percent(4820, 0) == 0);
+    assert(sheng_battmgr_max_capacity_percent(5000, 4820) == 100);
+    assert(sheng_battmgr_max_capacity_percent(1, 4820) == 1);
+    assert(sheng_battmgr_max_capacity_percent(4338, 4820) == 90);
+    assert(sheng_battmgr_max_capacity_percent(4363, 4820) == 91);
+    assert(strcmp(sheng_battmgr_adapter_description(0xe000400au), "pd charger") == 0);
+    assert(strcmp(sheng_battmgr_adapter_description(0xe0004004u), "usb charger") == 0);
+    assert(strcmp(sheng_battmgr_adapter_description(0xe0004003u), "usb host") == 0);
+    assert(strcmp(sheng_battmgr_adapter_description(0u), "unknown") == 0);
     printf("TEST_NUWA_CHARGE_POLICY PASS\n");
     return 0;
 }

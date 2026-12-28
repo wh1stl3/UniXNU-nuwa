@@ -1,0 +1,123 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -134,7 +134,7 @@
+      * and discardSystem gives back one it did not take. */
+     /* output_bits: the client's physical address width, for pool pages (0: the descriptor path only). */
+     static IOReturn prepareSystem(size_t bytes,bool write_combined,struct NativeAdrenoSystemPages *out,unsigned output_bits=0,
+-        bool coherent=false);
++        bool coherent=false,bool is_compositor=false);
+     static void discardSystem(struct NativeAdrenoSystemPages *);
+     /* Memory pressure: the system could not give a user BO its memory (allocateSystem failed); cleared by the next one that succeeds.
+      * Clients read it in Query and give their cached BOs back. */
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -1,12 +1,19 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoMemory.h"
+ #include "NativeAdrenoPool.h"
++#include "NuwaGpuLedgerPolicy.h"
+ /* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
+ extern "C" {volatile uint32_t native_adreno_trace_stage;}
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOLib.h>
+ #include <kern/task.h>
+ extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
++extern "C" {
++/* [0]=credit_ok, [1]=credit_err, [2]=guard_deny, [3]=last_err */
++volatile uint32_t native_adreno_ledger_diag[4];
++extern unsigned int memorystatus_available_pages __attribute__((weak_import));
++extern unsigned int vm_page_wire_count __attribute__((weak_import));
++}
+ 
+ static bool outputWidth(unsigned bits)
+ {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
+@@ -240,10 +247,31 @@
+ }
+ /* No task: the memory is mapped nowhere until a client view maps it. The cache mode is the memory entry's, so every mapping of it (the
+  * client views) and the pages themselves take it. */
+-static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr)
++static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr,bool is_compositor=false)
+ {
++    static int ledgerMode=-1;
++    static int guardMode=-1;
++    if(ledgerMode<0) {
++        uint32_t v=1u;
++        (void)PE_parse_boot_argn("nuwa-gpu-ledger",&v,sizeof v);
++        ledgerMode=(v!=0u)?1:0;
++    }
++    if(guardMode<0) {
++        uint32_t v=1u;
++        (void)PE_parse_boot_argn("nuwa-gpu-mem-guard",&v,sizeof v);
++        guardMode=(v!=0u)?1:0;
++    }
++    if(guardMode && !is_compositor && &memorystatus_available_pages && &vm_page_wire_count && max_mem != 0ULL) {
++        const uint64_t avail_mb=nuwa_gpu_pages_to_mb((uint64_t)memorystatus_available_pages,(uint32_t)PAGE_SHIFT);
++        const uint64_t wired_mb=nuwa_gpu_pages_to_mb((uint64_t)vm_page_wire_count,(uint32_t)PAGE_SHIFT);
++        const uint64_t total_mb=max_mem>>20;
++        if(!nuwa_gpu_wired_headroom_allow((uint32_t)guardMode,is_compositor,avail_mb,wired_mb,total_mb,(uint64_t)bytes)) {
++            __atomic_add_fetch(&native_adreno_ledger_diag[2],1u,__ATOMIC_RELAXED);
++            return nullptr;
++        }
++    }
+     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|
+-        static_cast<IOOptionBits>(kIOMemoryPageable);
++        static_cast<IOOptionBits>(kIOMemoryPageable)|(ledgerMode?static_cast<IOOptionBits>(kIOMemoryPurgeable):0u);
+     if(write_combined)options|=kIOMapWriteCombineCache;
+     /* Pageable pages arrive one by one (a BO averaged 69 spans); from `gpu-bo-contig` KiB up to 128 KiB a BO first asks for one
+      * physically contiguous run (one span, one table walk), and a request the free memory cannot serve falls back to pageable pages.
+@@ -259,7 +287,7 @@
+     if(!backoff)nanoseconds_to_absolutetime(UINT64_C(5000000000),&backoff);
+     const uint64_t now=mach_absolute_time();
+     if(failedBytes && now-failedAt>=backoff)failedBytes=0;
+-    if(contigKiB && bytes>=size_t(contigKiB)*1024 && bytes<=contigMax && !(failedBytes && bytes>=failedBytes)) {
++    if(!ledgerMode && contigKiB && bytes>=size_t(contigKiB)*1024 && bytes<=contigMax && !(failedBytes && bytes>=failedBytes)) {
+         IOBufferMemoryDescriptor *run=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(nullptr,
+             (options&~static_cast<IOOptionBits>(kIOMemoryPageable))|static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),bytes,UINT64_C(0xffffffffffff)&~uint64_t(NativeAdrenoCpuPageBytes()-1));
+         if(run && run->prepare()==kIOReturnSuccess) {native_adreno_bo_contig[0]=native_adreno_bo_contig[0]+1;return run;}
+@@ -270,11 +298,24 @@
+     }
+     IOBufferMemoryDescriptor *descriptor=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,NativeAdrenoCpuPageBytes());
+     if(made)*made=mach_absolute_time();
++    if(descriptor && ledgerMode && current_task()!=kernel_task) {
++        int ltag=0;
++        uint32_t lflags=0u;
++        if(nuwa_gpu_ledger_params((uint32_t)ledgerMode,&ltag,&lflags)) {
++            const IOReturn own=descriptor->setOwnership(current_task(),ltag,lflags);
++            if(own==kIOReturnSuccess) {
++                __atomic_add_fetch(&native_adreno_ledger_diag[0],1u,__ATOMIC_RELAXED);
++            } else {
++                __atomic_add_fetch(&native_adreno_ledger_diag[1],1u,__ATOMIC_RELAXED);
++                __atomic_store_n(&native_adreno_ledger_diag[3],(uint32_t)own,__ATOMIC_RELAXED);
++            }
++        }
++    }
+     if(descriptor && descriptor->prepare()!=kIOReturnSuccess) {descriptor->release();descriptor=nullptr;}
+     if(wired)*wired=mach_absolute_time();
+     return descriptor;
+ }
+-IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,NativeAdrenoSystemPages *out,unsigned bits,bool coherent)
++IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,NativeAdrenoSystemPages *out,unsigned bits,bool coherent,bool is_compositor)
+ {
+     if(!out || out->held() || !bytes || (bytes&4095) || (bits && !outputWidth(bits)))return kIOReturnBadArgument;
+     const size_t backing=backingAllocationBytes(bytes);
+@@ -290,7 +331,7 @@
+         }
+     }
+     uint64_t made=0,wired=0;
+-    IOBufferMemoryDescriptor *descriptor=systemDescriptor(backing,write_combined,&made,&wired);
++    IOBufferMemoryDescriptor *descriptor=systemDescriptor(backing,write_combined,&made,&wired,is_compositor);
+     if(!descriptor)return kIOReturnNoMemory;
+     if(!made)made=wired=mach_absolute_time();   /* a contiguous run: made and wired in one step */
+     if(descriptor->getLength()!=backing) {descriptor->complete();descriptor->release();return kIOReturnUnsupported;}
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -1275,7 +1275,8 @@
+             /* Pool pages when the board registered some (zero-filled here), else the VM's. */
+             if(!request.contiguous && request.bytes && !(request.bytes&4095) && request.bytes<=limit)
+                 (void)NativeAdrenoMemory::prepareSystem((size_t)request.bytes,NativeAdrenoUserClient::systemWriteCombined(),&pages,bits,
+-                    NativeAdrenoUserClient::ownedCoherent());
++                    NativeAdrenoUserClient::ownedCoherent(),
++                    !connection->kernel_ && isRenderServer(connection->name_,sizeof(connection->name_)));
+             offered=pages.held();pooled=pages.grant!=nullptr;made=pages.made;wired=pages.wired;cleaned=pages.cleaned;
+             prepared=mach_absolute_time();
+         }

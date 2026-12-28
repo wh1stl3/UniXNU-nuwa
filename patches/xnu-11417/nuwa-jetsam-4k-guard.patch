@@ -1,0 +1,116 @@
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -122,7 +122,37 @@
+ 	"",                                             /* Future kMemorystatusKilledConclaveLimit      */
+ 	"long-idle-exit",                               /* kMemorystatusKilledLongIdleExit				*/
+ };
+ 
++/* nuwa: protect critical core daemons (including amfid at Band 0) and Band 140+ on 4 KiB kernel (#32). */
++static TUNABLE(int, nuwa_jetsam_protect, "jetsam-protect", 1);
++
++static bool
++nuwa_jetsam_is_protected_proc(proc_t p)
++{
++	if (!nuwa_jetsam_protect || p == NULL) {
++		return false;
++	}
++	if (p->p_memstat_effectivepriority >= 140) {
++		return true;
++	}
++	const char *name = p->p_comm;
++	if (name == NULL || name[0] == '\0') {
++		return false;
++	}
++	return (strcmp(name, "amfid") == 0 ||
++	    strcmp(name, "backboardd") == 0 ||
++	    strcmp(name, "SpringBoard") == 0 ||
++	    strcmp(name, "WindowServer") == 0 ||
++	    strcmp(name, "runningboardd") == 0 ||
++	    strcmp(name, "trustd") == 0 ||
++	    strcmp(name, "securityd") == 0 ||
++	    strcmp(name, "containermanagerd") == 0 ||
++	    strcmp(name, "lsd") == 0 ||
++	    strcmp(name, "mediaserverd") == 0 ||
++	    strcmp(name, "launchservicesd") == 0 ||
++	    strcmp(name, "installd") == 0);
++}
++
+ static const char *
+ memorystatus_priority_band_name(int32_t priority)
+ {
+@@ -5242,21 +5272,9 @@
+ void
+ proc_memstat_skip(proc_t p, boolean_t set)
+ {
+-#if DEVELOPMENT || DEBUG
+-	if (p) {
+-		proc_list_lock();
+-		if (set == TRUE) {
+-			p->p_memstat_state |= P_MEMSTAT_SKIP;
+-		} else {
+-			p->p_memstat_state &= ~P_MEMSTAT_SKIP;
+-		}
+-		proc_list_unlock();
+-	}
+-#else
+ #pragma unused(p, set)
+ 	/*
+-	 * do nothing
++	 * nuwa: disable DEVELOPMENT P_MEMSTAT_SKIP so runaway apps cannot divert jetsam onto system daemons (#32).
+ 	 */
+-#endif /* DEVELOPMENT || DEBUG */
+ 	return;
+ }
+@@ -6473,6 +6491,9 @@
+ 		if (p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
+ 			continue;   /* with lock held */
+ 		}
++		if (cause != kMemorystatusKilledZoneMapExhaustion && nuwa_jetsam_is_protected_proc(p)) {
++			continue;
++		}
+ 
+ 		if (cause == kMemorystatusKilledVnodes) {
+ 			/*
+@@ -6820,6 +6841,9 @@
+ 		if (p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
+ 			continue;
+ 		}
++		if (cause != kMemorystatusKilledZoneMapExhaustion && nuwa_jetsam_is_protected_proc(p)) {
++			continue;
++		}
+ 
+ 		/*
+ 		 * Capture a snapshot if none exists.
+@@ -7017,6 +7041,9 @@
+ 		if (p->p_memstat_state  & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
+ 			continue;
+ 		}
++		if (nuwa_jetsam_is_protected_proc(p)) {
++			continue;
++		}
+ 
+ 		/* skip if no limit set */
+ 		if (p->p_memstat_memlimit <= 0) {
+@@ -7175,6 +7202,9 @@
+ 		if (p->p_memstat_state  & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
+ 			continue;
+ 		}
++		if (nuwa_jetsam_is_protected_proc(p)) {
++			continue;
++		}
+ 
+ #if CONFIG_FREEZE
+ 		if (consider_frozen_only && !_memstat_proc_is_frozen(p)) {
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7286,7 +7286,9 @@
+ 	 * Do not generate a corpse fork if the violation is a fatal one
+ 	 * or the process wants synchronous EXC_RESOURCE exceptions.
+ 	 */
+-	if ((exception_options & EXEC_RESOURCE_FATAL) || send_sync_exc_resource || !exc_via_corpse_forking) {
++	static TUNABLE(int, jetsam_corpse_min_mb, "jetsam-corpse-min-mb", 1024);
++	if ((exception_options & EXEC_RESOURCE_FATAL) || send_sync_exc_resource || !exc_via_corpse_forking ||
++	    (jetsam_corpse_min_mb > 0 && max_footprint_mb >= (uint32_t)jetsam_corpse_min_mb)) {
+ 		if (exception_options & EXEC_RESOURCE_FATAL) {
+ 			vm_map_set_corpse_source(task->map);
+ 		}

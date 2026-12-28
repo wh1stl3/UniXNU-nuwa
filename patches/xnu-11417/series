@@ -131,3 +131,6 @@ memwired-booter-size-accounting.patch
 nuwa-4k-zone-va-budget.patch
 window-memory-excluded-ranges.patch
 nuwa-bindfs-vol-uuid.patch
+nuwa-bg-cpumon-2strike.patch
+nuwa-4k-vm-compressor-pageout.patch
+nuwa-jetsam-4k-guard.patch

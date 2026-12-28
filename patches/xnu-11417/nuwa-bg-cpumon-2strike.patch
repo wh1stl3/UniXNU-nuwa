@@ -1,0 +1,72 @@
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -2583,6 +2583,10 @@
+ 	}
+ }
+ 
++/* nuwa: 2-strike background third-party app CPUMON governance (#32). */
++static TUNABLE(int, nuwa_bg_cpumon, "nuwa-bg-cpumon", 1);
++#define NUWA_RUSECPU_FLAGS_BG_STRIKE1 0x20
++
+ void __attribute__((noinline))
+ SENDING_NOTIFICATION__THIS_THREAD_IS_CONSUMING_TOO_MUCH_CPU(void)
+ {
+@@ -2601,6 +2605,7 @@
+ 	uint64_t     interval_ns;
+ 	uint64_t     balance_ns;
+ 	boolean_t        fatal = FALSE;
++	boolean_t        bg_strike1 = FALSE;
+ 	boolean_t        send_exc_resource = TRUE; /* in addition to RESOURCE_NOTIFY */
+ 	kern_return_t   kr;
+ 
+@@ -2615,9 +2620,25 @@
+ 	 * Extract the fatal bit and suspend the monitor (which clears the bit).
+ 	 */
+ 	task_lock(task);
++	const boolean_t bg_eligible =
++	    (nuwa_bg_cpumon != 0 &&
++	     task_is_app(task) &&
++	     !task_get_platform_binary(task) &&
++	     task->effective_policy.tep_role != TASK_FOREGROUND_APPLICATION &&
++	     task->effective_policy.tep_role != TASK_CONTROL_APPLICATION &&
++	     !audio_active);
+ 	if (task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_FATAL_CPUMON) {
+-		fatal = TRUE;
++		if (task->rusage_cpu_flags & NUWA_RUSECPU_FLAGS_BG_STRIKE1) {
++			task->rusage_cpu_flags &= ~NUWA_RUSECPU_FLAGS_BG_STRIKE1;
++			if (bg_eligible) {
++				fatal = TRUE;
++			}
++		} else {
++			fatal = TRUE;
++		}
+ 		send_exc_resource = TRUE;
++	} else if (bg_eligible) {
++		bg_strike1 = TRUE;
+ 	}
+ 	/* Only one thread can be here at a time.  Whichever makes it through
+ 	 *  first will successfully suspend the monitor and proceed to send the
+@@ -2631,5 +2652,23 @@
+ 	if (kr == KERN_INVALID_ARGUMENT) {
+ 		return;
+ 	}
++
++	if (bg_strike1 && !fatal) {
++		(void)proc_set_task_ruse_cpu(task,
++		    TASK_POLICY_RESOURCE_ATTRIBUTE_NOTIFY_EXC,
++		    75, 60ULL * NSEC_PER_SEC, 0, 1);
++		task_lock(task);
++		if (nuwa_bg_cpumon != 0 &&
++		    task_is_app(task) &&
++		    !task_get_platform_binary(task) &&
++		    task->effective_policy.tep_role != TASK_FOREGROUND_APPLICATION &&
++		    task->effective_policy.tep_role != TASK_CONTROL_APPLICATION &&
++		    !audio_active) {
++			task->rusage_cpu_flags |= (TASK_RUSECPU_FLAGS_FATAL_CPUMON |
++			    NUWA_RUSECPU_FLAGS_BG_STRIKE1);
++			printf("nuwa-cpumon: strike1 armed 75%%/60s for bg app task\n");
++		}
++		task_unlock(task);
++	}
+ 
+ #ifdef MACH_BSD

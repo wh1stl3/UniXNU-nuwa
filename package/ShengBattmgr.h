@@ -140,6 +140,10 @@ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
 void sheng_battmgr_set_batt_suspend(ShengBattmgr *b, int suspend);
 /* The power source values from the fields read so far. */
 void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s);
+/* Rounded battery health percentage clamped to 1..100 (0 when unknown). */
+int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah);
+/* Human-readable AdapterDetails Description matching AppleSmartBattery/BatteryUI. */
+const char *sheng_battmgr_adapter_description(uint32_t adapter_family);
 
 #ifdef __cplusplus
 }

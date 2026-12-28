@@ -40,7 +40,8 @@ static const char lite_jobs[]=
  "com.apple.fairplayd.A2,com.apple.fairplayd.H2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
- "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
+ // PerfPowerServices/PerfPowerServicesExtended are gated by boot-arg nuwa-perfpower (default 1 for Settings > Battery, #32).
+ "com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd,"
  // Align with fuxi r675 (keep siriactionsd for iOS 27 Control Center WidgetKit) and disable noisy/crashing daemons.
  "com.apple.coresymbolicationd,com.apple.aonsensed,"
@@ -376,6 +377,12 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   if(cam!=1) {
    const char *cam_job="com.apple.cameracaptured";
    if((error=append_job(&cam_job)))return error;
+  }
+  int perfpower=1;
+  PE_parse_boot_argn("nuwa-perfpower",&perfpower,sizeof(perfpower));
+  if(perfpower==0) {
+   const char *pps_jobs="com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended";
+   for(const char *pc=pps_jobs;*pc;) {if((error=append_job(&pc)))return error;}
   }
   for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
  }

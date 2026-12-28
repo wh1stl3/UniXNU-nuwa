@@ -42,7 +42,7 @@ jobs:
           run_test() {
             local name="$1"; shift
             echo "=== ${name} ==="
-            clang -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage -Ipackage/nuwa-touch "$@" -o /tmp/nuwa_ci_test
+            clang -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage -Ipackage/common -Ipackage/nuwa-touch "$@" -o /tmp/nuwa_ci_test
             /tmp/nuwa_ci_test
           }
           run_test test_battery_wake_policy_host tests/test_battery_wake_policy_host.c
@@ -51,7 +51,9 @@ jobs:
           run_test test_nuwa_bt_sleep_policy_host tests/test_nuwa_bt_sleep_policy_host.c
           run_test test_nuwa_button_core_host tests/test_nuwa_button_core_host.c
           run_test test_nuwa_charge_policy_host tests/test_nuwa_charge_policy_host.c package/ShengBattmgr.c
+          run_test test_nuwa_cpumon_policy_host tests/test_nuwa_cpumon_policy_host.c
           run_test test_nuwa_ftm5_irq_host tests/test_nuwa_ftm5_irq_host.c
+          run_test test_nuwa_gpu_ledger_host tests/test_nuwa_gpu_ledger_host.c
           run_test test_nuwa_haptics_host tests/test_nuwa_haptics_host.c
           run_test test_nuwa_rest_policy_host tests/test_nuwa_rest_policy_host.c
           run_test test_nuwa_touch_edge_host tests/test_nuwa_touch_edge_host.c

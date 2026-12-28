@@ -99,14 +99,20 @@ id = "memory"
 title = "Memory layout and 4 KiB kernel policy"
 status = "device-verified"
 components = ["XnuPrelink"]
-paths = ["package/BootWatchdogPolicy.c", "package/nuwa-usb-debug/NuwaUsbDebug.cpp"]
+paths = [
+  "package/BootWatchdogPolicy.c",
+  "package/BootDiagExport.c",
+  "package/NuwaCpumonPolicy.h",
+  "package/nuwa-usb-debug/NuwaUsbDebug.cpp",
+  "tests/test_nuwa_cpumon_policy_host.c",
+]
 inputs = ["SM8550 12 GiB RAM map", "xnu-11417 4 KiB kernel page size"]
 configuration = ["validation_disables=0x11060 (KF_COMPRSV_OVRD)", "vm_compressor=2"]
 procedure = ["Verify MEM telemetry line and crash-free stability on device"]
-findings = ["Closed #39 by enabling KF_COMPRSV_OVRD (0x20) to eliminate 4x write_protect_c_segs TLB shootdowns on 4 KiB DEVELOPMENT kernel."]
-completion = ["MEM max=10170MB out=15MB ref=0 tier=12G bo_cap=256MB pg=4096/4096/4096 comp=2 kf=0x11060 cwp=0."]
-limits = ["GPU memory ledger and 4K Jetsam critical watermark audit remain pending (#32)."]
-next_action = ["Implement 4K-safe kIOMemoryLedgerTagGraphics accounting and background governance (#32)."]
+findings = ["Closed #32 with 4K-safe kIOMemoryLedgerTagGraphics accounting (GPUL=679/0/0/0), wired headroom guard, 2-strike BG CPUMON, and critical daemon Jetsam protection."]
+completion = ["MEM max=10170MB out=15MB ref=0 tier=12G bo_cap=256MB pg=4096/4096/4096 comp=2 kf=0x11060 cwp=0 GPUL=679/0/0/0."]
+limits = ["Observe Photos video playback compatibility with gpu-llcc (#24); camera rear IMX989 deferred (#16); ADSP sensors default off (#11)."]
+next_action = ["Evaluate Wave 4B.2 DPU 9.0 multi-layer scanout after upstream GopFramebuffer ABI v2 lands (#31)."]
 
 [[area.evidence]]
 kind = "device"
@@ -222,7 +228,9 @@ status = "device-verified"
 components = ["Adreno740", "AdrenoFirmware", "AdrenoPM4", "ArmSmmu4K", "NativeMetal", "AppleKeyStoreState"]
 paths = [
   "package/GpuPowerProbe.cpp",
+  "package/common/**",
   "package/sensors/**",
+  "tests/test_nuwa_gpu_ledger_host.c",
   "scripts/assemble_rootfs_overlay.py",
   "scripts/build-adreno740-accelerator.py",
   "scripts/build-adreno740-kits.py",
@@ -345,10 +353,10 @@ paths = [
 inputs = ["SM8550 ADSP PMIC battmgr", "UCSI type-C controller"]
 configuration = ["XM_PROP_MTBF_CURRENT = 0x62", "event-driven UCSI backoff", "chg-limit bypass control"]
 procedure = ["Run host battery/charge policy tests and verify net charging + UCSI status on device"]
-findings = ["BC1.2 DCP 1.5A net charging and bypass charge limiting verified; event-driven powerd notification keeps idle wakeups quiet."]
-completion = ["UCSI st=9 ready=1 err=0; BAT pct=100% mv=4467 ma=18; chg-limit 80/0 register toggles verified."]
+findings = ["BC1.2 DCP 1.5A net charging, bypass charge limiting, and native AppleSmartBattery/PerfPowerServices statistics verified with 0 Hz powerd notification gating."]
+completion = ["UCSI st=9 ready=1 err=0; BAT pct=100% mv=4460 upd=5/42; Settings > Battery UI verified."]
 limits = ["Physical PD/PPS and Xiaomi proprietary fast-charger testing remains open (#20)."]
-next_action = ["Wire AppleSmartBattery/PerfPowerServices stats for Settings Battery graph (#32)."]
+next_action = ["Verify physical PD/PPS and Xiaomi proprietary fast-charger power curves (#20)."]
 
 [[area.evidence]]
 kind = "device"

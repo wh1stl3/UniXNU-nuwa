@@ -51,6 +51,16 @@ def main() -> int:
         'NativeAdrenoUserClient.cpp',
         'native_dpu9_ubwc_mode',
     )
+    shutil.copy2(
+        BOARD_ROOT / 'package/common/NuwaGpuLedgerPolicy.h',
+        ctx.tree / 'drivers/Adreno740/NuwaGpuLedgerPolicy.h',
+    )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/Adreno740',
+        BOARD_ROOT / 'patches/components/Adreno740-nuwa-gpu-ledger.patch',
+        'NativeAdrenoMemory.cpp',
+        'native_adreno_ledger_diag',
+    )
 
     # Align with iOS 16 commit 1fa0f36: enable ARMv8 Crypto Extensions HW SHA-256 strictly for
     # ccsha256_di.c / ccsha256_vng_arm_di.c + the two leaf assembly files (BUILDKERNEL=1 saves NEON regs).

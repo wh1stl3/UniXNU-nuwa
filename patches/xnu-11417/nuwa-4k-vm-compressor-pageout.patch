@@ -1,0 +1,61 @@
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -843,12 +843,23 @@
+ 
+ #else
+ 
+-	if (compressor_pool_max_size > max_mem) {
+-		compressor_pool_max_size = max_mem;
++	uint64_t effective_max_mem = max_mem;
++#if !defined(__ARM_16K_PG__) && !defined(ARM_LARGE_MEMORY)
++	extern uint64_t arm_vm_outside_base, arm_vm_outside_end;
++	if (arm_vm_outside_end > arm_vm_outside_base) {
++		effective_max_mem += (arm_vm_outside_end - arm_vm_outside_base);
++	}
++	/* Cap 4 KiB compressor pool at 8 GiB to preserve dynamic kernel_map VA headroom. */
++	if (effective_max_mem > (8ULL << 30)) {
++		effective_max_mem = (8ULL << 30);
++	}
++#endif
++	if (compressor_pool_max_size > effective_max_mem) {
++		compressor_pool_max_size = effective_max_mem;
+ 	}
+ 
+ 	if (vm_compression_limit == 0) {
+-		compressor_pool_size = max_mem;
++		compressor_pool_size = effective_max_mem;
+ 	}
+ 
+ #if XNU_TARGET_OS_WATCH
+@@ -2529,8 +2540,13 @@
+ uint32_t compressor_eval_period_in_msecs = 250;
+ uint32_t compressor_sample_min_in_msecs = 500;
+ uint32_t compressor_sample_max_in_msecs = 10000;
++#if !defined(__ARM_16K_PG__)
++uint32_t compressor_thrashing_threshold_per_10msecs = 200;
++uint32_t compressor_thrashing_min_per_10msecs = 80;
++#else
+ uint32_t compressor_thrashing_threshold_per_10msecs = 50;
+ uint32_t compressor_thrashing_min_per_10msecs = 20;
++#endif
+ 
+ /* When true, reset sample data next chance we get. */
+ static boolean_t        compressor_need_sample_reset = FALSE;
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -249,9 +249,15 @@
+ #endif  /* VM_PAGE_FREE_MIN */
+ 
+ #if !XNU_TARGET_OS_OSX
++#if !defined(__ARM_16K_PG__)
++#define VM_PAGE_FREE_RESERVED_LIMIT     400
++#define VM_PAGE_FREE_MIN_LIMIT          6000
++#define VM_PAGE_FREE_TARGET_LIMIT       8000
++#else
+ #define VM_PAGE_FREE_RESERVED_LIMIT     100
+ #define VM_PAGE_FREE_MIN_LIMIT          1500
+ #define VM_PAGE_FREE_TARGET_LIMIT       2000
++#endif
+ #else /* !XNU_TARGET_OS_OSX */
+ #define VM_PAGE_FREE_RESERVED_LIMIT     1700
+ #define VM_PAGE_FREE_MIN_LIMIT          3500
