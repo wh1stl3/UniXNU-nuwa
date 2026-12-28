@@ -38,6 +38,11 @@
 extern "C" {
 extern uint32_t ml_outside_memory_pages;
 extern uint32_t ml_outside_memory_refused;
+extern int vm_compressor_mode;
+extern unsigned int page_shift_user32;
+extern unsigned int arm_hardware_page_size;
+extern unsigned int kern_feature_overrides;
+extern int write_protect_c_segs __attribute__((weak_import));
 extern volatile uint32_t nuwa_wifi_aj_stats[6];
 extern volatile uint32_t native_aks_opens __attribute__((weak_import));
 extern volatile uint32_t native_aks_calls __attribute__((weak_import));
@@ -1479,10 +1484,18 @@ static void dumpStatusToUsb() {
 			const uint32_t outPages = (1) ? ml_outside_memory_pages : 0u;
 			const uint32_t refPages = (1) ? ml_outside_memory_refused : 0u;
 			const NuwaRamTierPolicy tier = nuwa_ram_tier_for_max_mem(mm);
-			char mrow[128];
-			snprintf(mrow, sizeof(mrow), "MEM  max=%lluMB out=%uMB ref=%u tier=%s bo_cap=%uMB\r\n",
+			const int cwp = (&write_protect_c_segs != nullptr) ? write_protect_c_segs : -1;
+			char mrow[192];
+			snprintf(mrow, sizeof(mrow),
+			         "MEM  max=%lluMB out=%uMB ref=%u tier=%s bo_cap=%uMB pg=%u/%u/%u comp=%d kf=0x%x cwp=%d\r\n",
 			         static_cast<unsigned long long>(mm >> 20), outPages >> 8, refPages,
-			         tier.skuName, tier.nonCompBoCapMiB);
+			         tier.skuName, tier.nonCompBoCapMiB,
+			         1u << static_cast<unsigned>(PAGE_SHIFT_CONST),
+			         1u << page_shift_user32,
+			         arm_hardware_page_size,
+			         vm_compressor_mode,
+			         kern_feature_overrides,
+			         cwp);
 			logRingPush(mrow, strlen(mrow));
 		}
 		if (1) {

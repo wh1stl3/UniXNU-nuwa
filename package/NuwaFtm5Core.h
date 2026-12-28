@@ -59,6 +59,11 @@ struct nuwa_ftm5_state {
     int slot_y[NUWA_FTM5_MAX_SLOTS];
     int slot_raw_x[NUWA_FTM5_MAX_SLOTS];
     int slot_raw_y[NUWA_FTM5_MAX_SLOTS];
+    uint16_t slot_super_x[NUWA_FTM5_MAX_SLOTS];
+    uint16_t slot_super_y[NUWA_FTM5_MAX_SLOTS];
+    uint8_t slot_major[NUWA_FTM5_MAX_SLOTS];
+    uint8_t slot_minor[NUWA_FTM5_MAX_SLOTS];
+    uint8_t slot_type[NUWA_FTM5_MAX_SLOTS];
     int super_res;
     int flip_x;
     int flip_y;
@@ -144,13 +149,30 @@ static inline int nuwa_ftm5_process_event(struct nuwa_ftm5_state *st, const uint
             : nuwa_ftm5_scale(ry, my, NUWA_FTM5_HID_MAX_Y, st->flip_y);
         const int panel_x = nuwa_ftm5_scale(rx, mx, NUWA_FTM5_STD_MAX_X, st->flip_x);
         const int panel_y = nuwa_ftm5_scale(ry, my, NUWA_FTM5_STD_MAX_Y, st->flip_y);
+        const unsigned super_x = st->super_res
+            ? (st->flip_x ? (NUWA_FTM5_SUPER_MAX_X - 1u - (rx >= NUWA_FTM5_SUPER_MAX_X ? NUWA_FTM5_SUPER_MAX_X - 1u : rx))
+                          : (rx >= NUWA_FTM5_SUPER_MAX_X ? NUWA_FTM5_SUPER_MAX_X - 1u : rx))
+            : (unsigned)nuwa_ftm5_scale(rx, mx, NUWA_FTM5_SUPER_MAX_X, st->flip_x);
+        const unsigned super_y = st->super_res
+            ? (st->flip_y ? (NUWA_FTM5_SUPER_MAX_Y - 1u - (ry >= NUWA_FTM5_SUPER_MAX_Y ? NUWA_FTM5_SUPER_MAX_Y - 1u : ry))
+                          : (ry >= NUWA_FTM5_SUPER_MAX_Y ? NUWA_FTM5_SUPER_MAX_Y - 1u : ry))
+            : (unsigned)nuwa_ftm5_scale(ry, my, NUWA_FTM5_SUPER_MAX_Y, st->flip_y);
+        const uint8_t major = (uint8_t)(((e[0] & 0x0Cu) << 2) | ((e[6] & 0xF0u) >> 4));
+        const uint8_t minor = (uint8_t)(((e[7] & 0xC0u) >> 2) | (e[6] & 0x0Fu));
         const uint32_t bit = 1u << tid;
         if (!(st->active_mask & bit) || st->slot_x[tid] != hx || st->slot_y[tid] != hy ||
-            st->slot_raw_x[tid] != panel_x || st->slot_raw_y[tid] != panel_y) {
+            st->slot_raw_x[tid] != panel_x || st->slot_raw_y[tid] != panel_y ||
+            st->slot_major[tid] != major || st->slot_minor[tid] != minor ||
+            st->slot_type[tid] != (uint8_t)ttype) {
             st->slot_x[tid] = hx;
             st->slot_y[tid] = hy;
             st->slot_raw_x[tid] = panel_x;
             st->slot_raw_y[tid] = panel_y;
+            st->slot_super_x[tid] = (uint16_t)super_x;
+            st->slot_super_y[tid] = (uint16_t)super_y;
+            st->slot_major[tid] = major;
+            st->slot_minor[tid] = minor;
+            st->slot_type[tid] = (uint8_t)ttype;
             st->active_mask |= bit;
             return 1;
         }
@@ -267,6 +289,29 @@ static inline unsigned nuwa_ftm5_pack_raw(const struct nuwa_ftm5_state *st, int 
             ids[n] = (int)(tid + 1u);
             xs[n] = st->slot_raw_x[tid];
             ys[n] = st->slot_raw_y[tid];
+            ++n;
+        }
+    }
+    return n;
+}
+
+// Pack extended contact state including super-res coordinates, 6-bit major/minor, and palm flag.
+static inline unsigned nuwa_ftm5_pack_ext(const struct nuwa_ftm5_state *st,
+                                          int *ids, int *xs, int *ys,
+                                          int *super_xs, int *super_ys,
+                                          uint8_t *majors, uint8_t *minors, uint8_t *palms,
+                                          unsigned max_out) {
+    unsigned n = 0;
+    for (unsigned tid = 0; tid < NUWA_FTM5_MAX_SLOTS && n < max_out; ++tid) {
+        if (st->active_mask & (1u << tid)) {
+            if (ids) ids[n] = (int)(tid + 1u);
+            if (xs) xs[n] = st->slot_x[tid];
+            if (ys) ys[n] = st->slot_y[tid];
+            if (super_xs) super_xs[n] = (int)st->slot_super_x[tid];
+            if (super_ys) super_ys[n] = (int)st->slot_super_y[tid];
+            if (majors) majors[n] = st->slot_major[tid];
+            if (minors) minors[n] = st->slot_minor[tid];
+            if (palms) palms[n] = (st->slot_type[tid] == 4u) ? 1u : 0u;
             ++n;
         }
     }

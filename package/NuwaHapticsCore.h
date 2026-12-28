@@ -98,16 +98,23 @@ enum {
     NUWA_HAP_TLRA_STEP_US = 5u,
     NUWA_HAP_TLRA_MAX_US = 20475u,
     NUWA_HAP_LRA_PERIOD_US = 7692u,      /* nuwa DTS qcom,lra-period-us = 7692 (~130.0 Hz, 0x0602) */
-    NUWA_HAP_TAP_PERIOD_US = 7692u,      /* resonant 130 Hz PATTERN1 period (8 samples = 61.5 ms) */
+    NUWA_HAP_TLRA_MIN_US = 7142u,        /* nuwa DTS f0-max = 140 Hz */
+    NUWA_HAP_TLRA_CLAMP_MAX_US = 8333u,  /* nuwa DTS f0-min = 120 Hz */
+    NUWA_HAP_TAP_PERIOD_US = 7692u,      /* resonant 130 Hz 1-cycle PATTERN1 period */
     NUWA_HAP_NOMINAL_VMAX_MV = 1650u,    /* nuwa DTS qcom,vmax-mv = 1650 RMS baseline */
     NUWA_HAP_MAX_DIRECT_VMAX_MV = 2200u, /* continuous direct-play HV peak cap (44 * 50 mV, 1.33x DTS RMS, well below 5 V clamp) */
-    NUWA_HAP_MAX_STREAM_VMAX_MV = 2200u, /* real-time CoreHaptics/Actuator stream HV peak cap (crisp balanced level on 1010 LRA) */
-    NUWA_HAP_MAX_TAP_VMAX_MV = 3600u,    /* short 61 ms PATTERN1 transient tap ceiling (matches factory 0xe10 peak) */
+    NUWA_HAP_MAX_STREAM_VMAX_MV = 3600u, /* crisp transient stream HV peak cap (matches nuwa factory effect_0..5 0xe10) */
+    NUWA_HAP_STREAM_HOLD_VMAX_MV = 2200u,/* sustained ringtone/long-buzz soft-clamp equivalent peak */
+    NUWA_HAP_STREAM_TRANSIENT_BUCKETS = 6u, /* ~46 ms (6 LRA cycles) full-voltage transient window before hold clamp */
+    NUWA_HAP_MAX_TAP_VMAX_MV = 3600u,    /* short 1-cycle PATTERN1 transient tap ceiling (matches factory 0xe10 peak) */
+    NUWA_HAP_VMAX_HDRM_STEP_MV = 50u,
+    NUWA_HAP_VMAX_HDRM_MASK = 0x7Fu,     /* preserve bit 7 */
     NUWA_HAP_MAX_SINE_AMP = 0x7Fu,       /* 2's complement signed 8-bit positive max for WF_SINE */
+    NUWA_HAP_MIN_STREAM_DURATION_MS = 4u,/* allow crisp 4-8 ms short taps without 12 ms hard clamp (#33) */
     NUWA_HAP_MIN_DURATION_MS = 10u,
     NUWA_HAP_MAX_DURATION_MS = 2000u,
     NUWA_HAP_HPWR_SETTLE_POLLS = 10u,
-    NUWA_HAP_BRAKE_WAIT_POLLS = 12u,
+    NUWA_HAP_BRAKE_WAIT_POLLS = 16u,
 };
 
 typedef enum {
@@ -138,10 +145,42 @@ typedef struct {
     uint8_t last_fault;
     uint8_t streaming;
     uint8_t cur_amp;
+    uint16_t burst_buckets;
+    uint16_t tlra_us;
+    uint32_t clicks_short;
+    uint32_t bursts_held;
     uint32_t pulses_ok;
     uint32_t taps_ok;
     uint32_t errors;
 } nuwa_hap_dev_t;
+
+static inline uint16_t nuwa_hap_clamp_tlra_us(uint32_t period_us) {
+    if (period_us == 0u) return (uint16_t)NUWA_HAP_LRA_PERIOD_US;
+    if (period_us < NUWA_HAP_TLRA_MIN_US) return (uint16_t)NUWA_HAP_TLRA_MIN_US;
+    if (period_us > NUWA_HAP_TLRA_CLAMP_MAX_US) return (uint16_t)NUWA_HAP_TLRA_CLAMP_MAX_US;
+    return (uint16_t)period_us;
+}
+
+static inline uint8_t nuwa_hap_vmax_headroom_code(uint32_t vmax_mv) {
+    if (vmax_mv > 7000u) return 30u; /* 1500 mV headroom */
+    if (vmax_mv > 3500u) return 20u; /* 1000 mV headroom */
+    return 10u;                      /* 500 mV headroom */
+}
+
+/* Tiered stream amplitude shaping under 3600 mV transient VMAX:
+ *   - buckets 0..5 (~0..46 ms): preserve light-vs-heavy dynamic range (full 1..127 headroom)
+ *   - buckets >= 6 (sustained buzz/ringtone): soft-clamp to floor(127*2200/3600)=77 (~2182 mV)
+ *     without rewriting VMAX or interrupting playback. */
+static inline uint8_t nuwa_hap_shape_stream_amp(uint8_t raw_amp, uint16_t burst_bucket) {
+    if (raw_amp == 0u) return 0u;
+    uint32_t amp = raw_amp;
+    if (amp > NUWA_HAP_MAX_SINE_AMP) amp = NUWA_HAP_MAX_SINE_AMP;
+    if (burst_bucket >= NUWA_HAP_STREAM_TRANSIENT_BUCKETS) {
+        const uint32_t hold_amp = (NUWA_HAP_MAX_SINE_AMP * NUWA_HAP_STREAM_HOLD_VMAX_MV) / NUWA_HAP_MAX_STREAM_VMAX_MV;
+        if (amp > hold_amp) amp = hold_amp;
+    }
+    return (uint8_t)amp;
+}
 
 static inline uint16_t nuwa_hap_encode_tlra(uint32_t period_us) {
     if (period_us < NUWA_HAP_TLRA_STEP_US) period_us = NUWA_HAP_TLRA_STEP_US;
@@ -207,8 +246,12 @@ static inline int nuwa_hap_check_hpwr(nuwa_hap_dev_t *d) {
 }
 
 static inline int nuwa_hap_set_vmax(nuwa_hap_dev_t *d, uint32_t vmax_mv, uint32_t cap_mv) {
-    const uint8_t code = nuwa_hap_encode_vmax(vmax_mv, cap_mv, d->is_hv, d->clamp_5v);
-    int rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_VMAX, code);
+    const uint32_t eff_mv = (vmax_mv > cap_mv) ? cap_mv : vmax_mv;
+    const uint8_t code = nuwa_hap_encode_vmax(eff_mv, cap_mv, d->is_hv, d->clamp_5v);
+    int rc = nuwa_hap_masked_write(d, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_VMAX_HDRM,
+                                   NUWA_HAP_VMAX_HDRM_MASK, nuwa_hap_vmax_headroom_code(eff_mv));
+    if (rc) return rc;
+    rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_VMAX, code);
     if (rc) return rc;
     return nuwa_hap_check_hpwr(d);
 }
@@ -292,22 +335,24 @@ static inline int nuwa_hap_probe_and_init(nuwa_hap_dev_t *d) {
         if (rc) return -114;
     }
 
-    /* Auto RC clock calibration + Xiaomi 13 Pro open-loop LRA period (7692 us -> 0x0602, ~130 Hz). */
+    /* Auto RC clock calibration + Xiaomi 13 Pro open-loop LRA period (default 7692 us -> 0x0602, ~130 Hz). */
     rc = nuwa_hap_masked_write(d, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_CAL_EN,
                                NUWA_HAP_CAL_RC_CLK_MASK, NUWA_HAP_CAL_RC_CLK_AUTO);
     if (rc) return -115;
-    const uint16_t tlra = nuwa_hap_encode_tlra(NUWA_HAP_LRA_PERIOD_US);
+    const uint16_t tlra_us = nuwa_hap_clamp_tlra_us(d->tlra_us);
+    d->tlra_us = tlra_us;
+    const uint16_t tlra = nuwa_hap_encode_tlra(tlra_us);
     rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_TLRA_OL_HIGH, (uint8_t)((tlra >> 8) & 0x0Fu));
     if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_TLRA_OL_LOW, (uint8_t)(tlra & 0xFFu));
     if (rc) return -116;
 
-    /* Preload resonant 130 Hz PATTERN1 symmetric 8-sample tap waveform. */
-    const uint16_t tap_tlra = nuwa_hap_encode_tlra(NUWA_HAP_TAP_PERIOD_US);
+    /* Preload crisp 1-cycle resonant PATTERN1 tap waveform (+127, -127, brake). */
+    const uint16_t tap_tlra = nuwa_hap_encode_tlra(tlra_us);
     rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, NUWA_HAP_PTN_PTRN1_TLRA_MSB, (uint8_t)((tap_tlra >> 8) & 0x0Fu));
     if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, NUWA_HAP_PTN_PTRN1_TLRA_LSB, (uint8_t)(tap_tlra & 0xFFu));
     if (rc) return -117;
 
-    static const uint16_t kTapAmp[8] = {0x01Fu, 0x03Fu, 0x05Fu, 0x07Fu, 0x17Fu, 0x15Fu, 0x13Fu, 0x11Fu};
+    static const uint16_t kTapAmp[8] = {0x07Fu, 0x17Fu, 0u, 0u, 0u, 0u, 0u, 0u};
     for (uint8_t i = 0; i < 8u; ++i) {
         const uint8_t base = (uint8_t)(NUWA_HAP_PTN_PTRN1_CFG + i * 3u);
         rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, base, 0u);
@@ -315,6 +360,10 @@ static inline int nuwa_hap_probe_and_init(nuwa_hap_dev_t *d) {
         if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, (uint8_t)(base + 2u), (uint8_t)(kTapAmp[i] & 0xFFu));
         if (rc) return -118;
     }
+
+    /* Keep AUTORES disabled by default (matches nuwa OEM DTBO qcom,wf-auto-res-disable for crisp short taps). */
+    rc = nuwa_hap_masked_write(d, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_AUTORES_CFG, NUWA_HAP_AUTORES_EN_BIT, 0u);
+    if (rc) return -119;
 
     d->initialized = 1u;
     return 0;
@@ -342,17 +391,18 @@ static inline int nuwa_hap_play_tap(nuwa_hap_dev_t *d, uint32_t strength_milli) 
     if (!rc) rc = nuwa_hap_masked_write(d, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_AUTORES_CFG, NUWA_HAP_AUTORES_EN_BIT, 0u);
     if (!rc) rc = nuwa_hap_module_enable(d, 1u);
     if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY,
-                                (uint8_t)(NUWA_HAP_PLAY_EN_BIT | NUWA_HAP_PAT_SRC_PATTERN1));
+                                (uint8_t)(NUWA_HAP_PLAY_EN_BIT | NUWA_HAP_BRAKE_EN_BIT | NUWA_HAP_PAT_SRC_PATTERN1));
     if (rc) {
         d->errors += 1u;
         (void)nuwa_hap_stop(d);
         return rc;
     }
 
-    /* 8 samples x 7692 us = 61.5 ms + 5 ms margin. */
-    d->bus.sleep_us(d->bus.ctx, 66500u);
+    /* Crisp 1-cycle (7.69 ms) transient + margin, then immediate closed-loop brake. */
+    d->bus.sleep_us(d->bus.ctx, 8000u);
 
-    rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY, NUWA_HAP_PAT_SRC_PATTERN1);
+    rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY,
+                       (uint8_t)(NUWA_HAP_BRAKE_EN_BIT | NUWA_HAP_PAT_SRC_PATTERN1));
     if (!rc) rc = nuwa_hap_wait_brake_done(d);
     (void)d->bus.read8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_FAULT_STATUS, &d->last_fault);
     int rc2 = nuwa_hap_module_enable(d, 0u);
@@ -466,18 +516,19 @@ static inline int nuwa_hap_play_direct(nuwa_hap_dev_t *d, uint32_t strength_mill
     return nuwa_hap_play_direct_diag(d, strength_milli, duration_ms, NULL);
 }
 
-/* Non-blocking real-time DIRECT_PLAY stream start or live amplitude update (amp: 1..0x7F, 2200 mV HV-LRA). */
+/* Non-blocking real-time DIRECT_PLAY stream start or live amplitude update (amp: 1..0x7F, 3600 mV transient -> 2200 mV hold). */
 static inline int nuwa_hap_stream_start_or_update(nuwa_hap_dev_t *d, uint8_t amp) {
     if (!d || !d->initialized) return -19;
     if (amp == 0u) return 0;
     if (amp > NUWA_HAP_MAX_SINE_AMP) amp = NUWA_HAP_MAX_SINE_AMP;
 
     if (!d->streaming) {
+        d->burst_buckets = 0u;
+        const uint8_t shaped = nuwa_hap_shape_stream_amp(amp, 0u);
         int rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_FAULT_CLR, NUWA_HAP_FAULT_CLR_ALL);
         if (!rc) rc = nuwa_hap_set_vmax(d, NUWA_HAP_MAX_STREAM_VMAX_MV, NUWA_HAP_MAX_STREAM_VMAX_MV);
-        if (!rc) rc = nuwa_hap_masked_write(d, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_AUTORES_CFG,
-                                            NUWA_HAP_AUTORES_EN_BIT, NUWA_HAP_AUTORES_EN_BIT);
-        if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, NUWA_HAP_PTN_DIRECT_PLAY, amp);
+        if (!rc) rc = nuwa_hap_masked_write(d, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_AUTORES_CFG, NUWA_HAP_AUTORES_EN_BIT, 0u);
+        if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, NUWA_HAP_PTN_DIRECT_PLAY, shaped);
         if (!rc) rc = nuwa_hap_module_enable(d, 1u);
         if (!rc) rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY,
                                     (uint8_t)(NUWA_HAP_PLAY_EN_BIT | NUWA_HAP_BRAKE_EN_BIT | NUWA_HAP_PAT_SRC_DIRECT));
@@ -486,21 +537,25 @@ static inline int nuwa_hap_stream_start_or_update(nuwa_hap_dev_t *d, uint8_t amp
             (void)nuwa_hap_stop(d);
             d->streaming = 0u;
             d->cur_amp = 0u;
+            d->burst_buckets = 0u;
             return rc;
         }
         d->streaming = 1u;
-        d->cur_amp = amp;
+        d->cur_amp = shaped;
         d->pulses_ok += 1u;
         return 0;
     }
 
-    if (amp != d->cur_amp) {
-        int rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, NUWA_HAP_PTN_DIRECT_PLAY, amp);
+    if (d->burst_buckets < UINT16_MAX) d->burst_buckets += 1u;
+    if (d->burst_buckets == NUWA_HAP_STREAM_TRANSIENT_BUCKETS) d->bursts_held += 1u;
+    const uint8_t shaped = nuwa_hap_shape_stream_amp(amp, d->burst_buckets);
+    if (shaped != d->cur_amp) {
+        int rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_PTN, NUWA_HAP_PTN_DIRECT_PLAY, shaped);
         if (rc) {
             d->errors += 1u;
             return rc;
         }
-        d->cur_amp = amp;
+        d->cur_amp = shaped;
     }
     return 0;
 }
@@ -510,6 +565,8 @@ static inline int nuwa_hap_stream_stop(nuwa_hap_dev_t *d) {
     if (!d || !d->initialized) return -19;
     if (!d->streaming) return 0;
 
+    if (d->burst_buckets <= 2u) d->clicks_short += 1u;
+    d->burst_buckets = 0u;
     int rc = d->bus.write8(d->bus.ctx, NUWA_HAP_BLK_CFG, NUWA_HAP_CFG_SPMI_PLAY,
                            (uint8_t)(NUWA_HAP_BRAKE_EN_BIT | NUWA_HAP_PAT_SRC_DIRECT));
     if (!rc) rc = nuwa_hap_wait_brake_done(d);

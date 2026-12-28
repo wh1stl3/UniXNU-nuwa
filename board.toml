@@ -100,8 +100,12 @@ text_fixups = [
   "dyld_shared_cache_arm64e.11,260eb14,8516fd97,20008052",
   # D64AP (22G100) CoreBrightness!_CBU_IsSliderCommitTelemetrySupported: return 0 (prevent NSNumber objectForKey:@"NitsPhysical" SIGABRT without ALS)
   "dyld_shared_cache_arm64e.17,6983b50,28008052,08008052",
-  # D64AP (22G100) MediaExperience!_vaemSetDeviceVolume+0x17c: always arm 1s BottomUpVolumeChange suppression timer (#2)
-  "dyld_shared_cache_arm64e.07,1d36db4,c1060054,1f2003d5",
+  # D64AP (22G100) MediaExperience!_cmsmCopyUpdatedVolumeOperationCategoryForNullDefaultCategory+0x14:
+  # default idle volume category to "Audio/Video" instead of "Ringtone" (#2 cold-boot volume bar jump)
+  "dyld_shared_cache_arm64e.07,1d2ea88,1a000094,00008052",
+  # D64AP (22G100) UIKitCore!+[UIKeyboardImpl deviceSpecificPaddingForInterfaceOrientation:inputMode:]:
+  # portrait symmetric 10.0 pt left/right inset (428 -> 408 pt net keyboard width, #35)
+  "dyld_shared_cache_arm64e.03,3c21a0,0ae4002f,0a90641e",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 trust_cache_sha256 = []

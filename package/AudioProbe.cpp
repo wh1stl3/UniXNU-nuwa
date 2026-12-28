@@ -1730,7 +1730,11 @@ static int nuwaActuatorStart(void *) {
     return native_haptics_stats[0] >= 3 ? 0 : -19;
 }
 static void nuwaActuatorEnqueue(void *, uint8_t amplitude) {
-    (void)nuwa_haptics_set(amplitude, 16u);
+    if (amplitude == 0u) {
+        (void)nuwa_haptics_set(0u, 0u);
+    } else {
+        (void)nuwa_haptics_set(amplitude, 10u);
+    }
 }
 static void nuwaActuatorCancel(void *) {
     (void)nuwa_haptics_set(0u, 0u);

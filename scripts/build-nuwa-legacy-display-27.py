@@ -1183,6 +1183,7 @@ sources = [
     KITS / 'ButtonProbe.cpp',
     KITS / 'NuwaFtm5Touch.cpp',
     KITS / 'NuwaFtm5Core.h',
+    KITS / 'nuwa-touch' / 'NuwaEdgeFilter.h',
     KITS / 'NuwaButtonCore.h',
     KITS / 'NuwaTapToWakeCore.h',
     PLAT_BUS / 'AppsSmmuLock.h',

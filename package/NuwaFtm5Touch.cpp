@@ -16,6 +16,7 @@
 #include <string.h>
 #include "BootTime.h"
 #include "NuwaFtm5Core.h"
+#include "nuwa-touch/NuwaEdgeFilter.h"
 #include "NuwaTapToWakeCore.h"
 #include "AppsSmmuLock.h"
 
@@ -26,6 +27,7 @@ volatile int native_touch_error;
 volatile int native_touch_last_x = -1, native_touch_last_y = -1;
 volatile uint32_t native_touch_seq, native_touch_count;
 volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+volatile uint8_t native_touch_majors[12], native_touch_minors[12], native_touch_palms[12];
 volatile int32_t native_touch_strokes[16][7];
 volatile uint32_t native_touch_stroke_count;
 volatile int32_t native_touch_extent[4] = {0x7fffffff, -1, 0x7fffffff, -1};
@@ -567,10 +569,21 @@ static struct {
     uint32_t keepalives;
     uint64_t lastPublishAbs, keepaliveIntervalAbs, lastHwEventAbs, stuckTimeoutAbs;
     uint8_t ditherPhase;
+    unsigned lastCount;
+    int lastIds[NUWA_FTM5_MAX_SLOTS];
+    int lastXs[NUWA_FTM5_MAX_SLOTS];
+    int lastYs[NUWA_FTM5_MAX_SLOTS];
+    uint8_t lastMajors[NUWA_FTM5_MAX_SLOTS];
+    uint8_t lastMinors[NUWA_FTM5_MAX_SLOTS];
+    uint8_t lastPalms[NUWA_FTM5_MAX_SLOTS];
 } gKeepalive;
+static nuwa_edge_filter_state gEdgeFilter;
+static unsigned gEdgeFilterEnabled = 1u;
+static unsigned gEdgePalmMajor = NUWA_EDGE_KBD_PALM_MAJOR;
 static volatile uint32_t gSyntheticTouchActive = 0u;
 
-void publishContacts(unsigned count, const int *ids, const int *xs, const int *ys, bool dither = false) {
+void publishContacts(unsigned count, const int *ids, const int *xs, const int *ys, bool dither = false,
+                     const uint8_t *majors = nullptr, const uint8_t *minors = nullptr, const uint8_t *palms = nullptr) {
     IOLock *lk = ensureTouchPublishLock();
     if (lk) IOLockLock(lk);
     trackStrokes(count, ids, xs, ys);
@@ -582,13 +595,28 @@ void publishContacts(unsigned count, const int *ids, const int *xs, const int *y
     native_touch_seq = native_touch_seq + 1u;
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_count = count;
+    gKeepalive.lastCount = (count > NUWA_FTM5_MAX_SLOTS) ? NUWA_FTM5_MAX_SLOTS : count;
     for (unsigned i = 0; i < count && i < 12u; ++i) {
         int x = xs[i];
         if (x >= NUWA_FTM5_HID_MAX_X) x = NUWA_FTM5_HID_MAX_X - 1;
         if (dither) x = (x + 1 < NUWA_FTM5_HID_MAX_X) ? (x + 1) : (x - 1);
+        const uint8_t maj = majors ? majors[i] : 0u;
+        const uint8_t min = minors ? minors[i] : 0u;
+        const uint8_t plm = palms ? palms[i] : 0u;
         native_touch_ids[i] = ids[i];
         native_touch_xs[i] = x;
         native_touch_ys[i] = ys[i];
+        native_touch_majors[i] = maj;
+        native_touch_minors[i] = min;
+        native_touch_palms[i] = plm;
+        if (i < NUWA_FTM5_MAX_SLOTS) {
+            gKeepalive.lastIds[i] = ids[i];
+            gKeepalive.lastXs[i] = xs[i];
+            gKeepalive.lastYs[i] = ys[i];
+            gKeepalive.lastMajors[i] = maj;
+            gKeepalive.lastMinors[i] = min;
+            gKeepalive.lastPalms[i] = plm;
+        }
     }
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1u;
@@ -609,18 +637,103 @@ void publishContacts(unsigned count, const int *ids, const int *xs, const int *y
     }
 }
 
-// Toggle X by 1 HID unit (~0.035 px, zero cumulative drift) at ~60 Hz while contacts stay held stationary
-// so IOHIDElementPrivate / AppleUserHIDEventDriver keep dispatching continuous reports to SpringBoard.
+// Replay the last FILTERED snapshot (never raw st) so suppressed palm touches cannot leak during keepalive.
 void maybeKeepalive(const nuwa_ftm5_state &st) {
-    if (!st.active_mask || !native_touch_contacts || !gKeepalive.keepaliveIntervalAbs) return;
+    if (!st.active_mask || !gKeepalive.lastCount || !native_touch_contacts || !gKeepalive.keepaliveIntervalAbs) return;
     if (__atomic_load_n(&gSyntheticTouchActive, __ATOMIC_ACQUIRE)) return;
     if (mach_absolute_time() - gKeepalive.lastPublishAbs < gKeepalive.keepaliveIntervalAbs) return;
-    int ids[NUWA_FTM5_MAX_SLOTS], xs[NUWA_FTM5_MAX_SLOTS], ys[NUWA_FTM5_MAX_SLOTS];
-    const unsigned n = nuwa_ftm5_pack(&st, ids, xs, ys, NUWA_FTM5_MAX_SLOTS);
-    if (!n) return;
     gKeepalive.ditherPhase ^= 1u;
     ++gKeepalive.keepalives;
-    publishContacts(n, ids, xs, ys, gKeepalive.ditherPhase != 0u);
+    publishContacts(gKeepalive.lastCount, gKeepalive.lastIds, gKeepalive.lastXs, gKeepalive.lastYs,
+                    gKeepalive.ditherPhase != 0u, gKeepalive.lastMajors, gKeepalive.lastMinors, gKeepalive.lastPalms);
+}
+
+static void publishFilteredState(const nuwa_ftm5_state &st, bool &hidDown) {
+    int ids[NUWA_FTM5_MAX_SLOTS], xs[NUWA_FTM5_MAX_SLOTS], ys[NUWA_FTM5_MAX_SLOTS];
+    int sxs[NUWA_FTM5_MAX_SLOTS], sys[NUWA_FTM5_MAX_SLOTS];
+    uint8_t majors[NUWA_FTM5_MAX_SLOTS], minors[NUWA_FTM5_MAX_SLOTS], palms[NUWA_FTM5_MAX_SLOTS];
+    const unsigned n = nuwa_ftm5_pack_ext(&st, ids, xs, ys, sxs, sys, majors, minors, palms, NUWA_FTM5_MAX_SLOTS);
+    if (!gEdgeFilterEnabled) {
+        hidDown = (n > 0u);
+        publishContacts(n, ids, xs, ys, false, majors, minors, palms);
+        return;
+    }
+    nuwa_edge_point epts[NUWA_FTM5_MAX_SLOTS];
+    for (unsigned i = 0u; i < n; ++i) {
+        epts[i].x = sxs[i];
+        epts[i].y = sys[i];
+        epts[i].id = static_cast<uint8_t>((ids[i] > 0) ? (ids[i] - 1) : 0);
+        epts[i].major = majors[i];
+        epts[i].minor = minors[i];
+        epts[i].palm = palms[i];
+    }
+    const uint64_t nowMs = touchNowNs() / 1000000ULL;
+    const nuwa_edge_multi_decision dec =
+        nuwa_edge_filter_step_multi(&gEdgeFilter, hidDown, epts, n, nowMs, static_cast<uint8_t>(gEdgePalmMajor));
+
+    // If an active edge contact morphed into a palm, emit one TouchValid=0 cancel frame first.
+    if (dec.palm_cancel_mask != 0u) {
+        int cids[NUWA_FTM5_MAX_SLOTS], cxs[NUWA_FTM5_MAX_SLOTS], cys[NUWA_FTM5_MAX_SLOTS];
+        uint8_t cmaj[NUWA_FTM5_MAX_SLOTS], cmin[NUWA_FTM5_MAX_SLOTS], cplm[NUWA_FTM5_MAX_SLOTS];
+        unsigned cn = 0u;
+        for (unsigned i = 0u; i < n; ++i) {
+            if (dec.palm_cancel_mask & (1u << i)) {
+                cids[cn] = ids[i]; cxs[cn] = xs[i]; cys[cn] = ys[i];
+                cmaj[cn] = majors[i]; cmin[cn] = minors[i]; cplm[cn] = 1u;
+                ++cn;
+            }
+        }
+        if (cn > 0u) publishContacts(cn, cids, cxs, cys, false, cmaj, cmin, cplm);
+    }
+
+    if (dec.active_count > 0u) {
+        int oids[NUWA_FTM5_MAX_SLOTS], oxs[NUWA_FTM5_MAX_SLOTS], oys[NUWA_FTM5_MAX_SLOTS];
+        uint8_t omaj[NUWA_FTM5_MAX_SLOTS], omin[NUWA_FTM5_MAX_SLOTS], oplm[NUWA_FTM5_MAX_SLOTS];
+        // On inward swipe_release, emit one anchor frame at (start_x, start_y) inside the edge band
+        // so NativeHidInput edge::mark() latches kIOHIDDigitizerEventFromEdgeTip for edge-back gestures.
+        if (dec.anchor_mask != 0u) {
+            for (unsigned k = 0u; k < dec.active_count; ++k) {
+                const unsigned idx = static_cast<unsigned>(dec.active_indices[k]);
+                oids[k] = ids[idx];
+                if (dec.anchor_mask & (1u << idx)) {
+                    oxs[k] = nuwa_ftm5_scale(static_cast<unsigned>(dec.anchor_x[idx]),
+                                             NUWA_FTM5_SUPER_MAX_X, NUWA_FTM5_HID_MAX_X, 0);
+                    oys[k] = nuwa_ftm5_scale(static_cast<unsigned>(dec.anchor_y[idx]),
+                                             NUWA_FTM5_SUPER_MAX_Y, NUWA_FTM5_HID_MAX_Y, 0);
+                } else {
+                    oxs[k] = xs[idx];
+                    oys[k] = ys[idx];
+                }
+                omaj[k] = majors[idx]; omin[k] = minors[idx]; oplm[k] = 0u;
+            }
+            publishContacts(dec.active_count, oids, oxs, oys, false, omaj, omin, oplm);
+        }
+        for (unsigned k = 0u; k < dec.active_count; ++k) {
+            const unsigned idx = static_cast<unsigned>(dec.active_indices[k]);
+            oids[k] = ids[idx]; oxs[k] = xs[idx]; oys[k] = ys[idx];
+            omaj[k] = majors[idx]; omin[k] = minors[idx]; oplm[k] = 0u;
+        }
+        hidDown = true;
+        publishContacts(dec.active_count, oids, oxs, oys, false, omaj, omin, oplm);
+        return;
+    }
+
+    if (dec.has_replay_tap) {
+        int rids[1] = {static_cast<int>(dec.replay_id) + 1};
+        int rxs[1] = {nuwa_ftm5_scale(static_cast<unsigned>(dec.replay_x), NUWA_FTM5_SUPER_MAX_X, NUWA_FTM5_HID_MAX_X, 0)};
+        int rys[1] = {nuwa_ftm5_scale(static_cast<unsigned>(dec.replay_y), NUWA_FTM5_SUPER_MAX_Y, NUWA_FTM5_HID_MAX_Y, 0)};
+        uint8_t rmaj[1] = {6u}, rmin[1] = {5u}, rplm[1] = {0u};
+        publishContacts(1u, rids, rxs, rys, false, rmaj, rmin, rplm);
+        IOSleep(16);
+        publishContacts(0u, rids, rxs, rys);
+        hidDown = false;
+        return;
+    }
+
+    if (hidDown) {
+        hidDown = false;
+        publishContacts(0u, ids, xs, ys);
+    }
 }
 
 void touchThread(void *, wait_result_t) {
@@ -635,6 +748,10 @@ void touchThread(void *, wait_result_t) {
     (void)PE_parse_boot_argn("touch-irq", &useIrq, sizeof(useIrq));
     (void)PE_parse_boot_argn("tap-to-wake", &ttwBoot, sizeof(ttwBoot));
     (void)PE_parse_boot_argn("ttw-lp", &ttwLp, sizeof(ttwLp));
+    (void)PE_parse_boot_argn("touch-edge-filter", &gEdgeFilterEnabled, sizeof(gEdgeFilterEnabled));
+    (void)PE_parse_boot_argn("touch-palm-major", &gEdgePalmMajor, sizeof(gEdgePalmMajor));
+    if (gEdgePalmMajor < 4u || gEdgePalmMajor > 63u) gEdgePalmMajor = NUWA_EDGE_KBD_PALM_MAJOR;
+    nuwa_edge_filter_init(&gEdgeFilter);
     if (ttwBoot > 2u) ttwBoot = 2u;
     if (!gTtwLock) gTtwLock = IOSimpleLockAlloc();
     nuwa_ttw_init(&gTtw, static_cast<uint8_t>(ttwBoot));
@@ -760,6 +877,7 @@ void touchThread(void *, wait_result_t) {
     int ids[NUWA_FTM5_MAX_SLOTS], xs[NUWA_FTM5_MAX_SLOTS], ys[NUWA_FTM5_MAX_SLOTS];
     unsigned idleTicks = 0, enterLogs = 0, miscLogs = 0;
     bool wasDark = false;
+    bool hidDown = false;
     bool ttwStuckDisarmed = false;
     uint32_t ttwEmptyLowStreak = 0u;
     uint32_t ttwRecoverTries = 0u;
@@ -777,10 +895,12 @@ void touchThread(void *, wait_result_t) {
                 ttwEmptyLowStreak = 0u;
                 ttwRecoverTries = 0u;
                 const uint32_t activeCnt = static_cast<uint32_t>(__builtin_popcount(st.active_mask));
-                if (st.active_mask != 0u) {
+                if (st.active_mask != 0u || hidDown) {
                     st.active_mask = 0u;
+                    hidDown = false;
                     publishContacts(0u, ids, xs, ys);
                 }
+                nuwa_edge_filter_init(&gEdgeFilter);
                 ttwPrevContacts = 0u;
                 if (gTtwLock) {
                     const IOInterruptState ls = IOSimpleLockLockDisableInterrupt(gTtwLock);
@@ -903,7 +1023,11 @@ void touchThread(void *, wait_result_t) {
         }
         if (__atomic_exchange_n(&gTouchForceRecover, 0u, __ATOMIC_ACQ_REL) != 0u) {
             disableTouchIrqPin();
-            if (nuwa_ftm5_clear_contacts(&st)) publishContacts(0u, ids, xs, ys);
+            if (nuwa_ftm5_clear_contacts(&st) || hidDown) {
+                hidDown = false;
+                publishContacts(0u, ids, xs, ys);
+            }
+            nuwa_edge_filter_init(&gEdgeFilter);
             native_touch_irq_stats[3] = native_touch_irq_stats[3] + 1u;
             nuwa_touch_diag[3] = nuwa_touch_diag[3] + 1u;
             if (ftsRecoverController(pins, useRpmh != 0u, thpOff != 0u, true, &recTier)) {
@@ -968,7 +1092,11 @@ void touchThread(void *, wait_result_t) {
                     }
                     if (needReset) {
                         IOLog("NuwaFtm5Touch: controller reset detected, recovering\n");
-                        if (nuwa_ftm5_clear_contacts(&st)) publishContacts(0u, ids, xs, ys);
+                        if (nuwa_ftm5_clear_contacts(&st) || hidDown) {
+                            hidDown = false;
+                            publishContacts(0u, ids, xs, ys);
+                        }
+                        nuwa_edge_filter_init(&gEdgeFilter);
                         native_touch_irq_stats[3] = native_touch_irq_stats[3] + 1u;
                         if (ftsRecoverController(pins, useRpmh != 0u, thpOff != 0u, true, &recTier)) {
                             native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1u;
@@ -978,8 +1106,7 @@ void touchThread(void *, wait_result_t) {
                         nuwa_ftm5_irq_guard_reset(&irqGuard);
                     }
                     if (dirty) {
-                        const unsigned packed = nuwa_ftm5_pack(&st, ids, xs, ys, NUWA_FTM5_MAX_SLOTS);
-                        publishContacts(packed, ids, xs, ys);
+                        publishFilteredState(st, hidDown);
                     }
                     native_touch_cost[5] = native_touch_cost[5] + 1u;
                     native_touch_cost[8] = native_touch_cost[8] + static_cast<uint32_t>(boot_mach_us(mach_absolute_time() - procAt));

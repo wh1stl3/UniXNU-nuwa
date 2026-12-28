@@ -1,0 +1,751 @@
+--- .cache/native-metal-upstream/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-27 19:49:59.586542500 +0800
++++ /tmp/nm_r2.mm	2026-12-28 16:09:01.684067972 +0800
+@@ -2657,6 +2657,18 @@
+     return sIsWs;
+ }
+ 
++static inline BOOL nm_v2_is_poster_or_wallpaper_proc(void) {
++    static BOOL sIsPoster = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *prog = getprogname();
++        if (prog != nullptr) {
++            sIsPoster = (strstr(prog, "Poster") != nullptr || strstr(prog, "Wallpaper") != nullptr);
++        }
++    });
++    return sIsPoster;
++}
++
+ static inline BOOL nm_v2_is_replayd_proc(void) {
+     static BOOL sIsReplayd = NO;
+     static dispatch_once_t sOnce;
+@@ -3240,8 +3252,19 @@
+ static std::atomic<bool> gNmWsFinishHooked{false};
+ static std::atomic<bool> gNmWsInExternalUpdate{false};
+ static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
++static std::atomic<uint64_t> gNmWsExternalUpdateTid{0};
++static inline uint64_t nm_v2_current_tid(void) {
++    uint64_t tid = 0;
++    pthread_threadid_np(nullptr, &tid);
++    return tid;
++}
++static inline BOOL nm_v2_is_ws_update_thread(void) {
++    const uint64_t extTid = gNmWsExternalUpdateTid.load(std::memory_order_acquire);
++    if (extTid != 0 && extTid == nm_v2_current_tid()) return YES;
++    return (pthread_main_np() != 0) ? YES : NO;
++}
+ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+-    if (pthread_main_np() == 0 ||
++    if (!nm_v2_is_ws_update_thread() ||
+         !gNmWsFinishHooked.load(std::memory_order_acquire) ||
+         !gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+         return NO;
+@@ -3295,6 +3318,7 @@
+             const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
+             gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
+                                      std::memory_order_relaxed);
++            gNmWsExternalUpdateTid.store(nm_v2_current_tid(), std::memory_order_release);
+             gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+             gNmWsInExternalUpdate.store(true, std::memory_order_release);
+             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+@@ -3324,7 +3348,7 @@
+     }
+ 
+     // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook
+-    if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
++    if (nm_v2_bootarg_set("ca-free-wakeup=1") && !nm_v2_is_poster_or_wallpaper_proc()) {
+         char args[2048] = {};
+         size_t sz = sizeof(args) - 1;
+         unsigned hz = 120u;
+@@ -3363,9 +3387,8 @@
+             const double start = (double)beganNs * 1e-9;
+             if (now - start > 1.0) return grid;
+             const double due = start + effRefresh - 0.0005;
+-            const double ahead = start + 1.25 * effRefresh + 0.001;
+             if (now < due) return due < grid ? due : grid;
+-            return now > ahead ? now : ahead;
++            return now;
+         }));
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+     }
+@@ -4871,7 +4894,7 @@
+                     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
+                     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
+                     NMV2_LOCK(strongSelf) {
+-                        if (strongSelf->_pipelineCache.count > 64u) {
++                        if (strongSelf->_pipelineCache.count > 384u) {
+                             dropPipelines = strongSelf->_pipelineCache;
+                             strongSelf->_pipelineCache = [[NSMutableDictionary alloc] init];
+                             [strongSelf->_pipelineOrder removeAllObjects];
+@@ -7559,7 +7582,13 @@
+     built.instrlenBlocks = r.instrlen_blocks ? r.instrlen_blocks
+         : (uint32_t)((compiled.ir3_byte_count + 127u) / 128u);
+     built.threadsizeMode = (r.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) ? 1u : 0u;
+-    built.reflectFlags = r.flags;
++    // Translate NmAirReflectionFlags to NM_CS_REFLECT_* expected by pm4-a740 emitter.cpp:7888.
++    // Leaving raw r.flags here clears BINDLESS_SAMP (bit 2), BINDLESS_UAV (bit 3), and BINDLESS_UBO (bit 4),
++    // causing the GPU CSC compute shader to no-op and leave BGRA8 App Switcher snapshots RGBA=(0,0,0,0).
++    built.reflectFlags =
++        ((r.flags & NM_AIR_REFL_EARLY_PREAMBLE) ? (1u << 0) : 0u) |
++        (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) |
++        ((r.flags & NM_AIR_REFL_PVTMEM_PER_WAVE) ? (1u << 7) : 0u);
+     built.localIdRegid = r.cs_local_id_regid;
+     built.wgidConstid = r.cs_wgid_constid;
+     built.constsUboIdx = r.consts_ubo_idx;
+@@ -11557,9 +11586,97 @@
+ // (capped at USER_INITIATED), matching Apple Metal's async completionHandler scheduling without an
+ // ad-hoc semaphore throttle (which both under-utilizes CPU cores and causes libdispatch worker
+ // overcommit when >N async compiles are queued).
++namespace {
++struct NMAsyncPipelinePool {
++    std::mutex mu;
++    std::condition_variable cv;
++    std::deque<void *> queue;
++    bool started = false;
++    unsigned workers = 0;
++
++    static unsigned configuredWorkers() {
++        const char *env = getenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS");
++        if (!env || env[0] == '\0') return 4u;
++        char *end = nullptr;
++        long n = strtol(env, &end, 10);
++        if (end == env || n < 0) return 4u;
++        if (n == 0) return 0u;
++        if (n > 6) n = 6;
++        return static_cast<unsigned>(n);
++    }
++
++    struct WorkerArg {
++        NMAsyncPipelinePool *pool;
++        unsigned idx;
++    };
++
++    static void *workerMain(void *raw) {
++        auto *arg = static_cast<WorkerArg *>(raw);
++        NMAsyncPipelinePool *pool = arg->pool;
++        const unsigned idx = arg->idx;
++        delete arg;
++        char name[24];
++        snprintf(name, sizeof name, "nmv2-pso-%u", idx);
++        pthread_setname_np(name);
++        for (;;) {
++            void *rawJob = nullptr;
++            {
++                std::unique_lock<std::mutex> lk(pool->mu);
++                pool->cv.wait(lk, [&] { return !pool->queue.empty(); });
++                rawJob = pool->queue.front();
++                pool->queue.pop_front();
++            }
++            @autoreleasepool {
++                void (^job)(void) = (__bridge_transfer void (^)(void))rawJob;
++                if (job) job();
++            }
++        }
++        return nullptr;
++    }
++
++    bool enqueue(dispatch_block_t job) {
++        if (!job) return true;
++        const unsigned want = configuredWorkers();
++        if (want == 0u) return false;
++        std::unique_lock<std::mutex> lk(mu);
++        if (!started) {
++            started = true;
++            pthread_attr_t attr;
++            pthread_attr_init(&attr);
++            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++            pthread_attr_setstacksize(&attr, 4u << 20);
++            pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
++            for (unsigned i = 0; i < want; ++i) {
++                auto *arg = new WorkerArg{this, i};
++                pthread_t th = nullptr;
++                if (pthread_create(&th, &attr, workerMain, arg) == 0) {
++                    ++workers;
++                } else {
++                    delete arg;
++                }
++            }
++            pthread_attr_destroy(&attr);
++        }
++        if (workers == 0u) return false;
++        void *retained = (__bridge_retained void *)[job copy];
++        queue.push_back(retained);
++        lk.unlock();
++        cv.notify_one();
++        return true;
++    }
++};
++
++static NMAsyncPipelinePool &nm_v2_async_pipeline_pool() {
++    static NMAsyncPipelinePool *pool = new NMAsyncPipelinePool();
++    return *pool;
++}
++} // namespace
++
+ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+     if (!block) return;
+-    dispatch_async(nm_v2_async_compile_queue(), [block copy]);
++    if (!nm_v2_async_pipeline_pool().enqueue(block)) {
++        dispatch_async(nm_v2_async_compile_queue(), [block copy]);
++    }
+ }
+ 
+ static inline uint64_t nm_v2_next_trace_id(void) {
+@@ -11882,6 +11999,12 @@
+     NmV2ResourceInfo _ycbcrCscSrcPlane1;
+     NMV2IoSurfaceShadowRoot *_ycbcrCscP0ShadowRoot;
+     NMV2IoSurfaceShadowRoot *_ycbcrCscP1ShadowRoot;
++    IOSurfaceRef _ycbcrIosurface;
++    uint32_t _ycbcrLastSeed;
++    BOOL _ycbcrFullRange;
++    uint8_t *_ycbcrScratch;
++    size_t _ycbcrScratchBytes;
++    os_unfair_lock _ycbcrLock;
+     uint16_t _ycbcrCscFmt;
+     uint8_t _ycbcrCscMatrix;
+     uint8_t _ycbcrCscFullRange;
+@@ -11891,6 +12014,7 @@
+     BOOL _ycbcrCscValid;
+ }
+ @property(copy, nullable) NSString *label;
++- (void)nmRefreshYCbCrFromIOSurfaceForced:(BOOL)forced;
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords
+                      outRes:(NmV2ResourceInfo *)outRes
+@@ -13795,6 +13919,7 @@
+     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
+     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
+     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
++    BOOL _writesIoSurface;
+     NSMutableArray *_retainedObjects;
+     uintptr_t _retainedRecent[64];
+     id _videoLease;
+@@ -14619,7 +14744,7 @@
+     {
+         std::lock_guard<std::mutex> dg(st->_ycbcrCscDispatchMu);
+         const uint32_t curSeed = IOSurfaceGetSeed(tex->_iosurface);
+-        if (tex->_ycbcrCscValid && tex->_ycbcrCscLastSeed == curSeed) {
++        if (tex->_ycbcrCscValid && curSeed != 0u && tex->_ycbcrCscLastSeed == curSeed) {
+             if (!waitFence) return YES;
+         } else {
+             const uint32_t w = (uint32_t)tex->_desc.width;
+@@ -14875,7 +15000,13 @@
+                          effPhysRef.byteExtent == 0ULL && !tex->_parentTexture &&
+                          !tex->_parentBuffer && !tex->_plane1ShadowRoot &&
+                          effPlane1.token_id == 0u && tex->_gpuRotMode == 0u &&
+-                         tex->_ycbcrCscFmt == 0u, 1)) {
++                         tex->_ycbcrCscFmt == 0u && !tex->_ycbcrIosurface, 1)) {
++        return;
++    }
++    if (tex->_ycbcrIosurface != nullptr) {
++        if (!isWrite) {
++            [tex nmRefreshYCbCrFromIOSurfaceForced:NO];
++        }
+         return;
+     }
+ #if NM_V2_HAS_AIR_COMPILER
+@@ -16746,6 +16877,166 @@
+     if (_parentTexture) return [_parentTexture _effectiveIoSurface];
+     return nullptr;
+ }
++static void nm_convert_nv12_rows_neon(const uint8_t *yBase, size_t yBpr,
++                                      const uint8_t *uvBase, size_t uvBpr,
++                                      uint8_t *dstBase, size_t w,
++                                      size_t r0, size_t r1, BOOL fullRange) {
++    const uint8x8_t vA = vdup_n_u8(255u);
++    const int16x8_t v128 = vdupq_n_s16(128);
++    const int16x4_t v403 = vdup_n_s16(403);
++    const int16x4_t v48  = vdup_n_s16(48);
++    const int16x4_t v120 = vdup_n_s16(120);
++    const int16x4_t v475 = vdup_n_s16(475);
++    const int16x4_t v298 = vdup_n_s16(298);
++    const int16x4_t v459 = vdup_n_s16(459);
++    const int16x4_t v55  = vdup_n_s16(55);
++    const int16x4_t v136 = vdup_n_s16(136);
++    const int16x4_t v541 = vdup_n_s16(541);
++    const int32x4_t vRnd = vdupq_n_s32(128);
++    const uint8x16_t v16u = vdupq_n_u8(16u);
++    for (size_t row = r0; row < r1; ++row) {
++        const uint8_t *yRow = yBase + row * yBpr;
++        const uint8_t *uvRow = uvBase + (row >> 1) * uvBpr;
++        uint8_t *dst = dstBase + row * w * 4u;
++        size_t col = 0;
++        for (; col + 16u <= w; col += 16u) {
++            uint8x16_t y8 = vld1q_u8(yRow + col);
++            uint8x8x2_t uv8 = vld2_u8(uvRow + col);
++            int16x8_t cb = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[0])), v128);
++            int16x8_t cr = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[1])), v128);
++            int16x4_t cbL = vget_low_s16(cb), cbH = vget_high_s16(cb);
++            int16x4_t crL = vget_low_s16(cr), crH = vget_high_s16(cr);
++            uint8x8x4_t out0, out1;
++            if (fullRange) {
++                int16x8_t dr = vcombine_s16(vshrn_n_s32(vmull_s16(crL, v403), 8),
++                                            vshrn_n_s32(vmull_s16(crH, v403), 8));
++                int16x8_t dg = vcombine_s16(vshrn_n_s32(vmlal_s16(vmull_s16(cbL, v48), crL, v120), 8),
++                                            vshrn_n_s32(vmlal_s16(vmull_s16(cbH, v48), crH, v120), 8));
++                int16x8_t db = vcombine_s16(vshrn_n_s32(vmull_s16(cbL, v475), 8),
++                                            vshrn_n_s32(vmull_s16(cbH, v475), 8));
++                int16x8_t yLo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8)));
++                int16x8_t yHi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8)));
++                int16x8_t dr0 = vzip1q_s16(dr, dr), dr1 = vzip2q_s16(dr, dr);
++                int16x8_t dg0 = vzip1q_s16(dg, dg), dg1 = vzip2q_s16(dg, dg);
++                int16x8_t db0 = vzip1q_s16(db, db), db1 = vzip2q_s16(db, db);
++                out0.val[0] = vqmovun_s16(vaddq_s16(yLo, db0));
++                out0.val[1] = vqmovun_s16(vsubq_s16(yLo, dg0));
++                out0.val[2] = vqmovun_s16(vaddq_s16(yLo, dr0));
++                out0.val[3] = vA;
++                out1.val[0] = vqmovun_s16(vaddq_s16(yHi, db1));
++                out1.val[1] = vqmovun_s16(vsubq_s16(yHi, dg1));
++                out1.val[2] = vqmovun_s16(vaddq_s16(yHi, dr1));
++                out1.val[3] = vA;
++            } else {
++                uint8x16_t ySub = vqsubq_u8(y8, v16u);
++                int16x8_t yLo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ySub)));
++                int16x8_t yHi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(ySub)));
++                int32x4_t c0 = vmlal_s16(vRnd, vget_low_s16(yLo), v298);
++                int32x4_t c1 = vmlal_s16(vRnd, vget_high_s16(yLo), v298);
++                int32x4_t c2 = vmlal_s16(vRnd, vget_low_s16(yHi), v298);
++                int32x4_t c3 = vmlal_s16(vRnd, vget_high_s16(yHi), v298);
++                int32x4_t rLo = vmull_s16(crL, v459), rHi = vmull_s16(crH, v459);
++                int32x4_t gLo = vmlal_s16(vmull_s16(cbL, v55), crL, v136);
++                int32x4_t gHi = vmlal_s16(vmull_s16(cbH, v55), crH, v136);
++                int32x4_t bLo = vmull_s16(cbL, v541), bHi = vmull_s16(cbH, v541);
++                int32x4_t r0 = vzip1q_s32(rLo, rLo), r1 = vzip2q_s32(rLo, rLo);
++                int32x4_t r2 = vzip1q_s32(rHi, rHi), r3 = vzip2q_s32(rHi, rHi);
++                int32x4_t g0 = vzip1q_s32(gLo, gLo), g1 = vzip2q_s32(gLo, gLo);
++                int32x4_t g2 = vzip1q_s32(gHi, gHi), g3 = vzip2q_s32(gHi, gHi);
++                int32x4_t b0 = vzip1q_s32(bLo, bLo), b1 = vzip2q_s32(bLo, bLo);
++                int32x4_t b2 = vzip1q_s32(bHi, bHi), b3 = vzip2q_s32(bHi, bHi);
++                out0.val[0] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vaddq_s32(c0, b0), 8), vshrn_n_s32(vaddq_s32(c1, b1), 8)));
++                out0.val[1] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vsubq_s32(c0, g0), 8), vshrn_n_s32(vsubq_s32(c1, g1), 8)));
++                out0.val[2] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vaddq_s32(c0, r0), 8), vshrn_n_s32(vaddq_s32(c1, r1), 8)));
++                out0.val[3] = vA;
++                out1.val[0] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vaddq_s32(c2, b2), 8), vshrn_n_s32(vaddq_s32(c3, b3), 8)));
++                out1.val[1] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vsubq_s32(c2, g2), 8), vshrn_n_s32(vsubq_s32(c3, g3), 8)));
++                out1.val[2] = vqmovun_s16(vcombine_s16(vshrn_n_s32(vaddq_s32(c2, r2), 8), vshrn_n_s32(vaddq_s32(c3, r3), 8)));
++                out1.val[3] = vA;
++            }
++            vst4_u8(dst + col * 4u, out0);
++            vst4_u8(dst + (col + 8u) * 4u, out1);
++        }
++        uint8_t *d = dst + col * 4u;
++        for (; col < w; ++col) {
++            const int Y = (int)yRow[col];
++            const size_t uvc = (col >> 1) * 2u;
++            const int Cb = (int)uvRow[uvc] - 128;
++            const int Cr = (int)uvRow[uvc + 1u] - 128;
++            int r, g, b;
++            if (fullRange) {
++                r = Y + ((403 * Cr) >> 8);
++                g = Y - ((48 * Cb + 120 * Cr) >> 8);
++                b = Y + ((475 * Cb) >> 8);
++            } else {
++                const int C = 298 * (Y - 16);
++                r = (C + 459 * Cr + 128) >> 8;
++                g = (C - 55 * Cb - 136 * Cr + 128) >> 8;
++                b = (C + 541 * Cb + 128) >> 8;
++            }
++            d[0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
++            d[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
++            d[2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
++            d[3] = 255u;
++            d += 4;
++        }
++    }
++}
++- (void)nmRefreshYCbCrFromIOSurfaceForced:(BOOL)forced {
++    IOSurfaceRef surf = _ycbcrIosurface;
++    if (!surf) return;
++    const uint32_t fastSeed = IOSurfaceGetSeed(surf);
++    if (!forced && fastSeed != 0u && fastSeed == __atomic_load_n(&_ycbcrLastSeed, __ATOMIC_ACQUIRE)) return;
++    os_unfair_lock_lock(&_ycbcrLock);
++    const uint32_t curSeed = IOSurfaceGetSeed(surf);
++    if (!forced && curSeed != 0u && curSeed == __atomic_load_n(&_ycbcrLastSeed, __ATOMIC_ACQUIRE)) {
++        os_unfair_lock_unlock(&_ycbcrLock);
++        return;
++    }
++    const size_t w = _desc ? _desc.width : 0;
++    const size_t h = _desc ? _desc.height : 0;
++    const size_t needBytes = w * h * 4u;
++    if (w > 0 && h > 0 && w <= 4096 && h <= 4096 && needBytes > 0) {
++        if (_ycbcrScratchBytes < needBytes) {
++            uint8_t *nb = (uint8_t *)realloc(_ycbcrScratch, needBytes);
++            if (nb) {
++                _ycbcrScratch = nb;
++                _ycbcrScratchBytes = needBytes;
++            }
++        }
++        if (_ycbcrScratch && IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
++            const uint8_t *yBase = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 0);
++            const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
++            const size_t yH = IOSurfaceGetHeightOfPlane(surf, 0);
++            const uint8_t *uvBase = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 1);
++            const size_t uvBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 1);
++            const size_t uvH = IOSurfaceGetHeightOfPlane(surf, 1);
++            const size_t uvW = IOSurfaceGetWidthOfPlane(surf, 1);
++            const BOOL fullRange = _ycbcrFullRange;
++            uint8_t *dstBase = _ycbcrScratch;
++            BOOL converted = NO;
++            if (yBase && uvBase && yBpr >= w && yH >= h && uvBpr >= ((w + 1u) / 2u) * 2u && uvH >= (h + 1u) / 2u && uvW >= (w + 1u) / 2u) {
++                if (w * h >= 262144u) {
++                    const size_t parts = 4u;
++                    dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t part) {
++                        size_t r0 = (h * part) / parts;
++                        size_t r1 = (h * (part + 1u)) / parts;
++                        nm_convert_nv12_rows_neon(yBase, yBpr, uvBase, uvBpr, dstBase, w, r0, r1, fullRange);
++                    });
++                } else {
++                    nm_convert_nv12_rows_neon(yBase, yBpr, uvBase, uvBpr, dstBase, w, 0u, h, fullRange);
++                }
++                converted = YES;
++            }
++            IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
++            if (converted) {
++                [self replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:_ycbcrScratch bytesPerRow:w * 4u];
++                __atomic_store_n(&_ycbcrLastSeed, curSeed, __ATOMIC_RELEASE);
++            }
++        }
++    }
++    os_unfair_lock_unlock(&_ycbcrLock);
++}
+ - (IOSurfaceRef)iosurface { return _iosurface; }
+ - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+ - (NSUInteger)bufferOffset { return _bufferOffset; }
+@@ -19269,6 +19560,15 @@
+     }
+     _iosurfaceShadowRoot = nil;
+     _plane1ShadowRoot = nil;
++    if (_ycbcrIosurface) {
++        CFRelease(_ycbcrIosurface);
++        _ycbcrIosurface = nullptr;
++    }
++    if (_ycbcrScratch) {
++        free(_ycbcrScratch);
++        _ycbcrScratch = nullptr;
++        _ycbcrScratchBytes = 0;
++    }
+     if (_iosurface) {
+         if (_iosurfaceUseCounted) {
+             IOSurfaceDecrementUseCount(_iosurface);
+@@ -28008,6 +28308,15 @@
+             lease = nil;
+         }
+     }
++    BOOL writesSurf = (explicitWrites.count > 0);
++    if (!writesSurf) {
++        for (const auto &wr : writeRanges) {
++            if (wr.iosurfaceId != 0u || wr.fallbackSurfPtr != 0ULL) {
++                writesSurf = YES;
++                break;
++            }
++        }
++    }
+     if (explicitWrites.count > 0 || !writeRanges.empty()) {
+         uint64_t cwId = 0ULL;
+         NSArray<NMV2IoSurfaceShadowRoot *> *registered =
+@@ -28022,6 +28331,7 @@
+         }
+     }
+     [_waitCond lock];
++    _writesIoSurface = writesSurf;
+     _commitRegState = 2u;
+     if (_waitCondWaiters > 0u) [_waitCond broadcast];
+     [_waitCond unlock];
+@@ -30661,7 +30971,7 @@
+         }();
+         const BOOL isWs = nm_v2_is_window_server_proc();
+         BOOL wsInExtUpdate = NO;
+-        if (isWs && pthread_main_np() != 0 &&
++        if (isWs && nm_v2_is_ws_update_thread() &&
+             gNmWsFinishHooked.load(std::memory_order_acquire) &&
+             gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+@@ -30682,8 +30992,10 @@
+             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+         }
+         [_queue _commitBuffer:self preferInline:preferInline];
+-        if (__builtin_expect((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
+-                             (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
++        if (__builtin_expect(_hasGpuCommands && nm_v2_is_poster_or_wallpaper_proc(), 0)) {
++            [self waitUntilCompleted];
++        } else if (__builtin_expect((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
++                                    (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
+             [self waitUntilScheduled];
+         }
+         nm_v2_cpuprof_on_commit();
+@@ -30734,7 +31046,7 @@
+     // Rust plan + PM4 emit + kernel SubmitManifestFlex with main-thread encoding of the next CB
+     // (saving ~1.5-2.0 ms/frame on Thread 0), while `finishExternalUpdate` drains all pending
+     // submissions strictly before handing the frame to DPU scanout (zero race).
+-    if (_queue && isWs && !sWsSyncCaw && pthread_main_np() != 0 &&
++    if (_queue && isWs && !sWsSyncCaw && nm_v2_is_ws_update_thread() &&
+         _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands &&
+         gNmWsFinishHooked.load(std::memory_order_acquire) &&
+         gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+@@ -30848,6 +31160,7 @@
+     }
+ }
+ - (void)waitUntilScheduled {
++    void *nmWaitCaller = __builtin_extract_return_addr(__builtin_return_address(0));
+     NM_CPUPROF_SCOPE(kNmProfWaitSched);
+     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
+         pthread_equal(pthread_self(), gNmCpuProf.mainTid)) {
+@@ -30872,17 +31185,33 @@
+     [self _ensureSubmittedIfOnSubmitQueue];
+     NMV2DeviceState *st = nm_v2_state(_device);
+     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
++    BOOL needCgSurfaceWait = NO;
+     [_waitCond lock];
++    BOOL reentrantWait = NO;
+     for (;;) {
+-        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+-        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
++        reentrantWait = [self _isOccupyingCallbackQueueLocked];
++        if ((reentrantWait || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+             break;
+         }
+         _waitCondWaiters += 1u;
+         [_waitCond wait];
+         _waitCondWaiters -= 1u;
+     }
++    needCgSurfaceWait = (_writesIoSurface && !reentrantWait && !onPresentQ && !nm_v2_is_window_server_proc());
+     [_waitCond unlock];
++    if (needCgSurfaceWait) {
++        static int sCgWaitEn = -1;
++        if (sCgWaitEn < 0) {
++            const char *env = getenv("NM_CG_SURFACE_WAIT");
++            sCgWaitEn = (env && env[0] == '0') ? 0 : 1;
++        }
++        if (sCgWaitEn && nmWaitCaller) {
++            Dl_info di = {};
++            if (dladdr(nmWaitCaller, &di) && di.dli_fname && strstr(di.dli_fname, "/QuartzCore.framework/")) {
++                [self waitUntilCompleted];
++            }
++        }
++    }
+ }
+ - (void)waitUntilCompleted {
+     NM_CPUPROF_SCOPE(kNmProfWaitComp);
+@@ -36929,6 +37258,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrIosurface != nullptr, 0)) [t nmRefreshYCbCrFromIOSurfaceForced:NO];
+     if (NMV2Texture *tRotRoot = nm_v2_texture_gpu_rot_root(t)) {
+         if (!tRotRoot->_gpuRotLogicalInitialized &&
+             !nm_v2_init_gpu_rot_logical_from_phys(_cmdBuf, tRotRoot)) {
+@@ -39462,6 +39792,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrIosurface != nullptr, 0)) [t nmRefreshYCbCrFromIOSurfaceForced:NO];
+     if (_cmdBuf) [_cmdBuf _recordLinearAnchorUse:t];
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+@@ -39647,6 +39978,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrIosurface != nullptr, 0)) [t nmRefreshYCbCrFromIOSurfaceForced:NO];
+     if (_cmdBuf) [_cmdBuf _recordLinearAnchorUse:t];
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+@@ -44872,6 +45204,29 @@
+     const BOOL bindBiPlanarYCbCr =
+         (ycbcrFmt != NM_FMT_NONE) &&
+         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
++    if (bindBiPlanarYCbCr &&
++        (ycbcrFmt == NM_FMT_YCBCR_420V || ycbcrFmt == NM_FMT_YCBCR_420F) &&
++        (desc.usage & MTLTextureUsageShaderWrite) == 0) {
++        MTLTextureDescriptor *bd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                      width:desc.width
++                                                                                     height:desc.height
++                                                                                  mipmapped:NO];
++        bd.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
++        bd.storageMode = MTLStorageModeShared;
++        id<MTLTexture> tex = [self newTextureWithDescriptor:bd];
++        if (tex) {
++            NMV2Texture *nt = nm_v2_as_texture(tex);
++            if (nt) {
++                nt->_ycbcrIosurface = (IOSurfaceRef)CFRetain(iosurface);
++                nt->_ycbcrFullRange = (ycbcrFmt == NM_FMT_YCBCR_420F);
++                nt->_ycbcrLock = OS_UNFAIR_LOCK_INIT;
++                __atomic_store_n(&nt->_ycbcrLastSeed, 0u, __ATOMIC_RELEASE);
++                [nt nmRefreshYCbCrFromIOSurfaceForced:YES];
++                return tex;
++            }
++        }
++        return nil;
++    }
+     if (bindBiPlanarYCbCr) {
+         // Pure-GPU Mesa Turnip-standard 2-plane YCbCr -> BGRA8Unorm CSC (zero CPU pixel conversion):
+         // keep supportsYCBCRFormats/supportsExtendedYUVFormats == NO and reject writable usages so
+@@ -44879,7 +45234,7 @@
+         // while read-only combined requests ('420v', '420f', 'x420', 'xf20') dispatch our compiled
+         // NIR/IR3 CSC compute kernel directly from the FMT6_R8_G8B8_2PLANE_420_UNORM / FMT6_P010
+         // hardware descriptor ({Z, X, Y, W} swizzle per fd6_view.cc:46-68).
+-        if ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) {
++        if ((desc.usage & MTLTextureUsageShaderWrite) != 0 || (desc.usage & MTLTextureUsageShaderRead) == 0) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_csc_rw_unsupported", desc, ycbcrFmt, -1);
+             return nil;
+         }
+@@ -46890,13 +47245,18 @@
+     const size_t sz = (size_t)st.st_size;
+     struct statfs sfs{};
+     const bool roMount = (fstatfs(fd, &sfs) == 0 && (sfs.f_flags & MNT_RDONLY) != 0u);
+-    if (roMount) {
++    constexpr size_t kMinMmapBytes = 64u * 1024u;
++    if (roMount || sz >= kMinMmapBytes) {
+         void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+-        close(fd);
+-        if (mapped == MAP_FAILED || !mapped) return nil;
+-        return [[NSData alloc] initWithBytesNoCopy:mapped length:sz deallocator:^(void *bytes, NSUInteger length) {
+-            if (bytes && length > 0) (void)munmap(bytes, length);
+-        }];
++        if (mapped != MAP_FAILED && mapped) {
++            close(fd);
++            return [[NSData alloc] initWithBytesNoCopy:mapped length:sz deallocator:^(void *bytes, NSUInteger length) {
++                if (bytes && length > 0) {
++                    (void)madvise(bytes, length, MADV_DONTNEED);
++                    (void)munmap(bytes, length);
++                }
++            }];
++        }
+     }
+     NSMutableData *buf = [[NSMutableData alloc] initWithLength:sz];
+     if (!buf) {
+@@ -46925,10 +47285,12 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
+-    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+-    if (!data && url.isFileURL && url.path.length > 0) {
++    NSData *data = nil;
++    if (url.isFileURL && url.path.length > 0) {
+         data = nm_v2_mmap_read_file(url.path.UTF8String);
+-        if (data && error) *error = nil;
++    }
++    if (!data) {
++        data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     }
+     if (!data) return nil;
+     return [self _newLibraryFromMetallibNSData:data error:error];
+@@ -46939,10 +47301,14 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib filepath is empty");
+         return nil;
+     }
+-    NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
++    // AdrenoMetal has no MTLArgumentEncoder: let ImageIO HDRMetalContext fall back to SIMD CPU.
++    if ([filepath containsString:@"/ImageIO.framework/"]) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ImageIO HDR Metal disabled");
++        return nil;
++    }
++    NSData *data = nm_v2_mmap_read_file(filepath.UTF8String);
+     if (!data) {
+-        data = nm_v2_mmap_read_file(filepath.UTF8String);
+-        if (data && error) *error = nil;
++        data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
+     }
+     if (!data) return nil;
+     return [self _newLibraryFromMetallibNSData:data error:error];
+@@ -49454,24 +49820,30 @@
+ 
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
++    __typeof__(self) dev = self;
++    MTLComputePipelineDescriptor *snap = [descriptor copy];
++    MTLNewComputePipelineStateCompletionHandler cb = [completionHandler copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+-        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
+-        if (completionHandler) completionHandler(pso, err);
++        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:snap error:&err];
++        if (cb) cb(pso, err);
+     });
+ }
+ 
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                       options:(MTLPipelineOption)options
+                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
++    __typeof__(self) dev = self;
++    MTLComputePipelineDescriptor *snap = [descriptor copy];
++    MTLNewComputePipelineStateWithReflectionCompletionHandler cb = [completionHandler copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         MTLComputePipelineReflection *refl = nil;
+-        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
+-                                                                              options:options
+-                                                                           reflection:&refl
+-                                                                                error:&err];
+-        if (completionHandler) completionHandler(pso, refl, err);
++        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:snap
++                                                                             options:options
++                                                                          reflection:&refl
++                                                                               error:&err];
++        if (cb) cb(pso, refl, err);
+     });
+ }
+ 
+@@ -51393,24 +51765,30 @@
+ 
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
++    __typeof__(self) dev = self;
++    MTLRenderPipelineDescriptor *snap = [descriptor copy];
++    MTLNewRenderPipelineStateCompletionHandler cb = [completionHandler copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+-        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+-        if (completionHandler) completionHandler(pso, err);
++        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:snap error:&err];
++        if (cb) cb(pso, err);
+     });
+ }
+ 
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                      options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
++    __typeof__(self) dev = self;
++    MTLRenderPipelineDescriptor *snap = [descriptor copy];
++    MTLNewRenderPipelineStateWithReflectionCompletionHandler cb = [completionHandler copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         MTLRenderPipelineReflection *refl = nil;
+-        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
+-                                                                            options:options
+-                                                                         reflection:&refl
+-                                                                              error:&err];
+-        if (completionHandler) completionHandler(pso, refl, err);
++        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:snap
++                                                                           options:options
++                                                                        reflection:&refl
++                                                                             error:&err];
++        if (cb) cb(pso, refl, err);
+     });
+ }
+ 
+@@ -51639,8 +52017,22 @@
+ 
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                  error:(NSError **)error {
+-    (void)descriptor;
+-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
++    NSString *path = descriptor.url ? descriptor.url.path : nil;
++    if (path && [path containsString:@"/ImageIO.framework/"]) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ImageIO HDR Metal disabled");
++        return nil;
++    }
++    // Only return an empty NMV2BinaryArchive for CameraUI / Camera.app (ShutterLiquid.metallib),
++    // which inserts the archive into @[archive] without a nil check. Do NOT alter QuartzCore/backboardd.
++    NSString *proc = [NSProcessInfo processInfo].processName;
++    if (descriptor.url && descriptor.url.isFileURL &&
++        ((path && ([path containsString:@"CameraUI"] || [path containsString:@"ShutterLiquid"])) ||
++         (proc && [proc isEqualToString:@"Camera"]))) {
++        NMV2BinaryArchive *arch = [[NMV2BinaryArchive alloc] init];
++        arch->_device = self;
++        if (error) *error = nil;
++        return (id<MTLBinaryArchive>)arch;
++    }
+     if (error) {
+         *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+     }

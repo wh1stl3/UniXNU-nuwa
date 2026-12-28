@@ -13,6 +13,8 @@
 extern "C" {
 #include "BootResetCore.h"
 #include "NuwaHapticsCore.h"
+void nuwa_spmi_lock(void) __attribute__((weak_import));
+void nuwa_spmi_unlock(void) __attribute__((weak_import));
 }
 
 // [0] stage (0 off, 1 mapped, 2 apids found, 3 hw ready, negative error step),
@@ -72,13 +74,29 @@ int findPpid(uint32_t ppid, int *owner_out) {
 int spmiRead8(void *, nuwa_hap_block_t blk, uint8_t reg, uint8_t *val) {
     const unsigned idx = static_cast<unsigned>(blk);
     if (idx >= 3u || gApid[idx] < 0) return -19;
-    return br_read8(gObs.va, &gArb, gApid[idx], reg, val);
+    int rc = -1;
+    for (unsigned retry = 0; retry < 3u; ++retry) {
+        if (&nuwa_spmi_lock) nuwa_spmi_lock();
+        rc = br_read8(gObs.va, &gArb, gApid[idx], reg, val);
+        if (&nuwa_spmi_unlock) nuwa_spmi_unlock();
+        if (rc != 2) break;
+        IODelay(50);
+    }
+    return rc;
 }
 
 int spmiWrite8(void *, nuwa_hap_block_t blk, uint8_t reg, uint8_t val) {
     const unsigned idx = static_cast<unsigned>(blk);
     if (idx >= 3u || gApid[idx] < 0 || gOwner[idx] != gArb.ee) return -13;
-    return br_write8(gChn.va, gApid[idx], reg, val);
+    int rc = -1;
+    for (unsigned retry = 0; retry < 3u; ++retry) {
+        if (&nuwa_spmi_lock) nuwa_spmi_lock();
+        rc = br_write8(gChn.va, gApid[idx], reg, val);
+        if (&nuwa_spmi_unlock) nuwa_spmi_unlock();
+        if (rc != 2) break;
+        IODelay(50);
+    }
+    return rc;
 }
 
 void spmiSleepUs(void *, uint32_t us) {
@@ -135,14 +153,17 @@ void workerThread(void *, wait_result_t) {
     gDev.bus.write8 = spmiWrite8;
     gDev.bus.sleep_us = spmiSleepUs;
     gDev.has_hbst = (gApid[2] >= 0) ? 1u : 0u;
+    uint32_t tlra_arg = NUWA_HAP_LRA_PERIOD_US;
+    (void)PE_parse_boot_argn("haptics-tlra", &tlra_arg, sizeof(tlra_arg));
+    gDev.tlra_us = nuwa_hap_clamp_tlra_us(tlra_arg);
 
     int rc = nuwa_hap_probe_and_init(&gDev);
     syncStats(rc);
     if (rc) { fail(5, rc); return; }
 
-    native_haptics_stats[0] = 3;
-    printf("[nuwa-haptics] PM8550B HAP525_HV ready (130Hz/2200mV): apid=(%d,%d,%d) rev=(%u.%u,ptn=%u,hbst=%#x) hv=%u clamp5v=%u fault=%#x\n",
-           gApid[0], gApid[1], gApid[2], gDev.cfg_rev2, gDev.cfg_rev1, gDev.ptn_rev2,
+    __atomic_store_n(&native_haptics_stats[0], 3, __ATOMIC_RELEASE);
+    printf("[nuwa-haptics] PM8550B HAP525_HV ready (tlra=%uus/3600mV->2200mV): apid=(%d,%d,%d) rev=(%u.%u,ptn=%u,hbst=%#x) hv=%u clamp5v=%u fault=%#x\n",
+           gDev.tlra_us, gApid[0], gApid[1], gApid[2], gDev.cfg_rev2, gDev.cfg_rev1, gDev.ptn_rev2,
            gDev.hbst_rev, gDev.is_hv, gDev.clamp_5v, gDev.last_fault);
 
     if (gMode >= 2) {
@@ -238,7 +259,7 @@ extern "C" void nuwa_haptics_probe(void) {
 }
 
 extern "C" int nuwa_haptics_tap(uint32_t strength_milli) {
-    if (native_haptics_stats[0] < 3 || !gLock) return -19;
+    if (__atomic_load_n(&native_haptics_stats[0], __ATOMIC_ACQUIRE) < 3 || !gLock) return -19;
     IOLockLock(gLock);
     gReq.pending = 1;
     gReq.is_tap = 1;
@@ -250,7 +271,7 @@ extern "C" int nuwa_haptics_tap(uint32_t strength_milli) {
 }
 
 extern "C" int nuwa_haptics_pulse(uint32_t strength_milli, uint32_t duration_ms) {
-    if (native_haptics_stats[0] < 3 || !gLock) return -19;
+    if (__atomic_load_n(&native_haptics_stats[0], __ATOMIC_ACQUIRE) < 3 || !gLock) return -19;
     IOLockLock(gLock);
     gReq.pending = 1;
     gReq.is_tap = 0;
@@ -262,7 +283,7 @@ extern "C" int nuwa_haptics_pulse(uint32_t strength_milli, uint32_t duration_ms)
 }
 
 extern "C" int nuwa_haptics_set(uint32_t amp, uint32_t duration_ms) {
-    if (native_haptics_stats[0] < 3 || !gLock) return -19;
+    if (__atomic_load_n(&native_haptics_stats[0], __ATOMIC_ACQUIRE) < 3 || !gLock) return -19;
     if (amp == 0u || duration_ms == 0u) {
         IOLockLock(gLock);
         gReq.stream_pending = 0;
@@ -272,7 +293,7 @@ extern "C" int nuwa_haptics_set(uint32_t amp, uint32_t duration_ms) {
         return 0;
     }
     if (amp > NUWA_HAP_MAX_SINE_AMP) amp = NUWA_HAP_MAX_SINE_AMP;
-    if (duration_ms < 12u) duration_ms = 12u;
+    if (duration_ms < NUWA_HAP_MIN_STREAM_DURATION_MS) duration_ms = NUWA_HAP_MIN_STREAM_DURATION_MS;
     if (duration_ms > 500u) duration_ms = 500u;
     static volatile uint32_t gSetCalls = 0;
     const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED);
