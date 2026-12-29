@@ -12,6 +12,7 @@
 //   8. Strictly redact IMEI/MEID/ICCID/IMSI; stay event-driven (zero polling during sleep).
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -23,6 +24,7 @@
 #include <string.h>
 
 #include "AppsSmmuLock.h"
+#include "FatVolume.h"
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomRpmh.h"
@@ -39,6 +41,7 @@
 #include "baseband/NuwaModemRmtfs.h"
 #include "baseband/NuwaModemServReg.h"
 #include "baseband/NuwaModemTftp.h"
+#include "baseband/NuwaModemTftpRam.h"
 
 extern "C" {
 volatile int nuwa_baseband_ipcc_armed = 0;
@@ -146,6 +149,7 @@ uint32_t gSeenSvcMask = 0u; /* bit0=DMS bit1=UIM bit2=NAS bit3=LOC */
 uint32_t gDmsModeSeen = 0xffu, gNasRx = 0u, gNasErr = 0u, gLocRx = 0u;
 uint32_t gDmsNode = 0u, gDmsPort = 0u, gNasNode = 0u, gNasPort = 0u;
 uint32_t gDmsSetModeSent = 0u, gDmsSetModeRc = 0xffu;
+uint32_t gDmsSetModeTries = 0u;
 bool gOnlineEnabled = true;
 uint32_t gQrtrTxOk = 0u, gQrtrTxFail = 0u;
 uint16_t gQmiTxn = 1u;
@@ -482,50 +486,149 @@ static int rmtfsWriteSectorsRamOnly(void *, uint32_t fileId, uint32_t sector, ui
 
 static void rmtfsCloseFile(void *, uint32_t) {}
 
-/* Read-only TFTP backing from modem: FAT16 partition. */
-static int tftpOpenMapped(const char *relPath, void **hOut, uint64_t *szOut) {
-    if (!relPath || !hOut || !szOut) return -1;
-    char mapped[160];
-    char spec[176];
-    if (nuwa_tftp_rel_to_modem_path(relPath, mapped, sizeof(mapped))) {
-        snprintf(spec, sizeof(spec), "modem:%s", mapped);
-        if (sheng_fw_open(spec, hOut, szOut) == 0) return 0;
-    }
-    snprintf(spec, sizeof(spec), "modem:%s", relPath);
-    return sheng_fw_open(spec, hOut, szOut);
+/* Read-only FAT16/32 TFTP backing + bounded pure-RAM /readwrite/ overlay (ZERO UFS writes). */
+IOLock *gTftpLock = nullptr;
+FatVolume gTftpFatVol = {};
+uint32_t gTftpPartLun = 0u;
+uint64_t gTftpPartFirst = 0u;
+uint64_t gTftpPartBlocks = 0u;
+bool gTftpFatMounted = false;
+uint8_t gTftpBlockBounce[4096];
+struct nuwa_tftp_ram_overlay gTftpRam = {};
+char gTftpLastMiss[48] = {};
+
+static void *tftpRamAlloc(size_t bytes) {
+    return bytes ? IOMallocData(bytes) : nullptr;
+}
+static void tftpRamFree(void *ptr, size_t bytes) {
+    if (ptr && bytes) IOFreeData(ptr, bytes);
 }
 
-static int tftpStatRo(void *, const char *relPath, uint32_t *sizeOut) {
-    if (!relPath || !sizeOut) return -1;
-    void *h = nullptr;
-    uint64_t sz = 0;
-    if (tftpOpenMapped(relPath, &h, &sz) != 0) return -1;
-    *sizeOut = static_cast<uint32_t>(sz);
-    sheng_fw_close(h);
+static void recordTftpMiss(const char *relPath) {
+    if (!relPath || !relPath[0]) return;
+    size_t n = strlen(relPath);
+    const char *src = relPath;
+    if (n >= sizeof(gTftpLastMiss)) {
+        src = relPath + (n - (sizeof(gTftpLastMiss) - 1u));
+        n = sizeof(gTftpLastMiss) - 1u;
+    }
+    memcpy(gTftpLastMiss, src, n);
+    gTftpLastMiss[n] = '\0';
+}
+
+static int tftpFatRead(void *, uint64_t offset, void *to, size_t length) {
+    if (!to || length == 0u) return 0;
+    if (!&native_ufs_part_read) return -1;
+    const uint64_t totalBytes = gTftpPartBlocks * 4096ull;
+    if (offset >= totalBytes || length > totalBytes - offset) return -1;
+    uint8_t *dst = static_cast<uint8_t *>(to);
+    size_t done = 0u;
+    while (done < length) {
+        const uint64_t cur = offset + done;
+        const uint64_t lbaOff = cur / 4096ull;
+        const size_t inBlk = static_cast<size_t>(cur & 4095ull);
+        const size_t remain = length - done;
+        if (inBlk == 0u && remain >= 4096u) {
+            uint32_t blks = static_cast<uint32_t>(remain / 4096u);
+            if (blks > 64u) blks = 64u;
+            if (native_ufs_part_read(gTftpPartLun, gTftpPartFirst + lbaOff, blks, dst + done) == 0) {
+                return -1;
+            }
+            done += static_cast<size_t>(blks) * 4096u;
+        } else {
+            if (native_ufs_part_read(gTftpPartLun, gTftpPartFirst + lbaOff, 1u, gTftpBlockBounce) == 0) {
+                return -1;
+            }
+            const size_t avail = 4096u - inBlk;
+            const size_t take = remain < avail ? remain : avail;
+            memcpy(dst + done, gTftpBlockBounce + inBlk, take);
+            done += take;
+        }
+    }
     return 0;
 }
 
-static int tftpReadRo(void *, const char *relPath, uint32_t offset,
-                      void *dst, uint32_t length, uint32_t *readOut) {
-    if (!relPath || !dst || !readOut) return -1;
-    void *h = nullptr;
-    uint64_t sz = 0;
-    if (tftpOpenMapped(relPath, &h, &sz) != 0) return -1;
-    if (offset >= sz) {
-        *readOut = 0u;
-        sheng_fw_close(h);
-        return 0;
+static bool ensureTftpFatMountedLocked() {
+    if (gTftpFatMounted) return true;
+    if (!&native_ufs_part_find || !&native_ufs_part_read) return false;
+    static const char *const kModemParts[2] = { "modem_b", "modem_a" };
+    for (unsigned i = 0u; i < 2u; ++i) {
+        uint32_t lun = 0u;
+        uint64_t first = 0u, blocks = 0u;
+        if (native_ufs_part_find(kModemParts[i], &lun, &first, &blocks) != 0 && blocks > 0u) {
+            gTftpPartLun = lun;
+            gTftpPartFirst = first;
+            gTftpPartBlocks = blocks;
+            if (fat_mount(&gTftpFatVol, blocks * 4096ull, tftpFatRead, nullptr) == FatOk) {
+                gTftpFatMounted = true;
+                return true;
+            }
+        }
     }
-    uint32_t n = (sz - offset) < length ? static_cast<uint32_t>(sz - offset) : length;
-    int rc = sheng_fw_read(h, offset, dst, n);
-    sheng_fw_close(h);
-    if (rc != 0) return -1;
-    *readOut = n;
-    return 0;
+    return false;
 }
 
-static int tftpWriteDeny(void *, const char *, uint32_t, const void *, uint32_t) {
-    return -1; /* Read-only Phase 1 */
+static int tftpFatOpenLocked(const char *relPath, FatFile *outFile) {
+    if (!relPath || !outFile || !ensureTftpFatMountedLocked()) return -1;
+    char cands[3][NUWA_TFTP_RAM_PATH_MAX];
+    const unsigned count = nuwa_tftp_fat_candidates(relPath, cands);
+    for (unsigned i = 0u; i < count; ++i) {
+        FatFile f = {};
+        if (fat_open(&gTftpFatVol, cands[i], &f) == FatOk && !f.directory) {
+            *outFile = f;
+            return 0;
+        }
+    }
+    recordTftpMiss(relPath);
+    return -1;
+}
+
+static int tftpStatBacking(void *, const char *relPath, uint32_t *sizeOut) {
+    if (!relPath || !sizeOut || !gTftpLock) return -1;
+    IOLockLock(gTftpLock);
+    int rc = nuwa_tftp_ram_stat(&gTftpRam, relPath, sizeOut);
+    if (rc != 0) {
+        FatFile f = {};
+        if (tftpFatOpenLocked(relPath, &f) == 0) {
+            *sizeOut = f.size;
+            rc = 0;
+        }
+    }
+    IOLockUnlock(gTftpLock);
+    return rc;
+}
+
+static int tftpReadBacking(void *, const char *relPath, uint32_t offset,
+                           void *dst, uint32_t length, uint32_t *readOut) {
+    if (!relPath || !dst || !readOut || !gTftpLock) return -1;
+    IOLockLock(gTftpLock);
+    int rc = nuwa_tftp_ram_read(&gTftpRam, relPath, offset, dst, length, readOut);
+    if (rc != 0) {
+        FatFile f = {};
+        if (tftpFatOpenLocked(relPath, &f) == 0) {
+            if (offset >= f.size) {
+                *readOut = 0u;
+                rc = 0;
+            } else {
+                const uint32_t n = (f.size - offset) < length ? (f.size - offset) : length;
+                if (fat_read(&gTftpFatVol, &f, offset, dst, n) == FatOk) {
+                    *readOut = n;
+                    rc = 0;
+                }
+            }
+        }
+    }
+    IOLockUnlock(gTftpLock);
+    return rc;
+}
+
+static int tftpWriteRamOverlay(void *, const char *relPath, uint32_t offset,
+                               const void *src, uint32_t length) {
+    if (!relPath || !gTftpLock) return -1;
+    IOLockLock(gTftpLock);
+    int rc = nuwa_tftp_ram_write(&gTftpRam, relPath, offset, src, length);
+    IOLockUnlock(gTftpLock);
+    return rc;
 }
 
 static void flushQrtrTx() {
@@ -583,11 +686,12 @@ static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t le
             if (mr == 0) {
                 gStatus.dms_ok |= 2u;
                 gDmsModeSeen = gStatus.dms.operating_mode;
-                if (gOnlineEnabled && !gDmsSetModeSent && gDmsModeSeen == 5u && gDmsPort != 0u) {
+                if (gOnlineEnabled && gDmsSetModeTries < 3u && gDmsModeSeen == 5u && gDmsPort != 0u) {
                     uint8_t req[16];
                     size_t n = nuwa_qmi_build_dms_set_op_mode(req, sizeof(req), gQmiTxn++, 0x00u);
                     if (n > 0u && qrtr_send_data(&gQrtr, kQmiPortDms, gDmsNode, gDmsPort, req, static_cast<uint32_t>(n)) == 0) {
                         gDmsSetModeSent = 1u;
+                        ++gDmsSetModeTries;
                     }
                 }
             } else {
@@ -1097,7 +1201,9 @@ static void mpssThread(void *, wait_result_t) {
         rmtfsOpenFile, rmtfsReadSectors, rmtfsWriteSectorsRamOnly, rmtfsCloseFile
     };
     qcom_rmtfs_init(&gRmtfs, &rmtfsOps);
-    struct qcom_sdx70_tftp_ops tftpOps = { nullptr, tftpStatRo, tftpReadRo, tftpWriteDeny };
+    if (!gTftpLock) gTftpLock = IOLockAlloc();
+    nuwa_tftp_ram_init(&gTftpRam, tftpRamAlloc, tftpRamFree);
+    struct qcom_sdx70_tftp_ops tftpOps = { nullptr, tftpStatBacking, tftpReadBacking, tftpWriteRamOverlay };
     qcom_tftp_init(&gTftp, &tftpOps, tftpSendShim, nullptr);
 
     /* Wait up to 10 s for real SMP2P ready bit (0x1b3 "slave-kernel") before starting GLINK. */
@@ -1124,9 +1230,12 @@ static void mpssThread(void *, wait_result_t) {
     uint32_t lookupRounds = 0u;
     for (;;) {
         const uint32_t dispOn = nuwa_backlight_display_powered() ? 1u : 0u;
+        const bool needModeRetry = gOnlineEnabled && gQrtrReady && dispOn &&
+                                   gDmsModeSeen == 5u && gDmsPort != 0u &&
+                                   gDmsSetModeRc != 0u && gDmsSetModeTries < 3u;
         const bool needActive = gGlinkEnabled && (!gQrtrReady || gTxCount > 0u || gQrtr.hello_reply_owed);
         const uint32_t waitMs = needActive ? nuwa_bb_handshake_backoff_ms(backoffStep, dispOn) :
-                                (gGlinkEnabled && gQrtrReady && dispOn && lookupRounds < 15u && !(gStatus.dms_ok && gStatus.uim_ok && gStatus.nas_ok) ? 2000u : 60000u);
+                                ((needModeRetry || (gGlinkEnabled && gQrtrReady && dispOn && lookupRounds < 15u && !(gStatus.dms_ok && gStatus.uim_ok && gStatus.nas_ok))) ? 2000u : 60000u);
         uint32_t ev = waitEvents(waitMs);
         if (ev & kMpssEvSmp2p) {
             (void)serviceSmp2p();
@@ -1138,6 +1247,15 @@ static void mpssThread(void *, wait_result_t) {
                 announceHostServices(QRTR_NODE_BCAST);
                 sendWantedLookups();
                 flushQrtrTx();
+            }
+            if (needModeRetry && ev == 0u) {
+                uint8_t req[16];
+                size_t n = nuwa_qmi_build_dms_set_op_mode(req, sizeof(req), gQmiTxn++, 0x00u);
+                if (n > 0u && qrtr_send_data(&gQrtr, kQmiPortDms, gDmsNode, gDmsPort, req, static_cast<uint32_t>(n)) == 0) {
+                    gDmsSetModeSent = 1u;
+                    ++gDmsSetModeTries;
+                    flushQrtrTx();
+                }
             }
             if (ev != 0u) backoffStep = 0u;
             else if (needActive && backoffStep < 4u) ++backoffStep;
@@ -1190,15 +1308,18 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
         return;
     }
     snprintf(buf, cap,
-             "BB st=%u step=%u err=%u smp=%x glk=%u srv=%u[%x,%x,%x,%x] seen=%x m=%x om=%x ne=%x tx=%u/%u rx=%u sr=%u/%u/%u tr=%u/%u/%u d=%x u=%x n=%x/%u l=%x/%u/%u %s",
+             "BB st=%u step=%u err=%u smp=%x glk=%u srv=%u[%x,%x,%x,%x] seen=%x m=%x om=%x/%u ne=%x tx=%u/%u rx=%u sr=%u/%u/%u tr=%u/%u/%u rw=%u/%u d=%x u=%x n=%x/%u l=%x/%u/%u %s%s%s",
              gStatus.state, gDiagStep, gStatus.err,
              gStatus.smp_in, gStatus.glink_up, gSrvCount,
              gSrvIds[0], gSrvIds[1], gSrvIds[2], gSrvIds[3],
-             gSeenSvcMask, gDmsModeSeen, gDmsSetModeRc, gNasErr,
+             gSeenSvcMask, gDmsModeSeen, gDmsSetModeRc, gDmsSetModeTries, gNasErr,
              gQrtrTxOk, gQrtrTxFail, gQrtr.rx,
              gServRegReqs, gRmtfsReqs, gTftpReqs,
              gTftp.rrq_count, gTftp.data_sent, gTftp.errors,
+             gTftpRam.writes, gTftpRam.rejects,
              gStatus.dms_ok, gStatus.uim_ok, gStatus.nas_ok, gNasRx,
              gLocReady, gLocRx, gLocFixCount,
-             gCrashText[0] ? gCrashText : "ok");
+             gTftpLastMiss[0] ? "miss=" : "",
+             gTftpLastMiss[0] ? gTftpLastMiss : "",
+             gTftpLastMiss[0] ? " " : (gCrashText[0] ? gCrashText : "ok"));
 }

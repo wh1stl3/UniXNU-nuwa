@@ -33,7 +33,7 @@ enum {
 };
 
 struct qcom_tftp_transfer {
-    uint8_t active, is_write, sent_oack, eof;
+    uint8_t active, is_write, is_rw_overlay, sent_oack, eof;
     uint16_t block;
     uint32_t local_port, peer_node, peer_port;
     uint32_t blksize, file_size, offset;

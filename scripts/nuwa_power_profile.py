@@ -201,7 +201,7 @@ def run_scenario(sp, name: str, duration: float, dbv: int) -> dict:
     if name == "screen_off_idle":
         _send(sp, "key power 80", 1.0)
         time.sleep(5.0)
-    elif name in ("screen_on_idle", "swipe_120hz", "app_switch", "video_1080p60"):
+    elif name in ("screen_on_idle", "swipe_120hz", "app_switch"):
         _send(sp, "key home", 0.8)
         _send(sp, f"bl {dbv}", 0.5)
         time.sleep(3.0)

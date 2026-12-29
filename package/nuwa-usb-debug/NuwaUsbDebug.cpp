@@ -299,6 +299,7 @@ char nuwa_usb_debug_row[96] = "";
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern "C" void nuwa_acm_status_row(char *buf, size_t cap) __attribute__((weak_import));
+extern "C" void native_aks_keybag_force_reset(void) __attribute__((weak_import));
 #include "../nuwa-ufs/NuwaUfsVfsWriteBench.h"
 namespace {
 
@@ -3096,6 +3097,7 @@ static void handleBulkCmd(const char *cmd) {
 				vnode_put(vp);
 			}
 		}
+		if (&native_aks_keybag_force_reset) native_aks_keybag_force_reset();
 		char r[96];
 		snprintf(r, sizeof(r), "PASSCODE_CLEAR %s present=%u cleared=%u\r\n",
 		         (cleared == present) ? "ok" : "err", present, cleared);

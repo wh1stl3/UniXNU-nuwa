@@ -5,7 +5,7 @@
 ## 镜像与构建基线
 
 - 目标机型：Xiaomi 13 Pro (`nuwa` / `SM8550`)，OS：`ios-18.6.2-22G100`（`iPhone14,3` / `D64AP`），槽位：仅 `slot b`（`<nuwa-serial>`）
-- 当前干净镜像：`.cache/vendor_boot_ios18_w3_tftp_online.img`（`100,663,296 B`，SHA-256 `1b9b3609e52b835fb41ba5146f0d1c9ecf7b4868e498fc3ff6950bccfa4a0b78`）
+- 当前干净镜像：`.cache/vendor_boot_ios18_w1_tftp_aks.img`（`100,663,296 B`，SHA-256 `a236c11a4c6806136ffb6508103da368d58278b7f1d75e08a2f9bd1e791f2587`）
 - GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（`6e484f5` + PR `#138` + 完整 7 站点 `0006` A740 `WMW+WFI`，`CDHash=486b121a23f25a751a79b175cefc8886016a2cfa`，`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=26234765`）
 
 ## 核心子系统基线
@@ -19,8 +19,8 @@
 | 触控/音频/马达 | `HID st=5 dp=1 poll=0 irq=1 cid=3640 ttw=2/0/6`（10 指+防误触+`10.0 pt` 键盘内缩）；DSP-bypass + `NuwaAudioGuard.h` `AUDIO st=60 rc=0 SPK amps=3 err=0`（`#1` 待实耳复核、`#2` 已闭环）；`HAPTICS st=3 err=0 flt=0` | `device-verified` |
 | 网络/蓝牙/视频 | `WIFI st=17 err=0`（`#36` 蓝点已闭环、`#15` 登录未闭环）、`BT st=2 drop=0`、`VPU st=6 state=2 err=0` | `device-verified` |
 | 传感器与接近（`#11`/`#30`） | **双闭环**：`sensors=2` 默认开启，`SENS st=5 err=0 q190=1 fnd=0xf str=0xf als=8 ori=1/1 prox=0/0/2/3 chip=sscpack1`；熄屏 `NuwaSensorSleepPolicy.h` 停流 + `armcpu_spi_park_to_boot(1)`；`SHID acc=3/1755/0/1/0 gyr=3/1755/0/1/0 ori=3/1/0/1/0 als=4/5/0/1/0 prox=4/10/0/1/0`（零错误） | `device-verified` |
-| 摄像头（`#16`） | **Wave 1 新版 `H16ISP.mediacapture` 已重打包入 `gpuaddon.bin`**：`CDHash=1aeeacb89463219dd48fc1fa1eec4ea3dd2e8c00`、`ADDN files=39 wr=1 same=38 fail=0 err=0`、`CAM live s=3 done=1549 avg=67 max=88`、`LAST_HANG none`、`crashes=0` | `device-verified` |
-| 基带与逃生护栏（`#22`/`#21`） | **Wave 3 实证**：`BB st=4 step=8 err=0 smp=6 glk=1 srv=48[42,2b,f,ffe4] seen=7 m=5 om=134 ne=14a tx=516/0 rx=97 sr=4/6/13 tr=7/0/7 d=7 u=3 n=0/3 l=0/0/0 ok`（锁定 `tr=7/0/7` 致 `om=134`/`m=5`/`ne=14a`）；**Wave 4** `ACM st=1 opens=3 calls=7 last=0` + `KeyStoreProbe.cpp` 全部 8 个 weak `native_aks_keybag_*` hook 接线 + Gate 0 逃生（`PASSCODE_CLEAR ok present=0 cleared=0`） | `partial` |
+| 摄像头（`#16`） | **Wave 1 新版 `H16ISP.mediacapture` 已重打包入 `gpuaddon.bin`**：`CDHash=1aeeacb89463219dd48fc1fa1eec4ea3dd2e8c00`、`ADDN files=39 wr=0 same=39 fail=0 err=0`；**3× 切换实测**：前摄 `OV32C` 稳态满幅 `360×480` 清晰（`w3_cam_f2`/`w3_cam_shutter`），`crashes=0`，`LAST_HANG none`；但初开后摄 `S5KJN1`（`w3_cam_r1`）出现错位条纹，切换瞬态出现深绿未初始化帧（待修） | `partial` |
+| 基带与逃生护栏（`#22`/`#21`） | **Wave 1 TFTP 修复实证**：已切独立 `IOLock` 只读 `FatVolume` + 有界纯 RAM `/readwrite/` overlay（`8×1 MiB`，零 UFS 写）+ `QMI_LOC` 4 项修复（`AFW` TLV `0x10`/`0x11`、`START` TLV tag、`INJECT_UTC_TIME`、内核安全 IEEE-754 位存储）；实测 `BB st=4 step=8 err=0 smp=6 glk=1 srv=47[42,2b,f,ffe4] seen=7 m=5 om=134/3 ne=14a tx=527/1 rx=118 sr=4/7/26 tr=10/3/3 rw=6/0 d=7 u=3 n=0/3 l=0/0/0 miss=mcfg.tmp`（`tr` 从 `7/0/7` 跃升至 `10/3/3 rw=6/0`，`om=134/3` 仍待查）；**Wave 2.1 `#21`** `ACM st=1 opens=5 calls=19 last=0 kb=1/2 pw=0`（`NativeKeyStoreKeybagFile.h` 首次 `ENOENT` 初始化已打通，`passcode-clear` 同步重置 RAM+磁盘；设置 UI 确认 `123456` 触发重启回 fastboot，疑似只读上游 `NativeKeyStoreCrypto.h` Argon2id 约 6 KiB 栈数组溢出 16 KiB 内核栈） | `partial` |
 | 深度睡眠与热稳态 | `w4` 125s 深度睡眠：`SLEEP st=1 phase=1 entries=1 pwr_wakes=1 wifi_m3=0 usb_inh=1 asleep_ms=105044 spur=0 rc=0`、`PSCI pd=47474 err=0`、`THERM 53.8/52.6/50.9°C`、`BAT 100%/4461mV/ma=0`、`AUDIO st=60 tx=3325 rx=3325`、`SPK amps=3 err=0`、`LAST_HANG none`（启动瞬间 `crashes=1` `kbd sig11`，睡眠零新增） | `device-verified` |
 
 ## 4 轨 `NUWABIN1` 帧率基准（如实记录 `#43` 差距）
@@ -39,7 +39,7 @@
 | `app_switch` (40s) | `mem_T2=95.0%`, `ifpc_off=2.5%`, `psci_pd=0`, `BAT 4448mV/-250mA/-1112mW` | **`ifpc_off=9.3%`, `BAT 4450mV/-192mA/-854mW` (`-23.2%`), `49.5→66.4°C`** | 显著降耗 |
 | `screen_on_idle` (60s, 常亮 `DBV=600`) | `DBV=600`, `ifpc_off=0.0%`, `panel_div=[100%,0,0,0]`, `mem_T2=47.3%`, `BAT +343mA` | **`DBV=600`, `panel_div=[39.1%,36.0%,24.9%,0.0%]` (60.9% 60/30Hz), `ifpc_off=96.5%`, `mem_T2=14.5%`, `BAT 4461mV/0mA`, `45.5→45.5°C`** | 真亮屏 LTPO+IFPC 实证打通 |
 | `swipe_120hz` (30s) | `mem_T2=97.8%`, `gpu_opp[8]=97.6%`, `ifpc_off=0.0%`, `BAT -162mA/-724mW` | **`BAT 4452mV/-128mA/-569mW` (`-21.4%`), `gpu_busy=31.6%`, `ifpc_off=0.3%`, `45.9→54.6°C`** | 同步通过凉机 4 轨门禁 |
-| `video_1080p60` (60s) | 未采集（需 Safari 打开局域网 `.cache/vpu-test/p60.html`） | 未采集 | 保留 `ISSUES.md #48` |
+| `video_1080p60` (60s) | 未采集 | **`VPU st=6 state=2 err=0 irq=5681` 硬解 `2,934/2,858` 帧（瞬态 `-895mA`/`84.8°C`）；60.33s 剖面 `cpu_busy=[98.6,13.7,4.4]%`、`mem_T2=83.6%`、`l3_T1=87.4%`、`ifpc_off=100.0%`、`panel_div=[3.9%,5.0%,91.1%,0.0%]`、`BAT 4454mV/-308mA→4462mV/0mA`、`57.7→51.0°C`** | 5/5 场景表补齐，**正式关闭 `#48`** |
 
 ## Wave 3 `#47` 感知亮度曲线（`NuwaBacklightCurve.h`，默认 mode `2` γ=2.2，待人工肉眼复核）
 

@@ -12,11 +12,22 @@
 #include <sys/systm.h>
 #include <mach/kmod.h>
 #include "NuwaPasscodeEscapePolicy.h"
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST) && __has_include("NativeKeyStoreKeybagFile.h")
+#include <libkern/OSAtomic.h>
+#include "NativeKeyStoreKeybagFile.h"
+#define NUWA_HAVE_AKS_KEYBAG_FILE 1
+#endif
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" void nuwa_acm_probe(void);
+extern "C" void nuwa_acm_force_reset(void) __attribute__((weak_import));
 extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
+#ifdef NUWA_HAVE_AKS_KEYBAG_FILE
+extern "C" volatile dev_t native_owner_data_device;
+extern "C" volatile int native_owner_data_stage;
+extern "C" volatile int native_owner_data_status;
+#endif
 extern "C" {
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;
@@ -85,8 +96,35 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     return n;
 }
 static IOLock *gAksKbLock = nullptr;
+static volatile uint32_t gKeybagLoaded = 0u; /* 0=unloaded, 1=loaded, 2=fatal */
+static volatile int32_t gKeybagLoadErr = -1;
+static volatile uint32_t gForcePasscodeReset = 0u;
+#ifndef NUWA_HAVE_AKS_KEYBAG_FILE
 static uint8_t gAksKbSlots[2][4096];
-static volatile uint32_t gAksKbDirty = 0u;
+#endif
+
+static IOLock *keybag_lock_get(void) {
+    IOLock *lk = __atomic_load_n(&gAksKbLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gAksKbLock, &expected, fresh, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return expected;
+    }
+    return fresh;
+}
+
+static bool keybag_data_ready(void) {
+#ifdef NUWA_HAVE_AKS_KEYBAG_FILE
+    return native_owner_data_stage >= 4 && native_owner_data_status == 0 &&
+           native_owner_data_device != NODEV;
+#else
+    return false;
+#endif
+}
 
 int native_aks_keybag_enabled(void) {
     unsigned off = 0u;
@@ -94,44 +132,113 @@ int native_aks_keybag_enabled(void) {
     return native_aks_state_enabled() ? 1 : 0;
 }
 int native_aks_passcode_reset(void) {
+    if (__atomic_load_n(&gForcePasscodeReset, __ATOMIC_ACQUIRE) != 0u) return 1;
     unsigned nopin = 0u, reset = 0u;
     (void)PE_parse_boot_argn("nopin", &nopin, sizeof(nopin));
     (void)PE_parse_boot_argn("passcode-reset", &reset, sizeof(reset));
     return nuwa_passcode_escape_requested(nopin ? 1 : 0, reset ? 1 : 0);
 }
 uint64_t native_aks_keybag_now_seconds(void) {
-    uint64_t ns = 0u;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000000000ULL;
+    clock_sec_t sec = 0;
+    clock_nsec_t nsec = 0;
+    clock_get_system_nanotime(&sec, &nsec);
+    return static_cast<uint64_t>(sec);
 }
 void *native_aks_keybag_alloc_scratch(size_t bytes) {
-    return (bytes > 0u && bytes <= 16u * 1024u * 1024u) ? IOMallocData(bytes) : nullptr;
+    return (bytes > 0u && bytes <= 32u * 1024u * 1024u) ? IOMallocData(bytes) : nullptr;
 }
 void native_aks_keybag_free_scratch(void *ptr, size_t bytes) {
-    if (ptr && bytes > 0u) IOFreeData(ptr, bytes);
+    if (!ptr) return;
+    if (bytes > 0u) {
+        volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
+        for (size_t i = 0u; i < bytes; ++i) p[i] = 0u;
+    }
+    IOFreeData(ptr, bytes);
 }
 void native_aks_keybag_lock(void) {
-    if (gAksKbLock) IOLockLock(gAksKbLock);
+    if (IOLock *lk = keybag_lock_get()) IOLockLock(lk);
 }
 void native_aks_keybag_unlock(void) {
-    if (gAksKbLock) IOLockUnlock(gAksKbLock);
+    if (IOLock *lk = __atomic_load_n(&gAksKbLock, __ATOMIC_ACQUIRE)) IOLockUnlock(lk);
 }
+extern "C" int nuwa_xnu_copyin(uint64_t uaddr, void *kaddr, size_t len) __asm__("_copyin") __attribute__((weak_import));
 int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
-    if (!uaddr || !dst || len == 0u || len > 1024u) return 14;
-    return copyin(static_cast<user_addr_t>(uaddr), dst, len);
+    if (!dst || len == 0u) return 0;
+    if (!&nuwa_xnu_copyin) return 14; /* EFAULT */
+    return nuwa_xnu_copyin(uaddr, dst, len);
 }
 bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[4096]) {
-    if (slotIndex >= 2u || !slotData) return false;
+    if (slotIndex > 1u || !slotData) return false;
+#ifdef NUWA_HAVE_AKS_KEYBAG_FILE
+    if (!keybag_data_ready()) return false;
+    return unixnu::aks_keybag_file::writeSlot(native_owner_data_device, slotIndex, slotData) == 0;
+#else
     memcpy(gAksKbSlots[slotIndex], slotData, 4096u);
-    __atomic_store_n(&gAksKbDirty, slotIndex + 1u, __ATOMIC_RELEASE);
     return true;
+#endif
+}
+
+static void native_aks_keybag_try_load(void) {
+#ifdef NUWA_HAVE_AKS_KEYBAG_FILE
+    if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) != 0u) return;
+    if (native_aks_keybag_enabled() <= 0 || !&native_aks_keybag_load_slots || !keybag_data_ready()) return;
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gKeybagLoaded, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    constexpr size_t kDual = unixnu::aks_keybag::kDualSlotBytes;
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kDual));
+    if (!buf) {
+        __atomic_store_n(&gKeybagLoaded, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    memset(buf, 0, kDual);
+    int err = unixnu::aks_keybag_file::loadDualSlots(native_owner_data_device, buf);
+    __atomic_store_n(&gKeybagLoadErr, err, __ATOMIC_RELEASE);
+    if (err == 0 || err == ENOENT) {
+        (void)native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
+    } else {
+        __atomic_store_n(&gKeybagLoaded, 2u, __ATOMIC_RELEASE);
+    }
+    native_aks_keybag_free_scratch(buf, kDual);
+#endif
+}
+
+void native_aks_keybag_ensure_loaded(void) {
+    native_aks_keybag_try_load();
+}
+
+uint32_t native_aks_keybag_diag_state(int32_t *errOut) {
+    if (errOut) *errOut = __atomic_load_n(&gKeybagLoadErr, __ATOMIC_ACQUIRE);
+#ifdef NUWA_HAVE_AKS_KEYBAG_FILE
+    return __atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE);
+#else
+    return 9u;
+#endif
+}
+
+void native_aks_keybag_force_reset(void) {
+    if (&native_aks_keybag_load_slots) {
+        uint8_t *zeros = static_cast<uint8_t *>(IOMallocData(8192u));
+        if (zeros) {
+            memset(zeros, 0, 8192u);
+            __atomic_store_n(&gForcePasscodeReset, 1u, __ATOMIC_RELEASE);
+            (void)native_aks_keybag_load_slots(zeros, zeros + 4096u);
+            __atomic_store_n(&gForcePasscodeReset, 0u, __ATOMIC_RELEASE);
+            native_aks_keybag_free_scratch(zeros, 8192u);
+        }
+    }
+    __atomic_store_n(&gKeybagLoaded, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gKeybagLoadErr, 0, __ATOMIC_RELEASE);
+    if (&nuwa_acm_force_reset) nuwa_acm_force_reset();
 }
 
 void native_aks_opened(void) {
     native_aks_opens = native_aks_opens + 1;
+    native_aks_keybag_try_load();
     aks_publish();
 }
 void native_aks_call(uint32_t selector, int32_t result) {
+    native_aks_keybag_try_load();
     native_aks_calls = native_aks_calls + 1;
     if (selector < 96) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
     aks_publish();

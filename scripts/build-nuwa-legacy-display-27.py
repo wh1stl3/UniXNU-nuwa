@@ -424,7 +424,8 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 support.write_text(''.join(support_parts))
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 
-compile_cpp(KITS / 'KeyStoreProbe.cpp', OUT / 'KeyStoreProbe.o')
+compile_cpp(KITS / 'KeyStoreProbe.cpp', OUT / 'KeyStoreProbe.o',
+            ('-I', str(ROOT / 'drivers/AppleKeyStoreState')))
 compile_cpp(KITS / 'passcode/NuwaAcmProbe.cpp', OUT / 'NuwaAcmProbe.o')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents_late = ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.late.o'

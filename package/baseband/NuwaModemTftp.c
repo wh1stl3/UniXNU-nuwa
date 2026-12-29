@@ -186,10 +186,20 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
         x->peer_node = src_node;
         x->peer_port = src_port;
         x->blksize = blksize;
+        x->is_rw_overlay = (uint8_t)(is_rw ? 1u : 0u);
         memcpy(x->path, rel, strlen(rel) + 1u);
 
         if (op == QCOM_TFTP_WRQ) {
             st->wrq_count++;
+            if (!is_rw) {
+                tftp_send_error(st, dst_port, src_node, src_port, 2u, "read only");
+                return;
+            }
+            if (!st->ops.write_file ||
+                st->ops.write_file(st->ops.context, rel, 0u, NULL, 0u) != 0) {
+                tftp_send_error(st, dst_port, src_node, src_port, 3u, "write error");
+                return;
+            }
             x->active = 1u;
             x->is_write = 1u;
             if (has_opts) {
@@ -246,8 +256,12 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
     } else if (op == QCOM_TFTP_DATA && x->is_write) {
         const uint16_t blk = (uint16_t)(((uint32_t)data[2] << 8) | data[3]);
         const uint32_t payload = length - 4u;
-        if (st->ops.write_file && payload > 0u)
-            st->ops.write_file(st->ops.context, x->path, x->offset, data + 4u, payload);
+        if (!x->is_rw_overlay || !st->ops.write_file ||
+            (payload > 0u && st->ops.write_file(st->ops.context, x->path, x->offset, data + 4u, payload) != 0)) {
+            tftp_send_error(st, x->local_port, src_node, src_port, 3u, "write error");
+            x->active = 0u;
+            return;
+        }
         x->offset += payload;
         x->block = blk;
         tftp_send_ack(st, x->local_port, src_node, src_port, blk);

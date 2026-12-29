@@ -26,7 +26,10 @@
 
 extern "C" void read_random(void *buffer, unsigned int numBytes);
 extern "C" void nuwa_acm_probe(void);
+extern "C" void nuwa_acm_force_reset(void);
 extern "C" void nuwa_acm_status_row(char *buf, size_t cap);
+extern "C" void native_aks_keybag_ensure_loaded(void) __attribute__((weak_import));
+extern "C" uint32_t native_aks_keybag_diag_state(int32_t *errOut) __attribute__((weak_import));
 extern "C" void native_aks_query_keybag_state(bool *hasPasscodeOut, bool *lockedOut,
                                               uint32_t *failedOut, uint32_t *blockedSecOut)
     __attribute__((weak_import));
@@ -39,7 +42,6 @@ constexpr size_t kAcmWireMax = 4096u;
 
 IOLock *gAcmLock = nullptr;
 NuwaAcmState *gAcmState = nullptr;
-NuwaAksState *gAksPasscodeState = nullptr;
 volatile uint32_t gAcmStarted = 0u;
 volatile uint32_t gAcmOpens = 0u;
 volatile uint32_t gAcmCalls = 0u;
@@ -47,28 +49,21 @@ volatile int32_t gAcmLastRc = 0;
 volatile uint32_t gAcmLastCmd = 0u, gAcmLastVer = 0u, gAcmLastInLen = 0u, gAcmLastOutCap = 0u, gAcmDescMask = 0u;
 
 int acmHasPasscode(void *) {
+    if (&native_aks_keybag_ensure_loaded) native_aks_keybag_ensure_loaded();
     if (&native_aks_query_keybag_state) {
         bool hasPw = false;
         native_aks_query_keybag_state(&hasPw, nullptr, nullptr, nullptr);
-        if (hasPw) return 1;
+        return hasPw ? 1 : 0;
     }
-    if (!gAksPasscodeState) return 0;
-    return gAksPasscodeState->sys_loaded && gAksPasscodeState->bags[0].in_use &&
-           gAksPasscodeState->bags[0].has_passcode ? 1 : 0;
+    return 0;
 }
 
 int acmVerifyPasscode(void *, const uint8_t *pw, size_t len) {
+    if (&native_aks_keybag_ensure_loaded) native_aks_keybag_ensure_loaded();
     if (&native_aks_verify_passcode_kernel && pw && len > 0u) {
-        if (native_aks_verify_passcode_kernel(pw, len) == 0) return 1;
+        return native_aks_verify_passcode_kernel(pw, len) == 0 ? 1 : 0;
     }
-    if (!gAksPasscodeState || !gAksPasscodeState->sys_loaded || !gAksPasscodeState->bags[0].in_use ||
-        !gAksPasscodeState->bags[0].has_passcode || !pw || len == 0u) return 0;
-    uint8_t calc[32];
-    const NuwaAksBag *b = &gAksPasscodeState->bags[0];
-    nuwa_pbkdf2_sha256(pw, len, b->salt, b->iterations ? b->iterations : NUWA_AKS_PBKDF2_ITERS, calc);
-    int ok = nuwa_pc_ct_eq(calc, b->verifier, 32u);
-    nuwa_pc_zero(calc, sizeof(calc));
-    return ok;
+    return 0;
 }
 
 void acmFillRandom(void *, uint8_t *buf, size_t len) {
@@ -198,10 +193,8 @@ extern "C" void nuwa_acm_probe(void) {
 
     gAcmLock = IOLockAlloc();
     gAcmState = static_cast<NuwaAcmState *>(IOMallocData(sizeof(NuwaAcmState)));
-    gAksPasscodeState = static_cast<NuwaAksState *>(IOMallocData(sizeof(NuwaAksState)));
-    if (!gAcmLock || !gAcmState || !gAksPasscodeState) return;
+    if (!gAcmLock || !gAcmState) return;
     nuwa_acm_init(gAcmState);
-    nuwa_aks_init(gAksPasscodeState);
 
     IOService *provider = IOService::getResourceService();
     if (!provider) return;
@@ -215,9 +208,19 @@ extern "C" void nuwa_acm_probe(void) {
     svc->release();
 }
 
+extern "C" void nuwa_acm_force_reset(void) {
+    if (gAcmLock && gAcmState) {
+        IOLockLock(gAcmLock);
+        nuwa_acm_init(gAcmState);
+        IOLockUnlock(gAcmLock);
+    }
+}
+
 extern "C" void nuwa_acm_status_row(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
-    snprintf(buf, cap, "ACM  st=%u opens=%u calls=%u last=%d c=%u v=%u i=%u o=%u d=%u pw=%d",
+    int32_t kbErr = -1;
+    uint32_t kbSt = &native_aks_keybag_diag_state ? native_aks_keybag_diag_state(&kbErr) : 0u;
+    snprintf(buf, cap, "ACM  st=%u opens=%u calls=%u last=%d c=%u v=%u i=%u o=%u d=%u kb=%u/%d pw=%d",
              __atomic_load_n(&gAcmStarted, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmOpens, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmCalls, __ATOMIC_RELAXED),
@@ -227,5 +230,5 @@ extern "C" void nuwa_acm_status_row(char *buf, size_t cap) {
              __atomic_load_n(&gAcmLastInLen, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmLastOutCap, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmDescMask, __ATOMIC_RELAXED),
-             acmHasPasscode(nullptr));
+             kbSt, kbErr, acmHasPasscode(nullptr));
 }

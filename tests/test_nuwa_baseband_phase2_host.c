@@ -2,10 +2,13 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "NuwaBasebandLoc.h"
 #include "NuwaBasebandQmi.h"
+#include "NuwaModemTftp.h"
+#include "NuwaModemTftpRam.h"
 
 static void test_mp_assign_validator(void) {
     const uint64_t base = 0x81480000ull;
@@ -30,16 +33,24 @@ static void test_mp_assign_validator(void) {
 
 static void test_loc_builders_and_parser(void) {
     uint8_t buf[128];
-    assert(nuwa_loc_build_reg_events(buf, sizeof(buf), 1u, NUWA_QMI_LOC_EVENT_POS_BIT | NUWA_QMI_LOC_EVENT_SV_BIT) == 18u);
+    assert(nuwa_loc_build_reg_events(buf, sizeof(buf), 1u, NUWA_QMI_LOC_EVENT_POS_BIT | NUWA_QMI_LOC_EVENT_SV_BIT) == 31u);
     assert(nuwa_loc_rd16(buf + 3u) == NUWA_QMI_LOC_REG_EVENTS_REQ);
     assert(nuwa_loc_rd64(buf + 10u) == 3ull);
+    assert(buf[18] == 0x10u && memcmp(buf + 21u, "AFW", 3u) == 0);
+    assert(buf[24] == 0x11u && nuwa_loc_rd32(buf + 27u) == 1u);
 
     assert(nuwa_loc_build_set_op_mode(buf, sizeof(buf), 2u, NUWA_QMI_LOC_OP_STANDALONE) == 14u);
     assert(nuwa_loc_rd16(buf + 3u) == NUWA_QMI_LOC_SET_OP_MODE_REQ);
     assert(nuwa_loc_rd32(buf + 10u) == NUWA_QMI_LOC_OP_STANDALONE);
 
-    assert(nuwa_loc_build_start(buf, sizeof(buf), 3u, 1u, 1000u) == 25u);
-    assert(nuwa_loc_build_stop(buf, sizeof(buf), 4u, 1u) == 11u);
+    assert(nuwa_loc_build_inject_utc(buf, sizeof(buf), 3u, 1700000000000ull) == 32u);
+    assert(nuwa_loc_rd16(buf + 3u) == NUWA_QMI_LOC_INJECT_UTC_REQ);
+
+    assert(nuwa_loc_build_start(buf, sizeof(buf), 4u, 1u, 1000u) == 32u);
+    assert(buf[11] == 0x10u && nuwa_loc_rd32(buf + 14u) == 1u);
+    assert(buf[18] == 0x12u && nuwa_loc_rd32(buf + 21u) == 1u);
+    assert(buf[25] == 0x13u && nuwa_loc_rd32(buf + 28u) == 1000u);
+    assert(nuwa_loc_build_stop(buf, sizeof(buf), 5u, 1u) == 11u);
 
     /* Construct a synthetic POSITION_REPORT_IND (0x0024). */
     uint8_t ind[64];
@@ -151,6 +162,148 @@ static void test_tftp_rel_mapping(void) {
     assert(nuwa_tftp_rel_to_modem_path(NULL, out, sizeof(out)) == 0);
 }
 
+static void *host_alloc(size_t bytes) { return calloc(1u, bytes); }
+static void host_free(void *ptr, size_t bytes) { (void)bytes; free(ptr); }
+
+struct tftp_test_ctx {
+    struct nuwa_tftp_ram_overlay ov;
+    int force_write_fail;
+    uint32_t last_local_port;
+    uint16_t last_op;
+    uint16_t last_err;
+    uint16_t last_blk;
+    uint32_t last_len;
+    uint32_t sent_count;
+    uint8_t last_pkt[520];
+};
+
+static int tftp_test_stat(void *c, const char *p, uint32_t *sz) {
+    struct tftp_test_ctx *t = (struct tftp_test_ctx *)c;
+    return nuwa_tftp_ram_stat(&t->ov, p, sz);
+}
+
+static int tftp_test_read(void *c, const char *p, uint32_t off, void *dst, uint32_t len, uint32_t *got) {
+    struct tftp_test_ctx *t = (struct tftp_test_ctx *)c;
+    return nuwa_tftp_ram_read(&t->ov, p, off, dst, len, got);
+}
+
+static int tftp_test_write(void *c, const char *p, uint32_t off, const void *src, uint32_t len) {
+    struct tftp_test_ctx *t = (struct tftp_test_ctx *)c;
+    if (t->force_write_fail && len > 0u) return -28;
+    return nuwa_tftp_ram_write(&t->ov, p, off, src, len);
+}
+
+static int tftp_test_send(void *c, uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
+                          const uint8_t *data, uint32_t len) {
+    (void)dst_node; (void)dst_port;
+    struct tftp_test_ctx *t = (struct tftp_test_ctx *)c;
+    t->sent_count++;
+    t->last_local_port = local_port;
+    t->last_len = len;
+    if (len >= 2u) t->last_op = (uint16_t)(((uint32_t)data[0] << 8) | data[1]);
+    if (len >= 4u) {
+        uint16_t v = (uint16_t)(((uint32_t)data[2] << 8) | data[3]);
+        if (t->last_op == QCOM_TFTP_ERROR) t->last_err = v;
+        else t->last_blk = v;
+    }
+    if (len <= sizeof(t->last_pkt)) memcpy(t->last_pkt, data, len);
+    return 0;
+}
+
+static void test_tftp_ram_overlay_and_candidates(void) {
+    struct nuwa_tftp_ram_overlay ov;
+    nuwa_tftp_ram_init(&ov, host_alloc, host_free);
+
+    /* Create/truncate, write, stat, read, overwrite truncate */
+    assert(nuwa_tftp_ram_write(&ov, "mcfg.tmp", 0u, NULL, 0u) == 0);
+    assert(nuwa_tftp_ram_write(&ov, "mcfg.tmp", 0u, "hello world", 11u) == 0);
+    uint32_t sz = 0u, got = 0u;
+    assert(nuwa_tftp_ram_stat(&ov, "mcfg.tmp", &sz) == 0 && sz == 11u);
+    char buf[32] = { 0 };
+    assert(nuwa_tftp_ram_read(&ov, "mcfg.tmp", 6u, buf, 10u, &got) == 0 && got == 5u);
+    assert(strcmp(buf, "world") == 0);
+
+    assert(nuwa_tftp_ram_write(&ov, "mcfg.tmp", 0u, NULL, 0u) == 0);
+    assert(nuwa_tftp_ram_stat(&ov, "mcfg.tmp", &sz) == 0 && sz == 0u);
+
+    /* Reject traversal, backslash, and > 1 MiB */
+    assert(nuwa_tftp_ram_write(&ov, "../escape", 0u, "x", 1u) < 0);
+    assert(nuwa_tftp_ram_write(&ov, "a\\b", 0u, "x", 1u) < 0);
+    assert(nuwa_tftp_ram_write(&ov, "big.bin", NUWA_TFTP_RAM_SLOT_MAX, "x", 1u) < 0);
+
+    /* Fill remaining slots and reject 9th */
+    for (unsigned i = 1u; i < NUWA_TFTP_RAM_SLOTS; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "slot_%u", i);
+        assert(nuwa_tftp_ram_write(&ov, name, 0u, NULL, 0u) == 0);
+    }
+    assert(nuwa_tftp_ram_write(&ov, "overflow_slot", 0u, NULL, 0u) < 0);
+    nuwa_tftp_ram_destroy(&ov);
+
+    /* Candidate path builder */
+    char cands[3][NUWA_TFTP_RAM_PATH_MAX];
+    unsigned n = nuwa_tftp_fat_candidates("/firmware/image/modem_pr/mcfg/foo.mbn", cands);
+    assert(n >= 1u && strcmp(cands[0], "image/modem_pr/mcfg/foo.mbn") == 0);
+
+    n = nuwa_tftp_fat_candidates("modem_pr/mcfg/bar.mbn", cands);
+    assert(n == 2u && strcmp(cands[0], "modem_pr/mcfg/bar.mbn") == 0);
+    assert(strcmp(cands[1], "image/modem_pr/mcfg/bar.mbn") == 0);
+    assert(nuwa_tftp_fat_candidates("../bad", cands) == 0u);
+
+    /* Protocol-level WRQ /readonly/ denial, /readwrite/ roundtrip, write_file failure -> ERROR */
+    struct tftp_test_ctx tc;
+    memset(&tc, 0, sizeof(tc));
+    nuwa_tftp_ram_init(&tc.ov, host_alloc, host_free);
+    struct qcom_sdx70_tftp_ops ops = { &tc, tftp_test_stat, tftp_test_read, tftp_test_write };
+    struct qcom_tftp_state st;
+    qcom_tftp_init(&st, &ops, tftp_test_send, &tc);
+
+    const uint8_t ro_wrq[] = {
+        0, QCOM_TFTP_WRQ,
+        '/', 'r', 'e', 'a', 'd', 'o', 'n', 'l', 'y', '/', 'a', '.', 'b', 'i', 'n', 0,
+        'o', 'c', 't', 'e', 't', 0
+    };
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5000u, ro_wrq, (uint32_t)sizeof(ro_wrq));
+    assert(tc.last_op == QCOM_TFTP_ERROR && tc.last_err == 2u);
+    assert(st.slots[0].active == 0u);
+
+    const uint8_t rw_wrq[] = {
+        0, QCOM_TFTP_WRQ,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'x', '.', 'b', 'i', 'n', 0,
+        'o', 'c', 't', 'e', 't', 0
+    };
+    tc.last_op = 0u;
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5001u, rw_wrq, (uint32_t)sizeof(rw_wrq));
+    assert(tc.last_op == QCOM_TFTP_ACK && tc.last_blk == 0u);
+    assert(st.slots[0].active == 1u && st.slots[0].is_rw_overlay == 1u);
+
+    const uint8_t rw_data[] = { 0, QCOM_TFTP_DATA, 0, 1, 'O', 'K', '!' };
+    qcom_tftp_receive(&st, st.slots[0].local_port, 2u, 0x5001u, rw_data, (uint32_t)sizeof(rw_data));
+    assert(tc.last_op == QCOM_TFTP_ACK && tc.last_blk == 1u);
+    assert(st.slots[0].active == 0u);
+
+    /* RRQ reads back the exact RAM overlay bytes */
+    const uint8_t rw_rrq[] = {
+        0, QCOM_TFTP_RRQ,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'x', '.', 'b', 'i', 'n', 0,
+        'o', 'c', 't', 'e', 't', 0
+    };
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5002u, rw_rrq, (uint32_t)sizeof(rw_rrq));
+    assert(tc.last_op == QCOM_TFTP_DATA && tc.last_len == 7u && memcmp(tc.last_pkt + 4u, "OK!", 3u) == 0);
+
+    /* Forced write_file failure must send TFTP ERROR (no ACK) and deactivate slot */
+    tc.force_write_fail = 1;
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5003u, rw_wrq, (uint32_t)sizeof(rw_wrq));
+    assert(tc.last_op == QCOM_TFTP_ACK);
+    uint32_t fail_port = tc.last_local_port;
+    assert(fail_port >= QCOM_TFTP_TRANSFER_PORT_BASE);
+    uint32_t fail_idx = fail_port - QCOM_TFTP_TRANSFER_PORT_BASE;
+    assert(st.slots[fail_idx].active == 1u);
+    qcom_tftp_receive(&st, fail_port, 2u, 0x5003u, rw_data, (uint32_t)sizeof(rw_data));
+    assert(tc.last_op == QCOM_TFTP_ERROR && tc.last_err == 3u && st.slots[fail_idx].active == 0u);
+    nuwa_tftp_ram_destroy(&tc.ov);
+}
+
 int main(void) {
     test_mp_assign_validator();
     test_loc_builders_and_parser();
@@ -159,6 +312,7 @@ int main(void) {
     test_rmtfs_path_mapping();
     test_dms_set_op_mode_builder();
     test_tftp_rel_mapping();
+    test_tftp_ram_overlay_and_candidates();
     printf("test_nuwa_baseband_phase2_host: PASS\n");
     return 0;
 }

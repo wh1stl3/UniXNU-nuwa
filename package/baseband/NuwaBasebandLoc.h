@@ -52,8 +52,12 @@ typedef struct {
     uint32_t hacc_mm;
     uint32_t vacc_mm;
     uint64_t utc_ms;
-    int32_t  lat_e7;         /* Stored binary only; NEVER printed to serial/logs */
-    int32_t  lon_e7;         /* Stored binary only; NEVER printed to serial/logs */
+    int32_t  lat_e7;         /* Host-decoded; stored binary only, NEVER printed */
+    int32_t  lon_e7;         /* Host-decoded; stored binary only, NEVER printed */
+    uint64_t lat_bits;       /* Raw IEEE-754 double bits (kernel-safe, NEVER printed) */
+    uint64_t lon_bits;       /* Raw IEEE-754 double bits (kernel-safe, NEVER printed) */
+    uint32_t hacc_bits;      /* Raw IEEE-754 float bits (kernel-safe) */
+    uint32_t vacc_bits;      /* Raw IEEE-754 float bits (kernel-safe) */
 } NuwaGnssFix;
 
 typedef struct {
@@ -101,12 +105,16 @@ static inline size_t nuwa_loc_build_hdr(uint8_t *out, size_t cap, uint16_t txn, 
     return 7u;
 }
 
+/* SM8550+ requires TLV 0x10 ("AFW") and TLV 0x11 (clientType=1) or QMI LOC returns err=48. */
 static inline size_t nuwa_loc_build_reg_events(uint8_t *out, size_t cap, uint16_t txn, uint64_t mask) {
-    if (!nuwa_loc_build_hdr(out, cap, txn, NUWA_QMI_LOC_REG_EVENTS_REQ, 11u)) return 0u;
-    out[7] = 0x01u;
-    nuwa_loc_wr16(out + 8u, 8u);
-    nuwa_loc_wr64(out + 10u, mask);
-    return 18u;
+    /* TLV 0x01: mask(8B)=11B, TLV 0x10: "AFW"(3B)=6B, TLV 0x11: clientType=1(4B)=7B => 24B */
+    if (!nuwa_loc_build_hdr(out, cap, txn, NUWA_QMI_LOC_REG_EVENTS_REQ, 11u + 6u + 7u)) return 0u;
+    size_t off = 7u;
+    out[off++] = 0x01u; nuwa_loc_wr16(out + off, 8u); off += 2u; nuwa_loc_wr64(out + off, mask); off += 8u;
+    out[off++] = 0x10u; nuwa_loc_wr16(out + off, 3u); off += 2u;
+    out[off++] = 'A'; out[off++] = 'F'; out[off++] = 'W';
+    out[off++] = 0x11u; nuwa_loc_wr16(out + off, 4u); off += 2u; nuwa_loc_wr32(out + off, 1u); off += 4u;
+    return off;
 }
 
 static inline size_t nuwa_loc_build_set_op_mode(uint8_t *out, size_t cap, uint16_t txn, uint32_t mode) {
@@ -117,13 +125,25 @@ static inline size_t nuwa_loc_build_set_op_mode(uint8_t *out, size_t cap, uint16
     return 14u;
 }
 
+static inline size_t nuwa_loc_build_inject_utc(uint8_t *out, size_t cap, uint16_t txn, uint64_t utc_ms) {
+    /* TLV 0x01: utcMs(8B)=11B, TLV 0x02: uncertaintyMs=10000(4B)=7B, TLV 0x10: source=1 AP(4B)=7B => 25B */
+    if (!nuwa_loc_build_hdr(out, cap, txn, NUWA_QMI_LOC_INJECT_UTC_REQ, 11u + 7u + 7u)) return 0u;
+    size_t off = 7u;
+    out[off++] = 0x01u; nuwa_loc_wr16(out + off, 8u); off += 2u; nuwa_loc_wr64(out + off, utc_ms); off += 8u;
+    out[off++] = 0x02u; nuwa_loc_wr16(out + off, 4u); off += 2u; nuwa_loc_wr32(out + off, 10000u); off += 4u;
+    out[off++] = 0x10u; nuwa_loc_wr16(out + off, 4u); off += 2u; nuwa_loc_wr32(out + off, 1u); off += 4u;
+    return off;
+}
+
 static inline size_t nuwa_loc_build_start(uint8_t *out, size_t cap, uint16_t txn, uint8_t session_id, uint32_t interval_ms) {
-    /* TLV 0x01: sessionId (1B), TLV 0x11: minIntervalMs (4B), TLV 0x12: reportIntermediate=1 (4B) */
-    if (!nuwa_loc_build_hdr(out, cap, txn, NUWA_QMI_LOC_START_REQ, 4u + 7u + 7u)) return 0u;
+    /* TLV 0x01: sessionId(1B)=4B, TLV 0x10: fixRecurrence=1 PERIODIC(4B)=7B,
+     * TLV 0x12: intermediateReportState=1(4B)=7B, TLV 0x13: minInterval(4B)=7B => 25B */
+    if (!nuwa_loc_build_hdr(out, cap, txn, NUWA_QMI_LOC_START_REQ, 4u + 7u + 7u + 7u)) return 0u;
     size_t off = 7u;
     out[off++] = 0x01u; nuwa_loc_wr16(out + off, 1u); off += 2u; out[off++] = session_id;
-    out[off++] = 0x11u; nuwa_loc_wr16(out + off, 4u); off += 2u; nuwa_loc_wr32(out + off, interval_ms); off += 4u;
+    out[off++] = 0x10u; nuwa_loc_wr16(out + off, 4u); off += 2u; nuwa_loc_wr32(out + off, 1u); off += 4u;
     out[off++] = 0x12u; nuwa_loc_wr16(out + off, 4u); off += 2u; nuwa_loc_wr32(out + off, 1u); off += 4u;
+    out[off++] = 0x13u; nuwa_loc_wr16(out + off, 4u); off += 2u; nuwa_loc_wr32(out + off, interval_ms); off += 4u;
     return off;
 }
 
@@ -153,29 +173,33 @@ static inline int nuwa_loc_parse_pos_ind(const uint8_t *buf, size_t len, NuwaGns
         const uint8_t *v = buf + off;
         if (tag == 0x01u && sz >= 4u) out->session_status = (uint8_t)(nuwa_loc_rd32(v) & 0xffu);
         else if (tag == 0x10u && sz >= 8u) {
-#ifndef KERNEL
             uint64_t raw = nuwa_loc_rd64(v);
+            out->lat_bits = raw;
+#ifndef KERNEL
             double d = 0.0;
             memcpy(&d, &raw, sizeof(d));
             if (d >= -90.0 && d <= 90.0) out->lat_e7 = (int32_t)(d * 10000000.0);
 #endif
         } else if (tag == 0x11u && sz >= 8u) {
-#ifndef KERNEL
             uint64_t raw = nuwa_loc_rd64(v);
+            out->lon_bits = raw;
+#ifndef KERNEL
             double d = 0.0;
             memcpy(&d, &raw, sizeof(d));
             if (d >= -180.0 && d <= 180.0) out->lon_e7 = (int32_t)(d * 10000000.0);
 #endif
         } else if (tag == 0x12u && sz >= 4u) {
-#ifndef KERNEL
             uint32_t raw = nuwa_loc_rd32(v);
+            out->hacc_bits = raw;
+#ifndef KERNEL
             float f = 0.0f;
             memcpy(&f, &raw, sizeof(f));
             if (f >= 0.0f && f < 1000000.0f) out->hacc_mm = (uint32_t)(f * 1000.0f);
 #endif
         } else if (tag == 0x1cu && sz >= 4u) {
-#ifndef KERNEL
             uint32_t raw = nuwa_loc_rd32(v);
+            out->vacc_bits = raw;
+#ifndef KERNEL
             float f = 0.0f;
             memcpy(&f, &raw, sizeof(f));
             if (f >= 0.0f && f < 1000000.0f) out->vacc_mm = (uint32_t)(f * 1000.0f);
