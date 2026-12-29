@@ -263,7 +263,11 @@ def patch_text(text: str) -> tuple[str, bool]:
         '        if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,4u,mdp?(mdp[kCtlFlush/4]&0x3u):0u,mach_absolute_time());\n'
         '        if(latchRequest || bootFlushPending){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}\n'
         '        if(vsyncArmed && vsyncWanted() && vsyncTimer) {\n'
-        '            native_legacy_vsync_notify(this,now,mach_continuous_time(),effInt);\n'
+        '            const uint64_t curAbs=mach_absolute_time();\n'
+        '            const uint64_t contNow=mach_continuous_time();\n'
+        '            const uint64_t delta=(curAbs>now)?(curAbs-now):0ULL;\n'
+        '            const uint64_t contTs=(contNow>delta)?(contNow-delta):contNow;\n'
+        '            native_legacy_vsync_notify(this,now,contTs,effInt);\n'
         '            native_legacy_vsync_observed(1,vsyncHz);\n'
         '            vsyncNext=now+effInt;\n',
         'hwVblankTick_bootFlushPending',
@@ -1036,6 +1040,7 @@ def patch_text(text: str) -> tuple[str, bool]:
         '                if(gopDirectPipeline)tryStageNext();\n'
         '                return;\n',
         '                stat(9);note(4,slot,request);noteFlipDelay(request);\n'
+        '                if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,3u,native_legacy_direct[18],(uint64_t)(uint32_t)slot);\n'
         '                shadowValid=false;pendingSlot=slot;pendingFp16=half;pendingScaled=dpuScaledLive;pendingW=width;pendingH=height;latchRequest=request;transferred=true;\n'
         '                latchStart=mach_absolute_time();armLatchTimer(true);\n'
         '                if(gopDirectPipeline)tryStageNext();\n'
@@ -1082,7 +1087,16 @@ def patch_text(text: str) -> tuple[str, bool]:
         'kickOnce_cpu_scaled_fallback',
     )
 
-    # 16. startHardware(): default 1320x2934 logical canvas on 1440x3200 panel (overridable via fb-logical-w/h)
+    # 16. validateSwap(): emit NUWABIN1 cat=4 op=2 on accepted swaps to enable per-frame attribution
+    text = _replace_exact(
+        text,
+        '            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}\n',
+        '            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;\n'
+        '            if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,2u,reason,(uint64_t)(uintptr_t)request);}\n',
+        'validateSwap_dpu_op2',
+    )
+
+    # 17. startHardware(): default 1320x2934 logical canvas on 1440x3200 panel (overridable via fb-logical-w/h)
     text = _replace_exact(
         text,
         '            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);\n'

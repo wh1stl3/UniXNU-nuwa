@@ -321,6 +321,20 @@ static volatile uint32_t gPanelSleepOutCnt = 0u;
 static volatile int32_t gPanelSleepErr = 0;
 static volatile uint32_t gPanelArDiv = 1u;
 static volatile uint32_t gPanelArHwPaused = 0u;
+static uint64_t gPwrLtpoNs[4] = {};
+static uint64_t gPwrLtpoLastNs = 0ULL;
+static inline unsigned ltpoDivIdx(uint32_t div) {
+    if (div == 2u) return 1u;
+    if (div == 4u) return 2u;
+    if (div == 12u) return 3u;
+    return 0u;
+}
+static inline void ltpoAccum(uint64_t nowNs, uint32_t div) {
+    if (gPwrLtpoLastNs && nowNs > gPwrLtpoLastNs) {
+        __atomic_fetch_add(&gPwrLtpoNs[ltpoDivIdx(div)], nowNs - gPwrLtpoLastNs, __ATOMIC_RELAXED);
+    }
+    gPwrLtpoLastNs = nowNs;
+}
 static IOSimpleLock *gArLock = nullptr;
 static struct nuwa_ltpo_state gLtpoState = {0, 0, 0, 0, 1u, 0u, 0u};
 static int gSysctlPanelHz = 121;
@@ -334,14 +348,34 @@ extern "C" bool nuwa_panel_is_sleeping(void) {
 static inline void panelArWriteLocked(uint32_t div) {
     if (__atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE) || nuwa_panel_is_sleeping()) return;
     if (div != 1u && div != 2u && div != 4u && div != 12u) div = 1u;
-    if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) == div) return;
+    const uint32_t oldDiv = __atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED);
+    if (oldDiv == div) return;
     volatile uint32_t *intf = __atomic_load_n(&gIntf, __ATOMIC_ACQUIRE);
     if (!intf) return;
     const uint32_t cur = mmioRd(intf, nuwa_panel::kTearAutorefresh);
     if (!(cur & (1u << 31))) return; /* only modulate when autorefresh is already enabled */
     const uint32_t next = (cur & ~0xffffu) | div;
     mmioWr(intf, nuwa_panel::kTearAutorefresh, next);
+    uint64_t nowNs = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    ltpoAccum(nowNs, oldDiv);
     __atomic_store_n(&gPanelArDiv, div, __ATOMIC_RELEASE);
+}
+
+extern "C" void nuwa_panel_ltpo_snapshot(uint64_t divNs[4], uint32_t *curDiv, uint32_t *dbv) {
+    uint64_t nowNs = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint32_t d = __atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED);
+    if (gArLock) {
+        IOSimpleLockLock(gArLock);
+        ltpoAccum(nowNs, d);
+        if (divNs) for (unsigned i = 0; i < 4; ++i) divNs[i] = gPwrLtpoNs[i];
+        IOSimpleLockUnlock(gArLock);
+    } else {
+        if (divNs) for (unsigned i = 0; i < 4; ++i) divNs[i] = gPwrLtpoNs[i];
+    }
+    if (curDiv) *curDiv = d;
+    if (dbv) *dbv = nuwa_panel_stats[26];
 }
 
 static inline uint64_t panelNowNs(void) {

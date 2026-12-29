@@ -30,6 +30,7 @@
 #include "GeniI2c.h"
 #include "LidClamshell.h"
 #include "NuwaWakeRampPolicy.h"
+#include "NuwaBacklightCurve.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -70,7 +71,7 @@ constexpr uint32_t kHalt[] = {0x23294, 0x23284, 0x2327c, 0x23280, 0x1813c, 0x231
 constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
-constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
+constexpr uint32_t kMinNits = 2, kMaxNits = 500;
 constexpr uint32_t kMaxLevel = 2047, kPanelMinLevel = 8, kPanelMaxLevel = 0x7ff, kPanelDefaultLevel = 0x400;
 constexpr uint32_t kStepMs = 16, kPollMs = 4, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240, kSleepPowerDelayMs = 1500;
 bool gPanel = false;
@@ -83,6 +84,7 @@ volatile uint32_t gPanelSleepReq = 0;
 volatile uint32_t gPanelPreWakeReq = 0;
 volatile uint32_t gPanelVblankWakeReq = 0;
 volatile uint32_t gPanelWorkerStarted = 0;
+uint32_t gCurveMode = NUWA_BL_CURVE_DEFAULT;
 volatile uint64_t gLastPublishAbs = 0;
 
 uint64_t panelNowMs() {
@@ -478,10 +480,11 @@ class ShengBacklight : public IOService {
         target = lid_backlight_level(value, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
                                                               __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0));
         if (gPanel) {
-            // Only allow DCS 0x51 00 00 when powered down; clamp awake requests to [kPanelMinLevel..kPanelMaxLevel].
+            // Apply perceptual curve BEFORE lastSent dedup and NuwaWakeRampPolicy (physical DBV domain).
             const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-            const uint32_t clamped = (!target && !powered) ? 0u :
+            const uint32_t rawClamped = (!target && !powered) ? 0u :
                 (target < kPanelMinLevel ? kPanelMinLevel : target > kPanelMaxLevel ? kPanelMaxLevel : target);
+            const uint32_t clamped = nuwa_bl_curve_map(rawClamped, gCurveMode);
             if (clamped == lastSent) return;
             lastSent = clamped;
             // Hand off to dedicated panelDsiWorker so IOWorkLoop never blocks on DSI0 TPG waits/IOSleep.
@@ -556,7 +559,8 @@ class ShengBacklight : public IOService {
     // product luminances from their own properties, not from the calibration dictionary: at zero the table rescales to infinity and every
     // slider position means the maximum.
     void publishCalibration() {
-        const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16)};
+        const uint32_t midNits = nuwa_bl_curve_mid_nits(gCurveMode);
+        const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(midNits << 16), (int32_t)(kMaxNits << 16)};
         if (OSData *marketing = OSData::withBytes(table, sizeof table)) {
             setProperty("backlight-marketing-table", marketing);
             marketing->release();
@@ -566,7 +570,7 @@ class ShengBacklight : public IOService {
             setProperty("LmaxProduct", value);
             value->release();
         }
-        const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
+        const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", midNits}};
         for (const auto &product : products) {
             if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
                 setProperty(product.key, value);
@@ -580,8 +584,8 @@ class ShengBacklight : public IOService {
             {"current-for-max-backlight", kMaxCurrent},
             {"current-for-mid-backlight", kMidCurrent},
             {"hardware-max-current-limit", kMaxCurrent},
-            {"lMinProduct", kMinNits}, {"lMidProduct", kMidNits}, {"lMaxProduct", kMaxNits},
-            {"lMinPanel", kMinNits}, {"lMidPanel", kMidNits}, {"lMaxPanel", kMaxNits},
+            {"lMinProduct", kMinNits}, {"lMidProduct", midNits}, {"lMaxProduct", kMaxNits},
+            {"lMinPanel", kMinNits}, {"lMidPanel", midNits}, {"lMaxPanel", kMaxNits},
         };
         for (const auto &field : fields) {
             if (OSNumber *number = OSNumber::withNumber((uint64_t)field.value << 16, 32)) {
@@ -666,6 +670,9 @@ class ShengBacklight : public IOService {
     }
 public:
     bool startPanel() {
+        unsigned rawCurve = NUWA_BL_CURVE_DEFAULT;
+        PE_parse_boot_argn("nuwa-bl-curve", &rawCurve, sizeof rawCurve);
+        gCurveMode = nuwa_bl_curve_sanitize_mode(rawCurve);
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &ShengBacklight::fadeStep);
         request = IOTimerEventSource::timerEventSource(this, &ShengBacklight::requestFired);

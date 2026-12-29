@@ -21,6 +21,10 @@
 #include "NuwaCpuFreqPolicy.h"
 #include "NuwaCpussLlcc.h"
 #include "power/NuwaSchedPolicy.h"
+#include "power/NuwaPowerOptPolicy.h"
+
+extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
+extern volatile uint32_t vt_host_sessions __attribute__((weak_import));
 
 extern "C" {
 volatile uint32_t nuwa_sched_panel_dark = 0u;
@@ -58,6 +62,17 @@ extern volatile uint32_t armcpu_cpu_init_completed;
 extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
+extern volatile uint32_t nuwa_sched_diag[6] __attribute__((weak_import));
+
+/* Monotonic cumulative power-profile counters (read-only telemetry for COM5 `pwr`). */
+static uint64_t gPwrCpuTotalNs = 0ULL;
+static uint64_t gPwrCpuBandNs[3][4] = {};
+static uint64_t gPwrCpuBusyNs[3] = {};
+static uint64_t gPwrMemTierNs[3] = {};
+static uint64_t gPwrL3TierNs[3] = {};
+static uint32_t gPwrCpuCurMhz[3] = {};
+static uint32_t gPwrMemCurTier = 0u;
+static uint32_t gPwrL3CurMhz = 0u;
 extern void nuwa_panel_set_ar_div(uint32_t div) __attribute__((weak_import));
 extern void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1) __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
@@ -852,12 +867,17 @@ void governorThread(void *, wait_result_t) {
         const bool framing = displayOn && t < frameEnd;
         const bool boost = displayOn && (t < boostEnd || wiBoost);
         prevBoost = boost;
+        static struct nuwa_video_tracker sVidTrk = {0u, 0u, 0ULL};
+        const uint32_t vSess = (&vt_host_sessions) ? __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED) : 0u;
+        const uint32_t vFrames = (&vt_host_frames_out) ? __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED) : 0u;
+        const uint32_t videoActive = displayOn ? nuwa_video_active_step(&sVidTrk, vSess, vFrames, nowNsGov) : 0u;
         if (!displayOn) {
             __atomic_store_n(&nuwa_sched_touch_boost_until_ns, 0ULL, __ATOMIC_RELEASE);
             __atomic_store_n(&nuwa_sched_compute_burst_until_ns, 0ULL, __ATOMIC_RELEASE);
             __atomic_store_n(&nuwa_wi_overrun_until_ns, 0ULL, __ATOMIC_RELEASE);
             sQexpBoostUntilNs = 0ULL;
         } else if (boost) {
+            /* Keep WI/Prime touch boost window alive across continuous multi-swipe gestures (r2b parity). */
             const uint64_t wantTb = nowNsGov + NUWA_WI_TOUCH_BOOST_NS;
             const uint64_t curTb = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
             if (wantTb > curTb) __atomic_store_n(&nuwa_sched_touch_boost_until_ns, wantTb, __ATOMIC_RELEASE);
@@ -919,9 +939,9 @@ void governorThread(void *, wait_result_t) {
             sSatNs = 0ULL;
         }
         const bool heavyFraming = sheng_cpufreq_heavy_framing(
-            framing ? 1 : 0, boost ? 1 : 0, (uint32_t)busy[1], (uint32_t)busy[2], sumBusy) != 0;
+            (framing && !videoActive) ? 1 : 0, boost ? 1 : 0, (uint32_t)busy[1], (uint32_t)busy[2], sumBusy) != 0;
         const bool quietIdle = nuwa_cpufreq_quiet_idle(
-            displayOn ? 1 : 0, boost ? 1 : 0, heavyFraming ? 1 : 0, frameIdle250ms ? 1 : 0, 0) != 0;
+            displayOn ? 1 : 0, boost ? 1 : 0, heavyFraming ? 1 : 0, frameIdle250ms ? 1 : 0, videoActive) != 0;
         if (heavyFraming) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
@@ -1164,6 +1184,7 @@ void governorThread(void *, wait_result_t) {
         uint32_t wantTier = sheng_cpufreq_mem_tier(
             displayOn ? 1 : 0, heavyFraming ? 1 : 0, boost ? 1 : 0,
             (uint32_t)busy[0], (uint32_t)busy[1], (uint32_t)busy[2], sumBusy);
+        wantTier = nuwa_pwr_mem_tier_cap(wantTier, videoActive, boost ? 1u : 0u);
         if (pHotMc != kThermalNone) {
             if (pHotMc >= 86000) wantTier = 0u;
             else if (pHotMc >= 80000 && wantTier > 1u) wantTier = 1u;
@@ -1206,13 +1227,10 @@ void governorThread(void *, wait_result_t) {
                 }
             }
         }
-        /* Drive OLED static-idle autorefresh divider (120 -> 60 -> 30 Hz) without DCS mode switch flicker. */
+        /* Drive OLED static-idle autorefresh divider (120 -> 60 -> 30 Hz) + 60fps video lock. */
         if (&nuwa_panel_set_ar_div) {
-            uint32_t wantDiv = 1u;
-            if (displayOn && quietIdle) {
-                if (psciStaticIdleNs >= 5000000000ULL) wantDiv = 4u;
-                else if (psciStaticIdleNs >= 2000000000ULL) wantDiv = 2u;
-            }
+            const uint32_t wantDiv = nuwa_pwr_ltpo_target_div(
+                displayOn ? 1u : 0u, boost ? 1u : 0u, videoActive, quietIdle ? 1u : 0u, psciStaticIdleNs);
             nuwa_panel_set_ar_div(wantDiv);
         }
         if (gMemBcm.ready) {
@@ -1223,12 +1241,31 @@ void governorThread(void *, wait_result_t) {
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
                 memDownNs += ns;
-                if (!displayOn || memDownNs >= 960000000ull) {
+                const uint64_t downHold = (!displayOn) ? 0ull : (videoActive ? NUWA_PWR_MEM_DOWN_ACTIVE_NS : 960000000ull);
+                if (memDownNs >= downHold) {
                     if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
                 }
             } else {
                 memDownNs = 0;
                 if (gMemBcm.inFlight) reclaimMemBcmInFlight();
+            }
+        }
+        /* Accumulate monotonic power-profile residency counters. */
+        {
+            const uint32_t mt = (gMemBcm.tier < 3u) ? gMemBcm.tier : 2u;
+            const uint32_t lt = (wantTier < 3u) ? wantTier : 2u;
+            __atomic_fetch_add(&gPwrCpuTotalNs, ns, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gPwrMemTierNs[mt], ns, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gPwrL3TierNs[lt], ns, __ATOMIC_RELAXED);
+            __atomic_store_n(&gPwrMemCurTier, mt, __ATOMIC_RELAXED);
+            __atomic_store_n(&gPwrL3CurMhz, gL3.votedKHz / 1000u, __ATOMIC_RELAXED);
+            for (unsigned d = 0; d < 3; ++d) {
+                const uint32_t cnt = gLevels[d].count ? gLevels[d].count : 1u;
+                const uint32_t b = (uint32_t)cur[d] * 4u / cnt;
+                const unsigned band = (b < 4u) ? b : 3u;
+                __atomic_fetch_add(&gPwrCpuBandNs[d][band], ns, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&gPwrCpuBusyNs[d], (uint64_t)busy[d] * ns / 1000ULL, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPwrCpuCurMhz[d], gSnapshot.domain[d].stateKHz / 1000u, __ATOMIC_RELAXED);
             }
         }
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {
@@ -1264,6 +1301,26 @@ void governorThread(void *, wait_result_t) {
         }
     }
 }
+}
+
+extern "C" void nuwa_cpufreq_pwr_snapshot(
+    uint64_t *totalNs, uint64_t bandNs[3][4], uint64_t busyNs[3],
+    uint64_t memTierNs[3], uint64_t l3TierNs[3], uint32_t curMhz[3],
+    uint32_t *memTier, uint32_t *l3Mhz, uint32_t schedDiag[6]) {
+    if (totalNs) *totalNs = __atomic_load_n(&gPwrCpuTotalNs, __ATOMIC_RELAXED);
+    for (unsigned d = 0; d < 3; ++d) {
+        if (bandNs) for (unsigned b = 0; b < 4; ++b) bandNs[d][b] = __atomic_load_n(&gPwrCpuBandNs[d][b], __ATOMIC_RELAXED);
+        if (busyNs) busyNs[d] = __atomic_load_n(&gPwrCpuBusyNs[d], __ATOMIC_RELAXED);
+        if (curMhz) curMhz[d] = __atomic_load_n(&gPwrCpuCurMhz[d], __ATOMIC_RELAXED);
+    }
+    if (memTierNs) for (unsigned t = 0; t < 3; ++t) memTierNs[t] = __atomic_load_n(&gPwrMemTierNs[t], __ATOMIC_RELAXED);
+    if (l3TierNs) for (unsigned t = 0; t < 3; ++t) l3TierNs[t] = __atomic_load_n(&gPwrL3TierNs[t], __ATOMIC_RELAXED);
+    if (memTier) *memTier = __atomic_load_n(&gPwrMemCurTier, __ATOMIC_RELAXED);
+    if (l3Mhz) *l3Mhz = __atomic_load_n(&gPwrL3CurMhz, __ATOMIC_RELAXED);
+    if (schedDiag) {
+        for (unsigned i = 0; i < 6; ++i)
+            schedDiag[i] = (&nuwa_sched_diag) ? __atomic_load_n(&nuwa_sched_diag[i], __ATOMIC_RELAXED) : 0u;
+    }
 }
 
 extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {

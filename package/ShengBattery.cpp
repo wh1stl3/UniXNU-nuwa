@@ -105,6 +105,14 @@ volatile int32_t gBattmgrPort = -1;
 volatile uint32_t gBatNotified = 0;
 volatile uint32_t gBatSuppressed = 0;
 volatile uint32_t gBatLastRefreshMs = 60000u;
+volatile uint64_t gBatLastUpdateMs = 0ULL;
+extern "C" uint64_t nuwa_battery_get_age_ms(void) {
+    const uint64_t last = __atomic_load_n(&gBatLastUpdateMs, __ATOMIC_RELAXED);
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowMs = ns / 1000000ULL;
+    return (last && nowMs >= last) ? (nowMs - last) : 0ULL;
+}
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kFastChargeAwakeMs = 5000, kFastChargeDarkMs = 15000, kMtbfKeepaliveMs = SHENG_BATTMGR_MTBF_KEEPALIVE_MS, kNotifyCooldownMs = 2000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void chargeRandom(void *bytes, uint32_t count) {read_random(bytes, count);}
@@ -305,6 +313,7 @@ class AppleSmartBattery : public IOPMPowerSource {
         setCurrentCapacity((unsigned)s.percent);
         setMaxCapacity(100);
         setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
+        __atomic_store_n(&gBatLastUpdateMs, chargeNowMs(), __ATOMIC_RELAXED);
         if (s.voltage_mv > 0) number("AppleRawBatteryVoltage", s.voltage_mv);
         if (bootVoltageMv > 0u) number("BootVoltage", bootVoltageMv);
         setAmperage(s.current_ma);

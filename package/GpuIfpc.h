@@ -222,7 +222,7 @@ static inline int sheng_gpu_ifpc_irq_poll_fence(
 #define SHENG_GPU_IFPC_PAUSE_LEVEL 5u
 #define SHENG_GPU_IFPC_PAUSE_BUSY_PM 250u
 #define SHENG_GPU_IFPC_RESUME_BUSY_PM 100u
-#define SHENG_GPU_IFPC_RESUME_QUIET_NS 600000000ull
+#define SHENG_GPU_IFPC_RESUME_QUIET_NS 200000000ull
 
 static inline int sheng_gpu_ifpc_should_pause(
     unsigned cur_level,

@@ -1253,6 +1253,8 @@ sources = [
     KITS / 'AppleARMBacklight.cpp',
     KITS / 'LidClamshell.h',
     KITS / 'NuwaWakeRampPolicy.h',
+    KITS / 'NuwaBacklightCurve.h',
+    KITS / 'power/NuwaPowerOptPolicy.h',
     KITS / 'WifiProbe.cpp',
     KITS / 'WifiNet.cpp',
     PLAT_BUS / 'WifiPcieTables.h',

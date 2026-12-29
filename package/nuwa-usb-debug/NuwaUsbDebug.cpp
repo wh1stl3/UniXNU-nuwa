@@ -192,6 +192,21 @@ extern volatile uint32_t native_cpuss_llcc[11] __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
 extern volatile int32_t native_backlight_stats[16];
 extern volatile int32_t native_battery_stats[16];
+extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
+extern volatile uint32_t vt_host_sessions __attribute__((weak_import));
+extern uint64_t armcpu_spi_count(uint32_t intid) __attribute__((weak_import));
+extern volatile uint32_t armcpu_core_timer[8] __attribute__((weak_import));
+extern volatile uint32_t armcpu_core_sgi[8] __attribute__((weak_import));
+extern uint64_t nuwa_battery_get_age_ms(void) __attribute__((weak_import));
+extern void nuwa_cpufreq_pwr_snapshot(
+    uint64_t *totalNs, uint64_t bandNs[3][4], uint64_t busyNs[3],
+    uint64_t memTierNs[3], uint64_t l3TierNs[3], uint32_t curMhz[3],
+    uint32_t *memTier, uint32_t *l3Mhz, uint32_t schedDiag[6]) __attribute__((weak_import));
+extern void nuwa_gpu_pwr_snapshot(
+    uint64_t *totalNs, uint64_t *busyNs, uint64_t oppNs[9],
+    uint64_t *ifpcOffNs, uint64_t *ifpcOnNs, uint32_t *curOpp, uint32_t *curBw) __attribute__((weak_import));
+extern void nuwa_panel_ltpo_snapshot(uint64_t divNs[4], uint32_t *curDiv, uint32_t *dbv) __attribute__((weak_import));
+extern bool nuwa_panel_is_sleeping(void) __attribute__((weak_import));
 extern void nuwa_backlight_force(uint32_t level);
 extern IOReturn nuwa_hid_send_1finger(bool tip, uint16_t x, uint16_t y, uint8_t contact_id, uint8_t count);
 extern IOReturn nuwa_hid_send_buttons(uint8_t mask);
@@ -1485,22 +1500,25 @@ static void runPendingOp() {
 		break;
 	}
 	case kPendProcs: {
-		const char *hdr = "=== PROCS BEGIN ===\r\n";
+		const char *hdr = "=== TOP_CPU BEGIN ===\r\n";
 		logRingPush(hdr, strlen(hdr));
 		for (int pid = 1; pid <= 512; ++pid) {
 			proc_t p = proc_find(pid);
 			if (!p) continue;
 			char nm[64] = {};
 			proc_name(pid, nm, static_cast<int>(sizeof(nm)));
+			uint64_t ticks = 0ULL;
+			task_t t = proc_task(p);
+			if (t) ticks = get_task_cpu_time(t);
 			proc_rele(p);
 			if (!nm[0]) continue;
-			char row[96];
-			snprintf(row, sizeof(row), "%4d %s\r\n", pid, nm);
+			char row[112];
+			snprintf(row, sizeof(row), "%4d %llu %s\r\n", pid, (unsigned long long)ticks, nm);
 			(void)usbStreamDrain();
 			logRingPush(row, strlen(row));
 		}
 		(void)usbStreamDrain();
-		const char *ftr = "=== PROCS END ===\r\n";
+		const char *ftr = "=== TOP_CPU END ===\r\n";
 		logRingPush(ftr, strlen(ftr));
 		break;
 	}
@@ -2194,6 +2212,86 @@ static void handleBulkCmd(const char *cmd) {
 	if (strcmp(cmd, "ping") == 0) {
 		const char *r = "pong nuwa-usb-debug\r\n";
 		logRingPush(r, strlen(r));
+	} else if (strcmp(cmd, "pwr") == 0) {
+		uint64_t nowNs = 0ULL;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+		char b[384];
+		snprintf(b, sizeof(b), "PWR_TS ns=%llu\r\n", (unsigned long long)nowNs);
+		logRingPush(b, strlen(b));
+		const int32_t pct = native_battery_stats[1];
+		const int32_t mv = native_battery_stats[2];
+		const int32_t ma = native_battery_stats[3];
+		const int32_t temp = native_battery_stats[4];
+		const int64_t mw = ((int64_t)mv * (int64_t)ma) / 1000;
+		const uint64_t ageMs = (&nuwa_battery_get_age_ms) ? nuwa_battery_get_age_ms() : 0ULL;
+		snprintf(b, sizeof(b), "PWR_BAT pct=%d mv=%d ma=%d mw=%lld t=%d age_ms=%llu\r\n",
+		         pct, mv, ma, (long long)mw, temp, (unsigned long long)ageMs);
+		logRingPush(b, strlen(b));
+		if (&nuwa_cpufreq_pwr_snapshot) {
+			uint64_t cTot = 0ULL, band[3][4] = {}, busy[3] = {}, memT[3] = {}, l3T[3] = {};
+			uint32_t curMhz[3] = {}, mTier = 0u, l3Mhz = 0u, sd[6] = {};
+			nuwa_cpufreq_pwr_snapshot(&cTot, band, busy, memT, l3T, curMhz, &mTier, &l3Mhz, sd);
+			snprintf(b, sizeof(b), "PWR_CPU tot_ns=%llu mhz=%u/%u/%u busy_ns=%llu/%llu/%llu sd=%u,%u,%u,%u,%u,%u\r\n",
+			         (unsigned long long)cTot, curMhz[0], curMhz[1], curMhz[2],
+			         (unsigned long long)busy[0], (unsigned long long)busy[1], (unsigned long long)busy[2],
+			         sd[0], sd[1], sd[2], sd[3], sd[4], sd[5]);
+			logRingPush(b, strlen(b));
+			for (unsigned d = 0; d < 3; ++d) {
+				snprintf(b, sizeof(b), "PWR_CPUB%u b=%llu/%llu/%llu/%llu\r\n", d,
+				         (unsigned long long)band[d][0], (unsigned long long)band[d][1],
+				         (unsigned long long)band[d][2], (unsigned long long)band[d][3]);
+				logRingPush(b, strlen(b));
+			}
+			snprintf(b, sizeof(b), "PWR_MEM tier=%u l3_mhz=%u mem_ns=%llu/%llu/%llu l3_ns=%llu/%llu/%llu\r\n",
+			         mTier, l3Mhz,
+			         (unsigned long long)memT[0], (unsigned long long)memT[1], (unsigned long long)memT[2],
+			         (unsigned long long)l3T[0], (unsigned long long)l3T[1], (unsigned long long)l3T[2]);
+			logRingPush(b, strlen(b));
+		}
+		if (&nuwa_gpu_pwr_snapshot) {
+			uint64_t gTot = 0ULL, gBusy = 0ULL, opp[9] = {}, ioff = 0ULL, ion = 0ULL;
+			uint32_t gOpp = 0u, gBw = 0u;
+			nuwa_gpu_pwr_snapshot(&gTot, &gBusy, opp, &ioff, &ion, &gOpp, &gBw);
+			snprintf(b, sizeof(b), "PWR_GPU tot_ns=%llu busy_ns=%llu opp=%u bw=%u ifpc_off_ns=%llu ifpc_on_ns=%llu\r\n",
+			         (unsigned long long)gTot, (unsigned long long)gBusy, gOpp, gBw,
+			         (unsigned long long)ioff, (unsigned long long)ion);
+			logRingPush(b, strlen(b));
+			snprintf(b, sizeof(b), "PWR_GOPP o=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu\r\n",
+			         (unsigned long long)opp[0], (unsigned long long)opp[1], (unsigned long long)opp[2],
+			         (unsigned long long)opp[3], (unsigned long long)opp[4], (unsigned long long)opp[5],
+			         (unsigned long long)opp[6], (unsigned long long)opp[7], (unsigned long long)opp[8]);
+			logRingPush(b, strlen(b));
+		}
+		if (&nuwa_panel_ltpo_snapshot) {
+			uint64_t divNs[4] = {}; uint32_t curDiv = 1u, dbv = 0u;
+			nuwa_panel_ltpo_snapshot(divNs, &curDiv, &dbv);
+			snprintf(b, sizeof(b), "PWR_PANEL div=%u dbv=%u d_ns=%llu/%llu/%llu/%llu\r\n",
+			         curDiv, dbv, (unsigned long long)divNs[0], (unsigned long long)divNs[1],
+			         (unsigned long long)divNs[2], (unsigned long long)divNs[3]);
+			logRingPush(b, strlen(b));
+		}
+		if (&armcpu_spi_count) {
+			uint64_t tSum = 0ULL, sSum = 0ULL;
+			for (unsigned c = 0; c < 8; ++c) {
+				if (&armcpu_core_timer) tSum += armcpu_core_timer[c];
+				if (&armcpu_core_sgi) sSum += armcpu_core_sgi[c];
+			}
+			snprintf(b, sizeof(b), "PWR_IRQ vb=%llu wifi=%llu vpu=%llu tlmm=%llu adsp=%llu ufs=%llu gpu=%llu bt=%llu btn=%llu tmr=%llu sgi=%llu\r\n",
+			         (unsigned long long)armcpu_spi_count(115u), (unsigned long long)armcpu_spi_count(173u),
+			         (unsigned long long)armcpu_spi_count(206u), (unsigned long long)armcpu_spi_count(240u),
+			         (unsigned long long)armcpu_spi_count(261u), (unsigned long long)armcpu_spi_count(297u),
+			         (unsigned long long)armcpu_spi_count(332u), (unsigned long long)armcpu_spi_count(493u),
+			         (unsigned long long)armcpu_spi_count(513u),
+			         (unsigned long long)tSum, (unsigned long long)sSum);
+			logRingPush(b, strlen(b));
+		}
+		snprintf(b, sizeof(b), "PWR_VPU sess=%u frames_out=%u\r\n",
+		         (&vt_host_sessions) ? __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED) : 0u,
+		         (&vt_host_frames_out) ? __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED) : 0u);
+		logRingPush(b, strlen(b));
+		logRingPush("PWR_END\r\n", 9);
+	} else if (strcmp(cmd, "top-cpu") == 0) {
+		__atomic_store_n(&gPendOp, kPendProcs, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "help") == 0) {
 		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|touch-recover|boot-time|pid1-trace|sysctl-u32|netlog-sysctl-test|ufs-bench|ufs-wbench|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
@@ -3860,7 +3958,7 @@ static void usbDebugThread(void *, wait_result_t) {
 			         static_cast<unsigned>(gHp.lastApsdSts), static_cast<unsigned>(gHp.lastApsdRes),
 			         gHp.attachCnt, gHp.unplugCnt, gHp.dcpCnt);
 		}
-		IOSleep((gConfigVal && gDtr) ? 4 : 20);
+		IOSleep((gConfigVal && gDtr) ? 4 : ((&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()) ? 150 : 20));
 	}
 }
 

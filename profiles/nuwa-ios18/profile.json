@@ -627,6 +627,14 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaBacklightCurve.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/power/NuwaPowerOptPolicy.h",
+          "kind": "source"
+        },
+        {
           "path": "package/AudioI2cDiag.h",
           "kind": "source"
         },

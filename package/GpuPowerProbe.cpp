@@ -4,6 +4,9 @@
 #include "ThermalPolicy.h"
 #include "GpuIfpc.h"
 #include "gpu/GpuLlcc.h"
+#include "power/NuwaPowerOptPolicy.h"
+extern "C" volatile uint32_t vt_host_frames_out __attribute__((weak_import));
+extern "C" volatile uint32_t vt_host_sessions __attribute__((weak_import));
 extern "C" int nprocs;
 // Default-off, staged read-only observation of the Adreno power and clock state. `gpu-power=<n>`:
 //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
@@ -2164,6 +2167,23 @@ volatile uint32_t native_gpu_dcvs_reasons[9];
 // [7] the span in windows. macOS runs 55 to 61 never counted a wake boost, also not after 10 s without a submission (run61, 181 to
 // 191 s), so some window in every 80 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
 volatile uint32_t native_gpu_dcvs_windows[8];
+static uint64_t gPwrGpuTotalNs = 0ULL;
+static uint64_t gPwrGpuBusyNs = 0ULL;
+static uint64_t gPwrGpuOppNs[9] = {};
+static uint64_t gPwrGpuIfpcOffNs = 0ULL;
+static uint64_t gPwrGpuIfpcOnNs = 0ULL;
+
+extern "C" void nuwa_gpu_pwr_snapshot(
+    uint64_t *totalNs, uint64_t *busyNs, uint64_t oppNs[9],
+    uint64_t *ifpcOffNs, uint64_t *ifpcOnNs, uint32_t *curOpp, uint32_t *curBw) {
+    if (totalNs) *totalNs = __atomic_load_n(&gPwrGpuTotalNs, __ATOMIC_RELAXED);
+    if (busyNs) *busyNs = __atomic_load_n(&gPwrGpuBusyNs, __ATOMIC_RELAXED);
+    if (oppNs) for (unsigned i = 0; i < 9; ++i) oppNs[i] = __atomic_load_n(&gPwrGpuOppNs[i], __ATOMIC_RELAXED);
+    if (ifpcOffNs) *ifpcOffNs = __atomic_load_n(&gPwrGpuIfpcOffNs, __ATOMIC_RELAXED);
+    if (ifpcOnNs) *ifpcOnNs = __atomic_load_n(&gPwrGpuIfpcOnNs, __ATOMIC_RELAXED);
+    if (curOpp) *curOpp = __atomic_load_n(&native_gpu_dcvs[1], __ATOMIC_RELAXED);
+    if (curBw) *curBw = __atomic_load_n(&native_gpu_perf_vote[1], __ATOMIC_RELAXED);
+}
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_last_display_wait;
@@ -2318,6 +2338,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         lastBusy = busy; lastT = t;
         if (!ns) continue;
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
+        __atomic_fetch_add(&gPwrGpuTotalNs, ns, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gPwrGpuBusyNs, busyNs, __ATOMIC_RELAXED);
+        if (cur < 9u) __atomic_fetch_add(&gPwrGpuOppNs[cur], ns, __ATOMIC_RELAXED);
         const bool active = busyNs * 100 >= ns ||
                             (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) == 0u &&
                              gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR));
@@ -2326,8 +2349,13 @@ void gpuDcvsThread(void *, wait_result_t) {
             static uint32_t sLastGxSt = 0xffffffffu;
             if (!gmuRdAt(nullptr, SHENG_GMU_REG_GX_STATUS, &gxSt)) {
                 native_gpu_ifpc[2] = gxSt;
-                if (gxSt & 3u) native_gpu_ifpc[3] = native_gpu_ifpc[3] + 1u;
-                else native_gpu_ifpc[4] = native_gpu_ifpc[4] + 1u;
+                if (gxSt & 3u) {
+                    native_gpu_ifpc[3] = native_gpu_ifpc[3] + 1u;
+                    __atomic_fetch_add(&gPwrGpuIfpcOffNs, ns, __ATOMIC_RELAXED);
+                } else {
+                    native_gpu_ifpc[4] = native_gpu_ifpc[4] + 1u;
+                    __atomic_fetch_add(&gPwrGpuIfpcOnNs, ns, __ATOMIC_RELAXED);
+                }
                 if (gxSt != sLastGxSt) {
                     sLastGxSt = gxSt;
                     if (&nuwa_trace_event_export) {
@@ -2453,12 +2481,21 @@ void gpuDcvsThread(void *, wait_result_t) {
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             down = 0;
         }
-        idlePoll = dispOn && idle && cur == floor && t >= touchEnd && t >= wakeEnd && dispAgeNs >= 1500000000ull;
+        idlePoll = dispOn && idle && cur == floor && t >= touchEnd && t >= wakeEnd && bestDispAgeNs >= 250000000ull;
         if (ifpcFlag(kIfpcFlagEnabled) && ifpcFlag(kIfpcFlagLoadKeepalive)) {
             const uint32_t busyPm = sumNs ? (uint32_t)((sumBusy * 1000ull) / sumNs) : 0u;
             const bool pausedNow = ifpcFlag(kIfpcFlagPaused);
-            const bool interactiveGpu = active || lightActive ||
-                                        (dispOn && (t < touchEnd || t < wakeEnd || bestDispAgeNs <= 1500000000ull));
+            static struct nuwa_video_tracker sGpuVidTrk = {0u, 0u, 0ULL};
+            uint64_t gNowNs = 0ULL;
+            absolutetime_to_nanoseconds(t, &gNowNs);
+            const uint32_t vSess = (&vt_host_sessions) ? __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED) : 0u;
+            const uint32_t vFrames = (&vt_host_frames_out) ? __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED) : 0u;
+            const uint32_t videoActive = dispOn ? nuwa_video_active_step(&sGpuVidTrk, vSess, vFrames, gNowNs) : 0u;
+            const bool interactiveGpu = nuwa_pwr_gpu_interactive(
+                active ? 1u : 0u, dispOn ? 1u : 0u,
+                (t < touchEnd || t < wakeEnd) ? 1u : 0u,
+                cur, busyPm, lightActive ? 1u : 0u, videoActive,
+                bestDispAgeNs) != 0u || (dispOn && !videoActive && bestDispAgeNs <= 1200000000ull);
             const bool wantPause = sheng_gpu_ifpc_should_pause(
                 cur, floor, busyPm, interactiveGpu ? 1 : 0, dispOn ? 0 : 1,
                 quiet, pausedNow ? 1 : 0) != 0;
