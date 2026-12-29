@@ -26,8 +26,8 @@
 | Wi-Fi 与蓝牙 (`network`) | `device-verified` | `Ath12kWifi` 联网系统 App 在线、`BT st=2 drop=0` |
 | 音频与音量记忆 (`audio`) | `device-verified` | 纯净 DSP-bypass + `NuwaAudioGuard.h`、双 CS35L41、冷启音量零跳变 |
 | 电源、充电与电池统计 (`power`) | `device-verified` | `AppleSmartBattery` + `PerfPowerServices`（「设置 → 电池」正常显示）、BC1.2 `0x62` 实测 `6.86W`、旁路供电/80% 上限、`UCSI st=9`、`BAT upd=5/42` |
-| 传感器 / 摄像头 | `implemented` | ADSP Sensors (`q190=1`，待解决熄屏硬复位)；前摄 `OV32C` 已通（后摄待做） |
-| 蜂窝基带 (`cellular`) | `planned` | 尚未启用 |
+| 传感器 / 摄像头 | `implemented` | ADSP Sensors (`q190=1`)；`OV32C`/`S5KJN1` 暗场无纯绿帧无条纹 (`w0=f101010`)，待白天复验成片 |
+| 蜂窝基带 (`cellular`) | `implemented` | SDX70 MPSS `glk=1`、TFTP `rm=0/3` 零 `/readonly/` 缺失（`m=5 om=134/3`，Phase 3 待推 `ONLINE`） |
 
 ## 前置条件与快速命令
 
@@ -45,12 +45,13 @@
   - Layer 2（`workflow_dispatch` 打包模板）：`.github/workflows/package.yml`
 - **仅刷 `slot b`（严禁触碰 `slot a`）**：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File scripts\flash_nuwa_slotb.ps1 -Image .cache\vendor_boot_ios18_wave2_final.img -WaitPort
+  powershell -ExecutionPolicy Bypass -File scripts\flash_nuwa_slotb.ps1 -Image .cache\vendor_boot_ios18_wave3.img -WaitPort
   ```
 - **回退 Android**：`fastboot set_active a && fastboot reboot`
 
 ## 长期参考文档
 
+- [docs/2026-12-30-wave1-3-observation.md](docs/2026-12-30-wave1-3-observation.md) — Wave 1–3 无人值守实机验收记录（`#53`/`#54`/`#51` 闭环、`#55` 熔断、`#15`/`#21`/`#22`/`#16` 状态）
 - [docs/verification-ios18.md](docs/verification-ios18.md) — 实机验收基线与 4 轨 `NUWABIN1` 数据
 - [docs/llm-build-and-flash.md](docs/llm-build-and-flash.md) — 构建、提取、刷机与排错指南
 - [docs/nuwa-ios18-20x9-display-ui-geometry.md](docs/nuwa-ios18-20x9-display-ui-geometry.md) — `1284×2856` 20:9 UI 几何规格
