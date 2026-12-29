@@ -93,12 +93,14 @@ text_fixups = [
   "dyld_shared_cache_arm64e.27,5e914b8,0ad7a3703daa4a40,0000000000004540",
   # D64AP (22G100) SpringBoard!SBAppSwitcherSettings._spacingBetweenLeadingEdgeAndIcon[19]: 36.0 pt -> 24.0 pt
   "dyld_shared_cache_arm64e.29,af9bb0,0000000000004240,0000000000003840",
-  # D64AP (22G100) CameraUI: align capabilities with Path B1 still-photo HAL (Iris=0, CTM=0, QualityPrioritization=Speed=1)
+  # D64AP (22G100) CameraUI: align capabilities with Path B1 still-photo HAL (Iris=0, QualityPrioritization=Speed=1; keep CTM=1 for full-width 360x480 BWPreviewStitcherNode)
   "dyld_shared_cache_arm64e.31,69c5228,f403801a,14008052",
-  "dyld_shared_cache_arm64e.31,69c5244,f80300aa,180080d2",
   "dyld_shared_cache_arm64e.31,6a54140,e20300aa,220080d2",
   # D64AP (22G100) AVFCapture: bypass _po_photoSettingsAreValid (return 1, keep errReason NULL at [sp,#0x70])
   "dyld_shared_cache_arm64e.11,260eb14,8516fd97,20008052",
+  # D64AP (22G100) AVFCapture: bypass _mo_momentSettingsAreValid for CTM=1 full-width shutter (both call sites, return 1)
+  "dyld_shared_cache_arm64e.11,2611414,450cfd97,20008052",
+  "dyld_shared_cache_arm64e.11,2611ac0,9a0afd97,20008052",
   # D64AP (22G100) CoreBrightness!_CBU_IsSliderCommitTelemetrySupported: return 0 (prevent NSNumber objectForKey:@"NitsPhysical" SIGABRT without ALS)
   "dyld_shared_cache_arm64e.17,6983b50,28008052,08008052",
   # D64AP (22G100) MediaExperience!_cmsmCopyUpdatedVolumeOperationCategoryForNullDefaultCategory+0x14:
@@ -146,7 +148,8 @@ kernel_args = [
   "ca-free-wakeup=1",
   "camera=1",
   "sensors=2",
-  "baseband=0",
+  "baseband=1",
+  "bb-glink=1",
   "nuwa-screen-sleep=1",
   "nuwa-panel-sleep=1",
 ]

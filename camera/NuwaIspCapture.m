@@ -200,7 +200,7 @@ static void nuwa_live_stop_if_owner(const void *owner) {
     os_unfair_lock_unlock(&gLiveLock);
 }
 
-static inline const uint8_t *nuwa_live_latest_src(void) {
+static inline const uint8_t *nuwa_live_latest_src_ex(uint32_t *outW, uint32_t *outH, uint32_t *outStride, uint32_t *outBayer) {
     if (!gLiveRawBuf) return NULL;
     size_t ctrlOff = 0u, slotStride = 0u;
     if (gLiveRawSize >= 0x1FE0010u) {
@@ -213,25 +213,37 @@ static inline const uint8_t *nuwa_live_latest_src(void) {
         ctrlOff = 0xFF0000u;
         slotStride = 0x800000u;
     }
+    uint32_t bayer = gLiveBayerOrder;
+    uint32_t sw = gLiveW, sh = gLiveH, sstr = gLiveStride;
+    const uint8_t *src = gLiveRawBuf;
     if (ctrlOff) {
         const uint32_t *ctrl = (const uint32_t *)(gLiveRawBuf + ctrlOff);
         if (ctrl[0] == 0x4E574332u) {
             uint32_t slot = __atomic_load_n(&ctrl[1], __ATOMIC_ACQUIRE) & 1u;
-            gLiveBayerOrder = __atomic_load_n(&ctrl[3], __ATOMIC_RELAXED);
-            return gLiveRawBuf + (size_t)slot * slotStride;
+            bayer = __atomic_load_n(&ctrl[3], __ATOMIC_RELAXED);
+            gLiveBayerOrder = bayer;
+            if (bayer == 1u) {
+                sw = 4080u; sh = 2296u; sstr = 5104u;
+            } else {
+                sw = 3264u; sh = 1836u; sstr = 4080u;
+            }
+            src = gLiveRawBuf + (size_t)slot * slotStride;
         }
     }
-    return gLiveRawBuf;
+    if (outW) *outW = sw;
+    if (outH) *outH = sh;
+    if (outStride) *outStride = sstr;
+    if (outBayer) *outBayer = bayer;
+    return src;
 }
 static void nuwa_live_fill_nv12_ex(uint8_t *yPlane, size_t yStride, uint8_t *uvPlane, size_t uvStride,
                                    uint32_t w, uint32_t h, bool tenBit, bool videoRange, bool stillOnly) {
-    const uint8_t *src = nuwa_live_latest_src();
-    const uint32_t srcStride = gLiveStride;
-    const uint32_t srcW = gLiveW, srcH = gLiveH;
+    uint32_t srcW = 0u, srcH = 0u, srcStride = 0u, bayer = 0u;
+    const uint8_t *src = nuwa_live_latest_src_ex(&srcW, &srcH, &srcStride, &bayer);
     if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u || srcH < 4u) return;
-    const uint32_t sIdx = (gLiveSensor < 4u) ? gLiveSensor : 1u;
-    const FuxiBayerOrder order = (gLiveBayerOrder == 1u) ? FUXI_BAYER_GRBG : FUXI_BAYER_BGGR;
-    const bool flip180 = (gLiveBayerOrder == 0u); /* Front OV32C mounted inverted */
+    const uint32_t sIdx = (bayer == 1u) ? 3u : 1u;
+    const FuxiBayerOrder order = (bayer == 1u) ? FUXI_BAYER_GRBG : FUXI_BAYER_BGGR;
+    const bool flip180 = (bayer == 0u); /* Front OV32C mounted inverted */
     const uint32_t n = gLiveAwbFrame++;
     if (stillOnly || (n & 7u) == 0u || !gLiveAwb[sIdx].valid) {
         fuxi_isp_awb_update(&gLiveAwb[sIdx], src, srcW, srcH, srcStride, sIdx, order);
@@ -247,13 +259,12 @@ static void nuwa_live_fill_nv12_ex(uint8_t *yPlane, size_t yStride, uint8_t *uvP
     }
 }
 static void nuwa_live_fill_bgra(uint8_t *base, size_t stride, uint32_t w, uint32_t h) {
-    const uint8_t *src = nuwa_live_latest_src();
-    const uint32_t srcStride = gLiveStride;
-    const uint32_t srcW = gLiveW, srcH = gLiveH;
+    uint32_t srcW = 0u, srcH = 0u, srcStride = 0u, bayer = 0u;
+    const uint8_t *src = nuwa_live_latest_src_ex(&srcW, &srcH, &srcStride, &bayer);
     if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u || srcH < 4u) return;
-    const uint32_t sIdx = (gLiveSensor < 4u) ? gLiveSensor : 1u;
-    const FuxiBayerOrder order = (gLiveBayerOrder == 1u) ? FUXI_BAYER_GRBG : FUXI_BAYER_BGGR;
-    const bool flip180 = (gLiveBayerOrder == 0u);
+    const uint32_t sIdx = (bayer == 1u) ? 3u : 1u;
+    const FuxiBayerOrder order = (bayer == 1u) ? FUXI_BAYER_GRBG : FUXI_BAYER_BGGR;
+    const bool flip180 = (bayer == 0u);
     if (!gLiveAwb[sIdx].valid) {
         fuxi_isp_awb_update(&gLiveAwb[sIdx], src, srcW, srcH, srcStride, sIdx, order);
     }
