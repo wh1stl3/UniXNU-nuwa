@@ -5,7 +5,7 @@
 ## 镜像与构建基线
 
 - 目标机型：Xiaomi 13 Pro (`nuwa` / `SM8550`)，OS：`ios-18.6.2-22G100`（`iPhone14,3` / `D64AP`），槽位：仅 `slot b`（`<nuwa-serial>`）
-- 当前干净镜像：`.cache/vendor_boot_ios18_ifpc_appleid_nacd.img`（`100,663,296 B`，SHA-256 `0cf4b14d7f1af0ea3fa328c38cf5b5f9eb1718bf0f92a56158ebccaf48cfd3b8`）
+- 当前干净镜像：`.cache/vendor_boot_ios18_ifpc_appleid_nacd.img`（`100,663,296 B`，SHA-256 `3449d470f86ab4b9d4951ebac59a1f091bff40de49c8b1fcb27ea7bf28e613f8`）
 - GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（`6e484f5` + PR `#138` + 完整 7 站点 `0006` A740 `WMW+WFI`，`CDHash=486b121a23f25a751a79b175cefc8886016a2cfa`，`OVERLAY_OK entries=40 mach_o_cdhashes=13`）
 
 ## 核心子系统基线

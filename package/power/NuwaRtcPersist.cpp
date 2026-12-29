@@ -66,7 +66,7 @@ inline void rawMmioWrite32(volatile uint8_t *base, uint32_t offset, uint32_t val
 	*reg = value;
 }
 
-static void samplePmk8550Rtc(void) {
+static void samplePmk8550Rtc(bool setCalendar) {
 	IODeviceMemory *coreMem = IODeviceMemory::withRange(kSpmiCoreBase, kSpmiCoreSize);
 	IODeviceMemory *obsMem = IODeviceMemory::withRange(kSpmiObserverBase, kSpmiObserverSize);
 	IOMemoryMap *coreMap = coreMem ? coreMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
@@ -164,10 +164,14 @@ static void samplePmk8550Rtc(void) {
 
 	__atomic_store_n(&nuwa_rtc_raw, s1, __ATOMIC_RELEASE);
 	if (s1 > 1577836800U) {
-		clock_set_calendar_microtime(static_cast<clock_sec_t>(s1), 0);
+		if (setCalendar) {
+			clock_set_calendar_microtime(static_cast<clock_sec_t>(s1), 0);
+		}
 		__atomic_store_n(&nuwa_rtc_status, 0, __ATOMIC_RELEASE);
 	} else if (s1 > 0U) {
-		clock_set_calendar_microtime(static_cast<clock_sec_t>(kRtcEpochBase + static_cast<uint64_t>(s1)), 0);
+		if (setCalendar) {
+			clock_set_calendar_microtime(static_cast<clock_sec_t>(kRtcEpochBase + static_cast<uint64_t>(s1)), 0);
+		}
 		__atomic_store_n(&nuwa_rtc_status, 2, __ATOMIC_RELEASE);
 	} else {
 		__atomic_store_n(&nuwa_rtc_status, 1, __ATOMIC_RELEASE);
@@ -220,7 +224,7 @@ static bool writeOffsetFile(const uint8_t in[NUWA_RTC_RECORD_BYTES]) {
 static void rtcPersistThread(void *, wait_result_t) {
 	thread_set_thread_name(current_thread(), "nuwa-rtc-persist");
 
-	samplePmk8550Rtc();
+	samplePmk8550Rtc(true);
 
 	// Wait for Data volume mount and PMK8550 read-only RTC raw sample
 	for (unsigned i = 0; i < 120u; ++i) {
@@ -253,7 +257,7 @@ static void rtcPersistThread(void *, wait_result_t) {
 	for (;;) {
 		IOSleep(polls < 15u ? 2000u : 30000u);
 		++polls;
-		samplePmk8550Rtc();
+		samplePmk8550Rtc(false);
 		if (__atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) <= 0) continue;
 		const uint32_t raw = __atomic_load_n(&nuwa_rtc_raw, __ATOMIC_RELAXED);
 		if (raw == 0u) continue;
