@@ -140,3 +140,4 @@ nuwa-connectivity-tg-isolation.patch
 nuwa-perf-strip-dev-overhead.patch
 nuwa-arm64-tlbirange.patch
 nuwa-addon-digest-fastpath.patch
+nuwa-bindfs-volattr-lsd.patch

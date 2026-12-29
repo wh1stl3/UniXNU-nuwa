@@ -52,6 +52,11 @@ int main(void) {
     assert(!nuwa_ufs_dme_val_ok(0xffffffffu));
     assert(!nuwa_ufs_dme_val_ok(0xffff0001u));
     assert(nuwa_ufs_dme_val_ok(5u));
+    assert(nuwa_ufs_pwr_prefix(1u, 0x44u, 0) == 'H'); /* FASTAUTO TX */
+    assert(nuwa_ufs_pwr_prefix(1u, 0x44u, 1) == 'H'); /* FASTAUTO RX */
+    assert(nuwa_ufs_pwr_prefix(1u, 0x55u, 0) == 'P'); /* SLOWAUTO TX */
+    assert(nuwa_ufs_pwr_prefix(1u, 0x55u, 1) == 'P'); /* SLOWAUTO RX */
+    assert(nuwa_ufs_pwr_prefix(1u, 0x00u, 0) == '?');
     char small[16];
     int sn = nuwa_ufs_format_ufs2_line(small, sizeof(small), &lk, wb, v);
     assert(sn == 15 && small[15] == '\0');

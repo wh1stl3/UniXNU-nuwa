@@ -76,8 +76,8 @@ static inline const char *nuwa_ufs_hs_series_str(uint32_t valid, uint32_t series
 static inline char nuwa_ufs_pwr_prefix(uint32_t valid, uint32_t pwr_mode, int is_rx) {
     if (!valid) return '?';
     uint32_t m = is_rx ? ((pwr_mode >> 4) & 0xfu) : (pwr_mode & 0xfu);
-    if (m == 1u) return 'H'; /* FAST / HS */
-    if (m == 2u) return 'P'; /* SLOW / PWM */
+    if (m == 1u || m == 4u) return 'H'; /* FAST_MODE / FASTAUTO_MODE (HS) */
+    if (m == 2u || m == 5u) return 'P'; /* SLOW_MODE / SLOWAUTO_MODE (PWM) */
     return '?';
 }
 

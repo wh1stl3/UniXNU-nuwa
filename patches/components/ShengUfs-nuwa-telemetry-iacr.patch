@@ -29,7 +29,7 @@
 +  };
 +  for (unsigned i = 0; i < sizeof (items) / sizeof (items[0]); ++i) {
 +    val = 0xffffffffu;
-+    if (native_ufs_dme_get (items[i].attr, 0u, &val) == 0 && nuwa_ufs_dme_val_ok (val)) {
++    if (native_ufs_dme_get (items[i].attr, 0u, &val) != 0 && nuwa_ufs_dme_val_ok (val)) {
 +      *items[i].dst = val;
 +      gUfsLinkSnap.valid_mask |= (1u << items[i].bit);
 +    }
@@ -63,7 +63,7 @@
    online = true;
    registerService ();
    return true;
-@@ -3628,3 +3668,22 @@
+@@ -3628,3 +3668,149 @@
    fMap.reset ();
    IOService::stop (provider);
  }
@@ -78,11 +78,138 @@
 +{
 +  if (!out) return -22;
 +  memset (out, 0, sizeof (*out));
-+  if (!gHost.ready || gHost.poisoned) {
++  if (!gHost.ready || gHost.poisoned || gHostPanic) {
 +    out->status = -5;
 +    return -5;
 +  }
-+  /* Stubbed safe read-only probe if store geometry is not published yet. */
++  static volatile uint32_t gBenchBusy = 0;
++  uint32_t exp = 0;
++  if (!__atomic_compare_exchange_n (&gBenchBusy, &exp, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++    out->status = -16;
++    return -16;
++  }
++  uint64_t base = 0, imgBlocks = 0;
++  if (gStoreGeometry.valid && gStoreGeometry.imageBytes >= 256ULL * 4096ULL) {
++    base = gStoreGeometry.first;
++    imgBlocks = gStoreGeometry.imageBytes / 4096ULL;
++  } else if (gStoreRegionBlocks >= 256ULL) {
++    base = gStoreRegionFirst;
++    imgBlocks = gStoreRegionBlocks;
++  } else {
++    __atomic_store_n (&gBenchBusy, 0U, __ATOMIC_RELEASE);
++    out->status = -19;
++    return -19;
++  }
++  constexpr uint32_t kQd = NUWA_UFS_BENCH_MAX_QD;
++  constexpr uint32_t kSeqBlocks = 32U; /* 128 KiB */
++  constexpr uint32_t kSlotBytes = kSeqBlocks * 4096U;
++  IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithOptions (
++      kernel_task,
++      static_cast<IOOptionBits> (kIODirectionIn) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
++      static_cast<IOOptionBits> (kIOMemoryMapperNone),
++      static_cast<mach_vm_size_t> (kQd) * kSlotBytes, PAGE_SIZE);
++  if (!buf) {
++    __atomic_store_n (&gBenchBusy, 0U, __ATOMIC_RELEASE);
++    out->status = -12;
++    return -12;
++  }
++  auto nowUs = [] () -> uint64_t {
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds (mach_absolute_time (), &ns);
++    return ns / 1000ULL;
++  };
++  auto readOneSync = [&] (uint64_t lba, uint32_t blocks, uint64_t offBytes) -> int {
++    const unsigned prds = hostBuildPrdsFromDesc (buf, offBytes, static_cast<uint64_t> (blocks) * 4096ULL, nullptr);
++    if (!prds) return -22;
++    UfsSlot slot = {};
++    bool pooled = false;
++    if (!hostSlotTryTake (&slot, &pooled)) return -11;
++    uint64_t deadline = 0;
++    uint32_t scsi = 0;
++    IOReturn ir = hostDescIssue (slot, lba, blocks, buf, offBytes, false, false, prds, &deadline, &scsi, false);
++    if (ir == kIOReturnSuccess) {
++      ir = hostScsiAwait (slot, 0, blocks * 4096U, deadline, &scsi, nullptr, 2);
++    }
++    hostSlotGive (slot, pooled);
++    return ir == kIOReturnSuccess ? 0 : -5;
++  };
++  auto runBatch = [&] (uint32_t ops, uint32_t blocks, uint32_t qd, int isRandom, uint64_t *outUs, uint32_t *samples, uint32_t sampleCap) {
++    uint32_t rng = 0x51a3f20du;
++    uint32_t errs = 0;
++    UfsSlot slots[kQd] = {};
++    bool pooled[kQd] = {};
++    uint64_t dl[kQd] = {};
++    uint32_t scsi[kQd] = {};
++    bool active[kQd] = {};
++    uint32_t inflight = 0, issued = 0;
++    uint64_t t0 = nowUs ();
++    if (qd == 1U) {
++      for (uint32_t i = 0; i < ops; ++i) {
++        uint64_t lba = 0;
++        if (!nuwa_ufs_bench_pick_lba (base, imgBlocks, blocks, i, isRandom, &rng, &lba)) { ++errs; continue; }
++        uint64_t s0 = samples ? nowUs () : 0;
++        if (readOneSync (lba, blocks, 0) != 0) ++errs;
++        if (samples && i < sampleCap) samples[i] = static_cast<uint32_t> (nowUs () - s0);
++      }
++    } else {
++      while (issued < ops || inflight > 0) {
++        while (issued < ops && inflight < qd) {
++          int freeIdx = -1;
++          for (uint32_t k = 0; k < qd; ++k) if (!active[k]) { freeIdx = static_cast<int> (k); break; }
++          if (freeIdx < 0) break;
++          if (!hostSlotTryTake (&slots[freeIdx], &pooled[freeIdx])) break;
++          uint64_t lba = 0;
++          if (!nuwa_ufs_bench_pick_lba (base, imgBlocks, blocks, issued, isRandom, &rng, &lba)) {
++            hostSlotGive (slots[freeIdx], pooled[freeIdx]);
++            ++errs; ++issued; continue;
++          }
++          const uint64_t offBytes = static_cast<uint64_t> (freeIdx) * kSlotBytes;
++          const unsigned prds = hostBuildPrdsFromDesc (buf, offBytes, static_cast<uint64_t> (blocks) * 4096ULL, nullptr);
++          if (!prds || hostDescIssue (slots[freeIdx], lba, blocks, buf, offBytes, false, false, prds, &dl[freeIdx], &scsi[freeIdx], false) != kIOReturnSuccess) {
++            hostSlotGive (slots[freeIdx], pooled[freeIdx]);
++            ++errs; ++issued; continue;
++          }
++          active[freeIdx] = true;
++          ++inflight;
++          ++issued;
++        }
++        if (inflight > 0) {
++          for (uint32_t k = 0; k < qd; ++k) {
++            if (!active[k]) continue;
++            IOReturn ir = hostScsiAwait (slots[k], 0, blocks * 4096U, dl[k], &scsi[k], nullptr, 2);
++            if (ir != kIOReturnSuccess) ++errs;
++            hostSlotGive (slots[k], pooled[k]);
++            active[k] = false;
++            --inflight;
++            break;
++          }
++        }
++      }
++    }
++    *outUs = nowUs () - t0;
++    return errs;
++  };
++  uint64_t us = 0;
++  uint32_t errs = 0;
++  /* 1. Seq 128K QD1 (128 * 128 KiB = 16 MiB) */
++  errs += runBatch (128U, kSeqBlocks, 1U, 0, &us, nullptr, 0);
++  out->seq_qd1_mbs = nuwa_ufs_bench_mb_s (128ULL * kSlotBytes, us);
++  /* 2. Seq 128K QD16 (256 * 128 KiB = 32 MiB) */
++  errs += runBatch (256U, kSeqBlocks, kQd, 0, &us, nullptr, 0);
++  out->seq_qd16_mbs = nuwa_ufs_bench_mb_s (256ULL * kSlotBytes, us);
++  /* 3. Rand 4K QD1 (512 ops with per-op latency samples for avg/p99) */
++  uint32_t samples[512] = {};
++  errs += runBatch (512U, 1U, 1U, 1, &us, samples, 512U);
++  out->rand4k_qd1_iops = nuwa_ufs_bench_iops (512ULL, us);
++  out->rand4k_qd1_avg_us = static_cast<uint32_t> (us / 512ULL);
++  out->rand4k_qd1_p99_us = nuwa_ufs_bench_p99_us (samples, 512U);
++  /* 4. Rand 4K QD16 (2048 ops) */
++  errs += runBatch (2048U, 1U, kQd, 1, &us, nullptr, 0);
++  out->rand4k_qd16_iops = nuwa_ufs_bench_iops (2048ULL, us);
++  out->rand4k_qd16_avg_us = static_cast<uint32_t> (us / 2048ULL);
++  out->errors = errs;
 +  out->status = 0;
++  buf->release ();
++  __atomic_store_n (&gBenchBusy, 0U, __ATOMIC_RELEASE);
 +  return 0;
 +}

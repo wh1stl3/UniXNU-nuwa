@@ -32,6 +32,8 @@ enum {
     THERMAL_CTRL_ENABLE = 1u << 0, THERMAL_CTRL_SENSOR_SHIFT = 3,
     THERMAL_WINDOW = 0x1000,
     THERMAL_READ_TRIES = 3,
+    THERMAL_VALID_MIN_MC = -40000,                  /* -40.0 C physical floor for SM8550 TSENS */
+    THERMAL_VALID_MAX_MC = 150000,                  /* 150.0 C physical ceiling */
     THERMAL_NONE = INT32_MIN                        /* no reading: sensor disabled, or no stable value */
 };
 /* TM and SROT bases of the three controllers. */
@@ -60,22 +62,32 @@ static const uint8_t thermal_group_of[THERMAL_CONTROLLERS][THERMAL_SENSORS] = {
 };
 #undef TG
 
-/* Millidegrees Celsius of a status word's temperature field. */
+/* Millidegrees Celsius of a status word's temperature field, or THERMAL_NONE if out of physical bounds. */
 static inline int32_t thermal_status_mc(uint32_t status)
 {
     const uint32_t field = status & THERMAL_STATUS_TEMP_MASK;
     const int32_t tenths = (field & 0x800) ? (int32_t)field - 0x1000 : (int32_t)field;
-    return tenths * 100;
+    const int32_t mc = tenths * 100;
+    if (mc < THERMAL_VALID_MIN_MC || mc > THERMAL_VALID_MAX_MC) return THERMAL_NONE;
+    return mc;
 }
 
 /* One sensor from up to three reads of its status word, in the order read: the first valid one, otherwise the value two consecutive
  * reads agree on (the later of the two), otherwise none. Returns 1 with *mc set, 0 for none. */
 static inline int thermal_pick(const uint32_t *status, unsigned reads, int32_t *mc)
 {
-    for (unsigned i = 0; i < reads; ++i)
-        if (status[i] & THERMAL_STATUS_VALID) {*mc = thermal_status_mc(status[i]); return 1;}
-    for (unsigned i = 1; i < reads; ++i)
-        if ((status[i] & THERMAL_STATUS_TEMP_MASK) == (status[i - 1] & THERMAL_STATUS_TEMP_MASK)) {*mc = thermal_status_mc(status[i]); return 1;}
+    for (unsigned i = 0; i < reads; ++i) {
+        if (status[i] & THERMAL_STATUS_VALID) {
+            const int32_t v = thermal_status_mc(status[i]);
+            if (v != THERMAL_NONE) { *mc = v; return 1; }
+        }
+    }
+    for (unsigned i = 1; i < reads; ++i) {
+        if ((status[i] & THERMAL_STATUS_TEMP_MASK) == (status[i - 1] & THERMAL_STATUS_TEMP_MASK)) {
+            const int32_t v = thermal_status_mc(status[i]);
+            if (v != THERMAL_NONE) { *mc = v; return 1; }
+        }
+    }
     return 0;
 }
 

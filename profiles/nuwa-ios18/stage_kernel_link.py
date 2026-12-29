@@ -10,6 +10,7 @@ from stage_common import (  # noqa: E402
     UPSTREAM_ROOT, assemble_tree, build_env, make_ctx, run_cmd, sha256_file, sync_private_copy,
 )
 from stage_hid_patch import prepare_sheng_hid_input  # noqa: E402
+from net_log_objects import rebuild_net_log_objects  # noqa: E402
 
 
 def main() -> int:
@@ -72,6 +73,8 @@ def main() -> int:
                  "    flips = alt_flips")
     if old_flips in seal_txt:
         seal_script.write_text(seal_txt.replace(old_flips, new_flips, 1), encoding='utf-8')
+
+    rebuild_net_log_objects(obj_dir, ctx.work / 'net-log-leaf', env)
 
     run_cmd(['bash', ctx.tree / 'scripts/build-xnu-4k-baseline.sh'],
             cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-kernel-link.log')

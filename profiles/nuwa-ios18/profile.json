@@ -993,6 +993,10 @@
           "kind": "source"
         },
         {
+          "path": "profiles/nuwa-ios18/net_log_objects.py",
+          "kind": "source"
+        },
+        {
           "path": "patches/components/ShengHidInput-nuwa-edge.patch",
           "kind": "patched-source"
         },
@@ -1030,7 +1034,7 @@
         "--kernelcache",
         "/root/nuwa-ios18-bk/ipsw/22G100/kernelcache.decompressed",
         "--fileset-reference",
-        "../../UniXNU-upstream/out/nuwa/ios-18.6.2-22G100/nuwa_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf",
+        "/root/nuwa-ios18-bk/unixnu-out/nuwa/ios-18.6.2-22G100/nuwa_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf",
         "--output-kernel",
         "{out}/kernel.macho",
         "--output-json",
@@ -1081,9 +1085,9 @@
           }
         },
         {
-          "path": "../../UniXNU-upstream/out/nuwa/ios-18.6.2-22G100/nuwa_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf",
+          "path": "/root/nuwa-ios18-bk/unixnu-out/nuwa/ios-18.6.2-22G100/nuwa_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf",
           "kind": "external",
-          "sha256": "372fcaff569fd25d4a1617418e5b661195ee0693ba67cfb940b96b2f64b222c2",
+          "sha256": "a29d0dee4e59aee23ceb2de1c087a3de9512fab1c7571963842a9862c377489a",
           "origin": "external-input",
           "provenance": {
             "source": "macOS-VM Apple clang 17.0.0 RELEASE LTO fileset reference kernel for xnu-11417.140.69",
@@ -1109,11 +1113,11 @@
         "--board-storage",
         "{node:board-storage}",
         "--data-ramdisk",
-        "../../UniXNU-upstream/out/nuwa/ios-18.6.2-22G100/nuwa_ios18/runtime/data.dbr",
+        ".cache/ios18-runtime/data.dbr",
         "--gpu-addon",
-        "../../UniXNU-upstream/out/nuwa/ios-18.6.2-22G100/nuwa_ios18/runtime/gpuaddon.bin",
+        ".cache/ios18-runtime/gpuaddon.bin",
         "--trust-cache",
-        "../../UniXNU-upstream/out/nuwa/ios-18.6.2-22G100/nuwa_ios18/runtime/owner-trust.bundle",
+        ".cache/ios18-runtime/owner-trust.bundle",
         "--output-payload",
         "{out}/payload.img",
         "--output-packed",
@@ -1159,9 +1163,9 @@
           "path": "dts"
         },
         {
-          "path": "../../UniXNU-upstream/out/nuwa/ios-18.6.2-22G100/nuwa_ios18/runtime/data.dbr",
+          "path": ".cache/ios18-runtime/data.dbr",
           "kind": "external",
-          "sha256": "2bc2abd5635a3c906b5ebf9353768dfcd22e9017a32291ee2b392329a1c9ec5d",
+          "sha256": "bcae1cbd449d84017f757ccaef6359d1d315f479ad67bac2823ad70bffbfc437",
           "origin": "external-input",
           "provenance": {
             "source": "macOS-VM iOS 18.6.2 (22G100) runtime seed builder",
@@ -1170,9 +1174,9 @@
           }
         },
         {
-          "path": "../../UniXNU-upstream/out/nuwa/ios-18.6.2-22G100/nuwa_ios18/runtime/gpuaddon.bin",
+          "path": ".cache/ios18-runtime/gpuaddon.bin",
           "kind": "external",
-          "sha256": "b7a6d705001ac01d55bc9837d70fc012945091b34859b2951d4f3bdec9133d05",
+          "sha256": "90167c92041dceef991c51f31e770d1bff9bf3a47cbf291007a4b2b449c21224",
           "origin": "external-input",
           "provenance": {
             "source": "macOS-VM iOS 18.6.2 (22G100) runtime addon bundle",
@@ -1181,9 +1185,9 @@
           }
         },
         {
-          "path": "../../UniXNU-upstream/out/nuwa/ios-18.6.2-22G100/nuwa_ios18/runtime/owner-trust.bundle",
+          "path": ".cache/ios18-runtime/owner-trust.bundle",
           "kind": "external",
-          "sha256": "ba458f06ee1ddcaf4ea35240f0a6fa6b34adebf10227858bdb7113c4cd439af3",
+          "sha256": "9369c981d90dd2d59033c45d8cdfb25cab515b6f7adf3b4ff834c658adc482e9",
           "origin": "external-input",
           "provenance": {
             "source": "Apple IPSW 22G100 trust caches + macOS-VM owner trust bundle",

@@ -239,6 +239,7 @@ def patch_text(text: str) -> tuple[str, bool]:
     text = _replace_exact(
         text,
         '        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}\n',
+        '        if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,4u,mdp?(mdp[kCtlFlush/4]&0x3u):0u,mach_absolute_time());\n'
         '        if(latchRequest || bootFlushPending){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}\n',
         'hwVblankTick_bootFlushPending',
     )
@@ -689,6 +690,8 @@ def patch_text(text: str) -> tuple[str, bool]:
         '        if(gopDirectPipeline)tryStageNext();\n'
         '    }\n',
         '        stat(9);note(4,slot,request);noteFlipDelay(request);\n'
+        '        if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,3u,native_legacy_direct[18],(uint64_t)(uint32_t)slot);\n'
+        '        { static uint32_t sFirstSwap=0u; if(!__atomic_exchange_n(&sFirstSwap,1u,__ATOMIC_RELAXED) && &nuwa_boot_timing_mark)nuwa_boot_timing_mark(2u,0u,"first_swap"); }\n'
         '        shadowValid=false;pendingSlot=slot;pendingFp16=isFp16;pendingScaled=dpuScaled;pendingW=sw;pendingH=sh;latchRequest=request;transferred=true;\n'
         '        latchStart=mach_absolute_time();armLatchTimer(true);\n'
         '        if(gopDirectPipeline)tryStageNext();\n'
@@ -825,7 +828,8 @@ def patch_text(text: str) -> tuple[str, bool]:
         text,
         'extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);\n',
         'extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);\n'
-        'extern "C" void nuwa_trace_event_export(uint16_t,uint16_t,uint32_t,uint64_t) __attribute__((weak_import));\n',
+        'extern "C" void nuwa_trace_event_export(uint16_t,uint16_t,uint32_t,uint64_t) __attribute__((weak_import));\n'
+        'extern "C" void nuwa_boot_timing_mark(uint16_t,uint16_t,const char *) __attribute__((weak_import));\n',
         'declare_nuwa_trace_event',
     )
     text = _replace_exact(

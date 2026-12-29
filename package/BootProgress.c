@@ -60,8 +60,9 @@ static void nuwa_bt_mark_daemon_once(int pid, const char *name) {
   static uint32_t seen_mask = 0u;
   static const char *const kDaemons[] = {
     "launchd", "logd", "UserEventAgent", "amfid", "trustd",
-    "containermanagerd", "lsd", "backboardd", "SpringBoard",
-    "installd", "iconservicesagent",
+    "securityd", "containermanagerd", "coreservicesd", "lsd",
+    "mobileactivationd", "wifid", "mediaremoted",
+    "backboardd", "SpringBoard", "iconservicesagent", "installd",
   };
   if (pid == 1) {
     uint32_t bit = 1u << 0;
@@ -77,10 +78,30 @@ static void nuwa_bt_mark_daemon_once(int pid, const char *name) {
       if (!(__atomic_fetch_or(&seen_mask, bit, __ATOMIC_RELAXED) & bit)) {
         char label[NUWA_BT_NAME_LEN];
         snprintf(label, sizeof(label), "exec:%s", kDaemons[i]);
-        uint16_t ph = (i >= 7u) ? NUWA_BT_PHASE_STAGE2 : NUWA_BT_PHASE_STAGE1;
+        uint16_t ph = (i >= 12u) ? NUWA_BT_PHASE_STAGE2 : NUWA_BT_PHASE_STAGE1;
         nuwa_boot_timing_mark(ph, 0u, label);
       }
       return;
+    }
+  }
+}
+
+static void nuwa_bt_mark_stage_once(const char *text) {
+  static uint32_t stage_mask = 0u;
+  if (!text) return;
+  static const struct { const char *needle; const char *label; } kStages[] = {
+    { "SystemOS mount enter", "sysos_mnt_enter" },
+    { "SystemOS mount returned", "sysos_mnt_ret" },
+    { "Data mount enter", "data_mnt_enter" },
+    { "Data mount returned", "data_mnt_ret" },
+    { "temporary watchdog launch policy ready", "wd_policy_ready" },
+  };
+  for (unsigned i = 0u; i < sizeof(kStages) / sizeof(kStages[0]); ++i) {
+    if (strnstr(text, kStages[i].needle, 256u)) {
+      uint32_t bit = 1u << i;
+      if (!(__atomic_fetch_or(&stage_mask, bit, __ATOMIC_RELAXED) & bit)) {
+        nuwa_boot_timing_mark(NUWA_BT_PHASE_STAGE1, 0u, kStages[i].label);
+      }
     }
   }
 }
@@ -715,6 +736,7 @@ void boot_progress_putc(char c) {
 }
 void boot_progress_stage(const char *text) {
   if (&boot_log_startup_stage) boot_log_startup_stage(0, text);
+  if (enabled == 3) nuwa_bt_mark_stage_once(text);
   if (!enabled || !take()) return;
   if (enabled == 3) {
     static unsigned ufs_marked = 0u;
@@ -740,9 +762,11 @@ void boot_progress_stage(const char *text) {
 }
 void boot_progress_process_stage(int pid,const char *name,const char *text) {
   if (&boot_log_startup_stage) boot_log_startup_stage(pid, text);
+  if (enabled == 3 && text && strnstr(text, "exec process signature accepted", 256u)) {
+    nuwa_bt_mark_daemon_once(pid, name);
+  }
   if(!enabled || !take())return;
   if (enabled == 3) {
-    nuwa_bt_mark_daemon_once(pid, name);
     if (pid == 1) bp_bar_step(&display, 380u);
     else if (name && (!strcmp(name, "logd") || !strcmp(name, "UserEventAgent"))) bp_bar_step(&display, 540u);
     else if (name && !strcmp(name, "backboardd")) bp_bar_step(&display, 740u);

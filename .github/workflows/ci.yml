@@ -63,6 +63,10 @@ jobs:
           run_test test_nuwa_perf_thermal_policy_host tests/test_nuwa_perf_thermal_policy_host.c
           run_test test_nuwa_sched_policy_host tests/test_nuwa_sched_policy_host.c
           run_test test_nuwa_baseband_phase1_host tests/test_nuwa_baseband_phase1_host.c package/baseband/NuwaBasebandGate.c package/baseband/NuwaModemQrtr.c package/baseband/NuwaModemRmtfs.c package/baseband/NuwaModemTftp.c -Ipackage/baseband
+          run_test test_nuwa_boot_timing_host tests/test_nuwa_boot_timing_host.c
+          run_test test_nuwa_thermal_probe_host tests/test_nuwa_thermal_probe_host.c
+          run_test test_nuwa_ufs_telemetry_host tests/test_nuwa_ufs_telemetry_host.c
+          python3 -m unittest scripts/tests/test_nuwa_net_log_objects.py
           rm -f /tmp/nuwa_ci_test
 
       - name: Hygiene and privacy checks

@@ -221,7 +221,7 @@
 +							const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
 +							const uint64_t avail_idle = non_avoided_idle_map ? non_avoided_idle_map : idle_map;
 +							if ((uint32_t)processor->cpu_id == (uint32_t)sheng_edge_prime_cpu) {
-+								const bool prime_res = (role < 2u) && gpu_l;
++								const bool prime_res = (role < 3u) && gpu_l;
 +								if ((avail_idle & ~prime_bit) != 0ULL &&
 +								    (dark || nuwa_prime_bg_blocked_k(eff_pri, burst) ||
 +								     (!burst && eff_pri < 37u && role < 2u) || prime_res)) {

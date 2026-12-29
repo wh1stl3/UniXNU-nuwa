@@ -195,7 +195,13 @@ def segment_gestures(evs: list[dict], gap_ms: float = 200.0, tail_ms: float = 55
 def analyze_trace(label: str, doc: dict, seg_gap_ms: float = 200.0, tail_ms: float = 550.0) -> dict:
     evs = doc["traceEvents"]
     cats = Counter(e["cat"] for e in evs)
-    dpu = sorted((e["ts"] for e in evs if e["cat"] == "dpu"))
+    # Only dpu_op1 (retireSwap) marks completed frames; dpu_op3/op4 are auxiliary markers.
+    dpu = sorted(
+        e["ts"] for e in evs
+        if e["cat"] == "dpu" and e.get("name", "dpu_op1") in ("dpu_op1", "dpu")
+    )
+    if not dpu:
+        dpu = sorted(e["ts"] for e in evs if e["cat"] == "dpu")
     all_dts = [(dpu[i] - dpu[i - 1]) / 1000.0 for i in range(1, len(dpu)) if (dpu[i] - dpu[i - 1]) / 1000.0 <= 150.0]
 
     segs = segment_gestures(evs, gap_ms=seg_gap_ms, tail_ms=tail_ms)
@@ -227,14 +233,71 @@ def analyze_trace(label: str, doc: dict, seg_gap_ms: float = 200.0, tail_ms: flo
     for idx, st in per_seg:
         if st["n"] > 0:
             print(f"    seg#{idx}: n={st['n']} avg={st['avg_fps']:.1f}fps p50={st['p50_ms']:.2f}ms max={st['max_ms']:.2f}ms 1x={st['pct_1x']}% 2x={st['pct_2x']}% >=3x={st['pct_3x']}%")
-    # Correlate 2x/3x long frames with nearest prior gpu / cpu_dvfs events
+    # Correlate 2x/3x long frames with gesture phase, cadence spacing, DPU ops, and cpu_dvfs/gpu
     gpu_evs = sorted((e["ts"], e.get("name", ""), e.get("args", {})) for e in evs if e["cat"] == "gpu")
     dvfs_evs = sorted((e["ts"], e.get("name", ""), e.get("args", {})) for e in evs if e["cat"] == "cpu_dvfs")
+    dpu_aux = sorted((e["ts"], e.get("name", ""), e.get("args", {})) for e in evs if e["cat"] == "dpu")
+    dpu_val = [x for x in dpu_aux if "op2" in x[1]]
+    dpu_flip = [x for x in dpu_aux if "op3" in x[1]]
+    dpu_vb = [x for x in dpu_aux if "op4" in x[1]]
+    dpu_ret = [x for x in dpu_aux if ("op1" in x[1]) or (not ("op2" in x[1] or "op3" in x[1] or "op4" in x[1]))]
+    if dpu_val or dpu_flip or dpu_vb:
+        dpu = [x[0] for x in dpu_ret]
+        all_dts = [(dpu[i] - dpu[i - 1]) / 1000.0 for i in range(1, len(dpu)) if (dpu[i] - dpu[i - 1]) / 1000.0 <= 150.0]
+        res["all"] = summarize_deltas(all_dts)
+        first_dts = []
+        repeat_dts = []
+        per_seg = []
+        for idx, (s, e) in enumerate(segs):
+            sd = [t for t in dpu if s <= t <= e]
+            deltas = [(sd[i] - sd[i - 1]) / 1000.0 for i in range(1, len(sd)) if (sd[i] - sd[i - 1]) / 1000.0 <= 150.0]
+            per_seg.append((idx + 1, summarize_deltas(deltas)))
+            if idx == 0:
+                first_dts.extend(deltas)
+            else:
+                repeat_dts.extend(deltas)
+        res["first"] = summarize_deltas(first_dts)
+        res["repeat"] = summarize_deltas(repeat_dts)
+
+    # Touch segment bounds (first_touch, last_touch) for phase classification
+    touch_ts = sorted(e["ts"] for e in evs if e["cat"] == "touch")
+    touch_spans = []
+    if touch_ts:
+        ts0 = prev = touch_ts[0]
+        for tt in touch_ts[1:]:
+            if (tt - prev) / 1000.0 > seg_gap_ms:
+                touch_spans.append((ts0, prev))
+                ts0 = tt
+            prev = tt
+        touch_spans.append((ts0, prev))
+
+    def classify_phase(t_us: float) -> str:
+        for ts0, ts1 in touch_spans:
+            if ts0 <= t_us <= ts1 + tail_ms * 1000.0:
+                rel_ms = (t_us - ts0) / 1000.0
+                dur_ms = (ts1 - ts0) / 1000.0
+                if rel_ms <= 50.0:
+                    return "start_50ms"
+                if rel_ms <= dur_ms:
+                    return "active_drag"
+                if rel_ms <= dur_ms + 350.0:
+                    return "inertia_mid"
+                return "inertia_tail"
+        return "outside"
+
+    phase_counts = Counter()
+    cause_counts = Counter()
+    steady_slow_idx = []
     slow_frames = []
     for i in range(1, len(dpu)):
         dt_ms = (dpu[i] - dpu[i - 1]) / 1000.0
         if 9.5 < dt_ms <= 150.0:
             t_cur = dpu[i]
+            t_prev = dpu[i - 1]
+            phase = classify_phase(t_cur)
+            phase_counts[phase] += 1
+            if phase in ("active_drag", "inertia_mid"):
+                steady_slow_idx.append(i)
             g_last = None
             for gt, gn, ga in gpu_evs:
                 if gt <= t_cur:
@@ -247,12 +310,39 @@ def analyze_trace(label: str, doc: dict, seg_gap_ms: float = 200.0, tail_ms: flo
                     d_last = (round((t_cur - dt_ts) / 1000.0, 1), dn, da)
                 else:
                     break
-            slow_frames.append((round(dt_ms, 2), g_last, d_last))
+            cause = "unknown"
+            if dpu_val and dpu_flip:
+                f_in = [x for x in dpu_flip if t_prev <= x[0] <= t_cur]
+                v_in = [x for x in dpu_val if t_prev <= x[0] <= t_cur]
+                vb_in = [x for x in dpu_vb if t_prev <= x[0] <= t_cur]
+                max_fw = max((x[2].get("arg0", 0) for x in f_in), default=0)
+                if max_fw >= 6000:
+                    cause = "gpu_fence_late"
+                elif not v_in:
+                    cause = "ca_cpu_late"
+                elif f_in and vb_in:
+                    f_t = f_in[-1][0]
+                    near_vb = min(abs(f_t - x[0]) / 1000.0 for x in vb_in)
+                    cause = "phase_miss_te" if near_vb <= 1.2 else "other_dpu"
+                else:
+                    cause = "other_dpu"
+                cause_counts[cause] += 1
+            slow_frames.append((round(dt_ms, 2), phase, cause, g_last, d_last))
     if slow_frames:
+        spacing = Counter(
+            steady_slow_idx[k] - steady_slow_idx[k - 1]
+            for k in range(1, len(steady_slow_idx))
+            if 1 <= (steady_slow_idx[k] - steady_slow_idx[k - 1]) <= 40
+        )
+        print(f"  SLOW_FRAMES(9.5..150ms): count={len(slow_frames)} phases={dict(phase_counts)}")
+        if cause_counts:
+            print(f"  SLOW_CAUSES: {dict(cause_counts)}")
+        if spacing:
+            print(f"  STEADY_2X_SPACING_TOP8: {spacing.most_common(8)}")
         top_slow = sorted(slow_frames, key=lambda x: x[0], reverse=True)[:5]
-        print(f"  SLOW_FRAMES(9.5..150ms): count={len(slow_frames)} top5:")
-        for dt_ms, gl, dl in top_slow:
-            print(f"    dt={dt_ms:.2f}ms gpu={gl} dvfs={dl}")
+        print("  top5:")
+        for dt_ms, ph, cu, gl, dl in top_slow:
+            print(f"    dt={dt_ms:.2f}ms phase={ph} cause={cu} gpu={gl} dvfs={dl}")
     return res
 
 

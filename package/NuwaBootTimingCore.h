@@ -91,6 +91,7 @@ static inline int nuwa_bt_format_table(const struct nuwa_bt_table *t, char *buf,
     uint64_t prev_cnt = t->epoch_cntpct;
     uint64_t s1_end_ms = 0ULL;
     uint64_t s2_end_ms = 0ULL;
+    uint64_t first_swap_ms = 0ULL;
     for (uint32_t i = 0u; i < n && off + 1u < cap; ++i) {
         const struct nuwa_bt_entry *e = &t->entries[i];
         uint64_t soc_ms = nuwa_bt_ticks_to_ms(e->cntpct, t->cntfrq);
@@ -101,8 +102,17 @@ static inline int nuwa_bt_format_table(const struct nuwa_bt_table *t, char *buf,
                              ? nuwa_bt_ticks_to_ms(e->cntpct - prev_cnt, t->cntfrq)
                              : 0ULL;
         prev_cnt = e->cntpct;
-        if (e->phase == NUWA_BT_PHASE_STAGE1) s1_end_ms = soc_ms;
-        if (e->phase == NUWA_BT_PHASE_STAGE2) s2_end_ms = soc_ms;
+        if (t->handoff_idx != 0u) {
+            if (i + 1u == t->handoff_idx) s1_end_ms = soc_ms;
+        } else if (e->phase == NUWA_BT_PHASE_STAGE1) {
+            s1_end_ms = soc_ms;
+        }
+        if (e->phase == NUWA_BT_PHASE_STAGE2) {
+            s2_end_ms = soc_ms;
+            if (first_swap_ms == 0ULL && strcmp(e->name, "first_swap") == 0) {
+                first_swap_ms = soc_ms;
+            }
+        }
 
         uint64_t ss, sf, xs, xf, ds, df;
         nuwa_bt_ms_to_ds(soc_ms, &ss, &sf);
@@ -119,7 +129,8 @@ static inline int nuwa_bt_format_table(const struct nuwa_bt_table *t, char *buf,
     }
     if (off + 1u < cap) {
         uint64_t s1s, s1f, s2s, s2f;
-        uint64_t s2_dur_ms = (s2_end_ms >= s1_end_ms) ? (s2_end_ms - s1_end_ms) : 0ULL;
+        uint64_t s2_target_ms = (first_swap_ms != 0ULL) ? first_swap_ms : s2_end_ms;
+        uint64_t s2_dur_ms = (s2_target_ms >= s1_end_ms) ? (s2_target_ms - s1_end_ms) : 0ULL;
         nuwa_bt_ms_to_ds(s1_end_ms, &s1s, &s1f);
         nuwa_bt_ms_to_ds(s2_dur_ms, &s2s, &s2f);
         w = snprintf(buf + off, cap - off,
