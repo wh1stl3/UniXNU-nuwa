@@ -22,7 +22,7 @@ ENTRY_FMT = "<IIQQ"
 TRUST_HDR_FMT = "<I"
 
 
-def macho_cdhash_4k(raw: bytes) -> bytes:
+def macho_cdhash(raw: bytes, expected_pagesize: int | None = None) -> tuple[bytes, int]:
     if len(raw) < 32 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
         raise ValueError("Not a 64-bit Mach-O binary")
     ncmds = struct.unpack_from("<I", raw, 16)[0]
@@ -46,7 +46,11 @@ def macho_cdhash_4k(raw: bytes) -> bytes:
             cmagic, clen = struct.unpack_from(">II", sb, soff)
             if cmagic != 0xFADE0C02:
                 raise ValueError(f"Bad CodeDirectory magic {cmagic:#x}")
-            return hashlib.sha256(sb[soff : soff + clen]).digest()[:20]
+            page_shift = sb[soff + 39]
+            page_size = 1 << page_shift
+            if expected_pagesize is not None and page_size != expected_pagesize:
+                raise ValueError(f"CodeDirectory pageSize={page_size} != expected {expected_pagesize}")
+            return hashlib.sha256(sb[soff : soff + clen]).digest()[:20], page_size
     raise ValueError("No CodeDirectory slot found")
 
 
@@ -78,17 +82,72 @@ def verify_ngpuadd2(data: bytes) -> list[str]:
     return names
 
 
+def _valid_trust_bundle(data: bytes) -> bool:
+    if len(data) < 4:
+        return False
+    count = struct.unpack_from("<I", data, 0)[0]
+    if not 0 < count <= 128 or len(data) < 4 + 4 * count:
+        return False
+    for index in range(count):
+        start = struct.unpack_from("<I", data, 4 + 4 * index)[0]
+        end = struct.unpack_from("<I", data, 8 + 4 * index)[0] if index + 1 < count else len(data)
+        if start < 4 + 4 * count or (start & 3) or end > len(data) or end - start < 24:
+            return False
+        if struct.unpack_from("<I", data, start)[0] != 2:
+            return False
+        entries = struct.unpack_from("<I", data, start + 20)[0]
+        if end - start != 24 + entries * 24:
+            return False
+        for entry in range(entries):
+            at = start + 24 + entry * 24
+            if not 1 <= data[at + 20] <= 4:
+                return False
+            if entry and data[at - 24 : at - 4] >= data[at : at + 20]:
+                return False
+    return True
+
+
+def _extract_bundle_modules_and_hashes(data: bytes) -> tuple[list[bytes], set[bytes]]:
+    if not _valid_trust_bundle(data):
+        raise ValueError("Base owner-trust.bundle failed structural validation")
+    count = struct.unpack_from("<I", data, 0)[0]
+    offsets = [struct.unpack_from("<I", data, 4 + 4 * i)[0] for i in range(count)]
+    modules: list[bytes] = []
+    present: set[bytes] = set()
+    for i in range(count):
+        start = offsets[i]
+        end = offsets[i + 1] if i + 1 < count else len(data)
+        mod = data[start:end]
+        modules.append(mod)
+        entries = struct.unpack_from("<I", mod, 20)[0]
+        for j in range(entries):
+            at = 24 + j * 24
+            present.add(mod[at : at + 20])
+    return modules, present
+
+
 def assemble_trust_bundle(base_trust_bytes: bytes, cdhashes: list[bytes]) -> bytes:
-    # Preserve base trust bundle layout; verify every required CDHash is present (append if missing).
-    out = bytearray(base_trust_bytes)
-    missing = [h for h in cdhashes if h not in out]
-    if missing:
-        raise RuntimeError(
-            "Base owner-trust.bundle is missing required CDHash(es): "
-            + ", ".join(h.hex() for h in missing)
-            + " (update trust cache builder with these hashes)"
-        )
-    return bytes(out)
+    import uuid
+    modules, present = _extract_bundle_modules_and_hashes(base_trust_bytes)
+    missing = sorted({h for h in cdhashes if h not in present})
+    if not missing:
+        return base_trust_bytes
+    identifier = uuid.uuid5(uuid.NAMESPACE_URL, "org.unixnu.nuwa-overlay:" + "".join(h.hex() for h in missing))
+    own_mod = struct.pack("<I16sI", 2, identifier.bytes, len(missing)) + b"".join(
+        h + bytes([2, 0, 0, 0]) for h in missing
+    )
+    all_mods = [own_mod, *modules]
+    if len(all_mods) > 128:
+        raise RuntimeError(f"Trust bundle module count {len(all_mods)} exceeds loader limit 128")
+    cursor = 4 + 4 * len(all_mods)
+    starts = []
+    for m in all_mods:
+        starts.append(cursor)
+        cursor += len(m)
+    out = struct.pack(f"<{1 + len(all_mods)}I", len(all_mods), *starts) + b"".join(all_mods)
+    if not _valid_trust_bundle(out):
+        raise RuntimeError("Assembled owner-trust.bundle failed DarwinBoot validation")
+    return out
 
 
 def main() -> int:
@@ -117,6 +176,13 @@ def main() -> int:
         "--output-trust",
         default=".cache/ios18-runtime/owner-trust.bundle",
         help="Output owner-trust.bundle path",
+    )
+    ap.add_argument(
+        "--pagesize",
+        type=int,
+        choices=(4096, 16384),
+        default=None,
+        help="Optional expected Mach-O CodeDirectory pageSize (4096 or 16384)",
     )
     ap.add_argument("--dry-run", action="store_true", help="Validate manifest & sources only")
     args = ap.parse_args()
@@ -167,7 +233,7 @@ def main() -> int:
                 raise SystemExit("air-cache.nmpack is empty!")
 
         if item.get("sign_cdhash", False):
-            cdh = macho_cdhash_4k(raw)
+            cdh, _ps = macho_cdhash(raw, expected_pagesize=args.pagesize)
             expected_cdh = item.get("cdhash")
             if expected_cdh and cdh.hex() != expected_cdh:
                 raise SystemExit(f"CDHash mismatch for {src_path}: got={cdh.hex()} expect={expected_cdh}")

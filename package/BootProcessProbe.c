@@ -155,9 +155,11 @@ void boot_process_snapshot(void) {
 }
 
 extern struct nuwa_pid1_trace_table gNuwaPid1Trace __attribute__((weak_import));
+#if (!defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES) && (!defined(__ARM_16K_PG__) || !__ARM_16K_PG__)
 extern unsigned long cs_native4k_ready_blobs __attribute__((weak_import));
 extern unsigned long cs_native4k_full_blocks __attribute__((weak_import));
 extern uint64_t cs_native4k_bytes __attribute__((weak_import));
+#endif
 
 static int nuwa_pid1_wait_read_frame(void *ctx, uint64_t fp, uint64_t out_pair[2]) {
  (void)ctx;
@@ -244,9 +246,11 @@ static void nuwa_pid1_sample_wait_once(void) {
  proc_rele(p);
 
  if (best_rank >= 0) {
+#if (!defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES) && (!defined(__ARM_16K_PG__) || !__ARM_16K_PG__)
   if (&cs_native4k_ready_blobs) s.cs_blobs = (uint32_t)__atomic_load_n(&cs_native4k_ready_blobs, __ATOMIC_RELAXED);
   if (&cs_native4k_full_blocks) s.cs_blocks = (uint32_t)__atomic_load_n(&cs_native4k_full_blocks, __ATOMIC_RELAXED);
   if (&cs_native4k_bytes) s.cs_bytes = __atomic_load_n(&cs_native4k_bytes, __ATOMIC_RELAXED);
+#endif
   (void)nuwa_pid1_record(&gNuwaPid1Trace, &s);
  }
 }

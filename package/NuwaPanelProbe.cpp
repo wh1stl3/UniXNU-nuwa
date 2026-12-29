@@ -335,7 +335,21 @@ static inline void ltpoAccum(uint64_t nowNs, uint32_t div) {
     }
     gPwrLtpoLastNs = nowNs;
 }
-static IOSimpleLock *gArLock = nullptr;
+static IOSimpleLock *volatile gArLock = nullptr;
+static int gDropEn = 0;
+static int gAllow10 = 0;
+static inline IOSimpleLock *getArLock() {
+    IOSimpleLock *lk = __atomic_load_n(&gArLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOSimpleLock *nlk = IOSimpleLockAlloc();
+    if (!nlk) return nullptr;
+    IOSimpleLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gArLock, &expected, nlk, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return nlk;
+    }
+    IOSimpleLockFree(nlk);
+    return expected;
+}
 static struct nuwa_ltpo_state gLtpoState = {0, 0, 0, 0, 1u, 0u, 0u};
 static int gSysctlPanelHz = 121;
 SYSCTL_INT(_hw, OID_AUTO, unixnu_panel_hz, CTLFLAG_RD, &gSysctlPanelHz, 0, "nuwa panel refresh Hz");
@@ -366,11 +380,11 @@ extern "C" void nuwa_panel_ltpo_snapshot(uint64_t divNs[4], uint32_t *curDiv, ui
     uint64_t nowNs = 0ULL;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     const uint32_t d = __atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED);
-    if (gArLock) {
-        IOSimpleLockLock(gArLock);
+    if (IOSimpleLock *arLk = __atomic_load_n(&gArLock, __ATOMIC_ACQUIRE)) {
+        IOSimpleLockLock(arLk);
         ltpoAccum(nowNs, d);
         if (divNs) for (unsigned i = 0; i < 4; ++i) divNs[i] = gPwrLtpoNs[i];
-        IOSimpleLockUnlock(gArLock);
+        IOSimpleLockUnlock(arLk);
     } else {
         if (divNs) for (unsigned i = 0; i < 4; ++i) divNs[i] = gPwrLtpoNs[i];
     }
@@ -394,22 +408,13 @@ extern "C" void nuwa_panel_sleep_stats(uint32_t *sleeping, uint32_t *inCnt, uint
 /* Fast (< 1 us) INTF_TEAR_AUTOREFRESH_CONFIG divider helper for 120 -> 60 -> 30 Hz static idle drop. */
 extern "C" void nuwa_panel_set_ar_div(uint32_t div) {
     if (nuwa_panel_is_sleeping() || __atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE)) return;
-    static int sDropEn = -1;
-    static int sAllow10 = 0;
-    if (sDropEn < 0) {
-        unsigned v = 0u, m = 0u;
-        PE_parse_boot_argn("nuwa-dpu-idle-drop", &v, sizeof v);
-        PE_parse_boot_argn("nuwa-panel-ltpo-min", &m, sizeof m);
-        sAllow10 = (m == 10u) ? 1 : 0;
-        sDropEn = v ? 1 : 0;
-        nuwa_ltpo_init(&gLtpoState, static_cast<uint32_t>(sAllow10));
-    }
-    if (!sDropEn || !gArLock) return;
+    IOSimpleLock *arLk = __atomic_load_n(&gArLock, __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&gDropEn, __ATOMIC_ACQUIRE) || !arLk) return;
     const uint32_t dbv = nuwa_panel_stats[26];
     const uint64_t nowNs = panelNowNs();
-    IOSimpleLockLock(gArLock);
+    IOSimpleLockLock(arLk);
     gLtpoState.hw_paused = __atomic_load_n(&gPanelArHwPaused, __ATOMIC_RELAXED);
-    uint32_t want = nuwa_ltpo_clamp_div(div, static_cast<uint32_t>(sAllow10));
+    uint32_t want = nuwa_ltpo_clamp_div(div, static_cast<uint32_t>(__atomic_load_n(&gAllow10, __ATOMIC_RELAXED)));
     if (want == NUWA_LTPO_DIV_10HZ && !nuwa_ltpo_auto_bd23_allowed(dbv, 0u)) {
         want = NUWA_LTPO_DIV_30HZ;
     }
@@ -419,26 +424,27 @@ extern "C" void nuwa_panel_set_ar_div(uint32_t div) {
         gLtpoState.cur_div = want;
     }
     panelArWriteLocked(want);
-    IOSimpleLockUnlock(gArLock);
+    IOSimpleLockUnlock(arLk);
 }
 
 extern "C" void nuwa_panel_note_flip(void) {
-    if (nuwa_panel_is_sleeping() || __atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE) || !gArLock) return;
+    IOSimpleLock *arLk = __atomic_load_n(&gArLock, __ATOMIC_ACQUIRE);
+    if (nuwa_panel_is_sleeping() || __atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE) || !arLk) return;
     const uint64_t nowNs = panelNowNs();
-    IOSimpleLockLock(gArLock);
+    IOSimpleLockLock(arLk);
     const uint32_t want = nuwa_ltpo_note_flip(&gLtpoState, nowNs);
     panelArWriteLocked(want);
-    IOSimpleLockUnlock(gArLock);
+    IOSimpleLockUnlock(arLk);
 }
 
 extern "C" void nuwa_panel_touch_wake(void) {
     if (nuwa_panel_is_sleeping() || __atomic_load_n(&gPanelArHwPaused, __ATOMIC_ACQUIRE)) return;
-    if (gArLock) {
+    if (IOSimpleLock *arLk = __atomic_load_n(&gArLock, __ATOMIC_ACQUIRE)) {
         const uint64_t nowNs = panelNowNs();
-        IOSimpleLockLock(gArLock);
+        IOSimpleLockLock(arLk);
         const uint32_t want = nuwa_ltpo_note_touch(&gLtpoState, nowNs);
         panelArWriteLocked(want);
-        IOSimpleLockUnlock(gArLock);
+        IOSimpleLockUnlock(arLk);
     } else if (__atomic_load_n(&gPanelArDiv, __ATOMIC_RELAXED) != 1u) {
         nuwa_panel_set_ar_div(1u);
     }
@@ -661,7 +667,13 @@ extern "C" int nuwa_panel_level(uint32_t level) {
 static void mdpBoostThread(void *, wait_result_t);
 
 extern "C" void sheng_dpu_probe(void) {
-    if (!gArLock) gArLock = IOSimpleLockAlloc();
+    (void)getArLock();
+    unsigned dropV = 0u, ltpoM = 0u;
+    PE_parse_boot_argn("nuwa-dpu-idle-drop", &dropV, sizeof dropV);
+    PE_parse_boot_argn("nuwa-panel-ltpo-min", &ltpoM, sizeof ltpoM);
+    __atomic_store_n(&gAllow10, (ltpoM == 10u) ? 1 : 0, __ATOMIC_RELEASE);
+    nuwa_ltpo_init(&gLtpoState, (ltpoM == 10u) ? 1u : 0u);
+    __atomic_store_n(&gDropEn, dropV ? 1 : 0, __ATOMIC_RELEASE);
     unsigned mode = 0;
     PE_parse_boot_argn("nuwa-panel-hz", &mode, sizeof(mode));
     if (mode == 0u) return;

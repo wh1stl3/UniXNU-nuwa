@@ -842,13 +842,15 @@ extern "C" void nuwa_audio_reboot_quiesce(int atomic_ctx) {
 }
 #endif
 
-void powerDownAmps() {
+bool powerDownAmps() {
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
+    bool ok = true;
     for (unsigned amp = 0; amp < kAmpCount; ++amp) {
         if (!(native_audio_stats[6] & (1 << amp))) continue;
-        runProgram(amp, steps, cs35_power_down_program(steps), run);
+        if (!runProgram(amp, steps, cs35_power_down_program(steps), run)) ok = false;
     }
+    return ok;
 }
 
 bool waitUp(uint32_t ms) {
@@ -882,18 +884,23 @@ bool dspReady() {
 
 bool setupShared() {
     const IOOptionBits shared = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
-    gAudio.control = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, 4096, 4096), OSNoRetain);
+    const size_t page = PAGE_SIZE;
+    auto roundPage = [=](size_t bytes) { return (bytes + page - 1u) & ~(page - 1u); };
+    const size_t ctlBytes = roundPage(4096u);
+    const size_t outBytes = roundPage(kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2u);
+    const size_t inBytes = roundPage(kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2u);
+    gAudio.control = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, ctlBytes, page), OSNoRetain);
     gAudio.outRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
-        kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2, 4096), OSNoRetain);
+        outBytes, page), OSNoRetain);
     gAudio.inRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
-        kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2, 4096), OSNoRetain);
+        inBytes, page), OSNoRetain);
     if (!gAudio.control || !gAudio.outRing || !gAudio.inRing) return false;
     gAudio.ctl = static_cast<ShengAudioControl *>(gAudio.control->getBytesNoCopy());
     gAudio.out = static_cast<int16_t *>(gAudio.outRing->getBytesNoCopy());
     gAudio.in = static_cast<int16_t *>(gAudio.inRing->getBytesNoCopy());
-    memset(gAudio.ctl, 0, 4096);
-    memset(gAudio.out, 0, kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2);
-    memset(gAudio.inRing->getBytesNoCopy(), 0, kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2);
+    memset(gAudio.ctl, 0, ctlBytes);
+    memset(gAudio.out, 0, outBytes);
+    memset(gAudio.inRing->getBytesNoCopy(), 0, inBytes);
     mach_timebase_info_data_t tb;
     clock_timebase_info(&tb);
     ShengAudioControl *c = gAudio.ctl;
@@ -1086,11 +1093,14 @@ bool graphs(uint32_t opcode) {
     return a && c;
 }
 
-void powerUpAmps() {
+bool powerUpAmps() {
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
+    bool ok = true;
     for (unsigned amp = 0; amp < kAmpCount; ++amp)
-        if (native_audio_stats[6] & (1 << amp)) runProgram(amp, steps, cs35_power_up_program(steps), run);
+        if ((native_audio_stats[6] & (1 << amp)) &&
+            !runProgram(amp, steps, cs35_power_up_program(steps), run)) ok = false;
+    return ok;
 }
 
 void startOutput() {
@@ -1122,12 +1132,12 @@ void startOutput() {
         if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {powerDownAmps(); return;}
         IOSleep(5);
         startHaloAmps();
-        if (!gAudio.haloActive) powerUpAmps(); /* only if fallback to bypass occurred */
+        if (!gAudio.haloActive && !powerUpAmps()) {graphs(AR_OP_GRAPH_STOP); (void)powerDownAmps(); return;} /* only if fallback to bypass occurred */
     } else
 #endif
     {
-        powerUpAmps();
-        if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {powerDownAmps(); return;}
+        if (!powerUpAmps()) {(void)powerDownAmps(); return;}
+        if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {(void)powerDownAmps(); return;}
     }
     // The DSP plays the first period at once, so it is the period of the timeline that plays now; the ones queued behind it follow in
     // order.
@@ -1157,6 +1167,12 @@ void startOutput() {
 
 void stopOutput() {
     if (!gAudio.running) return;
+#ifdef NUWA_AUDIO_CS35L41
+    if (gAudio.guardInit) {
+        nuwa_audio_guard_start_fade_out(&gAudio.guard);
+        IOSleep(10);
+    }
+#endif
     gAudio.running = false;
 #ifdef NUWA_AUDIO_CS35L41
     /* Mute & power down amps strictly BEFORE stopping ADSP I2S BCLK/LRCLK (eliminates pop). */
@@ -1167,12 +1183,12 @@ void stopOutput() {
             (void)cs35_halo_pause(&io, &gAudio.halo[amp]);
         }
     } else {
-        powerDownAmps();
+        (void)powerDownAmps();
     }
     graphs(AR_OP_GRAPH_STOP);
 #else
     graphs(AR_OP_GRAPH_STOP);
-    powerDownAmps();
+    (void)powerDownAmps();
 #endif
     if (gAudio.bufferVa) {
         zeroDevice(gAudio.bufferVa, kSlots * kPeriodBytes);

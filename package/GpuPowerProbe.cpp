@@ -681,10 +681,10 @@ void gpuSetActlr() {
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 bool physRead64(uint64_t pa, uint64_t *out) {
-    const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(PAGE_MASK)), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     if (!va) return false;
-    *out = *reinterpret_cast<volatile uint64_t *>(va + (pa & 0xff8));
-    ml_io_unmap(va, 0x1000);
+    *out = *reinterpret_cast<volatile uint64_t *>(va + (pa & uint64_t(PAGE_MASK) & ~uint64_t(7)));
+    ml_io_unmap(va, PAGE_SIZE);
     return true;
 }
 // NativeAdrenoVm::sampleWord's cached reader: one aligned word through the kernel's cacheable physical aperture, so a line a client's
@@ -708,12 +708,12 @@ int cachedRead32(uint64_t pa, uint32_t *value) {
 extern "C" unsigned int pmap_cache_attributes(unsigned int pn);
 extern "C" {volatile uint64_t native_adreno_audit_ticks; volatile uint32_t native_adreno_audit_attr;}
 int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
-    if (!bytes || ((pa | bytes) & 63) || (pa & 0xfff) + bytes > 0x1000 || !pmap_valid_address(pa)) return 1;
+    if (!bytes || ((pa | bytes) & 63) || (pa & uint64_t(PAGE_MASK)) + bytes > PAGE_SIZE || !pmap_valid_address(pa)) return 1;
     const uint64_t began = mach_absolute_time();
-    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(PAGE_MASK)), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     const vm_offset_t cached = phystokv(pa);
-    if (!page || !cached) {if (page) ml_io_unmap(page, 0x1000); return 1;}
-    const vm_offset_t dram = page + vm_offset_t(pa & 0xfff);
+    if (!page || !cached) {if (page) ml_io_unmap(page, PAGE_SIZE); return 1;}
+    const vm_offset_t dram = page + vm_offset_t(pa & uint64_t(PAGE_MASK));
     for (size_t at = 0; at < bytes; at += 64) {
         const volatile uint64_t *c = reinterpret_cast<const volatile uint64_t *>(cached + at);
         const volatile uint64_t *d = reinterpret_cast<const volatile uint64_t *>(dram + at);
@@ -725,13 +725,13 @@ int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
         bool written = true;
         for (unsigned i = 0; i < 8; ++i) if (d[i] != copy[i]) written = false;
         if (written) {
-            if (!*dirty && !native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> 12)) & 0xff);
+            if (!*dirty && !native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> PAGE_SHIFT)) & 0xff);
             ++*dirty;
         } else {
             ++*stale;
         }
     }
-    ml_io_unmap(page, 0x1000);
+    ml_io_unmap(page, PAGE_SIZE);
     native_adreno_audit_ticks += mach_absolute_time() - began;
     return 0;
 }
@@ -926,9 +926,15 @@ extern "C" {
 uint32_t native_gpu_irq[6];
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
                            uint64_t *router) __attribute__((weak));
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak));
 extern volatile uint64_t armcpu_spi_unhandled __attribute__((weak));
 }
 volatile uint32_t gIrqLast, gIrqSeen, gIrqEmpty;
+static uint32_t gBlockedIrqStreak;
+static volatile uint32_t gGpuIrqMasked;
+constexpr uint32_t kGpuFaultIrqMask =
+    (1u << 1) | (1u << 6) | (1u << 7) | (1u << 9) |
+    (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
 static thread_call_t gPreemptCall;
 static void finishPreemption(thread_call_param_t, thread_call_param_t) {
     (void)native_adreno_preempt_irq();
@@ -942,17 +948,26 @@ void gpuIrq(void *) {
     if (ifpcOn) {
         if (ifpcKeepaliveAcquire() != 0) {
             native_gpu_ifpc[8] = native_gpu_ifpc[8] + 1u;
+            if (__atomic_add_fetch(&gBlockedIrqStreak, 1u, __ATOMIC_ACQ_REL) >= 4u && armcpu_spi_mask) {
+                __atomic_store_n(&gGpuIrqMasked, 1u, __ATOMIC_RELEASE);
+                (void)armcpu_spi_mask(332u, true);
+            }
             thread_wakeup(event_t(&gIrqCount));
             return;
         }
         kaHeld = true;
     }
-    if (ifpcOn && sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) {
+    if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) {
         if (kaHeld) (void)ifpcKeepaliveRelease();
         native_gpu_ifpc[8] = native_gpu_ifpc[8] + 1u;
+        if (__atomic_add_fetch(&gBlockedIrqStreak, 1u, __ATOMIC_ACQ_REL) >= 4u && armcpu_spi_mask) {
+            __atomic_store_n(&gGpuIrqMasked, 1u, __ATOMIC_RELEASE);
+            (void)armcpu_spi_mask(332u, true);
+        }
         thread_wakeup(event_t(&gIrqCount));
         return;
     }
+    __atomic_store_n(&gBlockedIrqStreak, 0u, __ATOMIC_RELEASE);
     const uint32_t status = gpuRd(A740_RBBM_INT_0_STATUS);
     if (status) gpuWr(A740_RBBM_INT_CLEAR_CMD, status);
     gIrqLast = status;
@@ -1393,10 +1408,11 @@ int wrapperRound(IOService *svc, int &ok, int &n, IOReturn &err, int &errAt, uin
 extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak));
 extern "C" {char native_gpu_coherence_row[120]; uint32_t native_gpu_coherence[8];}
 bool dramPage(uint64_t pa, uint32_t *out) {
-    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(PAGE_MASK)), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     if (!page) return false;
-    for (unsigned i = 0; i < 1024; ++i) out[i] = reinterpret_cast<const volatile uint32_t *>(page)[i];
-    ml_io_unmap(page, 0x1000);
+    const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(page + vm_offset_t(pa & uint64_t(PAGE_MASK)));
+    for (unsigned i = 0; i < 1024; ++i) out[i] = src[i];
+    ml_io_unmap(page, PAGE_SIZE);
     return true;
 }
 bool gpuCopyPage(uint64_t src, uint64_t dst) {
@@ -1965,27 +1981,52 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     r[0] = r[0] + 1;
     auto fail = [&](uint32_t step, IOReturn status) {r[1] = step; r[2] = uint32_t(status); return status ? status : kIOReturnIOError;};
     if (!ring) return fail(1, kIOReturnBadArgument);
-    const bool ifpcWasEnabled = ifpcFlag(kIfpcFlagEnabled);
-    const bool liveIfpcOrAcd = ifpcFlag(kIfpcFlagWanted) || ifpcWasEnabled ||
+    const bool liveIfpcOrAcd = ifpcFlag(kIfpcFlagWanted) || ifpcFlag(kIfpcFlagEnabled) ||
                                gVoteInputs.enable_ifpc != 0u || gVoteInputs.enable_acd != 0u;
+    bool ifpcWasEnabled = false;
+    bool ifpcWasActive = false;
+    int oobOk = 1;
+    sheng_gpu_restart_gate_result gate = {};
+    if (gIfpc.lock) IOLockLock(gIfpc.lock);
+    ifpcSetFlag(kIfpcFlagRecovering, true);
+    ifpcWasEnabled = ifpcFlag(kIfpcFlagEnabled);
+    ifpcWasActive = ifpcWasEnabled && !ifpcFlag(kIfpcFlagPaused) &&
+                    __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u;
+    if (ifpcWasActive) oobOk = gmuSetOobGpuSet() ? 1 : 0;
     if (ifpcWasEnabled || liveIfpcOrAcd) {
-        int oobOk = 1;
-        if (ifpcWasEnabled) {
-            ifpcSetFlag(kIfpcFlagRecovering, true);
-            oobOk = gmuSetOobGpuSet() ? 1 : 0;
+        sheng_gpu_ifpc_evaluate_restart(&kIfpcOps, nullptr, ifpcWasActive ? 1 : 0, oobOk,
+                                        (liveIfpcOrAcd || ifpcWasEnabled) ? 1 : 0, &gate);
+    } else {
+        gate.verdict = SHENG_GPU_RESTART_ALLOW_SW_RESET;
+    }
+    if (gate.verdict != SHENG_GPU_RESTART_ALLOW_SW_RESET) {
+        ifpcSetFlag(kIfpcFlagEnabled, false);
+        ifpcSetFlag(kIfpcFlagPaused, false);
+        ifpcSetFlag(kIfpcFlagRecovering, false);
+        native_gpu_ifpc[1] = 0u;
+        __atomic_store_n(&gIfpc.active, gate.keep_ifpc_active ? 1u : 0u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gIfpc.active, 0u, __ATOMIC_RELEASE);
+    }
+    if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
+
+    if (gate.verdict != SHENG_GPU_RESTART_ALLOW_SW_RESET) {
+        uint32_t rbbm = 0xdeadbeefu, intSt = 0xdeadbeefu, cpFault = 0xdeadbeefu;
+        if (gate.gx_readable) {
+            (void)ringRead(nullptr, A740_RBBM_STATUS, &rbbm);
+            (void)ringRead(nullptr, A740_RBBM_INT_0_STATUS, &intSt);
+            (void)ringRead(nullptr, A740_CP_HW_FAULT, &cpFault);
+            (void)ringWrite(nullptr, A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
+            (void)ringWrite(nullptr, A740_RBBM_INT_CLEAR_CMD, ~0u);
         }
-        sheng_gpu_restart_gate_result gate = {};
-        sheng_gpu_ifpc_evaluate_restart(&kIfpcOps, nullptr, ifpcWasEnabled ? 1 : 0, oobOk,
-                                        liveIfpcOrAcd ? 1 : 0, &gate);
-        if (gate.verdict != SHENG_GPU_RESTART_ALLOW_SW_RESET) {
-            IOLog("[adreno ifpc] gpuRestart fail-closed verdict=%d gx=%x ahb=%x fc=%x\n",
-                  int(gate.verdict), gate.gx_status, gate.ahb_status, gate.fence_ctrl);
-            if (!gate.keep_ifpc_active) {
-                __atomic_store_n(&gIfpc.active, 0u, __ATOMIC_RELEASE);
-                native_gpu_ifpc[1] = 0u;
-            }
-            return fail(2, kIOReturnNotReady);
+        IOLog("[adreno ifpc] gpuRestart fail-closed v=%d gx=%x ahb=%x fc=%x R=%x I=%x F=%x\n",
+              int(gate.verdict), gate.gx_status, gate.ahb_status, gate.fence_ctrl, rbbm, intSt, cpFault);
+        if (gate.gx_readable && __atomic_load_n(&gGpuIrqMasked, __ATOMIC_ACQUIRE) != 0u && armcpu_spi_mask) {
+            __atomic_store_n(&gBlockedIrqStreak, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
+            (void)armcpu_spi_mask(332u, false);
         }
+        return fail(2, kIOReturnNotReady);
     }
     if (gxOn()) gpuWr(A740_CP_SQE_CNTL, 3);
     // spin_until is bounded by ADRENO_IDLE_TIMEOUT (1 s); a GBIF register read is well under a microsecond, so 1000000 reads stay inside it.
@@ -2837,7 +2878,7 @@ void gmuPrerequisites(const gpb_result &r) {
         if (ShengGmuCommandDbInputs && ShengGmuBuildStartup) {
             gVoteInputs = {};
             gVoteInputs.chip_id = 0x43050a01;   // a6xx_catalog.c A740 chip_ids, the ID ShengGmuVotes is pinned to
-            gVoteInputs.enable_acd = 1;         // SM8550 A740 OPPs carry qcom,opp-acd-level; unlocks 475 MHz+ safely (fuxi r309)
+            gVoteInputs.enable_acd = bootArg("gpu-acd", 1) != 0 ? 1u : 0u; // SM8550 A740 OPPs carry qcom,opp-acd-level; gateable via gpu-acd=0
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
             if (parse == ShengGmuDbSuccess) {
                 const bool ifpcWanted = bootArg("gpu-ifpc", 1) != 0;

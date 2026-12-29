@@ -26,6 +26,7 @@ extern "C" {
 #include "TouchBoard.h"
 #include "power/NuwaRestPolicy.h"
 #include "power/NuwaSleepPolicy.h"
+#include "power/NuwaSleepWatchdog.h"
 }
 extern "C" void nuwa_bt_sleep_diag(uint32_t *gated, uint32_t *retries) __attribute__((weak_import));
 
@@ -77,6 +78,7 @@ const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
 const uint32_t kWakeSpisPowerOnly[] = {SHENG_SLEEP_POWER_INTID};
 IOLock *volatile gSleepLock = nullptr;
 NuwaSleepState gPolicy = {};
+NuwaSleepWdgState gWdg = {};
 volatile uint32_t gWantedDisplayOn = 1u;
 volatile uint32_t gSleepWorkPending = 0u;
 int gSleepWaitToken = 0;
@@ -143,9 +145,12 @@ void restore() {
 }
 
 // Every 10 s while asleep, as BootReset.c's watchdog thread does while awake: an armed hypervisor watchdog (30 s) would reset the
-// sleeping system. Nothing when the kernel does not ping it.
+// sleeping system. Stop pinging if a wake or power transition stalls > 15 s (#54) so Gunyah WDT recovers to fastboot.
 void tick() {
-    if (boot_reset_watchdog_ping) boot_reset_watchdog_ping();
+    if (!boot_reset_watchdog_ping) return;
+    if (nuwa_sleep_wdg_should_ping(&gWdg, nowNs(), NUWA_SLEEP_WAKE_STUCK_NS)) {
+        boot_reset_watchdog_ping();
+    }
 }
 
 const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, sizeof kWakeSpis / sizeof kWakeSpis[0], tick, 10};
@@ -229,7 +234,9 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
         }
         const bool wantOn = (__atomic_load_n(&gWantedDisplayOn, __ATOMIC_ACQUIRE) != 0u);
         const uint64_t t = nowNs();
+        nuwa_sleep_wdg_note_transition(&gWdg, t);
         if (!wantOn) {
+            nuwa_sleep_wdg_clear_wake(&gWdg);
             const bool usbConnected = (&nuwa_usb_vbus_state != nullptr) && (nuwa_usb_vbus_state() > 0);
             if (nuwa_sleep_policy_enter(&gPolicy, usbConnected, t)) {
                 IOLockUnlock(lock);
@@ -262,7 +269,9 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
                 IOLog("nuwa-sleep: wake #%u total_asleep_ms=%llu\n",
                       gPolicy.pwr_wakes, static_cast<unsigned long long>(gPolicy.total_asleep_ms));
             }
+            nuwa_sleep_wdg_clear_wake(&gWdg);
         }
+        nuwa_sleep_wdg_clear_transition(&gWdg);
         IOLockUnlock(lock);
     }
 }
@@ -270,6 +279,11 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
 
 extern "C" void nuwa_sleep_on_display_power(bool on) {
     __atomic_store_n(&gWantedDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+    if (on) {
+        nuwa_sleep_wdg_note_wake_req(&gWdg, nowNs());
+    } else {
+        nuwa_sleep_wdg_clear_wake(&gWdg);
+    }
     if (IOLock *lock = __atomic_load_n(&gSleepLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(lock);
         __atomic_store_n(&gSleepWorkPending, 1u, __ATOMIC_RELEASE);

@@ -62,28 +62,33 @@ static void ucsi_publish_snapshot(void) {
     __atomic_store_n(&gSnapSeq, seq + 2u, __ATOMIC_RELEASE);
 }
 
-static void ucsi_load_snapshot(struct NuwaUcsiSnapshot *out) {
+static bool ucsi_load_snapshot(struct NuwaUcsiSnapshot *out) {
     for (unsigned attempt = 0u; attempt < 64u; ++attempt) {
+        struct NuwaUcsiSnapshot tmp;
         const uint32_t s1 = __atomic_load_n(&gSnapSeq, __ATOMIC_ACQUIRE);
         if (s1 & 1u) continue;
-        out->state = __atomic_load_n(&gSnap.state, __ATOMIC_RELAXED);
-        out->version = __atomic_load_n(&gSnap.version, __ATOMIC_RELAXED);
-        out->ready = __atomic_load_n(&gSnap.ready, __ATOMIC_RELAXED);
-        out->connected = __atomic_load_n(&gSnap.connected, __ATOMIC_RELAXED);
-        out->power_op_mode = __atomic_load_n(&gSnap.power_op_mode, __ATOMIC_RELAXED);
-        out->power_dir = __atomic_load_n(&gSnap.power_dir, __ATOMIC_RELAXED);
-        out->usb = __atomic_load_n(&gSnap.usb, __ATOMIC_RELAXED);
-        out->partner = __atomic_load_n(&gSnap.partner, __ATOMIC_RELAXED);
-        out->status_valid = __atomic_load_n(&gSnap.status_valid, __ATOMIC_RELAXED);
-        out->cci = __atomic_load_n(&gSnap.cci, __ATOMIC_RELAXED);
-        out->status = __atomic_load_n(&gSnap.status, __ATOMIC_RELAXED);
-        out->changes = __atomic_load_n(&gSnap.changes, __ATOMIC_RELAXED);
-        out->errors = __atomic_load_n(&gSnap.errors, __ATOMIC_RELAXED);
-        out->connection_generation = __atomic_load_n(&gSnap.connection_generation, __ATOMIC_RELAXED);
+        tmp.state = __atomic_load_n(&gSnap.state, __ATOMIC_RELAXED);
+        tmp.version = __atomic_load_n(&gSnap.version, __ATOMIC_RELAXED);
+        tmp.ready = __atomic_load_n(&gSnap.ready, __ATOMIC_RELAXED);
+        tmp.connected = __atomic_load_n(&gSnap.connected, __ATOMIC_RELAXED);
+        tmp.power_op_mode = __atomic_load_n(&gSnap.power_op_mode, __ATOMIC_RELAXED);
+        tmp.power_dir = __atomic_load_n(&gSnap.power_dir, __ATOMIC_RELAXED);
+        tmp.usb = __atomic_load_n(&gSnap.usb, __ATOMIC_RELAXED);
+        tmp.partner = __atomic_load_n(&gSnap.partner, __ATOMIC_RELAXED);
+        tmp.status_valid = __atomic_load_n(&gSnap.status_valid, __ATOMIC_RELAXED);
+        tmp.cci = __atomic_load_n(&gSnap.cci, __ATOMIC_RELAXED);
+        tmp.status = __atomic_load_n(&gSnap.status, __ATOMIC_RELAXED);
+        tmp.changes = __atomic_load_n(&gSnap.changes, __ATOMIC_RELAXED);
+        tmp.errors = __atomic_load_n(&gSnap.errors, __ATOMIC_RELAXED);
+        tmp.connection_generation = __atomic_load_n(&gSnap.connection_generation, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const uint32_t s2 = __atomic_load_n(&gSnapSeq, __ATOMIC_RELAXED);
-        if (s1 == s2) return;
+        if (s1 == s2) {
+            *out = tmp;
+            return true;
+        }
     }
+    return false;
 }
 
 uint32_t qcom_ucsi_start(uint8_t *out) {
@@ -139,7 +144,7 @@ int qcom_ucsi_data_host(void) {
 bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {
     struct NuwaUcsiSnapshot snap;
     memset(&snap, 0, sizeof snap);
-    ucsi_load_snapshot(&snap);
+    if (!ucsi_load_snapshot(&snap)) return false;
     if (!snap.status_valid || !snap.ready || snap.state == kUcsiFailed) return false;
     if (generation) *generation = snap.connection_generation;
     if (status) *status = snap.status;
@@ -154,7 +159,7 @@ void nuwa_ucsi_status_row(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
     struct NuwaUcsiSnapshot s;
     memset(&s, 0, sizeof s);
-    ucsi_load_snapshot(&s);
+    (void)ucsi_load_snapshot(&s);
     const int vbus = __atomic_load_n(&gVbus, __ATOMIC_ACQUIRE);
     snprintf(buf, cap,
              "UCSI st=%d ver=0x%04x ready=%d conn=%d pd=%d pdir=%d usb=%d part=%d cci=0x%08x sts=0x%08x chg=%u err=%u vbus=%d rx=%u tx=%u ntf=%u poll=%u/%ums",

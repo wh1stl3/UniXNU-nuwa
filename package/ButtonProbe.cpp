@@ -145,7 +145,11 @@ void buttonsIrq(void *) {
             const int apid = (int)(word * 32u + (uint32_t)__builtin_ctz(pending));
             pending &= pending - 1;
             if (apid != gPon && apid != gGpio) {
-                *apidReg(apid, kIrqClear) = 0xff;
+                // Never clear foreign EE0 APIDs with 0xff: disable unowned arbiter source and
+                // clear only latched bits to prevent SPI 481 level-high storm without losing USB/VBUS IRQs.
+                const uint32_t fst = *apidReg(apid, kIrqStatus);
+                *apidReg(apid, kAccEnable) = 0u;
+                if (fst) *apidReg(apid, kIrqClear) = fst;
                 native_buttons_stats[6] = native_buttons_stats[6] + 1;
                 continue;
             }
@@ -166,7 +170,8 @@ void buttonsIrq(void *) {
     static uint32_t idle;
     if (!ours) {
         native_buttons_stats[9] = native_buttons_stats[9] + 1;
-        if (++idle >= 1000) {
+        const bool ponArmed = (gPon >= 0) && ((*apidReg(gPon, kAccEnable) & 1u) != 0u);
+        if (!ponArmed && ++idle >= 1000) {
             gPdc.va[(kPdcCfg + 4 * kPdcPin) / 4] = 4u;
             __asm__ volatile("dsb sy" ::: "memory");
             native_buttons_stats[0] = -9;

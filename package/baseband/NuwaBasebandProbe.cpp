@@ -686,7 +686,8 @@ static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t le
             if (mr == 0) {
                 gStatus.dms_ok |= 2u;
                 gDmsModeSeen = gStatus.dms.operating_mode;
-                if (gOnlineEnabled && gDmsSetModeTries < 3u && gDmsModeSeen == 5u && gDmsPort != 0u) {
+                if (gOnlineEnabled && gDmsSetModeTries < 3u &&
+                    (gDmsModeSeen == 1u || gDmsModeSeen == 5u) && gDmsPort != 0u) {
                     uint8_t req[16];
                     size_t n = nuwa_qmi_build_dms_set_op_mode(req, sizeof(req), gQmiTxn++, 0x00u);
                     if (n > 0u && qrtr_send_data(&gQrtr, kQmiPortDms, gDmsNode, gDmsPort, req, static_cast<uint32_t>(n)) == 0) {
@@ -1228,14 +1229,24 @@ static void mpssThread(void *, wait_result_t) {
     }
     uint32_t backoffStep = 0u;
     uint32_t lookupRounds = 0u;
+    uint32_t dmsModeQueryTries = 0u;
+    uint32_t nasQueryTries = 0u;
     for (;;) {
         const uint32_t dispOn = nuwa_backlight_display_powered() ? 1u : 0u;
+        const bool needDmsModeQuery = gQrtrReady && dispOn && gDmsPort != 0u &&
+                                      (((gStatus.dms_ok & 2u) == 0u) || gDmsModeSeen >= 0x100u) &&
+                                      dmsModeQueryTries < 10u;
         const bool needModeRetry = gOnlineEnabled && gQrtrReady && dispOn &&
-                                   gDmsModeSeen == 5u && gDmsPort != 0u &&
+                                   (gDmsModeSeen == 1u || gDmsModeSeen == 5u) && gDmsPort != 0u &&
                                    gDmsSetModeRc != 0u && gDmsSetModeTries < 3u;
+        const bool needNasRetry = gQrtrReady && dispOn && gNasPort != 0u &&
+                                  gDmsModeSeen == 0u &&
+                                  (!(gStatus.nas_ok & 1u) || gNasErr >= 0x100u) &&
+                                  nasQueryTries < 5u;
         const bool needActive = gGlinkEnabled && (!gQrtrReady || gTxCount > 0u || gQrtr.hello_reply_owed);
         const uint32_t waitMs = needActive ? nuwa_bb_handshake_backoff_ms(backoffStep, dispOn) :
-                                ((needModeRetry || (gGlinkEnabled && gQrtrReady && dispOn && lookupRounds < 15u && !(gStatus.dms_ok && gStatus.uim_ok && gStatus.nas_ok))) ? 2000u : 60000u);
+                                ((needDmsModeQuery || needModeRetry || needNasRetry ||
+                                  (gGlinkEnabled && gQrtrReady && dispOn && lookupRounds < 15u && !(gStatus.dms_ok && gStatus.uim_ok && gStatus.nas_ok))) ? 2000u : 60000u);
         uint32_t ev = waitEvents(waitMs);
         if (ev & kMpssEvSmp2p) {
             (void)serviceSmp2p();
@@ -1248,6 +1259,11 @@ static void mpssThread(void *, wait_result_t) {
                 sendWantedLookups();
                 flushQrtrTx();
             }
+            if (needDmsModeQuery && ev == 0u) {
+                sendQmiGet(kQmiPortDms, gDmsNode, gDmsPort, NUWA_QMI_DMS_GET_OPERATING_MODE);
+                ++dmsModeQueryTries;
+                flushQrtrTx();
+            }
             if (needModeRetry && ev == 0u) {
                 uint8_t req[16];
                 size_t n = nuwa_qmi_build_dms_set_op_mode(req, sizeof(req), gQmiTxn++, 0x00u);
@@ -1256,6 +1272,12 @@ static void mpssThread(void *, wait_result_t) {
                     ++gDmsSetModeTries;
                     flushQrtrTx();
                 }
+            }
+            if (needNasRetry && ev == 0u) {
+                sendQmiGet(kQmiPortNas, gNasNode, gNasPort, NUWA_QMI_NAS_GET_SERVING_SYSTEM);
+                sendQmiGet(kQmiPortNas, gNasNode, gNasPort, NUWA_QMI_NAS_GET_SIGNAL_INFO);
+                ++nasQueryTries;
+                flushQrtrTx();
             }
             if (ev != 0u) backoffStep = 0u;
             else if (needActive && backoffStep < 4u) ++backoffStep;
@@ -1307,8 +1329,11 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
         (void)nuwa_bb_format_status_row(buf, cap, &gStatus);
         return;
     }
+    const char *roMiss = gTftp.ro_miss_count > 0u
+        ? gTftp.ro_miss_paths[(gTftp.ro_miss_head + 2u) % 3u]
+        : "";
     snprintf(buf, cap,
-             "BB st=%u step=%u err=%u smp=%x glk=%u srv=%u[%x,%x,%x,%x] seen=%x m=%x om=%x/%u ne=%x tx=%u/%u rx=%u sr=%u/%u/%u tr=%u/%u/%u rw=%u/%u d=%x u=%x n=%x/%u l=%x/%u/%u %s%s%s",
+             "BB st=%u step=%u err=%u smp=%x glk=%u srv=%u[%x,%x,%x,%x] seen=%x m=%x om=%x/%u ne=%x tx=%u/%u rx=%u sr=%u/%u/%u tr=%u/%u/%u rw=%u/%u rm=%u/%u d=%x u=%x n=%x/%u l=%x/%u/%u %s%s%s",
              gStatus.state, gDiagStep, gStatus.err,
              gStatus.smp_in, gStatus.glink_up, gSrvCount,
              gSrvIds[0], gSrvIds[1], gSrvIds[2], gSrvIds[3],
@@ -1317,9 +1342,10 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
              gServRegReqs, gRmtfsReqs, gTftpReqs,
              gTftp.rrq_count, gTftp.data_sent, gTftp.errors,
              gTftpRam.writes, gTftpRam.rejects,
+             gTftp.ro_miss_count, gTftp.rw_probe_miss_count,
              gStatus.dms_ok, gStatus.uim_ok, gStatus.nas_ok, gNasRx,
              gLocReady, gLocRx, gLocFixCount,
-             gTftpLastMiss[0] ? "miss=" : "",
-             gTftpLastMiss[0] ? gTftpLastMiss : "",
-             gTftpLastMiss[0] ? " " : (gCrashText[0] ? gCrashText : "ok"));
+             roMiss[0] ? "romiss=" : "",
+             roMiss[0] ? roMiss : "",
+             roMiss[0] ? " " : (gCrashText[0] ? gCrashText : "ok"));
 }

@@ -51,6 +51,8 @@ struct qcom_tftp_state {
     struct qcom_tftp_transfer slots[QCOM_TFTP_TRANSFER_SLOTS];
     uint8_t pkt_buf[QCOM_TFTP_MAX_BLKSIZE + 8u];
     uint32_t rrq_count, wrq_count, data_sent, errors;
+    uint32_t ro_miss_count, rw_probe_miss_count, ro_miss_head;
+    char ro_miss_paths[3][48];
 };
 
 void qcom_tftp_init(struct qcom_tftp_state *st, const struct qcom_sdx70_tftp_ops *ops,

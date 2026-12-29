@@ -1843,7 +1843,8 @@ static void dumpStatusToUsb() {
 			char mrow[256];
 			snprintf(mrow, sizeof(mrow),
 			         "MEM  max=%lluMB out=%uMB ref=%u tier=%s bo_cap=%uMB pg=%u/%u/%u comp=%d kf=0x%x cwp=%d GPUL=%u/%u/%u/%u\r\n",
-			         static_cast<unsigned long long>(mm >> 20), outPages >> 8, refPages,
+			         static_cast<unsigned long long>(mm >> 20),
+			         static_cast<unsigned>((static_cast<uint64_t>(outPages) << PAGE_SHIFT) >> 20), refPages,
 			         tier.skuName, tier.nonCompBoCapMiB,
 			         1u << static_cast<unsigned>(PAGE_SHIFT_CONST),
 			         1u << page_shift_user32,

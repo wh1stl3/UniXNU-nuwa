@@ -260,7 +260,27 @@ static void nuwa_live_fill_nv12_ex(uint8_t *yPlane, size_t yStride, uint8_t *uvP
                                    uint32_t w, uint32_t h, bool tenBit, bool videoRange, bool stillOnly) {
     uint32_t srcW = 0u, srcH = 0u, srcStride = 0u, bayer = 0u;
     const uint8_t *src = nuwa_live_latest_src_ex(&srcW, &srcH, &srcStride, &bayer);
-    if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u || srcH < 4u) return;
+    if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u || srcH < 4u) {
+        /* Fill neutral black (UV=0x80 / 0x8000) instead of leaving all-zero dark green during switch warmup (#16). */
+        if (yPlane && yStride) {
+            for (uint32_t y = 0; y < h; ++y) {
+                memset(yPlane + (size_t)y * yStride, tenBit ? 0u : (videoRange ? 0x10u : 0x00u),
+                       tenBit ? (size_t)w * 2u : (size_t)w);
+            }
+        }
+        if (uvPlane && uvStride) {
+            const uint32_t uvH = (h + 1u) / 2u;
+            for (uint32_t y = 0; y < uvH; ++y) {
+                if (tenBit) {
+                    uint16_t *row = (uint16_t *)(uvPlane + (size_t)y * uvStride);
+                    for (uint32_t x = 0; x < w; ++x) row[x] = 0x8000u;
+                } else {
+                    memset(uvPlane + (size_t)y * uvStride, 0x80u, (size_t)w);
+                }
+            }
+        }
+        return;
+    }
     const uint32_t sIdx = (bayer == 1u) ? 3u : 1u;
     const FuxiBayerOrder order = (bayer == 1u) ? FUXI_BAYER_GRBG : FUXI_BAYER_BGGR;
     const bool flip180 = (bayer == 0u); /* Front OV32C mounted inverted */
@@ -281,7 +301,15 @@ static void nuwa_live_fill_nv12_ex(uint8_t *yPlane, size_t yStride, uint8_t *uvP
 static void nuwa_live_fill_bgra(uint8_t *base, size_t stride, uint32_t w, uint32_t h) {
     uint32_t srcW = 0u, srcH = 0u, srcStride = 0u, bayer = 0u;
     const uint8_t *src = nuwa_live_latest_src_ex(&srcW, &srcH, &srcStride, &bayer);
-    if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u || srcH < 4u) return;
+    if (!src || srcStride == 0u || srcStride > 8192u || srcW < 4u || srcW > 4096u || srcH < 4u) {
+        if (base && stride) {
+            for (uint32_t y = 0; y < h; ++y) {
+                uint32_t *row = (uint32_t *)(base + (size_t)y * stride);
+                for (uint32_t x = 0; x < w; ++x) row[x] = 0xFF000000u;
+            }
+        }
+        return;
+    }
     const uint32_t sIdx = (bayer == 1u) ? 3u : 1u;
     const FuxiBayerOrder order = (bayer == 1u) ? FUXI_BAYER_GRBG : FUXI_BAYER_BGGR;
     const bool flip180 = (bayer == 0u);

@@ -301,6 +301,66 @@ static void test_tftp_ram_overlay_and_candidates(void) {
     assert(st.slots[fail_idx].active == 1u);
     qcom_tftp_receive(&st, fail_port, 2u, 0x5003u, rw_data, (uint32_t)sizeof(rw_data));
     assert(tc.last_op == QCOM_TFTP_ERROR && tc.last_err == 3u && st.slots[fail_idx].active == 0u);
+    tc.force_write_fail = 0;
+
+    /* ENOENT error MUST be sent from session local_port (>= 0x4010), NOT listen port 0x4003. */
+    const uint8_t rw_miss_rrq[] = {
+        0, QCOM_TFTP_RRQ,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'm', 'c', 'f', 'g', '.', 't', 'm', 'p', 0,
+        'o', 'c', 't', 'e', 't', 0
+    };
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5010u, rw_miss_rrq, (uint32_t)sizeof(rw_miss_rrq));
+    assert(tc.last_op == QCOM_TFTP_ERROR && tc.last_err == 1u);
+    assert(tc.last_local_port >= QCOM_TFTP_TRANSFER_PORT_BASE && tc.last_local_port != 0x4003u);
+    assert(st.rw_probe_miss_count == 1u && st.ro_miss_count == 0u);
+
+    /* /readonly/ miss must increment ro_miss_count and populate the 3-entry ring. */
+    const char *ro_misses[4] = {
+        "/readonly/a.mbn", "/readonly/b.mbn", "/readonly/c.mbn", "/readonly/d.mbn"
+    };
+    for (unsigned i = 0u; i < 4u; ++i) {
+        uint8_t pkt[64];
+        size_t plen = strlen(ro_misses[i]);
+        pkt[0] = 0; pkt[1] = QCOM_TFTP_RRQ;
+        memcpy(pkt + 2, ro_misses[i], plen + 1u);
+        memcpy(pkt + 3 + plen, "octet", 6u);
+        qcom_tftp_receive(&st, 0x4003u, 2u, 0x5020u + i, pkt, (uint32_t)(9u + plen));
+        assert(tc.last_op == QCOM_TFTP_ERROR && tc.last_err == 1u);
+        assert(tc.last_local_port >= QCOM_TFTP_TRANSFER_PORT_BASE);
+    }
+    assert(st.ro_miss_count == 4u && st.rw_probe_miss_count == 1u);
+    assert(strcmp(st.ro_miss_paths[(st.ro_miss_head + 2u) % 3u], "d.mbn") == 0);
+
+    /* Case-insensitive RFC2347 + Qualcomm OACK: WRQ with BLKSIZE/WSIZE, RRQ with blksize/tsize/RSIZE/WSIZE. */
+    const uint8_t wrq_opt[] = {
+        0, QCOM_TFTP_WRQ,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'o', 'p', 't', '.', 'b', 'i', 'n', 0,
+        'o', 'c', 't', 'e', 't', 0,
+        'B', 'L', 'K', 'S', 'I', 'Z', 'E', 0, '1', '0', '2', '4', 0,
+        'W', 'S', 'I', 'Z', 'E', 0, '8', 0
+    };
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5030u, wrq_opt, (uint32_t)sizeof(wrq_opt));
+    assert(tc.last_op == QCOM_TFTP_OACK);
+    assert(tc.last_local_port >= QCOM_TFTP_TRANSFER_PORT_BASE);
+    const char *expected_woack = "blksize\0""1024\0""wsize\0""1\0";
+    assert(tc.last_len == 2u + 21u && memcmp(tc.last_pkt + 2u, expected_woack, 21u) == 0);
+    const uint8_t opt_data[] = { 0, QCOM_TFTP_DATA, 0, 1, '1', '2', '3', '4', '5' };
+    qcom_tftp_receive(&st, tc.last_local_port, 2u, 0x5030u, opt_data, (uint32_t)sizeof(opt_data));
+    assert(tc.last_op == QCOM_TFTP_ACK && tc.last_blk == 1u);
+
+    const uint8_t rrq_opt[] = {
+        0, QCOM_TFTP_RRQ,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'o', 'p', 't', '.', 'b', 'i', 'n', 0,
+        'o', 'c', 't', 'e', 't', 0,
+        'b', 'l', 'k', 's', 'i', 'z', 'e', 0, '1', '0', '2', '4', 0,
+        't', 's', 'i', 'z', 'e', 0, '0', 0,
+        'R', 'S', 'I', 'Z', 'E', 0, '0', 0,
+        'W', 'S', 'I', 'Z', 'E', 0, '4', 0
+    };
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5031u, rrq_opt, (uint32_t)sizeof(rrq_opt));
+    assert(tc.last_op == QCOM_TFTP_OACK);
+    const char *expected_roack = "blksize\0""1024\0""tsize\0""5\0""rsize\0""5\0""wsize\0""1\0";
+    assert(tc.last_len == 2u + 37u && memcmp(tc.last_pkt + 2u, expected_roack, 37u) == 0);
     nuwa_tftp_ram_destroy(&tc.ov);
 }
 

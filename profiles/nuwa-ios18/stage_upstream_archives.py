@@ -145,6 +145,44 @@ def main() -> int:
         if atxt2 != atxt:
             accel_script.write_text(atxt2, encoding='utf-8')
 
+    # Heap-allocate the 4 KiB zero-fill buffer in AppleKeyStoreState's private copy to prevent 4K kernel stack overflow (#21).
+    sync_private_copy(UPSTREAM_ROOT / 'drivers/AppleKeyStoreState', ctx.tree / 'drivers/AppleKeyStoreState')
+    kb_file = ctx.tree / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybagFile.h'
+    if kb_file.is_file():
+        kb_txt = kb_file.read_text(encoding='utf-8')
+        old_zeros = (
+            "        uint8_t zeros[unixnu::aks_keybag::kSlotSize];\n"
+            "        memset(zeros, 0, sizeof zeros);\n"
+            "        int resid = 0;\n"
+            "        for (uint32_t s = 0; s < 2u && !err; ++s) {\n"
+            "            err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),\n"
+            "                          static_cast<int>(sizeof zeros),\n"
+            "                          static_cast<off_t>(s) * static_cast<off_t>(sizeof zeros),\n"
+            "                          UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));\n"
+            "            if (!err && resid != 0) err = EIO;\n"
+            "        }"
+        )
+        new_zeros = (
+            "        constexpr size_t kZeroSz = unixnu::aks_keybag::kSlotSize;\n"
+            "        uint8_t *zeros = static_cast<uint8_t *>(IOMallocData(kZeroSz));\n"
+            "        if (!zeros) {\n"
+            "            err = ENOMEM;\n"
+            "        } else {\n"
+            "            memset(zeros, 0, kZeroSz);\n"
+            "            int resid = 0;\n"
+            "            for (uint32_t s = 0; s < 2u && !err; ++s) {\n"
+            "                err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),\n"
+            "                              static_cast<int>(kZeroSz),\n"
+            "                              static_cast<off_t>(s) * static_cast<off_t>(kZeroSz),\n"
+            "                              UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));\n"
+            "                if (!err && resid != 0) err = EIO;\n"
+            "            }\n"
+            "            IOFreeData(zeros, kZeroSz);\n"
+            "        }"
+        )
+        if old_zeros in kb_txt:
+            kb_file.write_text(kb_txt.replace(old_zeros, new_zeros, 1), encoding='utf-8')
+
     plan = [
         ('script', 'build-corecrypto-14.py', 'bk-up-01-corecrypto'),
         ('script', 'build-corecrypto-14.py --namespace', 'bk-up-02-corecrypto-ns'),

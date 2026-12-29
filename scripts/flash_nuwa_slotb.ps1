@@ -5,8 +5,8 @@ reset ABL retry counter via set_active b, verify bootable state, and optionally
 wait for nuwa's USB CDC-ACM serial port (strictly excluding ENUMA).
 #>
 param(
-    [Parameter(Mandatory = $true)]
     [string]$Image,
+    [string]$BootImage,
     [switch]$NoReboot,
     [switch]$WaitPort,
     [int]$TimeoutSeconds = 90
@@ -25,13 +25,28 @@ function Invoke-Fastboot([string[]]$FbArgs) {
     }
 }
 
-if (-not (Test-Path -LiteralPath $Image -PathType Leaf)) {
-    throw "Image not found: $Image"
+if (-not $Image -and -not $BootImage) {
+    throw 'Specify -Image (vendor_boot_b) and/or -BootImage (boot_b)'
 }
-$size = (Get-Item -LiteralPath $Image).Length
-$maxBytes = 96 * 1024 * 1024
-if ($size -le 0 -or $size -gt $maxBytes) {
-    throw "Invalid vendor_boot image size: $size bytes (max $maxBytes bytes)"
+if ($Image) {
+    if (-not (Test-Path -LiteralPath $Image -PathType Leaf)) {
+        throw "Image not found: $Image"
+    }
+    $size = (Get-Item -LiteralPath $Image).Length
+    $maxBytes = 96 * 1024 * 1024
+    if ($size -le 0 -or $size -gt $maxBytes) {
+        throw "Invalid vendor_boot image size: $size bytes (max $maxBytes bytes)"
+    }
+}
+if ($BootImage) {
+    if (-not (Test-Path -LiteralPath $BootImage -PathType Leaf)) {
+        throw "BootImage not found: $BootImage"
+    }
+    $bootSize = (Get-Item -LiteralPath $BootImage).Length
+    $maxBootBytes = 64 * 1024 * 1024
+    if ($bootSize -le 0 -or $bootSize -gt $maxBootBytes) {
+        throw "Invalid boot image size: $bootSize bytes (max $maxBootBytes bytes)"
+    }
 }
 
 $devs = @(fastboot devices | Select-String 'fastboot' | ForEach-Object { ($_ -split '\s+')[0] })
@@ -52,12 +67,22 @@ if ($slotOut -notmatch 'current-slot:\s*b') {
     throw "Refusing to flash: active slot is not b ($($slotOut.Trim()))"
 }
 
-Write-Output "Flashing vendor_boot_b ($size bytes) to nuwa slot b..."
-$fl = Invoke-Fastboot @('-s', $nuwa, 'flash', 'vendor_boot_b', $Image)
-if ($fl.Code -ne 0) {
-    throw "fastboot flash vendor_boot_b failed (exit $($fl.Code)): $($fl.Output)"
+if ($BootImage) {
+    Write-Output "Flashing boot_b ($bootSize bytes) to nuwa slot b..."
+    $flb = Invoke-Fastboot @('-s', $nuwa, 'flash', 'boot_b', $BootImage)
+    if ($flb.Code -ne 0) {
+        throw "fastboot flash boot_b failed (exit $($flb.Code)): $($flb.Output)"
+    }
+    Write-Output ($flb.Output.Trim())
 }
-Write-Output ($fl.Output.Trim())
+if ($Image) {
+    Write-Output "Flashing vendor_boot_b ($size bytes) to nuwa slot b..."
+    $fl = Invoke-Fastboot @('-s', $nuwa, 'flash', 'vendor_boot_b', $Image)
+    if ($fl.Code -ne 0) {
+        throw "fastboot flash vendor_boot_b failed (exit $($fl.Code)): $($fl.Output)"
+    }
+    Write-Output ($fl.Output.Trim())
+}
 
 $sa = Invoke-Fastboot @('-s', $nuwa, 'set_active', 'b')
 if ($sa.Code -ne 0) {

@@ -159,27 +159,39 @@ void panelDsiWorker(void *, wait_result_t) {
             continue;
         }
         seenSeq = curSeq;
+        bool panelReady = true;
+        static uint32_t wakeRetryCount = 0u;
         if (want > 0u && &nuwa_panel_sleep && (&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping())) {
             if (panelWakeHardware() == 0) {
                 sentLevel = 0u;
+                wakeRetryCount = 0u;
                 nuwa_wake_ramp_on_panel_wake(&ramp, panelNowMs());
                 preWakeAtMs = 0ull;
+            } else {
+                panelReady = false;
+                if (wakeRetryCount < 10u) ++wakeRetryCount;
             }
+        } else if (want == 0u) {
+            wakeRetryCount = 0u;
         }
         nowMs = panelNowMs();
         uint32_t nextDelayMs = 0u;
-        const uint32_t stepLevel = nuwa_wake_ramp_step(&ramp, want, nowMs, &nextDelayMs);
-        if (stepLevel != sentLevel) {
-            if (nuwa_panel_level && nuwa_panel_level(stepLevel) == 0) {
-                sentLevel = stepLevel;
-                native_backlight_stats[2] = (int32_t)stepLevel;
-                native_backlight_stats[15] = native_backlight_stats[15] + 1;
-            } else {
-                native_backlight_stats[5] = native_backlight_stats[5] + 1;
+        if (panelReady) {
+            const uint32_t stepLevel = nuwa_wake_ramp_step(&ramp, want, nowMs, &nextDelayMs);
+            if (stepLevel != sentLevel) {
+                if (nuwa_panel_level && nuwa_panel_level(stepLevel) == 0) {
+                    sentLevel = stepLevel;
+                    native_backlight_stats[2] = (int32_t)stepLevel;
+                    native_backlight_stats[15] = native_backlight_stats[15] + 1;
+                } else {
+                    native_backlight_stats[5] = native_backlight_stats[5] + 1;
+                }
             }
-        }
-        if (stepLevel > 0u && __atomic_exchange_n(&gPanelVblankWakeReq, 0u, __ATOMIC_ACQ_REL)) {
-            if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);
+            if (stepLevel > 0u && __atomic_exchange_n(&gPanelVblankWakeReq, 0u, __ATOMIC_ACQ_REL)) {
+                if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);
+            }
+        } else if (wakeRetryCount < 10u) {
+            nextDelayMs = 50u;
         }
         uint32_t waitMs = nextDelayMs;
         if (waitMs == 0u && preWakeAtMs != 0ull && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && want == 0u) {
@@ -486,7 +498,7 @@ class ShengBacklight : public IOService {
             const uint32_t rawClamped = (!target && !powered) ? 0u :
                 (target < kPanelMinLevel ? kPanelMinLevel : target > kPanelMaxLevel ? kPanelMaxLevel : target);
             const uint32_t clamped = nuwa_bl_curve_map(rawClamped, gCurveMode);
-            if (clamped == lastSent) return;
+            if (clamped == lastSent && (uint32_t)native_backlight_stats[2] == clamped) return;
             lastSent = clamped;
             // Hand off to dedicated panelDsiWorker so IOWorkLoop never blocks on DSI0 TPG waits/IOSleep.
             __atomic_store_n(&gPanelTarget, clamped, __ATOMIC_RELEASE);

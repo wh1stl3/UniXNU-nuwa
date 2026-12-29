@@ -34,6 +34,7 @@ extern int proc_selfpid(void);
 struct nuwa_bt_table gNuwaBootTiming;
 struct nuwa_pid1_trace_table gNuwaPid1Trace;
 
+#if (!defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES) && (!defined(__ARM_16K_PG__) || !__ARM_16K_PG__)
 extern unsigned long cs_native4k_ready_blobs __attribute__((weak_import));
 extern unsigned long cs_native4k_parallel_blobs __attribute__((weak_import));
 extern unsigned long cs_native4k_full_blocks __attribute__((weak_import));
@@ -41,10 +42,12 @@ extern uint64_t cs_native4k_bytes __attribute__((weak_import));
 extern uint64_t cs_native4k_read_ticks __attribute__((weak_import));
 extern uint64_t cs_native4k_hash_ticks __attribute__((weak_import));
 extern uint64_t cs_native4k_wall_ticks __attribute__((weak_import));
+#endif
 extern void nuwa_pid1_sampler_start(void) __attribute__((weak_import));
 
 static void nuwa_capture_cs4k_point(struct nuwa_pid1_cs4k_point *pt) {
   memset(pt, 0, sizeof(*pt));
+#if (!defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES) && (!defined(__ARM_16K_PG__) || !__ARM_16K_PG__)
   if (&cs_native4k_ready_blobs) pt->ready_blobs = (uint64_t)__atomic_load_n(&cs_native4k_ready_blobs, __ATOMIC_RELAXED);
   if (&cs_native4k_parallel_blobs) pt->parallel_blobs = (uint64_t)__atomic_load_n(&cs_native4k_parallel_blobs, __ATOMIC_RELAXED);
   if (&cs_native4k_full_blocks) pt->full_blocks = (uint64_t)__atomic_load_n(&cs_native4k_full_blocks, __ATOMIC_RELAXED);
@@ -52,6 +55,7 @@ static void nuwa_capture_cs4k_point(struct nuwa_pid1_cs4k_point *pt) {
   if (&cs_native4k_read_ticks) pt->read_ticks = __atomic_load_n(&cs_native4k_read_ticks, __ATOMIC_RELAXED);
   if (&cs_native4k_hash_ticks) pt->hash_ticks = __atomic_load_n(&cs_native4k_hash_ticks, __ATOMIC_RELAXED);
   if (&cs_native4k_wall_ticks) pt->wall_ticks = __atomic_load_n(&cs_native4k_wall_ticks, __ATOMIC_RELAXED);
+#endif
 }
 
 static uint64_t nuwa_bt_now_cntpct(void) {

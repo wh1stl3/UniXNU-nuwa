@@ -215,8 +215,11 @@ int clockVote(void *,bool enabled) {
     if(enabled) {
         if(!bt.gated)return 0;
         if(!serialClock(true))return -EIO;
-        disarmRxWake();IODelay(10);bt.gated=false;
-        return qbt_geni_resume(&bt.geni);
+        disarmRxWake();IODelay(10);
+        int e=qbt_geni_resume(&bt.geni);
+        if(e){serialClock(false);return e;}
+        bt.gated=false;
+        return 0;
     }
     if(bt.gated)return 0;
     uint64_t sequence=bt.rx_sequence;
@@ -534,21 +537,28 @@ void worker(void *,wait_result_t) {
                 bt.sleep_quiesced = true;
                 bt.sleep_next_retry_ns = 0u;
             } else if (bt.sleep_next_retry_ns == 0u || t >= bt.sleep_next_retry_ns) {
-                if (clockVote(nullptr, false) == 0) {
+                const int gateRc = clockVote(nullptr, false);
+                if (gateRc == 0) {
                     bt.sleep_gated_by_us = true;
                     bt.sleep_quiesced = true;
                     bt.sleep_next_retry_ns = 0u;
                 } else {
                     ++bt.sleep_retries;
-                    bt.sleep_next_retry_ns = t + 250000000ULL; /* NUWA_REST_BEAT_MS retry on -EBUSY */
+                    if (gateRc != -EBUSY && bt.sleep_retries >= 3u) {
+                        bt.sleep_quiesced = true;
+                        bt.sleep_next_retry_ns = 0u;
+                    } else {
+                        bt.sleep_next_retry_ns = t + 250000000ULL; /* NUWA_REST_BEAT_MS retry on -EBUSY */
+                    }
                 }
             }
         } else if (!wantSleep && (bt.sleep_quiesced || bt.sleep_next_retry_ns != 0u)) {
             bt.sleep_quiesced = false;
             bt.sleep_next_retry_ns = 0u;
             if (bt.powered && bt.sleep_gated_by_us) {
-                bt.sleep_gated_by_us = false;
-                if (bt.gated) (void)clockVote(nullptr, true);
+                if (!bt.gated || clockVote(nullptr, true) == 0) {
+                    bt.sleep_gated_by_us = false;
+                }
             }
         }
         if(t>=health && !bt.sleep_quiesced) {

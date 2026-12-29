@@ -554,7 +554,7 @@ void liveStreamLoop(void *, wait_result_t) {
                 lastAec = elapsed;
                 aecStep(completedSlot);
             }
-            if (ctrl) {
+            if (ctrl && done > 2u) {
                 __atomic_store_n(&ctrl->latestReadySlot, completedSlot, __ATOMIC_RELEASE);
                 __atomic_fetch_add(&ctrl->frameSeq, 1u, __ATOMIC_RELEASE);
             }
@@ -907,6 +907,17 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
         else if (r.flag == 2) v = 0x00u;
         wr32(gLivePhy.va, r.reg, v);
     }
+    gWriteSlot = 0u;
+    gActiveSensor = hwIdx;
+    gActiveSlave = slave;
+    gActiveIsS5k = isS5k;
+    gActiveMode = modeId;
+    gActiveW = w;
+    gActiveH = h;
+    gActiveStride = stride;
+    gAecAvg = 0u;
+    gAecMax = 0u;
+
     configureWriter(phyId, false, stride, h);
 
     if (gCamDmaUncachedVa) {
@@ -940,16 +951,6 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
         gAecExp = 0x0520u;
         gAecGain = 0x0100u;
     }
-    gWriteSlot = 0u;
-    gActiveSensor = hwIdx;
-    gActiveSlave = slave;
-    gActiveIsS5k = isS5k;
-    gActiveMode = modeId;
-    gActiveW = w;
-    gActiveH = h;
-    gActiveStride = stride;
-    gAecAvg = 0u;
-    gAecMax = 0u;
     __atomic_store_n(&gStreamActive, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gWorkerRunning, 1, __ATOMIC_RELEASE);
     thread_t th = nullptr;

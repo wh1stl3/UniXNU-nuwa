@@ -77,11 +77,11 @@
       "source": "bluetooth-lib/libNuwaAppleID.dylib",
       "target": "bluetooth-lib/libNuwaAppleID.dylib",
       "mode": 493,
-      "size": 315728,
-      "sha256": "76fd7244d48a4fc5173be367c018537a8417892d4e6990f67e56875ea57da680",
+      "size": 316480,
+      "sha256": "ccfc0b0d233674014ccb1cd2e24d22e05112a7119af6772061728d87ebb8a534",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "d357052254da8bc8137aaaca0a2207c518c2562b"
+      "cdhash": "ce57848cfb6d714831fd666653ac1cb531c03076"
     },
     {
       "subsystem": "system",
@@ -296,11 +296,11 @@
       "source": "camera/MediaCapture/H16ISP.mediacapture",
       "target": "camera/MediaCapture/H16ISP.mediacapture",
       "mode": 493,
-      "size": 225872,
-      "sha256": "d92522368b67f5ddbcc83fe50964096b11dbde07acef3fd396c4cdfc6999272f",
+      "size": 226064,
+      "sha256": "ebe12e2631039d18d01158a6766f04785406bda3cabe8f0b43e8158dee03d9c8",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "b221d9712d1177113ecf574a84f8f54ea61e533b"
+      "cdhash": "0dffbb966896052b1f098e200e6ba1d2d0996292"
     },
     {
       "subsystem": "camera",
