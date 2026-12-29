@@ -39,6 +39,7 @@ volatile uint32_t gAcmStarted = 0u;
 volatile uint32_t gAcmOpens = 0u;
 volatile uint32_t gAcmCalls = 0u;
 volatile int32_t gAcmLastRc = 0;
+volatile uint32_t gAcmLastCmd = 0u, gAcmLastVer = 0u, gAcmLastInLen = 0u, gAcmLastOutCap = 0u, gAcmDescMask = 0u;
 
 int acmHasPasscode(void *) {
     if (!gAksPasscodeState) return 0;
@@ -132,13 +133,20 @@ IOReturn AppleCredentialManagerUserClient::externalMethod(uint32_t selector,
     uint8_t *outBuf = static_cast<uint8_t *>(args->structureOutput);
     const size_t outCap = static_cast<size_t>(args->structureOutputSize);
     if (!inBuf || inLen < 8u || inLen > kAcmWireMax) {
+        __atomic_store_n(&gAcmLastInLen, static_cast<uint32_t>(inLen), __ATOMIC_RELAXED);
+        __atomic_store_n(&gAcmLastOutCap, static_cast<uint32_t>(outCap), __ATOMIC_RELAXED);
+        __atomic_store_n(&gAcmDescMask,
+                         (args->structureInputDescriptor ? 1u : 0u) |
+                         (args->structureOutputDescriptor ? 2u : 0u),
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&gAcmLastRc, NUWA_ACM_INVALID_PARAM, __ATOMIC_RELAXED);
         return static_cast<IOReturn>(NUWA_ACM_INVALID_PARAM);
     }
 
     size_t outLen = 0u;
     uint8_t scratch[1024];
     uint8_t *dst = (outBuf && outCap <= sizeof(scratch)) ? scratch : outBuf;
-    const size_t dstCap = (outBuf && outCap <= sizeof(scratch)) ? outCap : outCap;
+    const size_t dstCap = outCap;
 
     IOLockLock(gAcmLock);
     int32_t rc = nuwa_acm_dispatch(gAcmState, &kAcmCallbacks, nullptr,
@@ -153,6 +161,16 @@ IOReturn AppleCredentialManagerUserClient::externalMethod(uint32_t selector,
     }
     __atomic_fetch_add(&gAcmCalls, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gAcmLastRc, rc, __ATOMIC_RELAXED);
+    if (rc < 0) {
+        __atomic_store_n(&gAcmLastCmd, inBuf[4], __ATOMIC_RELAXED);
+        __atomic_store_n(&gAcmLastVer, inBuf[7], __ATOMIC_RELAXED);
+        __atomic_store_n(&gAcmLastInLen, static_cast<uint32_t>(inLen), __ATOMIC_RELAXED);
+        __atomic_store_n(&gAcmLastOutCap, static_cast<uint32_t>(outCap), __ATOMIC_RELAXED);
+        __atomic_store_n(&gAcmDescMask,
+                         (args->structureInputDescriptor ? 1u : 0u) |
+                         (args->structureOutputDescriptor ? 2u : 0u),
+                         __ATOMIC_RELAXED);
+    }
     return static_cast<IOReturn>(rc);
 }
 
@@ -185,10 +203,15 @@ extern "C" void nuwa_acm_probe(void) {
 
 extern "C" void nuwa_acm_status_row(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
-    snprintf(buf, cap, "ACM  st=%u opens=%u calls=%u last=%d pw=%d",
+    snprintf(buf, cap, "ACM  st=%u opens=%u calls=%u last=%d c=%u v=%u i=%u o=%u d=%u pw=%d",
              __atomic_load_n(&gAcmStarted, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmOpens, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmCalls, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmLastRc, __ATOMIC_RELAXED),
+             __atomic_load_n(&gAcmLastCmd, __ATOMIC_RELAXED),
+             __atomic_load_n(&gAcmLastVer, __ATOMIC_RELAXED),
+             __atomic_load_n(&gAcmLastInLen, __ATOMIC_RELAXED),
+             __atomic_load_n(&gAcmLastOutCap, __ATOMIC_RELAXED),
+             __atomic_load_n(&gAcmDescMask, __ATOMIC_RELAXED),
              acmHasPasscode(nullptr));
 }

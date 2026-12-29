@@ -298,6 +298,7 @@ char nuwa_usb_debug_row[96] = "";
 }
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) __attribute__((weak_import));
+extern "C" void nuwa_acm_status_row(char *buf, size_t cap) __attribute__((weak_import));
 #include "../nuwa-ufs/NuwaUfsVfsWriteBench.h"
 namespace {
 
@@ -2124,9 +2125,20 @@ static void dumpStatusToUsb() {
 		if (nuwa_baseband_status_row) {
 			char bbrow[192] = {};
 			nuwa_baseband_status_row(bbrow, sizeof(bbrow));
-			if (bbrow[0]) logRingPush(bbrow, strlen(bbrow));
+			if (bbrow[0]) {
+				logRingPush(bbrow, strlen(bbrow));
+				logRingPush("\r\n", 2);
+			}
 		} else {
 			logRingPush("BB off\r\n", 8);
+		}
+		if (nuwa_acm_status_row) {
+			char arow[96] = {};
+			nuwa_acm_status_row(arow, sizeof(arow));
+			if (arow[0]) {
+				logRingPush(arow, strlen(arow));
+				logRingPush("\r\n", 2);
+			}
 		}
 		logRingPush("GPU_DIAG n/a\r\n", 14);
 		{

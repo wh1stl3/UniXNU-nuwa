@@ -142,6 +142,8 @@ uint32_t gSrvIds[6] = {};
 uint32_t gLocReady = 0u;
 uint32_t gLocFixCount = 0u;
 uint32_t gServRegReqs = 0u, gRmtfsReqs = 0u, gTftpReqs = 0u;
+uint32_t gSeenSvcMask = 0u; /* bit0=DMS bit1=UIM bit2=NAS bit3=LOC */
+uint32_t gDmsModeSeen = 0xffu, gNasRx = 0u, gNasErr = 0u, gLocRx = 0u;
 uint32_t gQrtrTxOk = 0u, gQrtrTxFail = 0u;
 uint16_t gQmiTxn = 1u;
 constexpr unsigned kTxSlots = 64u;
@@ -563,8 +565,14 @@ static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t le
     if (dstPort == kQmiPortDms) {
         if (msgId == NUWA_QMI_DMS_GET_REV_ID && nuwa_qmi_parse_dms_rev(data, len, &gStatus.dms) == 0) {
             gStatus.dms_ok |= 1u;
-        } else if (msgId == NUWA_QMI_DMS_GET_OPERATING_MODE && nuwa_qmi_parse_dms_mode(data, len, &gStatus.dms) == 0) {
-            gStatus.dms_ok |= 2u;
+        } else if (msgId == NUWA_QMI_DMS_GET_OPERATING_MODE) {
+            int mr = nuwa_qmi_parse_dms_mode(data, len, &gStatus.dms);
+            if (mr == 0) {
+                gStatus.dms_ok |= 2u;
+                gDmsModeSeen = gStatus.dms.operating_mode;
+            } else {
+                gDmsModeSeen = 0x100u | static_cast<uint32_t>(gStatus.dms.result);
+            }
         } else if (msgId == NUWA_QMI_DMS_GET_SERIAL_NUMBERS && nuwa_qmi_parse_dms_serials(data, len, &gStatus.dms) == 0) {
             gStatus.dms_ok |= 4u;
         }
@@ -575,10 +583,15 @@ static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t le
             gStatus.uim_ok |= 2u;
         }
     } else if (dstPort == kQmiPortNas) {
-        if (msgId == NUWA_QMI_NAS_GET_SERVING_SYSTEM && nuwa_qmi_parse_nas_serving_system(data, len, &gStatus.nas) == 0) {
-            gStatus.nas_ok |= 1u;
-        } else if (msgId == NUWA_QMI_NAS_GET_SIGNAL_INFO && nuwa_qmi_parse_nas_signal_info(data, len, &gStatus.nas) == 0) {
-            gStatus.nas_ok |= 2u;
+        ++gNasRx;
+        if (msgId == NUWA_QMI_NAS_GET_SERVING_SYSTEM) {
+            int nr = nuwa_qmi_parse_nas_serving_system(data, len, &gStatus.nas);
+            if (nr == 0) gStatus.nas_ok |= 1u;
+            else gNasErr = 0x100u | static_cast<uint32_t>(gStatus.nas.result);
+        } else if (msgId == NUWA_QMI_NAS_GET_SIGNAL_INFO) {
+            int sr = nuwa_qmi_parse_nas_signal_info(data, len, &gStatus.nas);
+            if (sr == 0) gStatus.nas_ok |= 2u;
+            else if (!gNasErr) gNasErr = 0x200u | static_cast<uint32_t>(gStatus.nas.result);
         }
     }
     if (gStatus.dms_ok && gStatus.uim_ok && gStatus.nas_ok) {
@@ -607,6 +620,7 @@ static void onQrtrData(void *, uint32_t dstPort, uint32_t srcNode,
     } else if (dstPort == kQmiPortDms || dstPort == kQmiPortUim || dstPort == kQmiPortNas) {
         handleQmiResponse(dstPort, data, len);
     } else if (dstPort == kQmiPortLoc && len >= 7u) {
+        ++gLocRx;
         /* Read-only QMI LOC status/ack; verify QMI result==0 and NEVER print raw lat/lon coordinates. */
         const uint16_t msgId = nuwa_loc_rd16(data + 3u);
         if (data[0] == 0x02u && nuwa_qmi_resp_ok(data, len)) {
@@ -632,16 +646,20 @@ static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
     if (gSrvCount < 6u) gSrvIds[gSrvCount] = service;
     ++gSrvCount;
     if (service == NUWA_QMI_SVC_DMS) {
+        gSeenSvcMask |= 1u;
         sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_REV_ID);
         sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_OPERATING_MODE);
         sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_SERIAL_NUMBERS);
     } else if (service == NUWA_QMI_SVC_UIM) {
+        gSeenSvcMask |= 2u;
         sendQmiGet(kQmiPortUim, node, port, NUWA_QMI_UIM_GET_CARD_STATUS);
         sendQmiGet(kQmiPortUim, node, port, NUWA_QMI_UIM_GET_SLOT_STATUS);
     } else if (service == NUWA_QMI_SVC_NAS) {
+        gSeenSvcMask |= 4u;
         sendQmiGet(kQmiPortNas, node, port, NUWA_QMI_NAS_GET_SERVING_SYSTEM);
         sendQmiGet(kQmiPortNas, node, port, NUWA_QMI_NAS_GET_SIGNAL_INFO);
     } else if (service == NUWA_QMI_SVC_LOC && !(gLocReady & 1u)) {
+        gSeenSvcMask |= 8u;
         gLocReady |= 1u;
         uint8_t req[32];
         size_t n = nuwa_loc_build_reg_events(req, sizeof(req), gQmiTxn++,
@@ -1130,15 +1148,14 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
         return;
     }
     snprintf(buf, cap,
-             "BB st=%u step=%u err=%u dsm=%d rmt=%d dtb=%d mod=%d qmp=%d rail=%d smp=%x glk=%u srv=%u[%x,%x,%x,%x] pn=%u tx=%u/%u rx=%u h=%u/%u sr=%u/%u/%u d=%x u=%x n=%x l=%x/%u %s",
+             "BB st=%u step=%u err=%u smp=%x glk=%u srv=%u[%x,%x,%x,%x] seen=%x m=%x ne=%x tx=%u/%u rx=%u sr=%u/%u/%u d=%x u=%x n=%x/%u l=%x/%u/%u %s",
              gStatus.state, gDiagStep, gStatus.err,
-             gDiagDsm, gDiagRmt, gDiagDtb, gDiagMod, gDiagQmp, gDiagRail,
              gStatus.smp_in, gStatus.glink_up, gSrvCount,
              gSrvIds[0], gSrvIds[1], gSrvIds[2], gSrvIds[3],
-             gQrtr.peer_node,
+             gSeenSvcMask, gDmsModeSeen, gNasErr,
              gQrtrTxOk, gQrtrTxFail, gQrtr.rx,
-             gQrtr.hello_sent, gQrtr.hello_received,
              gServRegReqs, gRmtfsReqs, gTftpReqs,
-             gStatus.dms_ok, gStatus.uim_ok, gStatus.nas_ok, gLocReady, gLocFixCount,
+             gStatus.dms_ok, gStatus.uim_ok, gStatus.nas_ok, gNasRx,
+             gLocReady, gLocRx, gLocFixCount,
              gCrashText[0] ? gCrashText : "ok");
 }

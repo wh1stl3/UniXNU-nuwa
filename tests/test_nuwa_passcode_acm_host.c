@@ -103,8 +103,10 @@ static void test_acm_protocol(void) {
     memset(in, 0, 16u);
     assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 16u, out, sizeof(out), &olen) == NUWA_ACM_INVALID_PARAM);
 
-    /* Ping */
+    /* Ping (version 2 and version 0 used by iOS 18.6.2 22G100 ACMLib) */
     put_hdr(in, NUWA_ACM_CMD_PING29);
+    assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 8u, out, sizeof(out), &olen) == NUWA_ACM_OK);
+    in[7] = 0u;
     assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 8u, out, sizeof(out), &olen) == NUWA_ACM_OK);
 
     /* CreateV2 */

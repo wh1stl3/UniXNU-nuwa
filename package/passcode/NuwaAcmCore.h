@@ -154,7 +154,8 @@ static inline int32_t nuwa_acm_dispatch(NuwaAcmState *st,
                                         uint8_t *out, size_t out_cap, size_t *out_len) {
     if (out_len) *out_len = 0u;
     if (!st || !in || in_len < 8u || !out_len) return NUWA_ACM_INVALID_PARAM;
-    if (nuwa_acm_rd32(in) != NUWA_ACM_MAGIC_DRCS || in[7] != NUWA_ACM_VERSION) {
+    if (nuwa_acm_rd32(in) != NUWA_ACM_MAGIC_DRCS ||
+        (in[7] != 0u && in[7] != NUWA_ACM_VERSION)) {
         return NUWA_ACM_INVALID_PARAM;
     }
     const uint8_t cmd = in[4];
