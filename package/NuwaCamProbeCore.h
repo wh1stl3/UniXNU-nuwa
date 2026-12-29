@@ -64,18 +64,18 @@ static const NuwaCamSensorSpec kNuwaCamSensors[NUWA_CAM_SENSOR_COUNT] = {
         0x10u, 0x18u, 0x300au, 3u
     },
     {
-        "ultra", "S5KJN1", 2u, 1u, 0u, 5u, 110u, 111u,
+        "ultra", "S5KJN1", 2u, 1u, 0u, 5u, 114u, 115u,
         101u, 19200000u, 0x15130u, 0x1525cu, 117u,
         91u, 2800u, 0u, 0u,
         "ldom5", 1800u, "ldoc1", 1056u, NULL, 0u, NULL, 0u, "bobb2", 2720u,
-        0x2du, 0x00u, 0x0000u, 2u
+        0x10u, 0x00u, 0x0000u, 2u
     },
     {
-        "tele", "S5KJN1", 3u, 0u, 0u, 3u, 114u, 115u,
+        "tele", "S5KJN1", 3u, 0u, 0u, 3u, 110u, 111u,
         103u, 19200000u, 0x15390u, 0x154bcu, 119u,
         57u, 2800u, 0u, 0u,
         "ldom5", 1800u, "ldoc2", 1056u, NULL, 0u, "ldob16", 2800u, "bobb2", 2720u,
-        0x2du, 0x00u, 0x0000u, 2u
+        0x10u, 0x00u, 0x0000u, 2u
     },
 };
 
@@ -96,6 +96,39 @@ static inline int nuwa_cam_probe_allowed(int boot_arg_cam_probe, const NuwaCamSe
     if (boot_arg_cam_probe != 1 || !spec) return 0;
     return (spec->mclk_hz == 19200000u && spec->mclk_gpio > 0u && spec->reset_gpio > 0u &&
             spec->vio_mv > 0u && spec->vdig_mv > 0u) ? 1 : 0;
+}
+
+static inline int nuwa_cam_validate_sensor_table(void)
+{
+    for (unsigned i = 0u; i < NUWA_CAM_SENSOR_COUNT; ++i) {
+        const NuwaCamSensorSpec *a = &kNuwaCamSensors[i];
+        if (!a->name || !a->sensor_model || a->csiphy_index >= 6u || a->mclk_hz != 19200000u) return -1;
+        if (a->cci_bus > 1u || a->cci_master > 1u) return -2;
+        if (a->scl_gpio != (uint16_t)(a->sda_gpio + 1u)) return -3;
+        const int ok_gpio = (a->sda_gpio == 110u || a->sda_gpio == 112u ||
+                             a->sda_gpio == 114u || a->sda_gpio == 208u);
+        if (!ok_gpio) return -4;
+        for (unsigned j = i + 1u; j < NUWA_CAM_SENSOR_COUNT; ++j) {
+            const NuwaCamSensorSpec *b = &kNuwaCamSensors[j];
+            if (a->cci_bus == b->cci_bus && a->cci_master == b->cci_master) return -5;
+            if (a->sda_gpio == b->sda_gpio || a->csiphy_index == b->csiphy_index) return -6;
+        }
+    }
+    return 0;
+}
+
+static inline int nuwa_cam_validate_dma_layout(uint32_t stride,
+                                               uint32_t height,
+                                               uint32_t slot_stride,
+                                               uint32_t ctrl_offset,
+                                               uint32_t total_bytes)
+{
+    if (!stride || !height || !slot_stride || !total_bytes) return -1;
+    const uint64_t frame_bytes = (uint64_t)stride * (uint64_t)height;
+    if (frame_bytes > (uint64_t)slot_stride) return -2;
+    if ((uint64_t)slot_stride * 2ULL > (uint64_t)ctrl_offset) return -3;
+    if ((uint64_t)ctrl_offset + 4096ULL > (uint64_t)total_bytes) return -4;
+    return 0;
 }
 
 #endif /* NUWA_CAM_PROBE_CORE_H */

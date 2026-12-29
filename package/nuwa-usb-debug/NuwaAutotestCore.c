@@ -94,6 +94,7 @@ bool nuwa_vfs_path_allowed(const char *path) {
 		"/private/var/db/locationd",
 		"/private/var/root/Library/Caches/locationd",
 		"/private/var/mobile/Library/Preferences/com.apple.locationd.plist",
+		"/private/var/mobile/Media/DCIM",
 		"/private/var/mobile/Containers/Data/InternalDaemon",
 		"/private/var/containers/Data/InternalDaemon",
 		"/private/var/containers/Data/System",

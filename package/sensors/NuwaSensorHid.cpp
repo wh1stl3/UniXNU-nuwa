@@ -140,25 +140,29 @@ bool buildDriverTable(const uintptr_t *original) {
     return true;
 }
 
-bool qualifyDriver(IOService *driver, const uintptr_t **out_table) {
-    if (!driver || !out_table) return false;
+bool qualifyDriver(IOService *driver, const uintptr_t **out_table, uint32_t *out_reason) {
+    if (!driver || !out_table) { if (out_reason) *out_reason = 0xE2FCu; return false; }
     const OSMetaClass *meta = driver->getMetaClass();
     const char *name = meta ? meta->getClassName() : nullptr;
-    if (!name || strcmp(name, "IOHIDEventDriver") != 0) return false;
+    if (!driver->metaCast("IOHIDEventDriver")) {
+        if (out_reason) *out_reason = 0xE2FEu;
+        return false;
+    }
+    static uint32_t sLoggedClass = 0u;
+    if (!__atomic_exchange_n(&sLoggedClass, 1u, __ATOMIC_RELAXED)) {
+        IOLog("[nuwa-sensor-hid] qualifyDriver matched class=%s\n", name ? name : "?");
+    }
     const uintptr_t vptr = __atomic_load_n(reinterpret_cast<uintptr_t *>(driver), __ATOMIC_ACQUIRE);
     const uintptr_t live_vtable = stripDa(vptr);
-    const intptr_t slide = static_cast<intptr_t>(live_vtable - kNuwaOriginalHidDriverVtable);
-    if ((static_cast<uintptr_t>(slide) & 0xfffu) != 0u) return false;
+    if (!live_vtable) { if (out_reason) *out_reason = 0xE2FDu; return false; }
     const uintptr_t *table = reinterpret_cast<const uintptr_t *>(live_vtable);
+    /* Verify all 220 slots against 22G100 PAC diversities (matches NativeHidInput.cpp). */
     for (unsigned i = 0; i < kNuwaDriverSlotCount; ++i) {
         const uintptr_t entry = table[i];
         const uintptr_t target = stripIa(entry);
-        if (!entry || !target) return false;
+        if (!entry || !target) { if (out_reason) *out_reason = 0xE200u | (i & 0xFFu); return false; }
         const uint64_t mod = blendModifier(reinterpret_cast<uintptr_t>(&table[i]), kNuwaDriverSlotDiversities[i]);
-        if (signIa(target, mod) != entry) return false;
-        if (i == kNuwaDriverSetPropertiesSlot || i == kNuwaDriverDispatchSlot || i == kNuwaDriverCopyEventSlot) {
-            if (target != (kNuwaDriverSlotTargets[i] + static_cast<uintptr_t>(slide))) return false;
-        }
+        if (signIa(target, mod) != entry) { if (out_reason) *out_reason = 0xE200u | (i & 0xFFu); return false; }
     }
     *out_table = table;
     return true;
@@ -352,12 +356,13 @@ public:
         if (kind == NSH_KIND_LIGHT || kind == NSH_KIND_PROX) {
             IOService *drvSvc = OSDynamicCast(IOService, drvEntry);
             const uintptr_t *orig = nullptr;
+            uint32_t qreason = 0xE2u;
             if (!drvSvc) {
                 native_sensor_hid[kind][2] = native_sensor_hid[kind][2] + 1u;
                 native_sensor_hid[kind][4] = 0xE1u;
-            } else if (!qualifyDriver(drvSvc, &orig)) {
+            } else if (!qualifyDriver(drvSvc, &orig, &qreason)) {
                 native_sensor_hid[kind][2] = native_sensor_hid[kind][2] + 1u;
-                native_sensor_hid[kind][4] = 0xE2u;
+                native_sensor_hid[kind][4] = qreason;
             } else if (!buildDriverTable(orig)) {
                 native_sensor_hid[kind][2] = native_sensor_hid[kind][2] + 1u;
                 native_sensor_hid[kind][4] = 0xE3u;

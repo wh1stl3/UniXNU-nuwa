@@ -35,7 +35,7 @@ jobs:
         run: |
           python3 UniXNU/scripts/porting-record.py check --device UniXNU-nuwa
 
-      - name: Run all 29 host C unit tests + Python test (ASan + UBSan + -Werror)
+      - name: Run all 30 host C unit tests + Python test (ASan + UBSan + -Werror)
         working-directory: UniXNU-nuwa
         run: |
           set -euo pipefail
@@ -74,6 +74,7 @@ jobs:
           run_test test_nuwa_panel_ltpo_host package/tests/test_nuwa_panel_ltpo_host.c
           run_test test_nuwa_ufs_window_host package/tests/test_nuwa_ufs_window_host.c -Ipackage/nuwa-ufs
           run_test test_nuwa_sensors_wave1_host tests/test_nuwa_sensors_wave1_host.c package/sensors/SensorsSsc.c package/sensors/SensorsPb.c package/sensors/NuwaSensorsHid.c -Ipackage/sensors -std=c11
+          run_test test_nuwa_camera_wave2_host tests/test_nuwa_camera_wave2_host.c package/nuwa-usb-debug/NuwaAutotestCore.c -Ipackage/nuwa-usb-debug -std=c11
           python3 -m unittest scripts/tests/test_nuwa_net_log_objects.py
           rm -f /tmp/nuwa_ci_test
 
