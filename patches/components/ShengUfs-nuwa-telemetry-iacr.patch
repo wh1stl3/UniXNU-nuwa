@@ -9,11 +9,15 @@
  #include "SmmuTakeover.h"
  #include "WriteBooster.h"
  
-@@ -1212,2 +1214,31 @@
+@@ -1213,6 +1215,37 @@
+ //     BEFORE pushing to gAsyncCbRing[64] (kAsyncMaxReqs=32 < 64 -> never blocks), leaving ufs-cb
+ //     strictly for IOStorage::complete with zero locks/gates held.
  static uint32_t gUfsCapReg = 0, gUfsMcqCapReg = 0, gUfsVerReg = 0;
 +extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32_t *value);
 +static struct nuwa_ufs_link_snap gUfsLinkSnap = {};
 +static uint32_t gUfsIacrVal = 0;
++static volatile uint32_t gBenchActiveHwMask = 0;
++static volatile uint32_t gBenchWakeEv = 0;
 +
 +static void hostSampleLinkAndConfigureIacr (void)
 +{
@@ -41,7 +45,20 @@
 +  write32 (gHost.hc, 0x4cU, gUfsIacrVal);
 +}
  static bool gAsyncEnabled = true;
-@@ -1870,6 +1901,7 @@
+ static volatile uint32_t gAsyncWriteEnabled = 1U;
+ static struct nuwa_ufs_pool gAsyncPool = {};
+@@ -1296,6 +1329,10 @@
+   const uint32_t dbr = read32 (gHost.hc, 0x58);
+   if (nuwa_ufs_isr_harvest_async (&gAsyncPool, dbr)) {
+     thread_wakeup ((event_t) (uintptr_t) &gAsyncPendingEv);
++  }
++  const uint32_t benchMask = __atomic_load_n (&gBenchActiveHwMask, __ATOMIC_RELAXED);
++  if (benchMask && (benchMask & ~dbr)) {
++    thread_wakeup ((event_t) (uintptr_t) &gBenchWakeEv);
+   }
+   uint32_t done = __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & ~dbr;
+   const uint64_t now = done ? mach_absolute_time () : 0;
+@@ -1975,6 +2012,7 @@
        gUfsVerReg = read32 (gHost.hc, 0x08);
        hostEnableInterrupt ();
        ensureAsyncThreads ();
@@ -49,8 +66,7 @@
        hostConfigureAutoHibern8 ();
        hostConfigureWriteBooster ();
        return true;
-@@ -2999,7 +3031,13 @@
-     setProperty (kIOPropertyDeviceCharacteristicsKey, characteristics);
+@@ -3702,6 +3745,12 @@
    }
    OSSafeReleaseNULL (medium);
    OSSafeReleaseNULL (characteristics);
@@ -63,7 +79,7 @@
    online = true;
    registerService ();
    return true;
-@@ -3628,3 +3668,149 @@
+@@ -4340,3 +4389,365 @@
    fMap.reset ();
    IOService::stop (provider);
  }
@@ -113,6 +129,7 @@
 +    out->status = -12;
 +    return -12;
 +  }
++  uint8_t *bufVa = static_cast<uint8_t *> (buf->getBytesNoCopy ());
 +  auto nowUs = [] () -> uint64_t {
 +    uint64_t ns = 0;
 +    absolutetime_to_nanoseconds (mach_absolute_time (), &ns);
@@ -121,72 +138,287 @@
 +  auto readOneSync = [&] (uint64_t lba, uint32_t blocks, uint64_t offBytes) -> int {
 +    const unsigned prds = hostBuildPrdsFromDesc (buf, offBytes, static_cast<uint64_t> (blocks) * 4096ULL, nullptr);
 +    if (!prds) return -22;
-+    UfsSlot slot = {};
 +    bool pooled = false;
-+    if (!hostSlotTryTake (&slot, &pooled)) return -11;
++    UfsSlot slot = hostSlotTake (&pooled);
 +    uint64_t deadline = 0;
 +    uint32_t scsi = 0;
-+    IOReturn ir = hostDescIssue (slot, lba, blocks, buf, offBytes, false, false, prds, &deadline, &scsi, false);
++    __atomic_fetch_add (&gDirectCommands, 1, __ATOMIC_RELAXED);
++    IOReturn ir = hostDescIssue (slot, lba, blocks, buf, offBytes, false, false, prds, &deadline, &scsi, false, true, 1);
 +    if (ir == kIOReturnSuccess) {
 +      ir = hostScsiAwait (slot, 0, blocks * 4096U, deadline, &scsi, nullptr, 2);
 +    }
 +    hostSlotGive (slot, pooled);
 +    return ir == kIOReturnSuccess ? 0 : -5;
 +  };
-+  auto runBatch = [&] (uint32_t ops, uint32_t blocks, uint32_t qd, int isRandom, uint64_t *outUs, uint32_t *samples, uint32_t sampleCap) {
++  /* Zero-HoL out-of-order sliding-window batch runner (#33 Item 4):
++   *   - Pre-acquires up to qd dedicated slots & pre-resolves contiguous physical addresses outside t0.
++   *   - Harvests ALL completed bits simultaneously via doneHw = active_hw_mask & ~read32(hc, 0x58)
++   *     (eliminating the 15-zombie-slot QD=1 + UfsWaitStep::Sleep bug).
++   *   - Submits refilled slots in a single multi-bit hostWrite(0x58, batchBits) MMIO write.
++   *   - Sets tail-aware UTRD DW0 bit-24 (I=1 on final <= 4 tail ops) so UTRIACR never stalls tail drain. */
++  auto runBatch = [&] (uint32_t ops, uint32_t blocks, uint32_t qd, int isRandom,
++                       uint64_t *outUs, uint32_t *samples, uint32_t sampleCap) -> uint32_t {
 +    uint32_t rng = 0x51a3f20du;
 +    uint32_t errs = 0;
-+    UfsSlot slots[kQd] = {};
-+    bool pooled[kQd] = {};
-+    uint64_t dl[kQd] = {};
-+    uint32_t scsi[kQd] = {};
-+    bool active[kQd] = {};
-+    uint32_t inflight = 0, issued = 0;
-+    uint64_t t0 = nowUs ();
-+    if (qd == 1U) {
++    if (qd <= 1U) {
++      const uint64_t t0 = nowUs ();
 +      for (uint32_t i = 0; i < ops; ++i) {
 +        uint64_t lba = 0;
 +        if (!nuwa_ufs_bench_pick_lba (base, imgBlocks, blocks, i, isRandom, &rng, &lba)) { ++errs; continue; }
-+        uint64_t s0 = samples ? nowUs () : 0;
++        const uint64_t s0 = samples ? nowUs () : 0;
 +        if (readOneSync (lba, blocks, 0) != 0) ++errs;
 +        if (samples && i < sampleCap) samples[i] = static_cast<uint32_t> (nowUs () - s0);
 +      }
-+    } else {
-+      while (issued < ops || inflight > 0) {
-+        while (issued < ops && inflight < qd) {
-+          int freeIdx = -1;
-+          for (uint32_t k = 0; k < qd; ++k) if (!active[k]) { freeIdx = static_cast<int> (k); break; }
-+          if (freeIdx < 0) break;
-+          if (!hostSlotTryTake (&slots[freeIdx], &pooled[freeIdx])) break;
-+          uint64_t lba = 0;
-+          if (!nuwa_ufs_bench_pick_lba (base, imgBlocks, blocks, issued, isRandom, &rng, &lba)) {
-+            hostSlotGive (slots[freeIdx], pooled[freeIdx]);
-+            ++errs; ++issued; continue;
-+          }
-+          const uint64_t offBytes = static_cast<uint64_t> (freeIdx) * kSlotBytes;
-+          const unsigned prds = hostBuildPrdsFromDesc (buf, offBytes, static_cast<uint64_t> (blocks) * 4096ULL, nullptr);
-+          if (!prds || hostDescIssue (slots[freeIdx], lba, blocks, buf, offBytes, false, false, prds, &dl[freeIdx], &scsi[freeIdx], false) != kIOReturnSuccess) {
-+            hostSlotGive (slots[freeIdx], pooled[freeIdx]);
-+            ++errs; ++issued; continue;
-+          }
-+          active[freeIdx] = true;
-+          ++inflight;
-+          ++issued;
-+        }
-+        if (inflight > 0) {
-+          for (uint32_t k = 0; k < qd; ++k) {
-+            if (!active[k]) continue;
-+            IOReturn ir = hostScsiAwait (slots[k], 0, blocks * 4096U, dl[k], &scsi[k], nullptr, 2);
-+            if (ir != kIOReturnSuccess) ++errs;
-+            hostSlotGive (slots[k], pooled[k]);
-+            active[k] = false;
-+            --inflight;
-+            break;
-+          }
-+        }
++      *outUs = nowUs () - t0;
++      return errs;
++    }
++
++    const uint32_t targetQd = nuwa_ufs_bench_clamp_qd (qd) > kQd ? kQd : nuwa_ufs_bench_clamp_qd (qd);
++    UfsSlot slots[kQd] = {};
++    bool pooled[kQd] = {};
++    bool poisoned[kQd] = {};
++    uint32_t hwEntries[kQd] = {};
++    uint64_t slotFastPa[kQd] = {};
++    unsigned slotPrds[kQd] = {};
++    uint64_t dl[kQd] = {};
++    uint64_t lbaAt[kQd] = {};
++    uint32_t retries[kQd] = {};
++    const uint32_t xferBytes = blocks * 4096U;
++
++    uint32_t actualQd = 0;
++    slots[0] = hostSlotTake (&pooled[0]);
++    hwEntries[0] = slots[0].entry;
++    actualQd = 1U;
++    while (actualQd < targetQd) {
++      if (!hostSlotTryTake (&slots[actualQd], &pooled[actualQd])) break;
++      hwEntries[actualQd] = slots[actualQd].entry;
++      ++actualQd;
++    }
++
++    for (uint32_t k = 0; k < actualQd; ++k) {
++      const uint64_t offBytes = static_cast<uint64_t> (k) * kSlotBytes;
++      IOByteCount segLen = 0;
++      const uint64_t pa = buf->getPhysicalSegment (offBytes, &segLen, kIOMemoryMapperNone);
++      if (gUfsCoherent && gZeroCopy && pa && !(pa & 4095ULL) && segLen >= xferBytes &&
++          xferBytes <= kPrdMax && pa < gDmaLimit && xferBytes <= gDmaLimit - pa) {
++        slotFastPa[k] = pa;
++        slotPrds[k] = 1U;
++      } else {
++        slotFastPa[k] = 0ULL;
++        slotPrds[k] = hostBuildPrdsFromDesc (buf, offBytes, xferBytes, nullptr);
 +      }
 +    }
++
++    struct nuwa_ufs_bench_win win;
++    if (!nuwa_ufs_bench_win_init (&win, actualQd, ops, hwEntries)) {
++      for (uint32_t k = 0; k < actualQd; ++k) hostSlotGive (slots[k], pooled[k]);
++      *outUs = 0;
++      return ops;
++    }
++
++    uint64_t spinBudgetTicks = 0;
++    nanoseconds_to_absolutetime (200ULL * 1000ULL, &spinBudgetTicks);
++
++    auto prepSlot = [&] (uint32_t k, uint64_t lba, int immIrq) -> bool {
++      const UfsSlot &s = slots[k];
++      const unsigned prds = slotPrds[k];
++      if (!prds || prds > kMaxPrds || xferBytes > kXferMax) return false;
++      if ((read32 (gHost.hc, 0x58) & s.bit) != 0U || (read32 (gHost.hc, 0x20) & kUfsFatalStatus) != 0U) return false;
++      uint32_t *uwords = reinterpret_cast<uint32_t *> (s.ucd);
++      for (unsigned i = 0; i < (kPrdtOffset + 16U) / 4U; ++i) uwords[i] = 0U;
++      uint8_t *ucd = s.ucd;
++      ucd[0] = 0x01;
++      ucd[1] = 0x40;
++      ucd[2] = 0;
++      ucd[3] = static_cast<uint8_t> (s.entry);
++      be32 (ucd + 12, xferBytes);
++      ucd[16] = 0x28;
++      ucd[18] = static_cast<uint8_t> (lba >> 24);
++      ucd[19] = static_cast<uint8_t> (lba >> 16);
++      ucd[20] = static_cast<uint8_t> (lba >> 8);
++      ucd[21] = static_cast<uint8_t> (lba);
++      ucd[23] = static_cast<uint8_t> (blocks >> 8);
++      ucd[24] = static_cast<uint8_t> (blocks);
++      uint32_t *table = reinterpret_cast<uint32_t *> (ucd + kPrdtOffset);
++      if (slotFastPa[k]) {
++        table[0] = static_cast<uint32_t> (slotFastPa[k]);
++        table[1] = static_cast<uint32_t> (slotFastPa[k] >> 32);
++        table[2] = 0U;
++        table[3] = xferBytes - 1U;
++      } else {
++        const uint64_t offBytes = static_cast<uint64_t> (k) * kSlotBytes;
++        if (hostBuildPrdsFromDesc (buf, offBytes, xferBytes, table) != prds) return false;
++      }
++      uint32_t *words = reinterpret_cast<uint32_t *> (s.utrd);
++      for (unsigned i = 0; i < 8U; ++i) words[i] = 0U;
++      const bool wantIrq = hostInterruptMode () && (immIrq != 0);
++      words[0] = 0x10000000U | (2U << 25) | (wantIrq ? (1U << 24) : 0U);
++      words[2] = 0x0fU;
++      words[4] = static_cast<uint32_t> (s.ucdPhys);
++      words[5] = static_cast<uint32_t> (s.ucdPhys >> 32);
++      words[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);
++      words[7] = prds | ((kPrdtOffset >> 2) << 16);
++      if (!gListUncached && !gUfsCoherent) cacheCivac (s.utrd, 32);
++      cacheCivac (s.ucd, kPrdtOffset + 16U * prds);
++      if (!gUfsCoherent && bufVa) cacheCivac (bufVa + static_cast<size_t> (k) * kSlotBytes, xferBytes);
++      clock_interval_to_deadline (10000000U, kMicrosecondScale, &dl[k]);
++      gSlotOpcode[s.index] = 0x28;
++      __atomic_store_n (&gSlotIssuedAt[s.index], mach_absolute_time (), __ATOMIC_RELAXED);
++      return true;
++    };
++
++    __atomic_store_n (&gBenchActiveHwMask, 0U, __ATOMIC_RELEASE);
++    const uint64_t t0 = nowUs ();
++
++    while (win.completed < ops) {
++      uint32_t batchBits = 0U;
++      uint32_t k = 0U, opIdx = 0U;
++      while (uint32_t hwBit = nuwa_ufs_bench_win_take_free (&win, &k, &opIdx)) {
++        uint64_t lba = 0;
++        const int immIrq = nuwa_ufs_bench_want_imm_irq (gUfsIacrVal != 0U ? 1 : 0,
++                                                        ops - win.issued, win.inflight,
++                                                        NUWA_UFS_IACR_DEFAULT_THRESH);
++        if (!nuwa_ufs_bench_pick_lba (base, imgBlocks, blocks, opIdx, isRandom, &rng, &lba) ||
++            !prepSlot (k, lba, immIrq)) {
++          nuwa_ufs_bench_win_abort_slot (&win, k);
++          ++errs;
++          continue;
++        }
++        lbaAt[k] = lba;
++        retries[k] = 0U;
++        batchBits |= hwBit;
++        __atomic_fetch_add (&gDirectCommands, 1, __ATOMIC_RELAXED);
++      }
++      if (batchBits != 0U) {
++        ufsCoherentRelease ();
++        if (!hostInterruptMode ()) hostWrite (0x20, 1);
++        __atomic_or_fetch (&gBenchActiveHwMask, batchBits, __ATOMIC_RELEASE);
++        hostWrite (0x58, batchBits);
++      }
++
++      if (win.inflight == 0U) break;
++
++      uint32_t doneHw = nuwa_ufs_bench_win_done_hw (&win, read32 (gHost.hc, 0x58));
++      if (doneHw == 0U) {
++        const uint64_t waitStart = mach_absolute_time ();
++        unsigned fastPolls = 0;
++        bool aborted = false;
++        while ((doneHw = nuwa_ufs_bench_win_done_hw (&win, read32 (gHost.hc, 0x58))) == 0U) {
++          if ((read32 (gHost.hc, 0x20) & kUfsFatalStatus) != 0U) {
++            aborted = true;
++            break;
++          }
++          const uint64_t now = mach_absolute_time ();
++          bool timedOut = false;
++          for (uint32_t sIdx = 0; sIdx < actualQd; ++sIdx) {
++            if ((win.active_hw_mask & slots[sIdx].bit) && dl[sIdx] && now >= dl[sIdx]) {
++              timedOut = true;
++              break;
++            }
++          }
++          if (timedOut) {
++            aborted = true;
++            break;
++          }
++          if (++fastPolls <= 16U) {
++            __builtin_arm_yield ();
++            continue;
++          }
++          const bool canBlock = preemption_enabled ();
++          const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;
++          if (!canBlock || (!preemptPending && (now - waitStart) < spinBudgetTicks)) {
++            __builtin_arm_wfe ();
++            continue;
++          }
++          if (!hostInterruptMode ()) {
++            IODelay (2);
++            continue;
++          }
++          assert_wait_timeout ((event_t) (uintptr_t) &gBenchWakeEv, THREAD_UNINT, 500, NSEC_PER_USEC);
++          doneHw = nuwa_ufs_bench_win_done_hw (&win, read32 (gHost.hc, 0x58));
++          if (doneHw != 0U) {
++            clear_wait (current_thread (), THREAD_AWAKENED);
++            break;
++          }
++          thread_block (THREAD_CONTINUE_NULL);
++        }
++        if (aborted && doneHw == 0U) {
++          const uint32_t stuck = win.active_hw_mask;
++          if (stuck) {
++            hostWrite (0x5c, ~stuck);
++            for (unsigned sp = 0; sp < 500U; ++sp) {
++              if ((read32 (gHost.hc, 0x58) & stuck) == 0U) break;
++              IODelay (100);
++            }
++          }
++          const uint32_t stillStuck = read32 (gHost.hc, 0x58) & stuck;
++          for (uint32_t sIdx = 0; sIdx < actualQd; ++sIdx) {
++            if (stuck & slots[sIdx].bit) {
++              __atomic_store_n (&gSlotIssuedAt[slots[sIdx].index], 0ULL, __ATOMIC_RELAXED);
++              if (stillStuck & slots[sIdx].bit) {
++                poisoned[sIdx] = true;
++                nuwa_ufs_pool_poison_slot (&gAsyncPool, static_cast<int> (slots[sIdx].entry), false);
++              }
++              ++errs;
++            }
++          }
++          errs += (ops - win.issued);
++          break;
++        }
++      }
++
++      __atomic_and_fetch (&gBenchActiveHwMask, ~doneHw, __ATOMIC_RELEASE);
++      ufsCoherentAcquire ();
++      uint32_t retryBits = 0U;
++      while (doneHw != 0U) {
++        const uint32_t hwEntry = static_cast<uint32_t> (__builtin_ctz (doneHw));
++        doneHw &= doneHw - 1U;
++        const int doneIdx = nuwa_ufs_bench_win_release_hw_entry (&win, hwEntry);
++        if (doneIdx < 0) continue;
++        const uint32_t sIdx = static_cast<uint32_t> (doneIdx);
++        const UfsSlot &s = slots[sIdx];
++        __atomic_store_n (&gSlotIssuedAt[s.index], 0ULL, __ATOMIC_RELAXED);
++        if (!gUfsCoherent) {
++          if (!gListUncached) cacheInvalidate (s.utrd, 32);
++          cacheInvalidate (s.ucd, kPrdtOffset);
++          if (bufVa) cacheInvalidate (bufVa + static_cast<size_t> (sIdx) * kSlotBytes, xferBytes);
++        }
++        const volatile uint32_t *utrd = reinterpret_cast<const volatile uint32_t *> (s.utrd);
++        const volatile uint8_t *rsp = s.ucd + kRspOffset;
++        const uint32_t ocs = utrd[2] & 0xffU;
++        const uint32_t residual = (static_cast<uint32_t> (rsp[12]) << 24) |
++                                  (static_cast<uint32_t> (rsp[13]) << 16) |
++                                  (static_cast<uint32_t> (rsp[14]) << 8) |
++                                  static_cast<uint32_t> (rsp[15]);
++        const enum nuwa_ufs_res res = nuwa_ufs_validate_response_ex (
++            ocs, rsp[0], rsp[1], rsp[2], rsp[3], static_cast<uint8_t> (s.entry), rsp[6], rsp[7], residual);
++        if (res == NUWA_UFS_RES_RETRY_BUSY && retries[sIdx] < NUWA_UFS_MAX_BUSY_RETRIES) {
++          retries[sIdx]++;
++          __atomic_fetch_add (&gBusyRetries, 1, __ATOMIC_RELAXED);
++          const uint32_t rBit = nuwa_ufs_bench_win_reissue_slot (&win, sIdx);
++          if (rBit && prepSlot (sIdx, lbaAt[sIdx], 1)) {
++            retryBits |= rBit;
++          } else {
++            if (rBit) nuwa_ufs_bench_win_abort_slot (&win, sIdx);
++            ++errs;
++          }
++        } else if (res != NUWA_UFS_RES_OK) {
++          ++errs;
++        }
++      }
++      if (retryBits != 0U) {
++        ufsCoherentRelease ();
++        if (!hostInterruptMode ()) hostWrite (0x20, 1);
++        __atomic_or_fetch (&gBenchActiveHwMask, retryBits, __ATOMIC_RELEASE);
++        hostWrite (0x58, retryBits);
++      }
++    }
++
 +    *outUs = nowUs () - t0;
++    __atomic_store_n (&gBenchActiveHwMask, 0U, __ATOMIC_RELEASE);
++    for (uint32_t k = 0; k < actualQd; ++k) {
++      if (!poisoned[k]) hostSlotGive (slots[k], pooled[k]);
++    }
 +    return errs;
 +  };
 +  uint64_t us = 0;
@@ -194,19 +426,19 @@
 +  /* 1. Seq 128K QD1 (128 * 128 KiB = 16 MiB) */
 +  errs += runBatch (128U, kSeqBlocks, 1U, 0, &us, nullptr, 0);
 +  out->seq_qd1_mbs = nuwa_ufs_bench_mb_s (128ULL * kSlotBytes, us);
-+  /* 2. Seq 128K QD16 (256 * 128 KiB = 32 MiB) */
-+  errs += runBatch (256U, kSeqBlocks, kQd, 0, &us, nullptr, 0);
-+  out->seq_qd16_mbs = nuwa_ufs_bench_mb_s (256ULL * kSlotBytes, us);
++  /* 2. Seq 128K QD16 (512 * 128 KiB = 64 MiB) */
++  errs += runBatch (512U, kSeqBlocks, kQd, 0, &us, nullptr, 0);
++  out->seq_qd16_mbs = nuwa_ufs_bench_mb_s (512ULL * kSlotBytes, us);
 +  /* 3. Rand 4K QD1 (512 ops with per-op latency samples for avg/p99) */
 +  uint32_t samples[512] = {};
 +  errs += runBatch (512U, 1U, 1U, 1, &us, samples, 512U);
 +  out->rand4k_qd1_iops = nuwa_ufs_bench_iops (512ULL, us);
 +  out->rand4k_qd1_avg_us = static_cast<uint32_t> (us / 512ULL);
 +  out->rand4k_qd1_p99_us = nuwa_ufs_bench_p99_us (samples, 512U);
-+  /* 4. Rand 4K QD16 (2048 ops) */
-+  errs += runBatch (2048U, 1U, kQd, 1, &us, nullptr, 0);
-+  out->rand4k_qd16_iops = nuwa_ufs_bench_iops (2048ULL, us);
-+  out->rand4k_qd16_avg_us = static_cast<uint32_t> (us / 2048ULL);
++  /* 4. Rand 4K QD16 (4096 ops) */
++  errs += runBatch (4096U, 1U, kQd, 1, &us, nullptr, 0);
++  out->rand4k_qd16_iops = nuwa_ufs_bench_iops (4096ULL, us);
++  out->rand4k_qd16_avg_us = static_cast<uint32_t> (us / 4096ULL);
 +  out->errors = errs;
 +  out->status = 0;
 +  buf->release ();

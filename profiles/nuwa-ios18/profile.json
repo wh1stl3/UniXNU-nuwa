@@ -194,6 +194,26 @@
           "kind": "patched-source"
         },
         {
+          "path": "patches/components/ShengUfs-nuwa-wait-tune.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/components/ShengUfs-nuwa-telemetry-iacr.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "package/nuwa-ufs/NuwaUfsTelemetryCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-ufs/NuwaUfsBenchCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-ramblock/PersistOverlay.h",
+          "kind": "source"
+        },
+        {
           "path": "patches/components/RamBlock-nuwa-auto-init.patch",
           "kind": "patched-source"
         },
@@ -356,6 +376,34 @@
         {
           "path": "package/FatVolume.h",
           "kind": "source"
+        },
+        {
+          "path": "package/NuwaPid1TraceCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/BootPower.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/BootSpringBoardProfile.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/ShengAudioAbi.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/TouchTrace.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/WifiFirmware.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/Wn8030.h",
+          "kind": "source"
         }
       ],
       "outputs": [
@@ -417,6 +465,14 @@
         },
         {
           "path": "package/BootProgressPulse.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaBootTimingCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaPid1TraceCore.h",
           "kind": "source"
         },
         {
@@ -933,6 +989,86 @@
         {
           "path": "package/common",
           "kind": "source"
+        },
+        {
+          "path": "scripts/build-ath12k-wifi.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/build-camera-hal.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/prepare-nuwa-stock-audio.py",
+          "kind": "source"
+        },
+        {
+          "path": "scripts/sanitize-camera-d64.py",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaPid1TraceCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-ufs/NuwaUfsBenchCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/nuwa-ufs/NuwaUfsVfsWriteBench.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCpuFreqPolicy.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/BootLatencyTrace.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/BootTime.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/FatVolume.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/IomfbUcSlots18.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCpussLlcc.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCs35Halo.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaFastChargeGuard.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaStockAudio.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/ShengAdsp.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/TouchBoard.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/WifiFirmware.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/power/ShengSleep.h",
+          "kind": "source"
         }
       ],
       "outputs": [
@@ -1176,7 +1312,7 @@
         {
           "path": ".cache/ios18-runtime/gpuaddon.bin",
           "kind": "external",
-          "sha256": "90167c92041dceef991c51f31e770d1bff9bf3a47cbf291007a4b2b449c21224",
+          "sha256": "87ec221763988d41ae19d81c6475ab93660104afc91dd02d3f4e5922a3b70213",
           "origin": "external-input",
           "provenance": {
             "source": "macOS-VM iOS 18.6.2 (22G100) runtime addon bundle",

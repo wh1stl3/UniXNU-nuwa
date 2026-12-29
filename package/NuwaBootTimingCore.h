@@ -142,6 +142,48 @@ static inline int nuwa_bt_format_table(const struct nuwa_bt_table *t, char *buf,
     return (int)off;
 }
 
+struct nuwa_cs4k_snap {
+    uint64_t ready_blobs;
+    uint64_t parallel_blobs;
+    uint64_t full_blocks;
+    uint64_t bytes;
+    uint64_t read_ticks;
+    uint64_t hash_ticks;
+    uint64_t wall_ticks;
+    uint64_t tb_hz;
+};
+
+static inline int nuwa_bt_format_cs4k_line(const struct nuwa_cs4k_snap *cs, char *buf, size_t cap) {
+    if (!cs || !buf || cap == 0u) return 0;
+    const uint64_t hz = cs->tb_hz;
+    const uint64_t wall_ms = nuwa_bt_ticks_to_ms(cs->wall_ticks, hz);
+    const uint64_t read_ms = nuwa_bt_ticks_to_ms(cs->read_ticks, hz);
+    const uint64_t hash_ms = nuwa_bt_ticks_to_ms(cs->hash_ticks, hz);
+    int w = snprintf(buf, cap,
+                     "CS4K blobs=%llu par=%llu blocks=%llu MiB=%llu wall=%llums cpu_read=%llums cpu_hash=%llums\n",
+                     (unsigned long long)cs->ready_blobs,
+                     (unsigned long long)cs->parallel_blobs,
+                     (unsigned long long)cs->full_blocks,
+                     (unsigned long long)(cs->bytes >> 20),
+                     (unsigned long long)wall_ms,
+                     (unsigned long long)read_ms,
+                     (unsigned long long)hash_ms);
+    if (w < 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return ((size_t)w < cap) ? w : (int)(cap - 1u);
+}
+
+static inline int nuwa_bt_format_table_with_cs4k(const struct nuwa_bt_table *t,
+                                                 const struct nuwa_cs4k_snap *cs,
+                                                 char *buf, size_t cap) {
+    int off = nuwa_bt_format_table(t, buf, cap);
+    if (off <= 0 || !cs || (size_t)off + 1u >= cap) return off;
+    int extra = nuwa_bt_format_cs4k_line(cs, buf + (size_t)off, cap - (size_t)off);
+    return (extra > 0) ? (off + extra) : off;
+}
+
 /* FNV-1a 64-bit digest helper for warm-boot NGPUADD2 .addon-digest fast-path (#9). */
 static inline uint64_t nuwa_addon_fnv1a64(uint64_t h, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;

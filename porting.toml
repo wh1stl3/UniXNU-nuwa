@@ -156,12 +156,12 @@ paths = [
   "scripts/policies/**",
 ]
 inputs = ["SM8550 UFS 4.0 LUNs", "RetainedPersist Data store"]
-configuration = ["kUcdStride=4096", "kMaxPrds=192", "kPipe=16", "Stage 1 cross-thread async read pool (31-slot, 16-write cap)"]
-procedure = ["Run host ASan+UBSan async test and verify UFS async/zero-copy counters, poison=0/0/0, and DATA mount across reboots"]
-findings = ["Landed Wave 2 Stage 1 cross-thread async read path with dedicated ufs-cb completion ring, atomic watchdog claim, and doorbell-before-mark_async_active ordering; fixed DME_GET return-value inversion (confirming HS-Gear5x2: tx:HG5x2/rx:HG5x2/hs:A) and implemented read-only native_ufs_bench_run() (seq1=1948MB/s, seq16=1764MB/s, r4k1=13048IOPS p99=86us, r4k16=11857IOPS, err=0)."]
-completion = ["UFS2 link=pm:0x11/tx:HG5x2/rx:HG5x2/hs:A wb=st:2/en:1/fl:0x7->0x7/life:6/av:10/cur:6144 iacr=0x81010401; UFS_BENCH rc=0 st=0 seq1=1948MB/s seq16=1764MB/s r4k1=13048IOPS(avg=76us,p99=86us) r4k16=11857IOPS(avg=84us) err=0; COM5 online in 21.4s."]
-limits = ["LaunchServices .csstore persistence remains disabled to preserve all 50+ system apps (#9)."]
-next_action = ["Investigate lsd .csstore validation fields before re-enabling persistence (#9)."]
+configuration = ["kUcdStride=4096", "kMaxPrds=192", "kPipe=16", "31-slot cross-thread async R/W pool (16-write cap, thread-agnostic WriteFlushGate)"]
+procedure = ["Run host ASan+UBSan+TSan async/telemetry/window tests and verify ufs-bench, ufs-wbench, aq_r/aq_w counters, poison=0/0/0, and DATA mount across reboots"]
+findings = ["Closed #33: fixed runBatch() index-0 zombie-slot HoL inversion with out-of-order sliding-window harvesting (seq1=1296->seq16=3142MB/s, r4k1=13730->r4k16=164782IOPS avg=6us, err=0); replaced thread-owned IORWLock flushRw with thread-agnostic WriteFlushGate and preCb commitRun/endWrite ordering to enable true cross-thread async writes (sync_seq=798->async_seq=1736MB/s 2.18x, async_w4k16=295910IOPS, verr=0, aq_w=23645/23645, aq_e=0x0, DATA st=2 er=0); fixed DME_GET return-value inversion (HS-Gear5x2: tx:HG5x2/rx:HG5x2/hs:A)."]
+completion = ["UFS2 link=pm:0x11/tx:HG5x2/rx:HG5x2/hs:A wb=st:2/en:1/fl:0x7->0x7/life:6/av:10/cur:6144 iacr=0x81010401; UFS_BENCH rc=0 st=0 seq1=1296MB/s seq16=3142MB/s r4k1=13730IOPS(avg=72us,p99=82us) r4k16=164782IOPS(avg=6us) err=0; UFS_WBENCH rc=0 sync_seq=798MB/s async_seq=1736MB/s sync_w4k16=288898IOPS async_w4k1=111255IOPS async_w4k16=295910IOPS verr=0 aqw_dt=127; aq=45666/45666/1/5 aq_r=22021/22021 aq_w=23645/23645 aq_e=0x0; DATA st=2 er=0."]
+limits = ["LaunchServices .csstore persistence remains disabled to preserve all 50+ system apps (native_ls_store_drop retained)."]
+next_action = ["Maintain UFS 4.0 async R/W and HS-Gear5x2 baseline; monitor poison/aq_e counters on future kernel updates."]
 
 [[area.evidence]]
 kind = "device"

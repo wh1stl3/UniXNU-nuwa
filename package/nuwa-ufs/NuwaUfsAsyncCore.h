@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Pure C11 core for ShengUfs Stage-1 cross-thread async concurrency (#33).
+// Pure C11 core for ShengUfs + RamBlock cross-thread true async R/W concurrency (#33).
 // Provides:
-//   - Lockless CAS 31-slot bitmap allocator with write fairness cap (<= 16 writes, >= 15 reads, slot 31 reserved for panic)
+//   - Lockless CAS 31-slot bitmap allocator with single & multi-chunk write fairness cap
+//     (<= 16 writes, >= 15 reads, slot 31 reserved for panic)
+//   - Thread-agnostic WriteFlushGate state machine (replaces XNU thread-owned IORWLock flushRw
+//     across cross-thread async write submit -> ufs-completion preCb -> flushStore barrier)
 //   - Poisoned-slot isolation (timed-out/fatal slots never return to free_mask -> no late-DMA UAF)
 //   - O(1) ISR async completion harvest (atomic clear from active_async_mask -> zero duplicate wakeups)
+//   - Watchdog CAS timeout claim mutual exclusion
 //   - Response validation matrix (OCS, UPIU type/tag, residual, SCSI CHECK/BUSY/TASK_SET_FULL)
 //   - Bounded burst error log limiter
 //   - Multi-chunk request group tracker (guarantees callback runs only after ALL in-flight chunks finish)
@@ -25,6 +29,9 @@ extern "C" {
 #define NUWA_UFS_ADAPTIVE_SPIN_SLOTS 6u
 #define NUWA_UFS_MAX_BUSY_RETRIES    6u
 #define NUWA_UFS_LOG_BURST           16u
+#define NUWA_UFS_ASYNC_MAX_REQS      32u
+#define NUWA_UFS_ASYNC_CHUNK_BLOCKS  256u /* 1 MiB per UFSHCI slot (kXferMax) */
+#define NUWA_UFS_ASYNC_MAX_CHUNKS    4u   /* 4 * 1 MiB = 4 MiB max per async bio */
 
 enum nuwa_ufs_res {
 	NUWA_UFS_RES_OK         = 0,
@@ -49,6 +56,71 @@ struct nuwa_ufs_req_group {
 	volatile int32_t  first_err;
 };
 
+/* Thread-agnostic writer/flush drain gate replacing cross-thread IORWLock.
+ * Callers serialize state transitions under a short mutex (never held across I/O):
+ *   - Writers enter on submitting thread (blocked when flush_active or flush_waiters > 0)
+ *     and leave on ufs-completion preCb thread AFTER UFS WRITE(10) + overlay.commitRun().
+ *   - Flushers (SYNCHRONIZE_CACHE / timer / stop) increment flush_waiters, wait until
+ *     active_writers == 0 && flush_active == 0, run overlay.flush(), then wake next
+ *     flusher (wake mask bit 0) or all waiting writers (wake mask bit 1). */
+#define NUWA_UFS_WFG_WAKE_FLUSHER (1u << 0)
+#define NUWA_UFS_WFG_WAKE_WRITERS (1u << 1)
+
+struct nuwa_ufs_write_flush_gate {
+	uint32_t active_writers;
+	uint32_t flush_waiters;
+	uint32_t flush_active;
+};
+
+static inline void nuwa_ufs_wfg_init(struct nuwa_ufs_write_flush_gate *g) {
+	if (!g) return;
+	g->active_writers = 0u;
+	g->flush_waiters = 0u;
+	g->flush_active = 0u;
+}
+
+static inline bool nuwa_ufs_wfg_try_enter_write(struct nuwa_ufs_write_flush_gate *g) {
+	if (!g) return false;
+	if (g->flush_active != 0u || g->flush_waiters != 0u) return false;
+	g->active_writers++;
+	return true;
+}
+
+/* Returns true iff the last active writer just drained while a flush is waiting. */
+static inline bool nuwa_ufs_wfg_leave_write(struct nuwa_ufs_write_flush_gate *g) {
+	if (!g || g->active_writers == 0u) return false;
+	g->active_writers--;
+	return (g->active_writers == 0u) && (g->flush_waiters > 0u);
+}
+
+static inline void nuwa_ufs_wfg_begin_flush_wait(struct nuwa_ufs_write_flush_gate *g) {
+	if (!g) return;
+	g->flush_waiters++;
+}
+
+static inline bool nuwa_ufs_wfg_try_enter_flush(struct nuwa_ufs_write_flush_gate *g) {
+	if (!g || g->flush_waiters == 0u) return false;
+	if (g->active_writers != 0u || g->flush_active != 0u) return false;
+	g->flush_waiters--;
+	g->flush_active = 1u;
+	return true;
+}
+
+static inline uint32_t nuwa_ufs_wfg_leave_flush(struct nuwa_ufs_write_flush_gate *g) {
+	if (!g) return 0u;
+	g->flush_active = 0u;
+	if (g->flush_waiters > 0u) return NUWA_UFS_WFG_WAKE_FLUSHER;
+	return NUWA_UFS_WFG_WAKE_WRITERS;
+}
+
+/* Compute chunk count in [1..NUWA_UFS_ASYNC_MAX_CHUNKS] for an async transfer, or 0 if unsupported. */
+static inline uint32_t nuwa_ufs_calc_async_chunks(uint32_t blocks, uint32_t max_chunk_blocks) {
+	if (blocks == 0u || max_chunk_blocks == 0u) return 0u;
+	const uint64_t cap = (uint64_t)NUWA_UFS_ASYNC_MAX_CHUNKS * (uint64_t)max_chunk_blocks;
+	if ((uint64_t)blocks > cap) return 0u;
+	return (blocks + max_chunk_blocks - 1u) / max_chunk_blocks;
+}
+
 static inline void nuwa_ufs_pool_init(struct nuwa_ufs_pool *p, uint32_t usable_slots) {
 	if (!p) return;
 	if (usable_slots > NUWA_UFS_POOL_SLOTS) usable_slots = NUWA_UFS_POOL_SLOTS;
@@ -62,27 +134,38 @@ static inline void nuwa_ufs_pool_init(struct nuwa_ufs_pool *p, uint32_t usable_s
 	__atomic_store_n(&p->err_log_count, 0u, __ATOMIC_RELEASE);
 }
 
+static inline bool nuwa_ufs_pool_try_reserve_writes(struct nuwa_ufs_pool *p, uint32_t count) {
+	if (!p || count == 0u || count > NUWA_UFS_WRITE_CAP) return false;
+	if (__atomic_load_n(&p->host_poisoned, __ATOMIC_ACQUIRE) != 0u) return false;
+	uint32_t w = __atomic_load_n(&p->write_inflight, __ATOMIC_ACQUIRE);
+	for (;;) {
+		if (w > NUWA_UFS_WRITE_CAP - count) return false;
+		if (__atomic_compare_exchange_n(&p->write_inflight, &w, w + count, false,
+		                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			return true;
+		}
+	}
+}
+
+static inline void nuwa_ufs_pool_release_writes(struct nuwa_ufs_pool *p, uint32_t count) {
+	if (!p || count == 0u) return;
+	__atomic_fetch_sub(&p->write_inflight, count, __ATOMIC_ACQ_REL);
+}
+
 // Returns slot in [0..30], or -1 if host poisoned / pool empty / write cap reached.
 static inline int nuwa_ufs_pool_try_take(struct nuwa_ufs_pool *p, bool is_write) {
 	if (!p) return -1;
 	if (__atomic_load_n(&p->host_poisoned, __ATOMIC_ACQUIRE) != 0u) return -1;
 
-	if (is_write) {
-		uint32_t w = __atomic_load_n(&p->write_inflight, __ATOMIC_ACQUIRE);
-		for (;;) {
-			if (w >= NUWA_UFS_WRITE_CAP) return -1;
-			if (__atomic_compare_exchange_n(&p->write_inflight, &w, w + 1u, false,
-			                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-				break;
-			}
-		}
+	if (is_write && !nuwa_ufs_pool_try_reserve_writes(p, 1u)) {
+		return -1;
 	}
 
 	uint32_t avail = __atomic_load_n(&p->free_mask, __ATOMIC_ACQUIRE);
 	for (;;) {
 		const uint32_t pool_avail = avail & NUWA_UFS_POOL_MASK;
 		if (pool_avail == 0u) {
-			if (is_write) __atomic_fetch_sub(&p->write_inflight, 1u, __ATOMIC_ACQ_REL);
+			if (is_write) nuwa_ufs_pool_release_writes(p, 1u);
 			return -1;
 		}
 		const int slot = __builtin_ctz(pool_avail);
@@ -91,7 +174,7 @@ static inline int nuwa_ufs_pool_try_take(struct nuwa_ufs_pool *p, bool is_write)
 		                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			if (__atomic_load_n(&p->host_poisoned, __ATOMIC_ACQUIRE) != 0u) {
 				__atomic_fetch_or(&p->free_mask, bit, __ATOMIC_RELEASE);
-				if (is_write) __atomic_fetch_sub(&p->write_inflight, 1u, __ATOMIC_ACQ_REL);
+				if (is_write) nuwa_ufs_pool_release_writes(p, 1u);
 				return -1;
 			}
 			return slot;
@@ -106,7 +189,7 @@ static inline void nuwa_ufs_pool_give(struct nuwa_ufs_pool *p, int slot, bool is
 		__atomic_fetch_or(&p->free_mask, bit, __ATOMIC_RELEASE);
 	}
 	if (is_write) {
-		__atomic_fetch_sub(&p->write_inflight, 1u, __ATOMIC_ACQ_REL);
+		nuwa_ufs_pool_release_writes(p, 1u);
 	}
 }
 
@@ -118,13 +201,18 @@ static inline void nuwa_ufs_pool_poison_slot(struct nuwa_ufs_pool *p, int slot, 
 	__atomic_fetch_and(&p->active_async_mask, ~bit, __ATOMIC_RELEASE);
 	__atomic_fetch_and(&p->free_mask, ~bit, __ATOMIC_RELEASE);
 	if (is_write) {
-		__atomic_fetch_sub(&p->write_inflight, 1u, __ATOMIC_ACQ_REL);
+		nuwa_ufs_pool_release_writes(p, 1u);
 	}
 }
 
 static inline void nuwa_ufs_pool_mark_async_active(struct nuwa_ufs_pool *p, int slot) {
 	if (!p || slot < 0 || (uint32_t)slot >= 32u) return;
 	__atomic_fetch_or(&p->active_async_mask, 1u << (uint32_t)slot, __ATOMIC_RELEASE);
+}
+
+static inline void nuwa_ufs_pool_mark_async_active_mask(struct nuwa_ufs_pool *p, uint32_t mask) {
+	if (!p || mask == 0u) return;
+	__atomic_fetch_or(&p->active_async_mask, mask, __ATOMIC_RELEASE);
 }
 
 // ISR/watchdog helper: atomically removes completed bits from active_async_mask and adds to pending.
@@ -203,7 +291,7 @@ static inline enum nuwa_ufs_res nuwa_ufs_validate_response(uint32_t ocs,
 	                                     upiu_resp, scsi_status, residual);
 }
 
-#define NUWA_UFS_CB_RING_CAP 64u
+#define NUWA_UFS_CB_RING_CAP 128u
 #define NUWA_UFS_CB_RING_MASK (NUWA_UFS_CB_RING_CAP - 1u)
 
 struct nuwa_ufs_cb_item {

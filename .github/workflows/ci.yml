@@ -35,7 +35,7 @@ jobs:
         run: |
           python3 UniXNU/scripts/porting-record.py check --device UniXNU-nuwa
 
-      - name: Run all 10 host C unit tests (ASan + UBSan + -Werror)
+      - name: Run all 26 host C unit tests + Python test (ASan + UBSan + -Werror)
         working-directory: UniXNU-nuwa
         run: |
           set -euo pipefail
@@ -65,7 +65,12 @@ jobs:
           run_test test_nuwa_baseband_phase1_host tests/test_nuwa_baseband_phase1_host.c package/baseband/NuwaBasebandGate.c package/baseband/NuwaModemQrtr.c package/baseband/NuwaModemRmtfs.c package/baseband/NuwaModemTftp.c -Ipackage/baseband
           run_test test_nuwa_boot_timing_host tests/test_nuwa_boot_timing_host.c
           run_test test_nuwa_thermal_probe_host tests/test_nuwa_thermal_probe_host.c
-          run_test test_nuwa_ufs_telemetry_host tests/test_nuwa_ufs_telemetry_host.c
+          run_test test_nuwa_ufs_telemetry_host tests/test_nuwa_ufs_telemetry_host.c -Ipackage/nuwa-ufs
+          run_test test_nuwa_tlbirange_param_host tests/test_nuwa_tlbirange_param_host.c
+          run_test test_nuwa_pid1_trace_host tests/test_nuwa_pid1_trace_host.c
+          run_test test_nuwa_net_log_sysctl_host tests/test_nuwa_net_log_sysctl_host.c
+          run_test test_nuwa_panel_ltpo_host package/tests/test_nuwa_panel_ltpo_host.c
+          run_test test_nuwa_ufs_window_host package/tests/test_nuwa_ufs_window_host.c -Ipackage/nuwa-ufs
           python3 -m unittest scripts/tests/test_nuwa_net_log_objects.py
           rm -f /tmp/nuwa_ci_test
 

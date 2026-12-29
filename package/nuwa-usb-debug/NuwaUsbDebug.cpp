@@ -30,6 +30,7 @@
 #include <sys/msgbuf.h>
 #include <sys/proc.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -91,6 +92,8 @@ extern "C" void nuwa_lasthang_dump_to_usb(bool withKlog);
 #include "../common/NuwaRamTier.h"
 #include "NuwaUsbHotplugCore.h"
 #include "NuwaAutotestCore.h"
+#include "NuwaNetLogSysctlCore.h"
+#include "../NuwaPid1TraceCore.h"
 
 extern "C" {
 void nuwa_usb_debug_install(void);
@@ -212,6 +215,12 @@ extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 extern void native_ufs_stats_text(char *out, size_t size) __attribute__((weak_import));
 extern int native_ufs_telemetry_text(char *out, size_t size) __attribute__((weak_import));
 extern int nuwa_boot_timing_dump(char *out, size_t size) __attribute__((weak_import));
+extern int nuwa_pid1_trace_dump(char *out, size_t size) __attribute__((weak_import));
+extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+extern int userland_sysctl(boolean_t string_is_canonical, char *namestring, size_t namestringlen,
+                           int *name, u_int namelen, struct sysctl_req *req, size_t *retval);
+extern uint32_t tcp_log_enable_flags;
+extern uint32_t udp_log_enable_flags;
 struct nuwa_ufs_bench_result_dbg {
 	int status;
 	uint32_t seq_qd1_mbs;
@@ -271,6 +280,7 @@ char nuwa_usb_debug_row[96] = "";
 }
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) __attribute__((weak_import));
+#include "../nuwa-ufs/NuwaUfsVfsWriteBench.h"
 namespace {
 
 /* Physical bases on SM8550 (nuwa). */
@@ -784,6 +794,9 @@ enum PendingOp : uint8_t {
 	kPendTraceDump,
 	kPendProcs,
 	kPendUfsBench,
+	kPendUfsWbench,
+	kPendSysctlU32,
+	kPendNetlogSysctlTest,
 };
 static volatile uint32_t gUfsBenchRunning = 0u;
 
@@ -801,10 +814,187 @@ static void ufsBenchThreadMain(void *, wait_result_t) {
 	__atomic_store_n(&gUfsBenchRunning, 0u, __ATOMIC_RELEASE);
 	thread_terminate(current_thread());
 }
+
+static void ufsWbenchThreadMain(void *, wait_result_t) {
+	struct nuwa_ufs_wbench_result res = {};
+	const int rc = nuwa_ufs_wbench::run(&res);
+	char row[256];
+	snprintf(row, sizeof(row),
+	         "UFS_WBENCH rc=%d sync_seq=%uMB/s async_seq=%uMB/s "
+	         "sync_w4k16=%uIOPS async_w4k1=%uIOPS async_w4k16=%uIOPS "
+	         "verr=%u aqw_dt=%llu\r\n",
+	         rc, res.sync_seq128k_mbs, res.async_seq128k_mbs,
+	         res.sync_w4k_qd16_iops, res.async_w4k_qd1_iops, res.async_w4k_qd16_iops,
+	         res.verify_errors, static_cast<unsigned long long>(res.aq_w_delta));
+	logRingPush(row, strlen(row));
+	__atomic_store_n(&gUfsBenchRunning, 0u, __ATOMIC_RELEASE);
+	thread_terminate(current_thread());
+}
 static volatile uint8_t gPendOp = kPendNone;
 static char     gPendPath[256] = {};
 static uint64_t gPendOff = 0;
 static uint32_t gPendLen = 0;
+
+static volatile uint32_t gSysctlKernBusy = 0u;
+static void *gSysctlKernOldp = nullptr;
+static const void *gSysctlKernNewp = nullptr;
+
+/* Note: userland_sysctl() copies *req by value into a local struct sysctl_req req2,
+ * so kernel buffer pointers must NOT be appended past struct sysctl_req. */
+static int nuwaSysctlOldKernel(struct sysctl_req *r, const void *p, size_t l) {
+	void *dst = gSysctlKernOldp;
+	size_t copyLen = 0u;
+	if (dst != nullptr) {
+		copyLen = l;
+		if (copyLen > r->oldlen - r->oldidx) {
+			copyLen = r->oldlen - r->oldidx;
+		}
+		if (copyLen > 0u) {
+			memcpy(static_cast<char *>(dst) + r->oldidx, p, copyLen);
+		}
+	}
+	r->oldidx += l;
+	if (dst != nullptr && copyLen != l) {
+		return 12; /* ENOMEM */
+	}
+	return 0;
+}
+
+static int nuwaSysctlNewKernel(struct sysctl_req *r, void *p, size_t l) {
+	const void *src = gSysctlKernNewp;
+	if (src == nullptr) {
+		return 0;
+	}
+	if (r->newlen - r->newidx < l) {
+		return 22; /* EINVAL */
+	}
+	memcpy(p, static_cast<const char *>(src) + r->newidx, l);
+	r->newidx += l;
+	return 0;
+}
+
+static int nuwaKernSysctlU32(const char *oid, uint32_t *oldVal, const uint32_t *newVal) {
+	if (!oid || !oid[0]) {
+		return 22; /* EINVAL */
+	}
+	size_t oldLen = oldVal ? sizeof(uint32_t) : 0u;
+	int rc = kernel_sysctlbyname(oid,
+	                             oldVal,
+	                             oldVal ? &oldLen : nullptr,
+	                             const_cast<uint32_t *>(newVal),
+	                             newVal ? sizeof(uint32_t) : 0u);
+	if (rc == 0) {
+		return (oldVal && oldLen != sizeof(uint32_t)) ? 34 /* ERANGE */ : 0;
+	}
+	/* Non-CTLFLAG_KERN OIDs (e.g. net.inet.{tcp,udp}.log.enable) return EPERM(1) from
+	 * kernel_sysctlbyname; execute through userland_sysctl with serialized kernel-buffer slots. */
+	if (rc != 1) {
+		return rc;
+	}
+	char namebuf[NUWA_SYSCTL_OID_MAX] = {};
+	const size_t nlen = strlcpy(namebuf, oid, sizeof(namebuf));
+	if (nlen == 0u || nlen >= sizeof(namebuf)) {
+		return 63; /* ENAMETOOLONG */
+	}
+
+	while (__atomic_exchange_n(&gSysctlKernBusy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+		IOSleep(1);
+	}
+	gSysctlKernOldp = oldVal;
+	gSysctlKernNewp = newVal;
+
+	struct sysctl_req req = {};
+	req.p = nullptr;
+	req.lock = 1;
+	req.oldptr = oldVal ? static_cast<user_addr_t>(1ULL) : USER_ADDR_NULL;
+	req.oldlen = oldVal ? sizeof(uint32_t) : 0u;
+	req.oldfunc = nuwaSysctlOldKernel;
+	req.newptr = newVal ? static_cast<user_addr_t>(1ULL) : USER_ADDR_NULL;
+	req.newlen = newVal ? sizeof(uint32_t) : 0u;
+	req.newfunc = nuwaSysctlNewKernel;
+
+	int mib[CTL_MAXNAME] = {};
+	size_t outLen = 0u;
+	rc = userland_sysctl(TRUE, namebuf, nlen + 1u, mib, CTL_MAXNAME, &req, &outLen);
+
+	gSysctlKernOldp = nullptr;
+	gSysctlKernNewp = nullptr;
+	__atomic_store_n(&gSysctlKernBusy, 0u, __ATOMIC_RELEASE);
+
+	if (rc == 0 && oldVal && outLen != sizeof(uint32_t)) {
+		return 34; /* ERANGE */
+	}
+	return rc;
+}
+
+static int nuwaNetlogSysctlIoCb(void *,
+                                const char *oid,
+                                uint32_t *oldVal,
+                                const uint32_t *newVal,
+                                uint32_t *outBackingSym) {
+	const int rc = nuwaKernSysctlU32(oid, oldVal, newVal);
+	if (outBackingSym) {
+		if (strcmp(oid, NUWA_OID_TCP_LOG_ENABLE) == 0) {
+			*outBackingSym = __atomic_load_n(&tcp_log_enable_flags, __ATOMIC_RELAXED);
+		} else if (strcmp(oid, NUWA_OID_UDP_LOG_ENABLE) == 0) {
+			*outBackingSym = __atomic_load_n(&udp_log_enable_flags, __ATOMIC_RELAXED);
+		} else {
+			*outBackingSym = 0xFFFFFFFFu;
+		}
+	}
+	return rc;
+}
+
+static void execSysctlU32(const char *args) {
+	char oid[NUWA_SYSCTL_OID_MAX] = {};
+	bool hasWrite = false;
+	uint32_t writeVal = 0u;
+	char row[256];
+	if (!nuwa_sysctl_u32_parse_cmd(args, oid, sizeof(oid), &hasWrite, &writeVal)) {
+		const char *e = "ERR usage: sysctl-u32 <oid> [u32_val]\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	if (hasWrite ? !nuwa_sysctl_u32_write_allowed(oid) : !nuwa_sysctl_u32_read_allowed(oid)) {
+		snprintf(row, sizeof(row), "SYSCTL_U32 ERR perm oid=%s mode=%s\r\n",
+		         oid, hasWrite ? "rw" : "ro");
+		logRingPush(row, strlen(row));
+		return;
+	}
+	uint32_t oldVal = 0u;
+	const int rc = nuwaKernSysctlU32(oid, &oldVal, hasWrite ? &writeVal : nullptr);
+	if (rc != 0) {
+		snprintf(row, sizeof(row), "SYSCTL_U32 ERR rc=%d oid=%s\r\n", rc, oid);
+		logRingPush(row, strlen(row));
+		return;
+	}
+	if (hasWrite) {
+		uint32_t rbVal = 0u;
+		const int rbRc = nuwaKernSysctlU32(oid, &rbVal, nullptr);
+		snprintf(row, sizeof(row), "SYSCTL_U32 OK %s old=%u new=%u readback=%u(rc=%d)\r\n",
+		         oid, oldVal, writeVal, rbVal, rbRc);
+	} else {
+		snprintf(row, sizeof(row), "SYSCTL_U32 OK %s val=%u\r\n", oid, oldVal);
+	}
+	logRingPush(row, strlen(row));
+}
+
+static void execNetlogSysctlTest() {
+	struct nuwa_netlog_sysctl_report rep = {};
+	(void)nuwa_netlog_sysctl_closed_loop(nuwaNetlogSysctlIoCb, nullptr, &rep);
+	/* Hard safety net: never leave either flag non-zero after test completion. */
+	if (__atomic_load_n(&tcp_log_enable_flags, __ATOMIC_RELAXED) != 0u) {
+		__atomic_store_n(&tcp_log_enable_flags, 0u, __ATOMIC_RELEASE);
+	}
+	if (__atomic_load_n(&udp_log_enable_flags, __ATOMIC_RELAXED) != 0u) {
+		__atomic_store_n(&udp_log_enable_flags, 0u, __ATOMIC_RELEASE);
+	}
+	char row[320];
+	const int n = nuwa_netlog_sysctl_format(&rep, row, sizeof(row));
+	if (n > 0) {
+		logRingPush(row, static_cast<size_t>(n));
+	}
+}
 
 static void execSnap(bool full) {
 	if (1) {
@@ -1251,6 +1441,8 @@ static void runPendingOp() {
 	case kPendKlog:        execKlog(gPendLen); break;
 	case kPendCrash:       execCrash(); break;
 	case kPendTraceDump:   execTraceDump(); break;
+	case kPendSysctlU32:   execSysctlU32(gPendPath); break;
+	case kPendNetlogSysctlTest: execNetlogSysctlTest(); break;
 	case kPendUfsBench: {
 		if (&native_ufs_bench_run == nullptr) {
 			const char *e = "UFS_BENCH unavailable\r\n";
@@ -1270,6 +1462,24 @@ static void runPendingOp() {
 		} else {
 			__atomic_store_n(&gUfsBenchRunning, 0u, __ATOMIC_RELEASE);
 			const char *e = "UFS_BENCH thread_start failed\r\n";
+			logRingPush(e, strlen(e));
+		}
+		break;
+	}
+	case kPendUfsWbench: {
+		if (__atomic_exchange_n(&gUfsBenchRunning, 1u, __ATOMIC_ACQ_REL) != 0u) {
+			const char *e = "UFS_WBENCH busy\r\n";
+			logRingPush(e, strlen(e));
+			break;
+		}
+		thread_t th = nullptr;
+		if (kernel_thread_start(ufsWbenchThreadMain, nullptr, &th) == KERN_SUCCESS) {
+			thread_deallocate(th);
+			const char *m = "UFS_WBENCH started\r\n";
+			logRingPush(m, strlen(m));
+		} else {
+			__atomic_store_n(&gUfsBenchRunning, 0u, __ATOMIC_RELEASE);
+			const char *e = "UFS_WBENCH thread_start failed\r\n";
 			logRingPush(e, strlen(e));
 		}
 		break;
@@ -1985,7 +2195,7 @@ static void handleBulkCmd(const char *cmd) {
 		const char *r = "pong nuwa-usb-debug\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "help") == 0) {
-		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|touch-recover|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
+		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|touch-recover|boot-time|pid1-trace|sysctl-u32|netlog-sysctl-test|ufs-bench|ufs-wbench|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
@@ -2407,8 +2617,33 @@ static void handleBulkCmd(const char *cmd) {
 			const char *e = "BOOT_TIME unavailable\r\n";
 			logRingPush(e, strlen(e));
 		}
+	} else if (strcmp(cmd, "pid1-trace") == 0) {
+		if (&nuwa_pid1_trace_dump != nullptr) {
+			static char p1buf[16384];
+			p1buf[0] = '\0';
+			const int pn = nuwa_pid1_trace_dump(p1buf, sizeof(p1buf));
+			if (pn > 0) {
+				for (int off = 0; off < pn; off += 512) {
+					const int chunk = (pn - off < 512) ? (pn - off) : 512;
+					logRingPush(p1buf + off, static_cast<size_t>(chunk));
+				}
+			}
+		} else {
+			const char *e = "PID1_TRACE unavailable\r\n";
+			logRingPush(e, strlen(e));
+		}
+	} else if (strncmp(cmd, "sysctl-u32 ", 11) == 0) {
+		strlcpy(gPendPath, cmd + 11, sizeof(gPendPath));
+		__atomic_store_n(&gPendOp, kPendSysctlU32, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "sysctl-u32") == 0) {
+		const char *e = "ERR usage: sysctl-u32 <oid> [u32_val]\r\n";
+		logRingPush(e, strlen(e));
+	} else if (strcmp(cmd, "netlog-sysctl-test") == 0) {
+		__atomic_store_n(&gPendOp, kPendNetlogSysctlTest, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "ufs-bench") == 0) {
 		__atomic_store_n(&gPendOp, kPendUfsBench, __ATOMIC_RELEASE);
+	} else if (strcmp(cmd, "ufs-wbench") == 0) {
+		__atomic_store_n(&gPendOp, kPendUfsWbench, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "snap") == 0 || strcmp(cmd, "snap preview") == 0) {
 		__atomic_store_n(&gPendOp, kPendSnapPreview, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "snap full") == 0) {

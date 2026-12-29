@@ -235,12 +235,37 @@ def patch_text(text: str) -> tuple[str, bool]:
         'clearStaged',
     )
 
-    # 4. hwVblankTick(): advance bootFlushPending and keep vblank armed while boot flush is in flight
+    # 4. hwVblankTick(): calibrate real HW TE period (1/8 EMA) & advance bootFlushPending
     text = _replace_exact(
         text,
-        '        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}\n',
+        '    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit\n',
+        '    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit\n'
+        '    uint64_t lastHwVblankTs;                  // no initializer: zero-allocated by IOKit\n',
+        'hwVblankTick_lastTs_field',
+    )
+    text = _replace_exact(
+        text,
+        '        if(gopVsyncPll)vsyncPllAnchor=now;\n'
+        '        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}\n'
+        '        if(vsyncArmed && vsyncWanted() && vsyncTimer) {\n'
+        '            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n'
+        '            native_legacy_vsync_observed(1,vsyncHz);\n'
+        '            vsyncNext=now+vsyncInterval;\n',
+        '        if(hwTs && lastHwVblankTs && hwTs>lastHwVblankTs && vsyncInterval) {\n'
+        '            const uint64_t dt=hwTs-lastHwVblankTs;\n'
+        '            if(dt>=(vsyncInterval*9ULL)/10ULL && dt<=(vsyncInterval*11ULL)/10ULL) {\n'
+        '                measuredPeriod=measuredPeriod?((measuredPeriod*7ULL+dt+4ULL)>>3):dt;\n'
+        '            }\n'
+        '        }\n'
+        '        if(hwTs)lastHwVblankTs=hwTs;\n'
+        '        const uint64_t effInt=measuredPeriod?measuredPeriod:vsyncInterval;\n'
+        '        if(gopVsyncPll)vsyncPllAnchor=now;\n'
         '        if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,4u,mdp?(mdp[kCtlFlush/4]&0x3u):0u,mach_absolute_time());\n'
-        '        if(latchRequest || bootFlushPending){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}\n',
+        '        if(latchRequest || bootFlushPending){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}\n'
+        '        if(vsyncArmed && vsyncWanted() && vsyncTimer) {\n'
+        '            native_legacy_vsync_notify(this,now,mach_continuous_time(),effInt);\n'
+        '            native_legacy_vsync_observed(1,vsyncHz);\n'
+        '            vsyncNext=now+effInt;\n',
         'hwVblankTick_bootFlushPending',
     )
     text = _replace_exact(

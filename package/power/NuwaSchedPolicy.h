@@ -66,7 +66,7 @@ extern "C" {
 #define NUWA_WI_OVERRUN_PCT        85u
 #define NUWA_WI_OVERRUN_BOOST_NS   32000000ULL  /* 32 ms instant boost on overdue frame */
 #define NUWA_WI_COMPUTE_BURST_NS   300000000ULL /* 300 ms burst TTL */
-#define NUWA_WI_TOUCH_BOOST_NS     300000000ULL /* 300 ms touch boost TTL */
+#define NUWA_WI_TOUCH_BOOST_NS     580000000ULL /* 580 ms touch boost TTL (covers 550 ms fling inertia) */
 
 /* ---------- Background Prime isolation ---------- */
 

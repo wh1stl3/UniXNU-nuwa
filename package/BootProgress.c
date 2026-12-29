@@ -12,6 +12,7 @@
 #include <kern/sched.h>
 #include <kern/host.h>
 #include <mach/host_info.h>
+#include <mach/vm_param.h>
 extern kern_return_t host_statistics64(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_number_t *count);
 #include <string.h>
 extern void proc_selfname(char *, int);
@@ -28,8 +29,30 @@ extern int proc_selfpid(void);
 #include "BootProgressPulse.h"
 #include "BootProgressLifecycle.h"
 #include "NuwaBootTimingCore.h"
+#include "NuwaPid1TraceCore.h"
 
 struct nuwa_bt_table gNuwaBootTiming;
+struct nuwa_pid1_trace_table gNuwaPid1Trace;
+
+extern unsigned long cs_native4k_ready_blobs __attribute__((weak_import));
+extern unsigned long cs_native4k_parallel_blobs __attribute__((weak_import));
+extern unsigned long cs_native4k_full_blocks __attribute__((weak_import));
+extern uint64_t cs_native4k_bytes __attribute__((weak_import));
+extern uint64_t cs_native4k_read_ticks __attribute__((weak_import));
+extern uint64_t cs_native4k_hash_ticks __attribute__((weak_import));
+extern uint64_t cs_native4k_wall_ticks __attribute__((weak_import));
+extern void nuwa_pid1_sampler_start(void) __attribute__((weak_import));
+
+static void nuwa_capture_cs4k_point(struct nuwa_pid1_cs4k_point *pt) {
+  memset(pt, 0, sizeof(*pt));
+  if (&cs_native4k_ready_blobs) pt->ready_blobs = (uint64_t)__atomic_load_n(&cs_native4k_ready_blobs, __ATOMIC_RELAXED);
+  if (&cs_native4k_parallel_blobs) pt->parallel_blobs = (uint64_t)__atomic_load_n(&cs_native4k_parallel_blobs, __ATOMIC_RELAXED);
+  if (&cs_native4k_full_blocks) pt->full_blocks = (uint64_t)__atomic_load_n(&cs_native4k_full_blocks, __ATOMIC_RELAXED);
+  if (&cs_native4k_bytes) pt->bytes = __atomic_load_n(&cs_native4k_bytes, __ATOMIC_RELAXED);
+  if (&cs_native4k_read_ticks) pt->read_ticks = __atomic_load_n(&cs_native4k_read_ticks, __ATOMIC_RELAXED);
+  if (&cs_native4k_hash_ticks) pt->hash_ticks = __atomic_load_n(&cs_native4k_hash_ticks, __ATOMIC_RELAXED);
+  if (&cs_native4k_wall_ticks) pt->wall_ticks = __atomic_load_n(&cs_native4k_wall_ticks, __ATOMIC_RELAXED);
+}
 
 static uint64_t nuwa_bt_now_cntpct(void) {
   uint64_t v = 0ULL;
@@ -53,7 +76,25 @@ int nuwa_boot_timing_dump(char *buf, size_t cap) {
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
     gNuwaBootTiming.cntfrq = frq;
   }
-  return nuwa_bt_format_table(&gNuwaBootTiming, buf, cap);
+  struct nuwa_pid1_cs4k_point pt;
+  nuwa_capture_cs4k_point(&pt);
+  uint64_t tb_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+  if (!tb_hz) tb_hz = gNuwaBootTiming.cntfrq;
+  struct nuwa_cs4k_snap cs = {
+    .ready_blobs = pt.ready_blobs,
+    .parallel_blobs = pt.parallel_blobs,
+    .full_blocks = pt.full_blocks,
+    .bytes = pt.bytes,
+    .read_ticks = pt.read_ticks,
+    .hash_ticks = pt.hash_ticks,
+    .wall_ticks = pt.wall_ticks,
+    .tb_hz = tb_hz,
+  };
+  return nuwa_bt_format_table_with_cs4k(&gNuwaBootTiming, &cs, buf, cap);
+}
+
+int nuwa_pid1_trace_dump(char *buf, size_t cap) {
+  return nuwa_pid1_format(&gNuwaPid1Trace, buf, cap);
 }
 
 static void nuwa_bt_mark_daemon_once(int pid, const char *name) {
@@ -68,6 +109,15 @@ static void nuwa_bt_mark_daemon_once(int pid, const char *name) {
     uint32_t bit = 1u << 0;
     if (!(__atomic_fetch_or(&seen_mask, bit, __ATOMIC_RELAXED) & bit)) {
       nuwa_boot_timing_mark(NUWA_BT_PHASE_STAGE1, 0u, "exec:launchd");
+      struct nuwa_pid1_cs4k_point cs0;
+      nuwa_capture_cs4k_point(&cs0);
+      uint64_t tb_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+      if (!tb_hz) tb_hz = gNuwaBootTiming.cntfrq;
+      if (nuwa_pid1_arm(&gNuwaPid1Trace, nuwa_bt_now_cntpct(),
+                        gNuwaBootTiming.epoch_cntpct, gNuwaBootTiming.cntfrq,
+                        tb_hz, &cs0)) {
+        if (nuwa_pid1_sampler_start) nuwa_pid1_sampler_start();
+      }
     }
     return;
   }
@@ -80,6 +130,13 @@ static void nuwa_bt_mark_daemon_once(int pid, const char *name) {
         snprintf(label, sizeof(label), "exec:%s", kDaemons[i]);
         uint16_t ph = (i >= 12u) ? NUWA_BT_PHASE_STAGE2 : NUWA_BT_PHASE_STAGE1;
         nuwa_boot_timing_mark(ph, 0u, label);
+        if (!strcmp(kDaemons[i], "SpringBoard")) {
+          struct nuwa_pid1_cs4k_point cs1;
+          nuwa_capture_cs4k_point(&cs1);
+          if (nuwa_pid1_stop(&gNuwaPid1Trace, nuwa_bt_now_cntpct(), &cs1)) {
+            thread_wakeup((event_t)&gNuwaPid1Trace.phase);
+          }
+        }
       }
       return;
     }
@@ -762,7 +819,7 @@ void boot_progress_stage(const char *text) {
 }
 void boot_progress_process_stage(int pid,const char *name,const char *text) {
   if (&boot_log_startup_stage) boot_log_startup_stage(pid, text);
-  if (enabled == 3 && text && strnstr(text, "exec process signature accepted", 256u)) {
+  if (enabled && text && strnstr(text, "exec process signature accepted", 256u)) {
     nuwa_bt_mark_daemon_once(pid, name);
   }
   if(!enabled || !take())return;
@@ -859,7 +916,61 @@ static void bp_kernel_chain(uint64_t pc) {
     const uint64_t next=frame[0];if(next<=fp)break;fp=next;
   }
 }
+static int nuwa_pid1_irq_read_frame(void *ctx, uint64_t fp, uint64_t out_pair[2]) {
+  (void)ctx;
+  const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+  out_pair[0] = frame[0];
+  out_pair[1] = frame[1] ? (uint64_t)VM_KERNEL_UNSLIDE(frame[1]) : 0ULL;
+  return 0;
+}
+
+static void nuwa_pid1_irq_sample(uint64_t pc, uint64_t psr) {
+  if (nprocs <= 0 || proc_selfpid() != 1) return;
+  const uint64_t now = nuwa_bt_now_cntpct();
+  const uint64_t min_dt = gNuwaPid1Trace.cntfrq ? (gNuwaPid1Trace.cntfrq / 4ULL) : 4800000ULL;
+  if (!nuwa_pid1_irq_claim_slot_time(&gNuwaPid1Trace, now, min_dt)) return;
+
+  struct nuwa_pid1_sample s;
+  memset(&s, 0, sizeof(s));
+  const int in_el1 = (psr & 0x1fULL) != 0ULL;
+  s.cntpct = now;
+  s.source = in_el1 ? NUWA_PID1_SRC_IRQ_EL1 : NUWA_PID1_SRC_IRQ_EL0;
+  s.thread_count = 1u;
+  s.running_count = 1u;
+
+  thread_t th = current_thread();
+  if (th) {
+    s.th_state = (uint32_t)th->state;
+    s.block_hint = (uint8_t)th->block_hint;
+    s.sched_pri = (int16_t)th->sched_pri;
+    arm_saved_state_t *ust = th->machine.upcb;
+    if (ust && is_saved_state64(ust)) {
+      s.user_pc = (uint64_t)get_saved_state_pc(ust) & ((1ULL << 47) - 1ULL);
+      s.user_lr = (uint64_t)get_saved_state_lr(ust) & ((1ULL << 47) - 1ULL);
+      s.syscall_x16 = (int64_t)get_saved_state_reg(ust, 16);
+    }
+    if (in_el1) {
+      const arm_saved_state_t *ist = getCpuDatap()->cpu_int_state;
+      const uint64_t kfp = ist ? (uint64_t)get_saved_state_fp(ist) : 0ULL;
+      (void)nuwa_pid1_unwind_fp_bounded((uint64_t)VM_KERNEL_UNSLIDE(pc), kfp,
+                                        (uintptr_t)th->kernel_stack,
+                                        (size_t)kernel_stack_size,
+                                        nuwa_pid1_irq_read_frame, NULL,
+                                        s.kframes, NUWA_PID1_KFRAMES);
+    }
+  }
+  struct nuwa_pid1_cs4k_point pt;
+  nuwa_capture_cs4k_point(&pt);
+  s.cs_blobs = (uint32_t)pt.ready_blobs;
+  s.cs_blocks = (uint32_t)pt.full_blocks;
+  s.cs_bytes = pt.bytes;
+  (void)nuwa_pid1_record(&gNuwaPid1Trace, &s);
+}
+
 void boot_progress_irq(uint64_t pc,uint64_t psr,uint64_t sp) {
+  if (__builtin_expect(__atomic_load_n(&gNuwaPid1Trace.phase, __ATOMIC_RELAXED) == NUWA_PID1_ACTIVE, 0)) {
+    nuwa_pid1_irq_sample(pc, psr);
+  }
   // Independent of the recorder lock. IRQ still performs no pixel stores.
   if(enabled && enabled != 3) {
     __atomic_fetch_add(&irq_entries,1,__ATOMIC_RELAXED);
