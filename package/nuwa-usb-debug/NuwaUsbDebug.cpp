@@ -35,6 +35,7 @@
 #include <sys/vnode.h>
 
 #include "../nuwa-touch/BootResetCore.h"
+#include "../NuwaPasscodeEscapePolicy.h"
 #include "SmmuBypass.h"
 extern "C" {
 extern uint32_t ml_outside_memory_pages;
@@ -2310,7 +2311,7 @@ static void handleBulkCmd(const char *cmd) {
 	} else if (strcmp(cmd, "top-cpu") == 0) {
 		__atomic_store_n(&gPendOp, kPendProcs, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "help") == 0) {
-		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|touch-recover|boot-time|pid1-trace|sysctl-u32|netlog-sysctl-test|ufs-bench|ufs-wbench|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
+		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|touch-recover|passcode-clear|boot-time|pid1-trace|sysctl-u32|netlog-sysctl-test|ufs-bench|ufs-wbench|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
@@ -3067,6 +3068,25 @@ static void handleBulkCmd(const char *cmd) {
 			const char *r = "ERR no touch\r\n";
 			logRingPush(r, strlen(r));
 		}
+	} else if (strcmp(cmd, "passcode-clear") == 0) {
+		vfs_context_t ctx = vfs_context_kernel();
+		unsigned cleared = 0u, present = 0u;
+		for (unsigned i = 0u; i < NUWA_PASSCODE_ESCAPE_PATH_COUNT; ++i) {
+			const char *p = nuwa_passcode_escape_path(i);
+			if (!p) continue;
+			vnode_t vp = NULL;
+			if (vnode_lookup(p, 0, &vp, ctx) == 0 && vp) {
+				present++;
+				struct vnode_attr va;
+				VATTR_INIT(&va);
+				VATTR_SET(&va, va_data_size, 0);
+				if (vnode_setattr(vp, &va, ctx) == 0) cleared++;
+				vnode_put(vp);
+			}
+		}
+		char r[96];
+		snprintf(r, sizeof(r), "PASSCODE_CLEAR ok present=%u cleared=%u\r\n", present, cleared);
+		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "!!!FB") == 0) {
 		nuwa_lasthang_capture_lockless(NUWA_LH_REASON_OOB_FASTBOOT);
 		__atomic_store_n(&gRebootAction, 2u, __ATOMIC_RELEASE);

@@ -54,6 +54,7 @@ static void nuwa_crash_capture(vnode_t, vfs_context_t);
 #include "NuwaContainerSnapshot.h"
 #include "NuwaContainerArk.h"
 #include "NuwaCrashLog.h"
+#include "../NuwaPasscodeEscapePolicy.h"
 
 unsigned
 nuwa_ucrt_row(char *row, size_t size)
@@ -667,6 +668,30 @@ nuwa_data_mount_prepare(proc_t p, user_addr_t scratch)
 	nuwa_data_stage = 3;
 	nuwa_data_status = 0;
 	nuwa_data_rows(3, 0, readonly, device, nuwa_data_seed_ok);
+	/* Wave 4 (#21) P0 safety gate: honor nopin=1 or passcode-reset=1 before AKS/keybagd starts. */
+	if (!readonly) {
+		int nopin = 0, preset = 0;
+		(void)PE_parse_boot_argn("nopin", &nopin, sizeof(nopin));
+		(void)PE_parse_boot_argn("passcode-reset", &preset, sizeof(preset));
+		if (nuwa_passcode_escape_requested(nopin, preset)) {
+			vfs_context_t kctx = vfs_context_kernel();
+			unsigned cleared = 0u, present = 0u;
+			for (unsigned i = 0u; i < NUWA_PASSCODE_ESCAPE_PATH_COUNT; ++i) {
+				const char *ep = nuwa_passcode_escape_path(i);
+				if (!ep) continue;
+				vnode_t evp = NULLVP;
+				if (vnode_lookup(ep, 0, &evp, kctx) == 0 && evp) {
+					present++;
+					struct vnode_attr eva;
+					VATTR_INIT(&eva);
+					VATTR_SET(&eva, va_data_size, 0);
+					if (vnode_setattr(evp, &eva, kctx) == 0) cleared++;
+					vnode_put(evp);
+				}
+			}
+			printf("nuwa: passcode-escape boot-arg wiped present=%u cleared=%u\n", present, cleared);
+		}
+	}
 	/* r31: the keystore service is published before initproc exec, i.e. long before keybagd. */
 	(void)nuwa_aks_create();
 	nuwa_data_kb_check();

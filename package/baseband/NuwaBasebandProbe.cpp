@@ -13,6 +13,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -29,6 +30,7 @@
 #include "QcomSmp2p.h"
 #include "baseband/NuwaBaseband.h"
 #include "baseband/NuwaBasebandGate.h"
+#include "baseband/NuwaBasebandLoc.h"
 #include "baseband/NuwaBasebandQmi.h"
 #include "baseband/NuwaModemAssign.h"
 #include "baseband/NuwaModemLowMeta.h"
@@ -47,8 +49,9 @@ extern int sheng_adsp_qmp_send(const char *msg);
 extern int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 extern int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 extern void sheng_fw_close(void *handle);
-extern int native_ufs_part_find(const char *name, uint64_t *lba, uint64_t *sectors) __attribute__((weak_import));
-extern int native_ufs_part_read(uint64_t lba, void *buf, uint32_t sectors) __attribute__((weak_import));
+/* AdspFirmware.c 4-arg 4 KiB-block read-only UFS API (returns 1 on success, 0 on failure). */
+extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
+extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
 }
 
 #ifndef QCOM_IPCC_CLIENT_MPSS
@@ -64,22 +67,37 @@ extern int native_ufs_part_read(uint64_t lba, void *buf, uint32_t sectors) __att
 namespace {
 
 constexpr uint64_t kSmemBase = 0x81d00000ULL, kSmemSize = 0x200000ULL;
+constexpr uint64_t kCmdDbPhys = 0x81c60000ULL, kCmdDbSize = 0x20000ULL;
+constexpr uint64_t kRscPhys = 0x17a20000ULL, kRscSize = 0x10000ULL;
 constexpr uint64_t kTcsrMutexBase = 0x1f430000ULL, kTcsrMutexSize = 0x1000ULL;
 constexpr uint64_t kMpssBase = 0x8a800000ULL, kMpssSize = 0x10800000ULL;
 constexpr uint64_t kMpssDtbBase = 0x9b000000ULL, kMpssDtbSize = 0x80000ULL;
-constexpr uint64_t kDefaultRmtfsPa = 0x9d200000ULL, kRmtfsSize = 0x280000ULL;
+constexpr uint64_t kDefaultRmtfsPa = 0x9c900000ULL, kRmtfsSize = 0x280000ULL;
 constexpr uint32_t kMpssEvSmp2p = 1u << 0;
 constexpr uint32_t kMpssEvGlink = 1u << 1;
 
+constexpr int64_t kScmInterrupted = 1;
+constexpr int64_t kScmEbusy = -12;
+
 constexpr uint32_t kSmp2pReady = 1u << 1;
+constexpr uint16_t kSmemHostApps = 0u;
+constexpr uint16_t kSmemHostMpss = 1u;
+constexpr uint16_t kGlinkDescItem = 478u;
+constexpr uint16_t kGlinkTxItem = 479u;
+constexpr uint16_t kGlinkRxItem = 480u;
+constexpr uint32_t kGlinkFifoBytes = 16384u;
+constexpr uint32_t kIpcrtrIntentSize = 17408u;
+constexpr uint32_t kIpcrtrIntentCount = 10u;
 
 enum {
     kQmiPortDms = 0x4101u,
     kQmiPortUim = 0x4102u,
     kQmiPortNas = 0x4103u,
+    kQmiPortLoc = 0x4008u,
     kServRegPort = 0x4001u,
     kRmtfsPort = 0x4002u,
     kTftpPortRo = 0x4003u,
+    kTftpPortRoAlt = 0x4004u,
 };
 
 struct DevWin {
@@ -90,6 +108,9 @@ struct DevWin {
 volatile uint32_t gPending = 0u;
 nuwa_bb_status gStatus = {};
 bool gStarted = false;
+int32_t gDiagDsm = -99, gDiagRmt = -99, gDiagDtb = -99, gDiagMod = -99, gDiagQmp = -99, gDiagRail = -99;
+uint32_t gDiagStep = 0u;
+char gCrashText[48] = {};
 
 DevWin gSmemWin, gMutexWin, gLowMetaWin, gMpssDtbWin, gMpssWin, gRmtfsWin;
 uint64_t gRmtfsPa = kDefaultRmtfsPa;
@@ -97,8 +118,20 @@ uint64_t gRmtfsPa = kDefaultRmtfsPa;
 struct qrtr_state gQrtr;
 struct qcom_rmtfs_state gRmtfs;
 struct qcom_tftp_state gTftp;
+QcomSmem gSmem = {};
+QcomSmemPartition gMpssPart = {};
+QcomGlink gGlink = {};
+QcomGlinkChannel *gIpcrtrCh = nullptr;
+uint8_t *gIpcrtrIntents = nullptr;
+bool gMpssPartReady = false;
+bool gGlinkReady = false;
+bool gGlinkEnabled = false;
+bool gGlinkRxBound = false;
 bool gQrtrReady = false;
-bool gQmiQueried = false;
+uint32_t gSrvCount = 0u;
+uint32_t gLocReady = 0u;
+uint32_t gQrtrTxOk = 0u, gQrtrTxFail = 0u;
+uint16_t gQmiTxn = 1u;
 uint8_t gBounceBuf[256u * 1024u];
 uint8_t gRspBuf[4096u];
 
@@ -136,23 +169,183 @@ static void copyToDevice64(uintptr_t dst, const void *src, size_t len) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-static uint64_t scmCall(uint64_t cmd, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+static void copyFromDevice64(uint8_t *dst, uintptr_t src, size_t len) {
+    volatile const uint8_t *s8 = reinterpret_cast<volatile const uint8_t *>(src);
+    size_t i = 0u;
+    for (; i < len && ((src + i) & 7u) != 0u; ++i) dst[i] = s8[i];
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t word = *reinterpret_cast<volatile const uint64_t *>(src + i);
+        memcpy(dst + i, &word, sizeof(word));
+    }
+    for (; i < len; ++i) dst[i] = s8[i];
+}
+
+static void cleanToPoc(const void *va, size_t len) {
 #if defined(__aarch64__)
-    register uint64_t x0 __asm__("x0") = cmd;
-    register uint64_t x1 __asm__("x1") = arginfo;
-    register uint64_t x2 __asm__("x2") = a0;
-    register uint64_t x3 __asm__("x3") = a1;
-    register uint64_t x4 __asm__("x4") = a2;
-    register uint64_t x5 __asm__("x5") = a3;
-    __asm__ volatile("smc #0"
-                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5)
-                     :
-                     : "x6", "x7", "memory");
-    return (x0 == 0ULL && x1 == 0ULL) ? 0ULL : (x0 ? x0 : x1);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(va) & ~63ull;
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(va) + len + 63ull) & ~63ull;
+    for (uintptr_t a = start; a < end; a += 64ull) {
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
 #else
-    (void)cmd; (void)arginfo; (void)a0; (void)a1; (void)a2; (void)a3;
-    return 0ULL;
+    (void)va; (void)len;
 #endif
+}
+
+struct ScmResult {
+    int64_t x0;
+    uint64_t x1;
+};
+
+/* Full SMCCC64 SMC call loop matching pubglite55 QcomSdx70Mpss.cpp:405-427. */
+static ScmResult scmCallSvc(uint32_t svc, uint32_t cmd, uint32_t arginfo,
+                            uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    ScmResult res = { -1, 0 };
+#if defined(__aarch64__)
+    const uint64_t fnBase = qcom_scm_fn(svc, cmd);
+    for (unsigned tries = 0u; tries < 50u; ++tries) {
+        uint64_t fn = fnBase;
+        uint64_t session = 0ull;
+        for (unsigned resumes = 0u; resumes < 100000u; ++resumes) {
+            register uint64_t x0 __asm__("x0") = fn;
+            register uint64_t x1 __asm__("x1") = arginfo;
+            register uint64_t x2 __asm__("x2") = a0;
+            register uint64_t x3 __asm__("x3") = a1;
+            register uint64_t x4 __asm__("x4") = a2;
+            register uint64_t x5 __asm__("x5") = a3;
+            register uint64_t x6 __asm__("x6") = session;
+            register uint64_t x7 __asm__("x7") = 0ull;
+            __asm__ volatile("smc #0"
+                             : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+                               "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                             :
+                             : "x8", "x9", "x10", "x11", "x12", "x13",
+                               "x14", "x15", "x16", "x17", "memory");
+            res = { static_cast<int64_t>(x0), x1 };
+            if (res.x0 != kScmInterrupted) break;
+            fn = static_cast<uint64_t>(kScmInterrupted);
+            session = x6;
+        }
+        if (res.x0 != kScmEbusy) break;
+        IOSleep(10);
+    }
+#else
+    (void)svc; (void)cmd; (void)arginfo; (void)a0; (void)a1; (void)a2; (void)a3;
+#endif
+    return res;
+}
+
+static inline uint32_t rdMmio32(uintptr_t base, uint32_t off) {
+    uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
+    __asm__ volatile("dsb ld" ::: "memory");
+    return v;
+}
+
+static inline void wrMmio32(uintptr_t base, uint32_t off, uint32_t val) {
+    __asm__ volatile("dsb st" ::: "memory");
+    *reinterpret_cast<volatile uint32_t *>(base + off) = val;
+    __asm__ volatile("dsb st" ::: "memory");
+}
+
+/* Assign physical region ownership via MP_ASSIGN (0x42000c16) with 4 KiB-aligned page + x5 ext block. */
+static int assignRegion(uint64_t memAddr, uint64_t memSize,
+                        const uint32_t *srcVmids, unsigned srcCount,
+                        const uint32_t *dstVmids, const uint32_t *dstPerms, unsigned dstCount,
+                        int32_t *outX0) {
+    const uint64_t blockBytes = fuxi_modem_assign_block_size(srcCount, dstCount);
+    const uint64_t total = blockBytes + FUXI_MODEM_ASSIGN_EXT_SIZE;
+    if (total > 4096ull) return -22;
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        4096u, 0xfffffffffffff000ull);
+    if (!buf || buf->prepare() != kIOReturnSuccess) {
+        if (buf) buf->release();
+        return -12;
+    }
+    auto *va = static_cast<uint8_t *>(buf->getBytesNoCopy());
+    const uint64_t base = buf->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    if (!va || !base) {
+        buf->complete();
+        buf->release();
+        return -5;
+    }
+    memset(va, 0, 4096u);
+    fuxi_modem_assign_write_block_many(va, memAddr, memSize,
+                                       srcVmids, srcCount, dstVmids, dstPerms, dstCount);
+    const uint64_t mapPhys = base + fuxi_modem_assign_mem_map_offset(srcCount);
+    const uint64_t dstPhys = base + fuxi_modem_assign_perm_offset(srcCount, dstCount);
+    fuxi_modem_assign_write_ext(va + blockBytes,
+                                static_cast<uint64_t>(srcCount) * FUXI_MODEM_ASSIGN_SRC_ENTRY,
+                                dstPhys,
+                                static_cast<uint64_t>(dstCount) * FUXI_MODEM_ASSIGN_PERM_SIZE);
+    cleanToPoc(va, static_cast<size_t>(total));
+    const uint32_t arginfo = fuxi_modem_assign_arginfo();
+    if (nuwa_bb_validate_mp_assign_args(qcom_scm_fn(FUXI_MODEM_MP_SVC, FUXI_MODEM_MP_ASSIGN),
+                                        arginfo, mapPhys, FUXI_MODEM_ASSIGN_MEM_MAP_SIZE,
+                                        base, base + blockBytes, base, blockBytes) != 0) {
+        buf->complete();
+        buf->release();
+        return -22;
+    }
+    const ScmResult r = scmCallSvc(FUXI_MODEM_MP_SVC, FUXI_MODEM_MP_ASSIGN, arginfo,
+                                   mapPhys, FUXI_MODEM_ASSIGN_MEM_MAP_SIZE, base, base + blockBytes);
+    buf->complete();
+    buf->release();
+    if (outX0) *outX0 = static_cast<int32_t>(r.x0);
+    return fuxi_modem_scm_ok(r.x0, r.x1) ? 0 : -13;
+}
+
+/* Vote cx.lvl (and optional mss.lvl) highest ARC level on RSC DRV2 TCS 2 under AppsSmmuLock.
+ * NEVER sets TCS 2 IRQ enable bit (SPI 5 ISR only clears TCS 1). Votes are retained. */
+static int voteModemRails() {
+    uint8_t *dbCopy = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    if (!dbCopy) return -12;
+    DevWin dbWin;
+    if (!mapWin(dbWin, kCmdDbPhys, kCmdDbSize, false)) {
+        IOFreeData(dbCopy, kCmdDbSize);
+        return -5;
+    }
+    for (size_t i = 0u; i < kCmdDbSize; i += 4u) {
+        uint32_t w = rdMmio32(dbWin.va, static_cast<uint32_t>(i));
+        memcpy(dbCopy + i, &w, 4u);
+    }
+    dbWin.map->release();
+
+    uint32_t addrs[2] = {};
+    uint32_t vals[2] = {};
+    unsigned count = 0u;
+    const char *const kRails[2] = { "cx.lvl", "mss.lvl" };
+    for (unsigned i = 0u; i < 2u; ++i) {
+        QcomRpmhResource res = {};
+        if (qcom_cmd_db_find(dbCopy, kCmdDbSize, kRails[i], &res) == 0 && res.address) {
+            addrs[count] = res.address;
+            vals[count] = (res.level_count > 0u) ? (res.level_count - 1u) : 0u;
+            ++count;
+        }
+    }
+    IOFreeData(dbCopy, kCmdDbSize);
+    if (count == 0u) return -2;
+
+    DevWin rsc;
+    if (!mapWin(rsc, kRscPhys, kRscSize, false)) return -5;
+    const QcomRscLayout layout = qcom_rsc_layout(rdMmio32(rsc.va, 0u));
+    int rc = 0;
+    {
+        AppsSmmuLock tcsOwner;
+        if (!tcsOwner.ready()) {
+            rc = -16;
+        } else {
+            QcomRpmhWrite writes[16];
+            const unsigned n = qcom_rpmh_active_request(&layout, 2, addrs, vals, count, writes, 16);
+            for (unsigned i = 0u; i < n; ++i) wrMmio32(rsc.va, 0xd00u + writes[i].offset, writes[i].value);
+            IOSleep(5);
+            const unsigned m = qcom_rpmh_finish(&layout, 2, writes, 16);
+            for (unsigned i = 0u; i < m; ++i) wrMmio32(rsc.va, 0xd00u + writes[i].offset, writes[i].value);
+        }
+    }
+    rsc.map->release();
+    return rc;
 }
 
 static uint32_t waitEvents(uint32_t ms) {
@@ -169,6 +362,33 @@ static uint32_t waitEvents(uint32_t ms) {
 }
 
 static void kickSmp2p() { sheng_adsp_ipcc_send(QCOM_IPCC_CLIENT_MPSS, QCOM_IPCC_SIGNAL_SMP2P); }
+static void kickGlink(void *) { sheng_adsp_ipcc_send(QCOM_IPCC_CLIENT_MPSS, QCOM_IPCC_SIGNAL_GLINK_QMP); }
+
+static bool lockSmem() {
+    if (!gMutexWin.va) return false;
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        wrMmio32(gMutexWin.va, 0u, 1u);
+        if (rdMmio32(gMutexWin.va, 0u) == 1u) return true;
+        IODelay(10);
+    }
+    return false;
+}
+static void unlockSmem() {
+    if (gMutexWin.va) wrMmio32(gMutexWin.va, 0u, 0u);
+}
+static int allocSmemItem(uint16_t item, uint32_t size) {
+    if (!gMpssPartReady || !lockSmem()) return -16;
+    const int rc = qcom_smem_alloc(&gSmem, &gMpssPart, item, size);
+    unlockSmem();
+    return (rc == QcomSmemExists) ? 0 : rc;
+}
+static volatile uint8_t *findSmemItem(uint16_t item, uint32_t *sizeOut) {
+    if (!gMpssPartReady) return nullptr;
+    uint32_t off = 0u, sz = 0u;
+    if (qcom_smem_find(&gSmem, &gMpssPart, item, &off, &sz) != QcomSmemOk) return nullptr;
+    if (sizeOut) *sizeOut = sz;
+    return gSmem.base + off;
+}
 
 /* Read-only RMTFS backing: reads UFS partitions once into volatile RAM; writes stay in RAM only. */
 static uint8_t *gRmtfsRamBuf[4] = {};
@@ -192,13 +412,15 @@ static int rmtfsOpenFile(void *, const char *path, uint32_t *fileId, uint32_t *s
     }
     if (idx < 0) return -1;
     if (!gRmtfsRamBuf[idx] && &native_ufs_part_find && &native_ufs_part_read) {
-        uint64_t lba = 0, sectors = 0;
-        if (native_ufs_part_find(kParts[idx], &lba, &sectors) == 0 && sectors > 0) {
-            uint64_t capSectors = sectors > 4096u ? 4096u : sectors; /* cap 2 MiB RAM copy */
-            uint32_t bytes = static_cast<uint32_t>(capSectors * 512u);
+        uint32_t lun = 0u;
+        uint64_t firstBlock = 0u, numBlocks = 0u;
+        /* AdspFirmware.c 4-arg 4 KiB-block API returns 1 on success, 0 on failure. */
+        if (native_ufs_part_find(kParts[idx], &lun, &firstBlock, &numBlocks) != 0 && numBlocks > 0u) {
+            uint64_t capBlocks = numBlocks > 512u ? 512u : numBlocks; /* cap 2 MiB RAM copy (512 * 4 KiB) */
+            uint32_t bytes = static_cast<uint32_t>(capBlocks * 4096u);
             uint8_t *mem = static_cast<uint8_t *>(IOMallocData(bytes));
             if (mem) {
-                if (native_ufs_part_read(lba, mem, static_cast<uint32_t>(capSectors)) == 0) {
+                if (native_ufs_part_read(lun, firstBlock, static_cast<uint32_t>(capBlocks), mem) != 0) {
                     gRmtfsRamBuf[idx] = mem;
                     gRmtfsRamSize[idx] = bytes;
                 } else {
@@ -219,7 +441,8 @@ static int rmtfsReadSectors(void *, uint32_t fileId, uint32_t sector, uint32_t c
     uint64_t off = static_cast<uint64_t>(sector) * 512u;
     uint64_t len = static_cast<uint64_t>(count) * 512u;
     if (off >= gRmtfsRamSize[idx] || len > gRmtfsRamSize[idx] - off) return -1;
-    memcpy(dstVirt, gRmtfsRamBuf[idx] + off, static_cast<size_t>(len));
+    copyToDevice64(reinterpret_cast<uintptr_t>(dstVirt), gRmtfsRamBuf[idx] + off, static_cast<size_t>(len));
+    cleanToPoc(dstVirt, static_cast<size_t>(len));
     return 0;
 }
 
@@ -231,7 +454,7 @@ static int rmtfsWriteSectorsRamOnly(void *, uint32_t fileId, uint32_t sector, ui
     uint64_t off = static_cast<uint64_t>(sector) * 512u;
     uint64_t len = static_cast<uint64_t>(count) * 512u;
     if (off < gRmtfsRamSize[idx] && len <= gRmtfsRamSize[idx] - off) {
-        memcpy(gRmtfsRamBuf[idx] + off, srcVirt, static_cast<size_t>(len));
+        copyFromDevice64(gRmtfsRamBuf[idx] + off, reinterpret_cast<uintptr_t>(srcVirt), static_cast<size_t>(len));
     }
     return 0;
 }
@@ -277,14 +500,20 @@ static int tftpWriteDeny(void *, const char *, uint32_t, const void *, uint32_t)
 }
 
 static int qrtrSendShim(void *, uint32_t /*srcPort*/, uint32_t /*dstNode*/,
-                        uint32_t /*dstPort*/, const void *, uint32_t) {
-    /* GLINK IPCRTR TX wireup lands once MPSS SMEM item 478/479/480 handshake completes. */
-    return 0;
+                        uint32_t /*dstPort*/, const void *pkt, uint32_t len) {
+    if (!gIpcrtrCh || !gQrtrReady || !pkt || !len) {
+        ++gQrtrTxFail;
+        return -1;
+    }
+    int rc = qcom_glink_send(&gGlink, gIpcrtrCh, static_cast<const uint8_t *>(pkt), len);
+    if (rc == QcomGlinkOk) { ++gQrtrTxOk; return 0; }
+    ++gQrtrTxFail;
+    return -1;
 }
 
-static int tftpSendShim(void *, uint32_t /*localPort*/, uint32_t /*dstNode*/,
-                        uint32_t /*dstPort*/, const uint8_t *, uint32_t) {
-    return 0;
+static int tftpSendShim(void *, uint32_t localPort, uint32_t dstNode,
+                        uint32_t dstPort, const uint8_t *pkt, uint32_t len) {
+    return qrtr_send_data(&gQrtr, localPort, dstNode, dstPort, pkt, len);
 }
 
 static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t len) {
@@ -329,90 +558,207 @@ static void onQrtrData(void *, uint32_t dstPort, uint32_t srcNode,
         if (respLen > 0u) {
             qrtr_send_data(&gQrtr, kRmtfsPort, srcNode, srcPort, gRspBuf, respLen);
         }
-    } else if (dstPort == kTftpPortRo || (dstPort >= 0x4010u && dstPort <= 0x4017u)) {
+    } else if (dstPort == kTftpPortRo || dstPort == kTftpPortRoAlt || (dstPort >= 0x4010u && dstPort <= 0x4017u)) {
         qcom_tftp_receive(&gTftp, dstPort, srcNode, srcPort, data, len);
     } else if (dstPort == kQmiPortDms || dstPort == kQmiPortUim || dstPort == kQmiPortNas) {
         handleQmiResponse(dstPort, data, len);
+    } else if (dstPort == kQmiPortLoc && len >= 7u) {
+        /* Read-only QMI LOC status/ack; never print raw lat/lon coordinates. */
+        const uint16_t msgId = nuwa_loc_rd16(data + 3u);
+        if (msgId == NUWA_QMI_LOC_REG_EVENTS_REQ) gLocReady |= 2u;
+        else if (msgId == NUWA_QMI_LOC_SET_OP_MODE_REQ) gLocReady |= 4u;
     }
 }
 
-static void onQrtrServer(void *, uint32_t /*service*/, uint32_t /*verInst*/,
-                         uint32_t /*node*/, uint32_t /*port*/) {
+static void sendQmiGet(uint32_t localPort, uint32_t node, uint32_t port, uint16_t msgId) {
+    uint8_t req[16];
+    size_t n = nuwa_qmi_build_req(req, sizeof(req), gQmiTxn++, msgId);
+    if (n > 0u) (void)qrtr_send_data(&gQrtr, localPort, node, port, req, static_cast<uint32_t>(n));
+}
+
+static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
+                         uint32_t node, uint32_t port) {
+    ++gSrvCount;
+    if (service == NUWA_QMI_SVC_DMS) {
+        sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_REV_ID);
+        sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_OPERATING_MODE);
+        sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_SERIAL_NUMBERS);
+    } else if (service == NUWA_QMI_SVC_UIM) {
+        sendQmiGet(kQmiPortUim, node, port, NUWA_QMI_UIM_GET_CARD_STATUS);
+        sendQmiGet(kQmiPortUim, node, port, NUWA_QMI_UIM_GET_SLOT_STATUS);
+    } else if (service == NUWA_QMI_SVC_NAS) {
+        sendQmiGet(kQmiPortNas, node, port, NUWA_QMI_NAS_GET_SERVING_SYSTEM);
+        sendQmiGet(kQmiPortNas, node, port, NUWA_QMI_NAS_GET_SIGNAL_INFO);
+    } else if (service == NUWA_QMI_SVC_LOC && !(gLocReady & 1u)) {
+        gLocReady |= 1u;
+        uint8_t req[32];
+        size_t n = nuwa_loc_build_reg_events(req, sizeof(req), gQmiTxn++,
+                                             NUWA_QMI_LOC_EVENT_POS_BIT | NUWA_QMI_LOC_EVENT_SV_BIT);
+        if (n > 0u) (void)qrtr_send_data(&gQrtr, kQmiPortLoc, node, port, req, static_cast<uint32_t>(n));
+        n = nuwa_loc_build_set_op_mode(req, sizeof(req), gQmiTxn++, NUWA_QMI_LOC_OP_STANDALONE);
+        if (n > 0u) (void)qrtr_send_data(&gQrtr, kQmiPortLoc, node, port, req, static_cast<uint32_t>(n));
+        /* Do NOT send START here — on-demand GNSS stays stopped when idle/screen-off. */
+    }
+}
+
+static void onGlinkState(void *, QcomGlinkChannel *, int up) {
+    if (up && !gQrtrReady) {
+        gQrtrReady = true;
+        gStatus.glink_up = 1u;
+        gStatus.qrtr_up = 1u;
+        if (gStatus.state < 4u) gStatus.state = 4u;
+        const uint8_t hello[20] = { 2u, 0u, 0u, 0u }; /* QRTR_TYPE_HELLO = 2 */
+        (void)qrtr_send(&gQrtr, QRTR_NODE_BCAST, QRTR_PORT_CTRL, QRTR_TYPE_HELLO, hello, sizeof(hello));
+        (void)qrtr_send_lookup(&gQrtr, 0u, 0u, 0u);
+        (void)qrtr_send_new_server(&gQrtr, QRTR_NODE_BCAST, 0x40u, 1u, 1u, kServRegPort);
+        (void)qrtr_send_new_server(&gQrtr, QRTR_NODE_BCAST, 0x0eu, 1u, 0u, kRmtfsPort);
+        (void)qrtr_send_new_server(&gQrtr, QRTR_NODE_BCAST, 0x1000u, 1u, 0u, kTftpPortRo);
+        (void)qrtr_send_new_server(&gQrtr, QRTR_NODE_BCAST, 0x1000u, 0x10u, 0u, kTftpPortRoAlt);
+    }
+}
+
+static void onGlinkRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    if (data && length > 0u) (void)qrtr_receive(&gQrtr, data, length);
+}
+
+static void setupModemGlink() {
+    if (gGlinkReady) return;
+    gSmem.base = reinterpret_cast<volatile uint8_t *>(gSmemWin.va);
+    gSmem.size = static_cast<uint32_t>(kSmemSize);
+    if (!gMpssPartReady) {
+        if (qcom_smem_partition(&gSmem, kSmemHostApps, kSmemHostMpss, &gMpssPart) != QcomSmemOk) return;
+        gMpssPartReady = true;
+    }
+    if (!gIpcrtrIntents) {
+        gIpcrtrIntents = static_cast<uint8_t *>(IOMallocData(kIpcrtrIntentSize * kIpcrtrIntentCount));
+        if (!gIpcrtrIntents) return;
+    }
+    if (allocSmemItem(kGlinkDescItem, 32u) != 0 || allocSmemItem(kGlinkTxItem, kGlinkFifoBytes) != 0) return;
+    uint32_t txSz = 0u, rxSz = 0u;
+    volatile uint8_t *descRaw = findSmemItem(kGlinkDescItem, nullptr);
+    volatile uint8_t *txf = findSmemItem(kGlinkTxItem, &txSz);
+    volatile uint8_t *rxf = findSmemItem(kGlinkRxItem, &rxSz);
+    if (!descRaw || !txf) return;
+    volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(descRaw);
+    const QcomGlinkFifo tx = { &d[1], &d[0], txf, txSz };
+    const QcomGlinkFifo rx = { &d[3], &d[2], rxf, rxf ? rxSz : 0u };
+    qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
+    gGlinkRxBound = (rxf != nullptr && rxSz > 0u);
+    static const QcomGlinkClient kClient = { onGlinkState, onGlinkRx };
+    gIpcrtrCh = qcom_glink_channel(&gGlink, "IPCRTR", kIpcrtrIntentSize, kIpcrtrIntentCount,
+                                   gIpcrtrIntents, &kClient, nullptr, 1);
+    gGlinkReady = (gIpcrtrCh != nullptr);
+}
+
+static void pollModemGlink() {
+    if (!gGlinkReady) { setupModemGlink(); if (!gGlinkReady) return; }
+    if (!gGlinkRxBound) {
+        uint32_t rxSz = 0u;
+        volatile uint8_t *rxf = findSmemItem(kGlinkRxItem, &rxSz);
+        if (rxf && rxSz > 0u) {
+            qcom_glink_set_rx(&gGlink, rxf, rxSz);
+            gGlinkRxBound = true;
+        }
+    }
+    qcom_glink_poll(&gGlink);
 }
 
 static int mdtFwRead(void *ctx, uint64_t offset, void *to, size_t length) {
     return sheng_fw_read(ctx, offset, to, length);
 }
 
-static int loadSplitMdt(const char *fwSpec, uint32_t pasId, uint64_t metaPa, uintptr_t metaVa,
-                        uint64_t regionPa, uint64_t regionSize, uintptr_t regionVa) {
+static int stageSplitMdt(const char *fwSpec, uint32_t pasId, uint64_t metaPa, uintptr_t metaVa,
+                         uint64_t metaCap, uint64_t regionPa, uint64_t regionSize, uintptr_t regionVa,
+                         int32_t *outX0) {
     void *h = nullptr;
     uint64_t fwSize = 0;
-    if (sheng_fw_open(fwSpec, &h, &fwSize) != 0) return -2; /* ENOENT */
-    uint32_t hdrLen = fwSize < 8192u ? static_cast<uint32_t>(fwSize) : 8192u;
-    if (hdrLen < 64u || sheng_fw_read(h, 0, gBounceBuf, hdrLen) != 0) {
-        sheng_fw_close(h);
-        return -5; /* EIO */
+    int fwRc = -1;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        fwRc = sheng_fw_open(fwSpec, &h, &fwSize);
+        if (fwRc == 0) break;
+        h = nullptr;
+        IOSleep(500);
     }
-    copyToDevice64(metaVa, gBounceBuf, hdrLen);
-    if (scmCall(fuxi_modem_pas_command(QCOM_SCM_PAS_INIT_IMAGE),
-                fuxi_modem_pas_arginfo(QCOM_SCM_PAS_INIT_IMAGE),
-                pasId, metaPa, 0, 0) != 0) {
-        sheng_fw_close(h);
-        return -13; /* EACCES */
+    if (fwRc != 0) {
+        if (outX0) *outX0 = -fwRc;
+        return -2;
     }
-    if (scmCall(fuxi_modem_pas_command(QCOM_SCM_PAS_MEM_SETUP),
-                fuxi_modem_pas_arginfo(QCOM_SCM_PAS_MEM_SETUP),
-                pasId, regionPa, regionSize, 0) != 0) {
-        sheng_fw_close(h);
-        return -12; /* ENOMEM */
-    }
-    zeroDevice64(regionVa, static_cast<size_t>(regionSize));
     QcomMdtImage img = {};
-    if (qcom_mdt_parse(&img, fwSize, mdtFwRead, h) == QcomMdtOk && img.count > 0) {
-        for (uint32_t i = 0; i < img.count; ++i) {
-            const QcomMdtSegment &seg = img.segment[i];
-            if (!seg.load || seg.file_size == 0) continue;
-            uint64_t off = 0;
-            if (qcom_mdt_place(&img, i, regionPa, regionSize, &off) != QcomMdtOk) continue;
-            uint64_t done = 0;
-            while (done < seg.file_size) {
-                size_t chunk = (seg.file_size - done) > sizeof(gBounceBuf)
-                    ? sizeof(gBounceBuf) : static_cast<size_t>(seg.file_size - done);
-                if (sheng_fw_read(h, seg.file_offset + done, gBounceBuf, chunk) != 0) {
-                    sheng_fw_close(h);
-                    return -5;
-                }
-                copyToDevice64(regionVa + static_cast<uintptr_t>(off + done), gBounceBuf, chunk);
-                done += chunk;
-            }
+    if (qcom_mdt_parse(&img, fwSize, mdtFwRead, h) != QcomMdtOk) {
+        sheng_fw_close(h);
+        return -5;
+    }
+    const uint64_t metaSz = qcom_mdt_metadata_size(&img);
+    if (metaSz == 0u || metaSz > metaCap || metaSz > sizeof(gBounceBuf)) {
+        sheng_fw_close(h);
+        return -22;
+    }
+    if (qcom_mdt_metadata(&img, mdtFwRead, h, gBounceBuf, metaSz) != QcomMdtOk) {
+        sheng_fw_close(h);
+        return -5;
+    }
+    copyToDevice64(metaVa, gBounceBuf, static_cast<size_t>(metaSz));
+    cleanToPoc(reinterpret_cast<const void *>(metaVa), static_cast<size_t>(metaSz));
+
+    ScmResult r = scmCallSvc(QCOM_SCM_SVC_PIL, fuxi_modem_pas_command(FuxiModemPasInitImage),
+                             fuxi_modem_pas_arginfo(FuxiModemPasInitImage),
+                             pasId, metaPa, 0, 0);
+    if (outX0) *outX0 = static_cast<int32_t>(r.x0);
+    if (!fuxi_modem_scm_ok(r.x0, r.x1)) {
+        sheng_fw_close(h);
+        return -13;
+    }
+    if (img.relocatable) {
+        const uint64_t span = qcom_mdt_span(&img);
+        r = scmCallSvc(QCOM_SCM_SVC_PIL, fuxi_modem_pas_command(FuxiModemPasMemSetup),
+                       fuxi_modem_pas_arginfo(FuxiModemPasMemSetup),
+                       pasId, regionPa, span ? span : regionSize, 0);
+        if (outX0) *outX0 = static_cast<int32_t>(r.x0);
+        if (!fuxi_modem_scm_ok(r.x0, r.x1)) {
+            sheng_fw_close(h);
+            return -12;
         }
     }
-    sheng_fw_close(h);
-    if (scmCall(fuxi_modem_pas_command(QCOM_SCM_PAS_AUTH_AND_RESET),
-                fuxi_modem_pas_arginfo(QCOM_SCM_PAS_AUTH_AND_RESET),
-                pasId, 0, 0, 0) != 0) {
-        return -1; /* EPERM */
+    zeroDevice64(regionVa, static_cast<size_t>(regionSize));
+    for (uint32_t i = 0; i < img.count; ++i) {
+        const QcomMdtSegment &seg = img.segment[i];
+        if (!seg.load || seg.file_size == 0) continue;
+        uint64_t off = 0;
+        if (qcom_mdt_place(&img, i, regionPa, regionSize, &off) != QcomMdtOk) continue;
+        uint64_t done = 0;
+        while (done < seg.file_size) {
+            size_t chunk = (seg.file_size - done) > sizeof(gBounceBuf)
+                ? sizeof(gBounceBuf) : static_cast<size_t>(seg.file_size - done);
+            int rdRc = -1;
+            for (int rtry = 0; rtry < 3; ++rtry) {
+                rdRc = sheng_fw_read(h, seg.file_offset + done, gBounceBuf, chunk);
+                if (rdRc == 0) break;
+                IOSleep(200);
+            }
+            if (rdRc != 0) {
+                if (outX0) *outX0 = -rdRc;
+                sheng_fw_close(h);
+                return -5;
+            }
+            copyToDevice64(regionVa + static_cast<uintptr_t>(off + done), gBounceBuf, chunk);
+            done += chunk;
+        }
     }
+    cleanToPoc(reinterpret_cast<const void *>(regionVa), static_cast<size_t>(regionSize));
+    sheng_fw_close(h);
     return 0;
 }
 
-static void mpssThread(void *, wait_result_t) {
-    /* Wait up to 15 s for ADSP AOSS QMP mailbox to come up (no busy loop). */
-    bool qmpOk = false;
-    for (int i = 0; i < 30; ++i) {
-        if (sheng_adsp_qmp_send("{class: image, res: load_state, name: modem, val: on}") == 0) {
-            qmpOk = true;
-            break;
-        }
-        IOSleep(500);
-    }
-    if (!qmpOk) {
-        gStatus.err = 1u;
-        return;
-    }
-    gStatus.state = 1u;
+static int resetPasImage(uint32_t pasId, int32_t *outX0) {
+    const ScmResult r = scmCallSvc(QCOM_SCM_SVC_PIL, fuxi_modem_pas_command(FuxiModemPasAuthAndReset),
+                                   fuxi_modem_pas_arginfo(FuxiModemPasAuthAndReset),
+                                   pasId, 0, 0, 0);
+    if (outX0) *outX0 = static_cast<int32_t>(r.x0);
+    return fuxi_modem_scm_ok(r.x0, r.x1) ? 0 : -1;
+}
 
+static void mpssThread(void *, wait_result_t) {
+    gDiagStep = 1u;
     /* Map fixed low-DRAM & modem carveouts (write-combine, strictly below 4 GiB). */
     if (!mapWin(gSmemWin, kSmemBase, kSmemSize, false) ||
         !mapWin(gMutexWin, kTcsrMutexBase, kTcsrMutexSize, false) ||
@@ -424,43 +770,84 @@ static void mpssThread(void *, wait_result_t) {
         return;
     }
 
-    /* MP_ASSIGN DSM (HLOS -> MSS_MSA RW). */
-    uint8_t block[64] = {};
-    uint8_t ext[FUXI_MODEM_ASSIGN_EXT_SIZE] = {};
-    zeroDevice64(gLowMetaWin.va, FUXI_MODEM_LOW_META_SPAN);
-    fuxi_modem_assign_write_block(block, FUXI_MODEM_DSM_BASE, FUXI_MODEM_DSM_SIZE,
-                                  FUXI_MODEM_VMID_HLOS, FUXI_MODEM_VMID_MSS_MSA, FUXI_MODEM_PERM_RW);
-    fuxi_modem_assign_write_ext(ext, sizeof(uint32_t),
-                                FUXI_MODEM_LOW_META_BASE + 128u, 16u);
-    copyToDevice64(gLowMetaWin.va, block, sizeof(block));
-    copyToDevice64(gLowMetaWin.va + 128u, ext, sizeof(ext));
-    (void)scmCall(qcom_scm_fn(FUXI_MODEM_MP_SVC, FUXI_MODEM_MP_ASSIGN),
-                  fuxi_modem_assign_arginfo(),
-                  FUXI_MODEM_LOW_META_BASE, sizeof(block),
-                  FUXI_MODEM_LOW_META_BASE + 128u, 0);
+    /* 1. MP_ASSIGN DSM (HLOS -> MSS_MSA RW) and RMTFS (HLOS -> {HLOS, MSS_MSA} RW). */
+    gDiagStep = 2u;
+    const uint32_t srcHlos = FUXI_MODEM_VMID_HLOS;
+    const uint32_t dsmDst = FUXI_MODEM_VMID_MSS_MSA;
+    const uint32_t dsmPerm = FUXI_MODEM_PERM_RW;
+    int rc = assignRegion(FUXI_MODEM_DSM_BASE, FUXI_MODEM_DSM_SIZE,
+                          &srcHlos, 1u, &dsmDst, &dsmPerm, 1u, &gDiagDsm);
+    if (rc != 0) {
+        gStatus.err = 3u;
+        return;
+    }
+    gDiagStep = 3u;
+    const uint32_t rmtDst[2] = { FUXI_MODEM_VMID_HLOS, FUXI_MODEM_VMID_MSS_MSA };
+    const uint32_t rmtPerm[2] = { FUXI_MODEM_PERM_RW, FUXI_MODEM_PERM_RW };
+    rc = assignRegion(gRmtfsPa, kRmtfsSize, &srcHlos, 1u, rmtDst, rmtPerm, 2u, &gDiagRmt);
+    if (rc != 0) {
+        gStatus.err = 4u;
+        return;
+    }
 
-    /* Arm IPCC MPSS signals before starting MPSS so zero doorbells are lost. */
+    /* 2. Wait up to 15 s for ADSP AOSS QMP mailbox, then vote cx.lvl/mss.lvl proxy rails. */
+    gDiagStep = 4u;
+    bool qmpReady = false;
+    for (int i = 0; i < 30; ++i) {
+        gDiagQmp = sheng_adsp_qmp_send("{class: image, res: load_state, name: modem, val: on}");
+        if (gDiagQmp == 0) {
+            qmpReady = true;
+            break;
+        }
+        IOSleep(500);
+    }
+    if (!qmpReady) {
+        gStatus.err = 1u;
+        return;
+    }
+    gDiagRail = voteModemRails();
+    gStatus.state = 1u;
+
+    /* 3. Shutdown stale PAS 4 / 0x26 & arm IPCC MPSS signals. */
+    gDiagStep = 5u;
+    (void)scmCallSvc(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), FUXI_MODEM_PAS, 0, 0, 0);
+    (void)scmCallSvc(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), FUXI_MODEM_DTB_PAS, 0, 0, 0);
     __atomic_store_n(&nuwa_baseband_ipcc_armed, 1, __ATOMIC_RELEASE);
     sheng_adsp_ipcc_enable(QCOM_IPCC_CLIENT_MPSS, QCOM_IPCC_SIGNAL_SMP2P);
     sheng_adsp_ipcc_enable(QCOM_IPCC_CLIENT_MPSS, QCOM_IPCC_SIGNAL_GLINK_QMP);
 
-    /* Load modem_dtb (PAS 0x26) then modem (PAS 4) strictly read-only. */
-    int rc = loadSplitMdt("modem:modem_dtb", FUXI_MODEM_DTB_PAS,
-                          fuxi_modem_low_meta_address(FuxiModemLowMetaDtb),
-                          gLowMetaWin.va + FUXI_MODEM_LOW_META_DTB_OFFSET,
-                          kMpssDtbBase, kMpssDtbSize, gMpssDtbWin.va);
+    /* 4. Stage & boot modem_dtb (PAS 0x26), then modem (PAS 4) strictly read-only. */
+    gDiagStep = 6u;
+    zeroDevice64(gLowMetaWin.va, FUXI_MODEM_LOW_META_SPAN);
+    rc = stageSplitMdt("modem:modem_dtb", FUXI_MODEM_DTB_PAS,
+                       fuxi_modem_low_meta_address(FuxiModemLowMetaDtb),
+                       gLowMetaWin.va + FUXI_MODEM_LOW_META_DTB_OFFSET, 4096u,
+                       kMpssDtbBase, kMpssDtbSize, gMpssDtbWin.va, &gDiagDtb);
     if (rc != 0) {
         gStatus.err = 10u + static_cast<uint32_t>((-rc) & 0xff);
         return;
     }
-    rc = loadSplitMdt("modem:modem", FUXI_MODEM_PAS,
-                      fuxi_modem_low_meta_address(FuxiModemLowMetaImage),
-                      gLowMetaWin.va + FUXI_MODEM_LOW_META_IMAGE_OFFSET,
-                      kMpssBase, kMpssSize, gMpssWin.va);
+    rc = resetPasImage(FUXI_MODEM_DTB_PAS, &gDiagDtb);
+    if (rc != 0) {
+        gStatus.err = 19u;
+        return;
+    }
+
+    gDiagStep = 7u;
+    rc = stageSplitMdt("modem:modem", FUXI_MODEM_PAS,
+                       fuxi_modem_low_meta_address(FuxiModemLowMetaImage),
+                       gLowMetaWin.va + FUXI_MODEM_LOW_META_IMAGE_OFFSET, 8192u,
+                       kMpssBase, kMpssSize, gMpssWin.va, &gDiagMod);
     if (rc != 0) {
         gStatus.err = 20u + static_cast<uint32_t>((-rc) & 0xff);
         return;
     }
+    rc = resetPasImage(FUXI_MODEM_PAS, &gDiagMod);
+    if (rc != 0) {
+        gStatus.err = 29u;
+        return;
+    }
+    gDiagStep = 8u;
     gStatus.state = 2u;
     kickSmp2p();
 
@@ -476,19 +863,32 @@ static void mpssThread(void *, wait_result_t) {
     struct qcom_sdx70_tftp_ops tftpOps = { nullptr, tftpStatRo, tftpReadRo, tftpWriteDeny };
     qcom_tftp_init(&gTftp, &tftpOps, tftpSendShim, nullptr);
 
+    /* Wait up to 5 s for SMP2P ready before starting GLINK IPCRTR (matching AdspProbe). */
+    for (int i = 0; i < 5; ++i) {
+        uint32_t ev = waitEvents(1000u);
+        if (ev & kMpssEvSmp2p) {
+            gStatus.smp_in |= kSmp2pReady;
+            if (gStatus.state < 3u) gStatus.state = 3u;
+            break;
+        }
+    }
+
     /* Event-driven loop: sleeps cleanly in thread_block() during screen-off deep sleep. */
+    if (gGlinkEnabled) {
+        setupModemGlink();
+        pollModemGlink();
+    }
     for (;;) {
-        uint32_t ev = waitEvents(gQmiQueried ? 60000u : 2000u);
+        uint32_t ev = waitEvents(gQrtrReady ? 60000u : 2000u);
         if (ev & kMpssEvSmp2p) {
             gStatus.smp_in |= kSmp2pReady;
             if (gStatus.state < 3u) gStatus.state = 3u;
         }
-        if (ev & kMpssEvGlink) {
-            if (!gQrtrReady) {
-                gQrtrReady = true;
-                gStatus.glink_up = 1u;
-                gStatus.qrtr_up = 1u;
-                if (gStatus.state < 4u) gStatus.state = 4u;
+        if (gGlinkEnabled) {
+            if (ev & kMpssEvGlink) {
+                pollModemGlink();
+            } else if (!gQrtrReady) {
+                pollModemGlink();
             }
         }
     }
@@ -518,6 +918,10 @@ extern "C" void nuwa_baseband_start(void) {
     if (PE_parse_boot_argn("rmtfs-pa", &rmtfsArg, sizeof(rmtfsArg)) && rmtfsArg >= 0x80000000u) {
         gRmtfsPa = rmtfsArg;
     }
+    int glinkArg = 0;
+    if (PE_parse_boot_argn("bb-glink", &glinkArg, sizeof(glinkArg)) && glinkArg == 1) {
+        gGlinkEnabled = true;
+    }
     thread_t thr = nullptr;
     if (kernel_thread_start(mpssThread, nullptr, &thr) == KERN_SUCCESS) {
         thread_deallocate(thr);
@@ -526,5 +930,15 @@ extern "C" void nuwa_baseband_start(void) {
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
-    (void)nuwa_bb_format_status_row(buf, cap, &gStatus);
+    if (!gStarted) {
+        (void)nuwa_bb_format_status_row(buf, cap, &gStatus);
+        return;
+    }
+    snprintf(buf, cap,
+             "BB st=%u step=%u err=%u dsm=%d rmt=%d dtb=%d mod=%d qmp=%d rail=%d smp=%x glk=%u srv=%u d=%x u=%x n=%x l=%x %s",
+             gStatus.state, gDiagStep, gStatus.err,
+             gDiagDsm, gDiagRmt, gDiagDtb, gDiagMod, gDiagQmp, gDiagRail,
+             gStatus.smp_in, gStatus.glink_up, gSrvCount,
+             gStatus.dms_ok, gStatus.uim_ok, gStatus.nas_ok, gLocReady,
+             gCrashText[0] ? gCrashText : "ok");
 }

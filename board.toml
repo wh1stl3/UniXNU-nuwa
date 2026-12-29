@@ -146,6 +146,7 @@ kernel_args = [
   "ca-free-wakeup=1",
   "camera=1",
   "sensors=2",
+  "baseband=0",
   "nuwa-screen-sleep=1",
   "nuwa-panel-sleep=1",
 ]
