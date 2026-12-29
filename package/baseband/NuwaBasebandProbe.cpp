@@ -132,6 +132,7 @@ bool gGlinkRxBound = false;
 bool gQrtrReady = false;
 uint32_t gLastAnnouncedHello = 0u;
 uint32_t gSrvCount = 0u;
+uint32_t gSrvIds[6] = {};
 uint32_t gLocReady = 0u;
 uint32_t gQrtrTxOk = 0u, gQrtrTxFail = 0u;
 uint16_t gQmiTxn = 1u;
@@ -624,6 +625,7 @@ static void sendQmiGet(uint32_t localPort, uint32_t node, uint32_t port, uint16_
 
 static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
                          uint32_t node, uint32_t port) {
+    if (gSrvCount < 6u) gSrvIds[gSrvCount] = service;
     ++gSrvCount;
     if (service == NUWA_QMI_SVC_DMS) {
         sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_REV_ID);
@@ -1025,10 +1027,11 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
         return;
     }
     snprintf(buf, cap,
-             "BB st=%u step=%u err=%u dsm=%d rmt=%d dtb=%d mod=%d qmp=%d rail=%d smp=%x glk=%u srv=%u pn=%u tx=%u/%u rx=%u h=%u/%u d=%x u=%x n=%x l=%x %s",
+             "BB st=%u step=%u err=%u dsm=%d rmt=%d dtb=%d mod=%d qmp=%d rail=%d smp=%x glk=%u srv=%u[%x,%x,%x,%x] pn=%u tx=%u/%u rx=%u h=%u/%u d=%x u=%x n=%x l=%x %s",
              gStatus.state, gDiagStep, gStatus.err,
              gDiagDsm, gDiagRmt, gDiagDtb, gDiagMod, gDiagQmp, gDiagRail,
              gStatus.smp_in, gStatus.glink_up, gSrvCount,
+             gSrvIds[0], gSrvIds[1], gSrvIds[2], gSrvIds[3],
              gQrtr.peer_node,
              gQrtrTxOk, gQrtrTxFail, gQrtr.rx,
              gQrtr.hello_sent, gQrtr.hello_received,

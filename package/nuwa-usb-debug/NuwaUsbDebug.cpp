@@ -3085,7 +3085,8 @@ static void handleBulkCmd(const char *cmd) {
 			}
 		}
 		char r[96];
-		snprintf(r, sizeof(r), "PASSCODE_CLEAR ok present=%u cleared=%u\r\n", present, cleared);
+		snprintf(r, sizeof(r), "PASSCODE_CLEAR %s present=%u cleared=%u\r\n",
+		         (cleared == present) ? "ok" : "err", present, cleared);
 		logRingPush(r, strlen(r));
 	} else if (strcmp(cmd, "!!!FB") == 0) {
 		nuwa_lasthang_capture_lockless(NUWA_LH_REASON_OOB_FASTBOOT);

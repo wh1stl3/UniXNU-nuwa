@@ -5,7 +5,7 @@
 ## 镜像与构建基线
 
 - 目标机型：Xiaomi 13 Pro (`nuwa` / `SM8550`)，OS：`ios-18.6.2-22G100`（`iPhone14,3` / `D64AP`），槽位：仅 `slot b`（`<nuwa-serial>`）
-- 当前干净镜像：`.cache/vendor_boot_ios18_w2_fullvf_shutter.img`（`96 MiB`，SHA-256 `9380b3b2387aec0fcf2600664cf6a5d4b20803cb7908b3f77852dd9c50635da3`）
+- 当前干净镜像：`.cache/vendor_boot_ios18_w3f_bb.img`（`96 MiB`，SHA-256 `12b545074aadd735ebcee14316fd7a2af26bfeb731ff633ef5b6acd64bb411b2`）
 - GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（`6e484f5` + PR `#138` + 完整 7 站点 `0006` A740 `WMW+WFI`，`CDHash=486b121a23f25a751a79b175cefc8886016a2cfa`，`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=26234765`）
 
 ## 核心子系统基线
@@ -20,7 +20,7 @@
 | 网络/蓝牙/视频 | `WIFI st=17 err=0`（`#36` 蓝点已闭环、`#15` 登录未闭环）、`BT st=2 drop=0`、`VPU st=6 state=2 err=0` | `device-verified` |
 | 传感器与接近（`#11`/`#30`） | **双闭环**：`sensors=2` 默认开启，`SENS st=5 err=0 q190=1 fnd=0xf str=0xf als=8 ori=1/1 prox=0/0/2/3 chip=sscpack1`；熄屏 `NuwaSensorSleepPolicy.h` 停流 + `armcpu_spi_park_to_boot(1)`；`SHID acc=3/1755/0/1/0 gyr=3/1755/0/1/0 ori=3/1/0/1/0 als=4/5/0/1/0 prox=4/10/0/1/0`（零错误） | `device-verified` |
 | 摄像头（`#16`） | **满幅 `360×480` + 步长修复 + 零崩溃拍照已闭环**：`CTM=1` + `2611414`/`2611ac0` 绕过、`H16ISP.mediacapture`（`CDHash=b221d971…533b`）按 `ctrl[3]` 原子同步 `(srcW, srcH, srcStride, bayer)`；`CAM live s=1 done=45 avg=49 max=125`、`DISP fps=88.9/pk=104.4`、`IMG_0008.HEIC` `786,401 B`、`crashes=0`（亮场 `done=150 avg=82 max=235` 色彩自然清晰无黑边无彩条）；`IMX989` 待续 | `device-verified` |
-| 基带与逃生护栏（`#22`/`#21`） | **Wave 3 突破 `TCSR_MUTEX_3=0x01f43000` + `GLINK IPCRTR` + `QRTR srv=2` + `ADSP` 先行等待**：`baseband=1` + `bb-glink=1` 与 `ADSP st=13`/`BAT 100%`/`AUDIO st=60`/`sensors=2` 稳定共存（`BB st=4 step=8 err=0 smp=2 glk=1 srv=2 pn=7907 tx=8/0 rx=3 h=1/1 ok`、`w3d_bb` 125s 深度睡眠 `asleep_ms=107791 spur=0 rc=0`、`crashes=0`、`LAST_HANG none`）；Wave 4 Gate 0 双端逃生已实装 | `partial` |
+| 基带与逃生护栏（`#22`/`#21`） | **Wave 3 突破 `TCSR_MUTEX_3=0x01f43000` + `GLINK IPCRTR` + `QRTR srv=2[42,2b]` + `ADSP` 先行等待**：`baseband=1` + `bb-glink=1` 与 `ADSP st=13`/`BAT 100%`/`AUDIO st=60`/`sensors=2` 稳定共存（`BB st=4 step=8 err=0 smp=2 glk=1 srv=2[42,2b,0,0] pn=7907 tx=8/0 rx=3 h=1/1 ok`、`w3d_bb` 125s 深度睡眠 `asleep_ms=107791 spur=0 rc=0`、`crashes=0`、`LAST_HANG none`）；Wave 4 Gate 0 双端逃生已实装并校验 `cleared == present`（`PASSCODE_CLEAR ok present=0 cleared=0`） | `partial` |
 | 深度睡眠与热稳态 | `w4` 125s 深度睡眠：`SLEEP st=1 phase=1 entries=1 pwr_wakes=1 wifi_m3=0 usb_inh=1 asleep_ms=105044 spur=0 rc=0`、`PSCI pd=47474 err=0`、`THERM 53.8/52.6/50.9°C`、`BAT 100%/4461mV/ma=0`、`AUDIO st=60 tx=3325 rx=3325`、`SPK amps=3 err=0`、`LAST_HANG none`（启动瞬间 `crashes=1` `kbd sig11`，睡眠零新增） | `device-verified` |
 
 ## 4 轨 `NUWABIN1` 帧率基准（如实记录 `#43` 差距）

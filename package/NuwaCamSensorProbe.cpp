@@ -375,25 +375,29 @@ bool ensureCmdDbCopy() {
     return true;
 }
 
+static bool gCamSmmuReady = false;
+
 bool ensureCamDmaReady() {
-    if (gCamDmaBuf && gCamDmaPa) return true;
-    gCamDmaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task,
-        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-        kCamDmaBytes, 0xFFFFFFFFFFULL);
-    if (!gCamDmaBuf) return false;
-    if (gCamDmaBuf->prepare() != kIOReturnSuccess) {
-        gCamDmaBuf->release();
-        gCamDmaBuf = nullptr;
-        return false;
+    if (gCamDmaBuf && gCamDmaPa && gCamSmmuReady) return true;
+    if (!gCamDmaBuf || !gCamDmaPa) {
+        gCamDmaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+            kCamDmaBytes, 0xFFFFFFFFFFULL);
+        if (!gCamDmaBuf) return false;
+        if (gCamDmaBuf->prepare() != kIOReturnSuccess) {
+            gCamDmaBuf->release();
+            gCamDmaBuf = nullptr;
+            return false;
+        }
+        gCamDmaPa = gCamDmaBuf->getPhysicalAddress();
+        if (!gCamDmaPa) return false;
+        gCamDmaUncachedMap = gCamDmaBuf->createMappingInTask(
+            kernel_task, 0, static_cast<IOOptionBits>(kIOMapAnywhere) | static_cast<IOOptionBits>(kIOMapInhibitCache));
+        gCamDmaUncachedVa = gCamDmaUncachedMap
+            ? reinterpret_cast<uint8_t *>(gCamDmaUncachedMap->getVirtualAddress())
+            : static_cast<uint8_t *>(gCamDmaBuf->getBytesNoCopy());
     }
-    gCamDmaPa = gCamDmaBuf->getPhysicalAddress();
-    if (!gCamDmaPa) return false;
-    gCamDmaUncachedMap = gCamDmaBuf->createMappingInTask(
-        kernel_task, 0, static_cast<IOOptionBits>(kIOMapAnywhere) | static_cast<IOOptionBits>(kIOMapInhibitCache));
-    gCamDmaUncachedVa = gCamDmaUncachedMap
-        ? reinterpret_cast<uint8_t *>(gCamDmaUncachedMap->getVirtualAddress())
-        : static_cast<uint8_t *>(gCamDmaBuf->getBytesNoCopy());
 
     auto smmuRd = [](void *ctx, unsigned o) -> uint32_t { return rd32(reinterpret_cast<uintptr_t>(ctx), o); };
     auto smmuWr = [](void *ctx, unsigned o, uint32_t v) { wr32(reinterpret_cast<uintptr_t>(ctx), o, v); };
@@ -412,6 +416,7 @@ bool ensureCamDmaReady() {
         }
         unmapRegion(smmu);
     }
+    gCamSmmuReady = smmuOk;
     IOLog("[nuwa-cam] dma=0x%llx sz=%zu smmu=%d\n", gCamDmaPa, kCamDmaBytes, smmuOk ? 1 : 0);
     return smmuOk;
 }

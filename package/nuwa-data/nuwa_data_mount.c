@@ -689,7 +689,8 @@ nuwa_data_mount_prepare(proc_t p, user_addr_t scratch)
 					vnode_put(evp);
 				}
 			}
-			printf("nuwa: passcode-escape boot-arg wiped present=%u cleared=%u\n", present, cleared);
+			printf("nuwa: passcode-escape boot-arg %s present=%u cleared=%u\n",
+			       (cleared == present) ? "ok" : "err", present, cleared);
 		}
 	}
 	/* r31: the keystore service is published before initproc exec, i.e. long before keybagd. */
