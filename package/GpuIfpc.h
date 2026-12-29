@@ -483,7 +483,7 @@ static inline int sheng_gpu_ifpc_fenced_mmio(
     int oob_held = 0;
     int did_set_oob = 0;
     for (unsigned attempt = 0; attempt < 2u; ++attempt) {
-        rc = sheng_gpu_ifpc_gx_ready(ops->base, cookie);
+        rc = sheng_gpu_ifpc_gx_live_ready(ops->base, cookie);
         if (rc == 0 || attempt != 0u || !ops->oob_acquire) break;
         if (ops->oob_acquire(cookie, &did_set_oob) != 0) break;
         oob_held = 1;

@@ -100,6 +100,7 @@ bool nuwa_vfs_path_allowed(const char *path) {
 		"/private/var/containers/Data/System",
 		"/private/var/containers/Shared/SystemGroup",
 		"/private/var/mobile/Library/Caches",
+		"/private/var/mobile/Library/ApplePushService",
 		"/private/var/preferences",
 		"/private/var/Keychains",
 	};

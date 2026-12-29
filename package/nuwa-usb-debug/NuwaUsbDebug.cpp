@@ -1201,12 +1201,19 @@ static int nuwa_hex_nibble(char ch) {
 	return -1;
 }
 
+static bool nuwa_fw_path_is_p12(const char *path) {
+	if (!path) return false;
+	return strcmp(path, "/private/var/hakios_sapd/apns_identity.p12") == 0 ||
+	       strcmp(path, "/private/var/mobile/Library/ApplePushService/apns_identity.p12") == 0;
+}
+
 static bool nuwa_fw_path_allowed(const char *path) {
 	if (!path) return false;
 	for (size_t i = 0; path[i] != '\0' && path[i + 1] != '\0'; ++i) {
 		if (path[i] == '.' && path[i + 1] == '.') return false;
 	}
-	return strcmp(path, "/private/var/hakios_sapd/nac_signer.conf") == 0;
+	return strcmp(path, "/private/var/hakios_sapd/nac_signer.conf") == 0 ||
+	       nuwa_fw_path_is_p12(path);
 }
 
 static void handleFwOpen(const char *path) {
@@ -1232,7 +1239,8 @@ static void handleFwOpen(const char *path) {
 		gFwOff = 0;
 	}
 	vnode_t vp = NULLVP;
-	const int cmode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH; /* 0644 */
+	const bool isP12 = nuwa_fw_path_is_p12(path);
+	const int cmode = isP12 ? (S_IRUSR | S_IWUSR) : (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
 	const errno_t err = vnode_open(path, FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW,
 	                               cmode, 0, &vp, ctx);
 	if (err != 0 || vp == NULLVP) {
@@ -1249,8 +1257,8 @@ static void handleFwOpen(const char *path) {
 	}
 	struct vnode_attr va;
 	VATTR_INIT(&va);
-	VATTR_SET(&va, va_uid, 0);
-	VATTR_SET(&va, va_gid, 0);
+	VATTR_SET(&va, va_uid, isP12 ? 501u : 0u);
+	VATTR_SET(&va, va_gid, isP12 ? 501u : 0u);
 	VATTR_SET(&va, va_mode, static_cast<mode_t>(cmode));
 	(void)vnode_setattr(vp, &va, ctx);
 	gFwVp = vp;
@@ -1333,6 +1341,48 @@ static void handleFwClose() {
 	char line[128];
 	snprintf(line, sizeof(line), "OK fw-close bytes=%llu uid=%u gid=%u mode=%o rc=%d\r\n",
 	         static_cast<unsigned long long>(fsz), uid, gid, mode, err);
+	logRingPush(line, strlen(line));
+}
+
+static void handleFixP12Perm() {
+	if (!rootvnode) {
+		const char *e = "ERR fix-p12-perm no-root\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	vfs_context_t ctx = vfs_context_kernel();
+	if (!ctx) {
+		const char *e = "ERR fix-p12-perm no-ctx\r\n";
+		logRingPush(e, strlen(e));
+		return;
+	}
+	static const char *const kP12Paths[2] = {
+		"/private/var/hakios_sapd/apns_identity.p12",
+		"/private/var/mobile/Library/ApplePushService/apns_identity.p12",
+	};
+	int rcs[2] = { -1, -1 };
+	for (int i = 0; i < 2; ++i) {
+		vnode_t vp = NULLVP;
+		errno_t err = vnode_open(kP12Paths[i], FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+		if (err != 0 || vp == NULLVP) {
+			rcs[i] = err != 0 ? err : -1;
+			continue;
+		}
+		if (!vnode_isreg(vp)) {
+			(void)vnode_close(vp, FREAD, ctx);
+			rcs[i] = -2;
+			continue;
+		}
+		struct vnode_attr va;
+		VATTR_INIT(&va);
+		VATTR_SET(&va, va_uid, 501u);
+		VATTR_SET(&va, va_gid, 501u);
+		VATTR_SET(&va, va_mode, static_cast<mode_t>(S_IRUSR | S_IWUSR));
+		rcs[i] = vnode_setattr(vp, &va, ctx);
+		(void)vnode_close(vp, FREAD, ctx);
+	}
+	char line[96];
+	snprintf(line, sizeof(line), "OK fix-p12-perm rc0=%d rc1=%d\r\n", rcs[0], rcs[1]);
 	logRingPush(line, strlen(line));
 }
 
@@ -3145,6 +3195,8 @@ static void handleBulkCmd(const char *cmd) {
 		handleFwHex(cmd + 7);
 	} else if (strcmp(cmd, "fw-close") == 0) {
 		handleFwClose();
+	} else if (strcmp(cmd, "fix-p12-perm") == 0) {
+		handleFixP12Perm();
 	} else if (strncmp(cmd, "bl ", 3) == 0) {
 		unsigned lvl = 0;
 		for (const char *p = cmd + 3; *p >= '0' && *p <= '9'; ++p) {

@@ -6,7 +6,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index e5a9563..a1d2c90 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -1333,6 +1333,91 @@ grade:
+@@ -1333,6 +1333,97 @@ grade:
  	}
  #endif
  
@@ -36,6 +36,12 @@ index e5a9563..a1d2c90 100644
 +						"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
 +						"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
 +						"/System/Library/PrivateFrameworks/JetPack.framework/Support/jetpackassetd",
++						"/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
++						"/System/Library/PrivateFrameworks/iCloudNotification.framework/ind",
++						"/System/Library/PrivateFrameworks/FamilyCircle.framework/familycircled",
++						"/System/Library/PrivateFrameworks/CoreCDP.framework/cdpd",
++						"/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
++						"/System/Library/PrivateFrameworks/CloudServices.framework/Helpers/com.apple.sbd",
 +						"/Applications/Preferences.app/Preferences",
 +						"/System/Applications/Preferences.app/Preferences",
 +						"/Applications/AppStore.app/AppStore",

@@ -5,8 +5,8 @@
 ## 镜像与构建基线
 
 - 目标机型：Xiaomi 13 Pro (`nuwa` / `SM8550`)，OS：`ios-18.6.2-22G100`（`iPhone14,3` / `D64AP`），槽位：仅 `slot b`（`<nuwa-serial>`）
-- 当前干净镜像：`.cache/vendor_boot_ios18_w1_tftp_aks.img`（`100,663,296 B`，SHA-256 `a236c11a4c6806136ffb6508103da368d58278b7f1d75e08a2f9bd1e791f2587`）
-- GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（`6e484f5` + PR `#138` + 完整 7 站点 `0006` A740 `WMW+WFI`，`CDHash=486b121a23f25a751a79b175cefc8886016a2cfa`，`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=26234765`）
+- 当前干净镜像：`.cache/vendor_boot_ios18_ifpc_appleid_nacd.img`（`100,663,296 B`，SHA-256 `0cf4b14d7f1af0ea3fa328c38cf5b5f9eb1718bf0f92a56158ebccaf48cfd3b8`）
+- GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（`6e484f5` + PR `#138` + 完整 7 站点 `0006` A740 `WMW+WFI`，`CDHash=486b121a23f25a751a79b175cefc8886016a2cfa`，`OVERLAY_OK entries=40 mach_o_cdhashes=13`）
 
 ## 核心子系统基线
 
@@ -17,7 +17,7 @@
 | 存储与开机（`#33`/`#9`/`#49`） | **Wave 1 `#49` 四大竞态已闭环**：`nuwa_rb_range_table` 读写范围锁、eligible-before-DBR CAS、`ocs==0x0f` 与 `UTRLCLR` 隔离态、三态 `forceImmIrq`、`ForeignSeed` 保护；实机 `UFS aq=15423/15423 aq_e=0x0 poison=0/0/0`、`DATA st=2 er=0`、`ADDN files=39 wr=0 same=39 fail=0` | `device-verified` |
 | 内存与日志（`#32`/`#46`） | `MEM max=10170MB pg=4096/4096/4096 comp=2 kf=0x11060 cwp=0`；`NETLOG_SYSCTL PASS tcp/udp=0->1->1->0->0`、`klog tcp/udp=0`；`__ubsan_handle_` `0`、`tlbi rva*` `5`、LSE `2,595` | `device-verified` |
 | 触控/音频/马达 | `HID st=5 dp=1 poll=0 irq=1 cid=3640 ttw=2/0/6`（10 指+防误触+`10.0 pt` 键盘内缩）；DSP-bypass + `NuwaAudioGuard.h` `AUDIO st=60 rc=0 SPK amps=3 err=0`（`#1` 待实耳复核、`#2` 已闭环）；`HAPTICS st=3 err=0 flt=0` | `device-verified` |
-| 网络/蓝牙/视频 | `WIFI st=17 err=0`（`#36` 蓝点已闭环、`#15` 登录未闭环）、`BT st=2 drop=0`、`VPU st=6 state=2 err=0` | `device-verified` |
+| 网络/蓝牙/视频/Apple ID | `WIFI st=17 err=0`（`#36` 蓝点已闭环）、`BT st=2 drop=0`、`VPU st=6 state=2 err=0`；**`#15` 无账号前置全绿就绪**：`ADDN files=40 wr=0 same=40 fail=0`、`redwood_nacd` `CONF auto-armed` / `READY` / `APNS existing identity valid (issuer='Apple iPhone Device CA' days_remaining=369)`、`apsd identity=LOADED bytes=1693 idx=0`（`0600 501:501`）、`akd` `akd_aps_hook cls=1 m=1` / `aias_hook cls=1 hooked=1` / `ani_ok rinfo=50660608 ci=80 did=36` / `ak_addDeviceUDID host=gsa.apple.com path=/grandslam/GsService2/lookup/v2 aligned=1`（待用户现场输入私有账号密码闭环；后续可评估 `tiann/iauth`） | `partial` |
 | 传感器与接近（`#11`/`#30`） | **双闭环**：`sensors=2` 默认开启，`SENS st=5 err=0 q190=1 fnd=0xf str=0xf als=8 ori=1/1 prox=0/0/2/3 chip=sscpack1`；熄屏 `NuwaSensorSleepPolicy.h` 停流 + `armcpu_spi_park_to_boot(1)`；`SHID acc=3/1755/0/1/0 gyr=3/1755/0/1/0 ori=3/1/0/1/0 als=4/5/0/1/0 prox=4/10/0/1/0`（零错误） | `device-verified` |
 | 摄像头（`#16`） | **Wave 1 新版 `H16ISP.mediacapture` 已重打包入 `gpuaddon.bin`**：`CDHash=1aeeacb89463219dd48fc1fa1eec4ea3dd2e8c00`、`ADDN files=39 wr=0 same=39 fail=0 err=0`；**3× 切换实测**：前摄 `OV32C` 稳态满幅 `360×480` 清晰（`w3_cam_f2`/`w3_cam_shutter`），`crashes=0`，`LAST_HANG none`；但初开后摄 `S5KJN1`（`w3_cam_r1`）出现错位条纹，切换瞬态出现深绿未初始化帧（待修） | `partial` |
 | 基带与逃生护栏（`#22`/`#21`） | **Wave 1 TFTP 修复实证**：已切独立 `IOLock` 只读 `FatVolume` + 有界纯 RAM `/readwrite/` overlay（`8×1 MiB`，零 UFS 写）+ `QMI_LOC` 4 项修复（`AFW` TLV `0x10`/`0x11`、`START` TLV tag、`INJECT_UTC_TIME`、内核安全 IEEE-754 位存储）；实测 `BB st=4 step=8 err=0 smp=6 glk=1 srv=47[42,2b,f,ffe4] seen=7 m=5 om=134/3 ne=14a tx=527/1 rx=118 sr=4/7/26 tr=10/3/3 rw=6/0 d=7 u=3 n=0/3 l=0/0/0 miss=mcfg.tmp`（`tr` 从 `7/0/7` 跃升至 `10/3/3 rw=6/0`，`om=134/3` 仍待查）；**Wave 2.1 `#21`** `ACM st=1 opens=5 calls=19 last=0 kb=1/2 pw=0`（`NativeKeyStoreKeybagFile.h` 首次 `ENOENT` 初始化已打通，`passcode-clear` 同步重置 RAM+磁盘；设置 UI 确认 `123456` 触发重启回 fastboot，疑似只读上游 `NativeKeyStoreCrypto.h` Argon2id 约 6 KiB 栈数组溢出 16 KiB 内核栈） | `partial` |
@@ -49,9 +49,10 @@
 
 - `y=1136` 仅覆盖滑块中段（满量程 `2047`）；`<3s` 唤醒 `slp=0/5/5/0 dbv=32/328 slp_err=0 cpy=0`、`>5s` 唤醒 `slp=0/6/6/0 dbv=32/328 slp_err=0 cpy=0`。
 
-## 主机 C 单测门禁（ASan+UBSan+`-Wall -Wextra -Werror`，`33/33` PASS + Python `5/5` OK + `porting-record` `14/14` + `bk check inputs` `242/242`）
+## 主机 C 单测门禁（ASan+UBSan+`-Wall -Wextra -Werror`，`34/34` PASS + Python `5/5` OK + `porting-record` `14/14` + `bk check inputs` `242/242`）
 
-- 新增 Wave 4：`test_nuwa_passcode_acm_host`；CI 卫生扫描（放行 4 个受控 Image4 policy `.bin`）`exit 0`；零新增 `-Wno-*`
+- 新增 Apple ID / NAC / APNs：`test_nuwa_appleid_conf_host`；CI 卫生扫描（放行 4 个受控 Image4 policy `.bin`）`exit 0`；零新增 `-Wno-*`
+- 60s `screen_on_idle` 回归（`vendor_boot_ios18_ifpc_appleid_nacd.img`）：`IFPC off=1106/on=792 fail=1`、`BAT 100%/4464mV/ma=0`、`THERM 42.8/42.4/42.6°C`、`WIFI st=17`、`BT st=2`、`AUDIO st=60`、`SPK amps=3 err=0`、`SENS st=5 err=0`、`UFS poison=0/0/0`、`DATA er=0`、`ACM st=1 kb=1/2 pw=0`、`LAST_HANG none`、`crashes=0`
 
 - `tests/`（30 项）：`test_battery_wake_policy_host`、`test_nuwa_audio_guard_host`、`test_nuwa_audio_shutdown_host`、`test_nuwa_bt_sleep_policy_host`、`test_nuwa_button_core_host`、`test_nuwa_charge_policy_host`、`test_nuwa_cpumon_policy_host`、`test_nuwa_ftm5_irq_host`、`test_nuwa_gpu_ledger_host`、`test_nuwa_haptics_host`、`test_nuwa_rest_policy_host`、`test_nuwa_touch_edge_host`、`test_nuwa_wake_ramp_host`、`test_nuwa_backlight_curve_host`、`test_nuwa_power_opt_host`、`test_nuwa_wifi_scan_cursor_host`、`test_nuwa_ufs_async_host`、`test_nuwa_perf_thermal_policy_host`、`test_nuwa_sched_policy_host`、`test_nuwa_baseband_phase1_host`、`test_nuwa_boot_timing_host`、`test_nuwa_thermal_probe_host`、`test_nuwa_ufs_telemetry_host`、`test_nuwa_tlbirange_param_host`、`test_nuwa_pid1_trace_host`、`test_nuwa_net_log_sysctl_host`、`test_nuwa_sensors_wave1_host`、`test_nuwa_camera_wave2_host`、`test_nuwa_baseband_phase2_host`、`test_nuwa_passcode_escape_host`
 - `package/tests/`（2 项）：`test_nuwa_panel_ltpo_host`、`test_nuwa_ufs_window_host`

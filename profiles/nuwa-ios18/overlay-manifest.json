@@ -77,11 +77,11 @@
       "source": "bluetooth-lib/libNuwaAppleID.dylib",
       "target": "bluetooth-lib/libNuwaAppleID.dylib",
       "mode": 493,
-      "size": 244336,
-      "sha256": "fa47ed8f94397e1b3a99974a2c69bd49f8d7452e6604bd80f7512b97e1dba9c9",
+      "size": 315728,
+      "sha256": "76fd7244d48a4fc5173be367c018537a8417892d4e6990f67e56875ea57da680",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "41a27c6b64728887f54806598342d3dfd2614d74"
+      "cdhash": "d357052254da8bc8137aaaca0a2207c518c2562b"
     },
     {
       "subsystem": "system",
@@ -121,8 +121,8 @@
       "source": "xpc/launchd.plist",
       "target": "xpc/launchd.plist",
       "mode": 420,
-      "size": 1111578,
-      "sha256": "481d2789c594663ec7e01e2e775b669ac05728663ae11c9a5d41cb798f360df3",
+      "size": 1080886,
+      "sha256": "f5d4fb1d4620065677ee21d56ee560bd48acc9f1fc246ba581e82ad3a106283a",
       "required": true,
       "sign_cdhash": false
     },
@@ -131,8 +131,8 @@
       "source": "xpc/launchd.plist.sig",
       "target": "xpc/launchd.plist.sig",
       "mode": 420,
-      "size": 8938,
-      "sha256": "aac9c31644eb790483311e67666e2c23f042ef72ed7a98880d4d81ca1d620919",
+      "size": 8682,
+      "sha256": "44379f4225cc6c6195c4c66958c8744e159f3b36dfe91a6f7f45e9e1d58c431f",
       "required": true,
       "sign_cdhash": false
     },
@@ -296,11 +296,11 @@
       "source": "camera/MediaCapture/H16ISP.mediacapture",
       "target": "camera/MediaCapture/H16ISP.mediacapture",
       "mode": 493,
-      "size": 225968,
-      "sha256": "d7cd78a69d9ccc87bd9c172aa28bb0a0d5e3dc31b44f9f26fb7a7c527b5b5e8e",
+      "size": 225872,
+      "sha256": "d92522368b67f5ddbcc83fe50964096b11dbde07acef3fd396c4cdfc6999272f",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "1aeeacb89463219dd48fc1fa1eec4ea3dd2e8c00"
+      "cdhash": "b221d9712d1177113ecf574a84f8f54ea61e533b"
     },
     {
       "subsystem": "camera",
@@ -411,6 +411,17 @@
       "sha256": "1e2f1564c3e5711b9ae9936fb4c737da393e98d17679aa11a39b5736ef6e85d9",
       "required": true,
       "sign_cdhash": false
+    },
+    {
+      "subsystem": "system",
+      "source": "wifi-bin/redwood_nacd",
+      "target": "wifi-bin/redwood_nacd",
+      "mode": 493,
+      "size": 3238368,
+      "sha256": "04f5230716fab921c77770be97a9c8ae155024fbdecf994e9a74ea5456b0eba6",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "3bd4cc75400c6f71a618a166a95e0f296bfd8325"
     }
   ]
 }

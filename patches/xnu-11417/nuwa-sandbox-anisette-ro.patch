@@ -5,26 +5,30 @@ All behavioral additions are guarded with #if DEVELOPMENT || DEBUG for XnuPrelin
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -1633,6 +1633,26 @@
+@@ -1633,6 +1633,30 @@
  	if (!mac_cred_check_enforce(cred)) {
  		return 0;
  	}
 +#if DEVELOPMENT || DEBUG
 +	/*
-+	 * nuwa: allow read-only access to local Anisette endpoint URL and
-+	 * storefront files (/private/var/hakios_sapd/{anisette_url,storefront}.txt)
++	 * nuwa: allow read-only access to local Anisette endpoint URL, storefront,
++	 * NAC signer config, and APNs identity files under /private/var/hakios_sapd/
 +	 * BEFORE calling Sandbox.kext MAC_CHECK. Strictly scoped to FREAD only.
 +	 */
 +	if ((acc_mode & FREAD) != 0 &&
 +	    (acc_mode & (FWRITE | O_APPEND | O_TRUNC | O_CREAT)) == 0 &&
 +	    vp != NULL && vp->v_name != NULL &&
 +	    (strcmp(vp->v_name, "anisette_url.txt") == 0 ||
-+	     strcmp(vp->v_name, "storefront.txt") == 0)) {
-+		char path[64];
++	     strcmp(vp->v_name, "storefront.txt") == 0 ||
++	     strcmp(vp->v_name, "nac_signer.conf") == 0 ||
++	     strcmp(vp->v_name, "apns_identity.p12") == 0)) {
++		char path[80];
 +		int pathlen = (int)sizeof(path);
 +		if (vn_getpath(vp, path, &pathlen) == 0 &&
 +		    (strcmp(path, "/private/var/hakios_sapd/anisette_url.txt") == 0 ||
-+		     strcmp(path, "/private/var/hakios_sapd/storefront.txt") == 0)) {
++		     strcmp(path, "/private/var/hakios_sapd/storefront.txt") == 0 ||
++		     strcmp(path, "/private/var/hakios_sapd/nac_signer.conf") == 0 ||
++		     strcmp(path, "/private/var/hakios_sapd/apns_identity.p12") == 0)) {
 +			return 0;
 +		}
 +	}
@@ -47,21 +51,22 @@ diff --git a/security/mac_socket.c b/security/mac_socket.c
  #include <sys/sysctl.h>
  #include <sys/kpi_socket.h>
  
-@@ -156,6 +161,24 @@
+@@ -156,6 +161,25 @@
  		return 0;
  	}
  #endif
 +#if DEVELOPMENT || DEBUG
 +	/*
 +	 * nuwa: allow platform binaries (Music, Weather, weatherkit.authservice,
-+	 * Books, Podcasts, TV, Stocks, store daemons) to connect to local loopback
-+	 * redwood_anisetted (127.0.0.1:6969) without Sandbox.kext EPERM denial.
++	 * Books, Podcasts, TV, Stocks, store daemons, accountsd, ind, Preferences)
++	 * to connect to local loopback redwood_anisetted (127.0.0.1:6969) and
++	 * redwood_nacd (127.0.0.1:19836) without Sandbox.kext EPERM denial.
 +	 */
 +	if (sockaddr != NULL && sockaddr->sa_family == AF_INET &&
 +	    sockaddr->sa_len >= sizeof(struct sockaddr_in)) {
 +		const struct sockaddr_in *sin = (const struct sockaddr_in *)sockaddr;
 +		if (sin->sin_addr.s_addr == htonl(0x7f000001u) &&
-+		    sin->sin_port == htons(6969)) {
++		    (sin->sin_port == htons(6969) || sin->sin_port == htons(19836))) {
 +			proc_t p = current_proc();
 +			if (p != NULL && csproc_get_platform_binary(p)) {
 +				return 0;
