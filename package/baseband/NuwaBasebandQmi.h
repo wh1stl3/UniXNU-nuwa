@@ -32,6 +32,7 @@ extern "C" {
 #define NUWA_QMI_DMS_GET_REV_ID         0x0023u
 #define NUWA_QMI_DMS_GET_SERIAL_NUMBERS 0x0025u
 #define NUWA_QMI_DMS_GET_OPERATING_MODE 0x002du
+#define NUWA_QMI_DMS_SET_OPERATING_MODE 0x002eu
 
 #define NUWA_QMI_UIM_GET_CARD_STATUS    0x002fu
 #define NUWA_QMI_UIM_GET_SLOT_STATUS    0x0047u
@@ -137,6 +138,23 @@ static inline size_t nuwa_qmi_build_req(uint8_t *out, size_t cap,
     nuwa_qmi_wr16(out + 3u, msg_id);
     nuwa_qmi_wr16(out + 5u, 0u); /* tlv_len */
     return NUWA_QMI_HDR_LEN;
+}
+
+/* Build QMI_DMS_SET_OPERATING_MODE (0x002e) with TLV 0x01 (mode: 0=online, 1=low_power, 5=persist_lpm). */
+static inline size_t nuwa_qmi_build_dms_set_op_mode(uint8_t *out, size_t cap,
+                                                    uint16_t txn_id, uint8_t mode)
+{
+    if (!out || cap < NUWA_QMI_HDR_LEN + 4u) {
+        return 0u;
+    }
+    out[0] = 0x00u; /* ctl_flag: request */
+    nuwa_qmi_wr16(out + 1u, txn_id);
+    nuwa_qmi_wr16(out + 3u, NUWA_QMI_DMS_SET_OPERATING_MODE);
+    nuwa_qmi_wr16(out + 5u, 4u); /* tlv_len */
+    out[7] = 0x01u; /* TLV type: operating_mode */
+    nuwa_qmi_wr16(out + 8u, 1u); /* TLV len */
+    out[10] = mode;
+    return NUWA_QMI_HDR_LEN + 4u;
 }
 
 /* Validate QMI v1 response header & extract TLV result code (TLV 0x02). */

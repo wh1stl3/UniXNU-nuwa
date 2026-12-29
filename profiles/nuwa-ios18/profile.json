@@ -1336,7 +1336,7 @@
         {
           "path": ".cache/ios18-runtime/gpuaddon.bin",
           "kind": "external",
-          "sha256": "727391be134bc0e1cfb97cb40196f634699b94c3e7446556373fc0d9fd05b07e",
+          "sha256": "e3c5b9c255be0843481db039f7bcbfa90dc658ec8b7a0bac32763887175b7079",
           "origin": "external-input",
           "provenance": {
             "source": "macOS-VM iOS 18.6.2 (22G100) runtime addon bundle",
@@ -1347,7 +1347,7 @@
         {
           "path": ".cache/ios18-runtime/owner-trust.bundle",
           "kind": "external",
-          "sha256": "3c543f5a0b15871a27afa0af00425d92b9a0a868c40c9d67384e640f71a23e11",
+          "sha256": "81aa3e559072f9d52222d996f4dc80d0ee03cfe56904c8df4c6479c60d5c0d04",
           "origin": "external-input",
           "provenance": {
             "source": "Apple IPSW 22G100 trust caches + macOS-VM owner trust bundle",

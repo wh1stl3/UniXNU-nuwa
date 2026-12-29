@@ -249,6 +249,37 @@ static inline int nuwa_rmtfs_path_to_idx(const char *path) {
     return -1;
 }
 
+/* Maps sanitized TFTP relative paths (e.g. firmware/image/X, vendor/firmware_mnt/image/X,
+ * vendor/firmware/X, firmware/X) to the modem: FAT16 partition path (image/X). */
+static inline int nuwa_tftp_rel_to_modem_path(const char *rel, char *out, size_t cap) {
+    if (!rel || !rel[0] || !out || cap < 8u) return 0;
+    static const char *const kPrefixes[4] = {
+        "firmware/image/",
+        "vendor/firmware_mnt/image/",
+        "vendor/firmware/",
+        "firmware/",
+    };
+    const char *tail = NULL;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        const size_t plen = strlen(kPrefixes[i]);
+        if (strncmp(rel, kPrefixes[i], plen) == 0) {
+            tail = rel + plen;
+            break;
+        }
+    }
+    if (tail && tail[0]) {
+        const size_t tlen = strlen(tail);
+        if (6u + tlen + 1u > cap) return 0;
+        memcpy(out, "image/", 6u);
+        memcpy(out + 6u, tail, tlen + 1u);
+        return 1;
+    }
+    const size_t rlen = strlen(rel);
+    if (rlen + 1u > cap) return 0;
+    memcpy(out, rel, rlen + 1u);
+    return 1;
+}
+
 /* Validates SM8550 MP_ASSIGN SMC register layout to prevent the x5=0 TZ reset bug. */
 static inline int nuwa_bb_validate_mp_assign_args(uint64_t x0, uint64_t x1, uint64_t x2,
                                                   uint64_t x3, uint64_t x4, uint64_t x5,

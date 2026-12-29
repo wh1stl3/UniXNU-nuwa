@@ -3,15 +3,20 @@
 // ephemeral notification-only service. Neither supplies keys or unlock state.
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLocks.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <sys/systm.h>
 #include <mach/kmod.h>
+#include "NuwaPasscodeEscapePolicy.h"
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" void nuwa_acm_probe(void);
+extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
 extern "C" {
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;
@@ -79,6 +84,49 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     if (chosen) chosen->release();
     return n;
 }
+static IOLock *gAksKbLock = nullptr;
+static uint8_t gAksKbSlots[2][4096];
+static volatile uint32_t gAksKbDirty = 0u;
+
+int native_aks_keybag_enabled(void) {
+    unsigned off = 0u;
+    if (PE_parse_boot_argn("aks-keybag", &off, sizeof(off)) && off == 0u) return 0;
+    return native_aks_state_enabled() ? 1 : 0;
+}
+int native_aks_passcode_reset(void) {
+    unsigned nopin = 0u, reset = 0u;
+    (void)PE_parse_boot_argn("nopin", &nopin, sizeof(nopin));
+    (void)PE_parse_boot_argn("passcode-reset", &reset, sizeof(reset));
+    return nuwa_passcode_escape_requested(nopin ? 1 : 0, reset ? 1 : 0);
+}
+uint64_t native_aks_keybag_now_seconds(void) {
+    uint64_t ns = 0u;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000000ULL;
+}
+void *native_aks_keybag_alloc_scratch(size_t bytes) {
+    return (bytes > 0u && bytes <= 16u * 1024u * 1024u) ? IOMallocData(bytes) : nullptr;
+}
+void native_aks_keybag_free_scratch(void *ptr, size_t bytes) {
+    if (ptr && bytes > 0u) IOFreeData(ptr, bytes);
+}
+void native_aks_keybag_lock(void) {
+    if (gAksKbLock) IOLockLock(gAksKbLock);
+}
+void native_aks_keybag_unlock(void) {
+    if (gAksKbLock) IOLockUnlock(gAksKbLock);
+}
+int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
+    if (!uaddr || !dst || len == 0u || len > 1024u) return 14;
+    return copyin(static_cast<user_addr_t>(uaddr), dst, len);
+}
+bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[4096]) {
+    if (slotIndex >= 2u || !slotData) return false;
+    memcpy(gAksKbSlots[slotIndex], slotData, 4096u);
+    __atomic_store_n(&gAksKbDirty, slotIndex + 1u, __ATOMIC_RELEASE);
+    return true;
+}
+
 void native_aks_opened(void) {
     native_aks_opens = native_aks_opens + 1;
     aks_publish();
@@ -130,7 +178,10 @@ static void native_keyevents_probe(void) {
     native_keyevents_service = (uintptr_t)service;
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
-    if (native_aks_state_enabled()) nuwa_acm_probe();
+    if (native_aks_state_enabled()) {
+        if (!gAksKbLock) gAksKbLock = IOLockAlloc();
+        nuwa_acm_probe();
+    }
 }
 volatile uint32_t native_keystore_stage;
 volatile int native_keystore_load_status = -1;

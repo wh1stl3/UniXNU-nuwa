@@ -296,11 +296,11 @@
       "source": "camera/MediaCapture/H16ISP.mediacapture",
       "target": "camera/MediaCapture/H16ISP.mediacapture",
       "mode": 493,
-      "size": 225872,
-      "sha256": "d92522368b67f5ddbcc83fe50964096b11dbde07acef3fd396c4cdfc6999272f",
+      "size": 225968,
+      "sha256": "d7cd78a69d9ccc87bd9c172aa28bb0a0d5e3dc31b44f9f26fb7a7c527b5b5e8e",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "b221d9712d1177113ecf574a84f8f54ea61e533b"
+      "cdhash": "1aeeacb89463219dd48fc1fa1eec4ea3dd2e8c00"
     },
     {
       "subsystem": "camera",

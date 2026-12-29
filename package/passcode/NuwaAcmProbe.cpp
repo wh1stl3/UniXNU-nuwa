@@ -27,6 +27,11 @@
 extern "C" void read_random(void *buffer, unsigned int numBytes);
 extern "C" void nuwa_acm_probe(void);
 extern "C" void nuwa_acm_status_row(char *buf, size_t cap);
+extern "C" void native_aks_query_keybag_state(bool *hasPasscodeOut, bool *lockedOut,
+                                              uint32_t *failedOut, uint32_t *blockedSecOut)
+    __attribute__((weak_import));
+extern "C" int32_t native_aks_verify_passcode_kernel(const uint8_t *passcode, size_t len)
+    __attribute__((weak_import));
 
 namespace {
 
@@ -42,13 +47,22 @@ volatile int32_t gAcmLastRc = 0;
 volatile uint32_t gAcmLastCmd = 0u, gAcmLastVer = 0u, gAcmLastInLen = 0u, gAcmLastOutCap = 0u, gAcmDescMask = 0u;
 
 int acmHasPasscode(void *) {
+    if (&native_aks_query_keybag_state) {
+        bool hasPw = false;
+        native_aks_query_keybag_state(&hasPw, nullptr, nullptr, nullptr);
+        if (hasPw) return 1;
+    }
     if (!gAksPasscodeState) return 0;
     return gAksPasscodeState->sys_loaded && gAksPasscodeState->bags[0].in_use &&
            gAksPasscodeState->bags[0].has_passcode ? 1 : 0;
 }
 
 int acmVerifyPasscode(void *, const uint8_t *pw, size_t len) {
-    if (!gAksPasscodeState || !acmHasPasscode(nullptr) || !pw || len == 0u) return 0;
+    if (&native_aks_verify_passcode_kernel && pw && len > 0u) {
+        if (native_aks_verify_passcode_kernel(pw, len) == 0) return 1;
+    }
+    if (!gAksPasscodeState || !gAksPasscodeState->sys_loaded || !gAksPasscodeState->bags[0].in_use ||
+        !gAksPasscodeState->bags[0].has_passcode || !pw || len == 0u) return 0;
     uint8_t calc[32];
     const NuwaAksBag *b = &gAksPasscodeState->bags[0];
     nuwa_pbkdf2_sha256(pw, len, b->salt, b->iterations ? b->iterations : NUWA_AKS_PBKDF2_ITERS, calc);

@@ -144,6 +144,9 @@ uint32_t gLocFixCount = 0u;
 uint32_t gServRegReqs = 0u, gRmtfsReqs = 0u, gTftpReqs = 0u;
 uint32_t gSeenSvcMask = 0u; /* bit0=DMS bit1=UIM bit2=NAS bit3=LOC */
 uint32_t gDmsModeSeen = 0xffu, gNasRx = 0u, gNasErr = 0u, gLocRx = 0u;
+uint32_t gDmsNode = 0u, gDmsPort = 0u, gNasNode = 0u, gNasPort = 0u;
+uint32_t gDmsSetModeSent = 0u, gDmsSetModeRc = 0xffu;
+bool gOnlineEnabled = true;
 uint32_t gQrtrTxOk = 0u, gQrtrTxFail = 0u;
 uint16_t gQmiTxn = 1u;
 constexpr unsigned kTxSlots = 64u;
@@ -480,13 +483,23 @@ static int rmtfsWriteSectorsRamOnly(void *, uint32_t fileId, uint32_t sector, ui
 static void rmtfsCloseFile(void *, uint32_t) {}
 
 /* Read-only TFTP backing from modem: FAT16 partition. */
+static int tftpOpenMapped(const char *relPath, void **hOut, uint64_t *szOut) {
+    if (!relPath || !hOut || !szOut) return -1;
+    char mapped[160];
+    char spec[176];
+    if (nuwa_tftp_rel_to_modem_path(relPath, mapped, sizeof(mapped))) {
+        snprintf(spec, sizeof(spec), "modem:%s", mapped);
+        if (sheng_fw_open(spec, hOut, szOut) == 0) return 0;
+    }
+    snprintf(spec, sizeof(spec), "modem:%s", relPath);
+    return sheng_fw_open(spec, hOut, szOut);
+}
+
 static int tftpStatRo(void *, const char *relPath, uint32_t *sizeOut) {
     if (!relPath || !sizeOut) return -1;
-    char spec[160];
-    snprintf(spec, sizeof(spec), "modem:%s", relPath);
     void *h = nullptr;
     uint64_t sz = 0;
-    if (sheng_fw_open(spec, &h, &sz) != 0) return -1;
+    if (tftpOpenMapped(relPath, &h, &sz) != 0) return -1;
     *sizeOut = static_cast<uint32_t>(sz);
     sheng_fw_close(h);
     return 0;
@@ -495,11 +508,9 @@ static int tftpStatRo(void *, const char *relPath, uint32_t *sizeOut) {
 static int tftpReadRo(void *, const char *relPath, uint32_t offset,
                       void *dst, uint32_t length, uint32_t *readOut) {
     if (!relPath || !dst || !readOut) return -1;
-    char spec[160];
-    snprintf(spec, sizeof(spec), "modem:%s", relPath);
     void *h = nullptr;
     uint64_t sz = 0;
-    if (sheng_fw_open(spec, &h, &sz) != 0) return -1;
+    if (tftpOpenMapped(relPath, &h, &sz) != 0) return -1;
     if (offset >= sz) {
         *readOut = 0u;
         sheng_fw_close(h);
@@ -559,6 +570,8 @@ static int tftpSendShim(void *, uint32_t localPort, uint32_t dstNode,
     return qrtr_send_data(&gQrtr, localPort, dstNode, dstPort, pkt, len);
 }
 
+static void sendQmiGet(uint32_t localPort, uint32_t node, uint32_t port, uint16_t msgId);
+
 static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t len) {
     if (len < NUWA_QMI_HDR_LEN) return;
     const uint16_t msgId = nuwa_qmi_rd16(data + 3u);
@@ -570,8 +583,29 @@ static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t le
             if (mr == 0) {
                 gStatus.dms_ok |= 2u;
                 gDmsModeSeen = gStatus.dms.operating_mode;
+                if (gOnlineEnabled && !gDmsSetModeSent && gDmsModeSeen == 5u && gDmsPort != 0u) {
+                    uint8_t req[16];
+                    size_t n = nuwa_qmi_build_dms_set_op_mode(req, sizeof(req), gQmiTxn++, 0x00u);
+                    if (n > 0u && qrtr_send_data(&gQrtr, kQmiPortDms, gDmsNode, gDmsPort, req, static_cast<uint32_t>(n)) == 0) {
+                        gDmsSetModeSent = 1u;
+                    }
+                }
             } else {
                 gDmsModeSeen = 0x100u | static_cast<uint32_t>(gStatus.dms.result);
+            }
+        } else if (msgId == NUWA_QMI_DMS_SET_OPERATING_MODE) {
+            uint16_t tlvLen = 0u, qErr = 0u;
+            int rc = nuwa_qmi_check_rsp(data, len, NUWA_QMI_DMS_SET_OPERATING_MODE, &tlvLen, &qErr);
+            if (rc == 0) {
+                gDmsSetModeRc = 0u;
+                /* Re-query operating mode and NAS state after exiting PERSISTENT_LPM. */
+                if (gDmsPort != 0u) sendQmiGet(kQmiPortDms, gDmsNode, gDmsPort, NUWA_QMI_DMS_GET_OPERATING_MODE);
+                if (gNasPort != 0u) {
+                    sendQmiGet(kQmiPortNas, gNasNode, gNasPort, NUWA_QMI_NAS_GET_SERVING_SYSTEM);
+                    sendQmiGet(kQmiPortNas, gNasNode, gNasPort, NUWA_QMI_NAS_GET_SIGNAL_INFO);
+                }
+            } else {
+                gDmsSetModeRc = 0x100u | static_cast<uint32_t>(qErr ? qErr : 0xffu);
             }
         } else if (msgId == NUWA_QMI_DMS_GET_SERIAL_NUMBERS && nuwa_qmi_parse_dms_serials(data, len, &gStatus.dms) == 0) {
             gStatus.dms_ok |= 4u;
@@ -647,6 +681,8 @@ static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
     ++gSrvCount;
     if (service == NUWA_QMI_SVC_DMS) {
         gSeenSvcMask |= 1u;
+        gDmsNode = node;
+        gDmsPort = port;
         sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_REV_ID);
         sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_OPERATING_MODE);
         sendQmiGet(kQmiPortDms, node, port, NUWA_QMI_DMS_GET_SERIAL_NUMBERS);
@@ -656,6 +692,8 @@ static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
         sendQmiGet(kQmiPortUim, node, port, NUWA_QMI_UIM_GET_SLOT_STATUS);
     } else if (service == NUWA_QMI_SVC_NAS) {
         gSeenSvcMask |= 4u;
+        gNasNode = node;
+        gNasPort = port;
         sendQmiGet(kQmiPortNas, node, port, NUWA_QMI_NAS_GET_SERVING_SYSTEM);
         sendQmiGet(kQmiPortNas, node, port, NUWA_QMI_NAS_GET_SIGNAL_INFO);
     } else if (service == NUWA_QMI_SVC_LOC && !(gLocReady & 1u)) {
@@ -1135,6 +1173,10 @@ extern "C" void nuwa_baseband_start(void) {
     if (PE_parse_boot_argn("bb-glink", &glinkArg, sizeof(glinkArg)) && glinkArg == 1) {
         gGlinkEnabled = true;
     }
+    int onlineArg = 1;
+    if (PE_parse_boot_argn("bb-online", &onlineArg, sizeof(onlineArg)) && onlineArg == 0) {
+        gOnlineEnabled = false;
+    }
     thread_t thr = nullptr;
     if (kernel_thread_start(mpssThread, nullptr, &thr) == KERN_SUCCESS) {
         thread_deallocate(thr);
@@ -1148,13 +1190,14 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
         return;
     }
     snprintf(buf, cap,
-             "BB st=%u step=%u err=%u smp=%x glk=%u srv=%u[%x,%x,%x,%x] seen=%x m=%x ne=%x tx=%u/%u rx=%u sr=%u/%u/%u d=%x u=%x n=%x/%u l=%x/%u/%u %s",
+             "BB st=%u step=%u err=%u smp=%x glk=%u srv=%u[%x,%x,%x,%x] seen=%x m=%x om=%x ne=%x tx=%u/%u rx=%u sr=%u/%u/%u tr=%u/%u/%u d=%x u=%x n=%x/%u l=%x/%u/%u %s",
              gStatus.state, gDiagStep, gStatus.err,
              gStatus.smp_in, gStatus.glink_up, gSrvCount,
              gSrvIds[0], gSrvIds[1], gSrvIds[2], gSrvIds[3],
-             gSeenSvcMask, gDmsModeSeen, gNasErr,
+             gSeenSvcMask, gDmsModeSeen, gDmsSetModeRc, gNasErr,
              gQrtrTxOk, gQrtrTxFail, gQrtr.rx,
              gServRegReqs, gRmtfsReqs, gTftpReqs,
+             gTftp.rrq_count, gTftp.data_sent, gTftp.errors,
              gStatus.dms_ok, gStatus.uim_ok, gStatus.nas_ok, gNasRx,
              gLocReady, gLocRx, gLocFixCount,
              gCrashText[0] ? gCrashText : "ok");

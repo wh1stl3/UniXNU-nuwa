@@ -51,6 +51,38 @@ class SerialPort:
         self.timeout = timeout
         self._pyserial = None
         self._handle = None
+        self._ps_proc = None
+        if os.name != "nt" and port.upper().startswith("COM"):
+            import subprocess
+            ps_script = (
+                f"$p=New-Object System.IO.Ports.SerialPort '{port}',{baud},'None',8,'One';"
+                "$p.ReadBufferSize=4194304;$p.ReadTimeout=50;$p.WriteTimeout=2000;$p.DtrEnable=$true;$p.RtsEnable=$true;"
+                "$p.Open();[Console]::Out.WriteLine('READY');[Console]::Out.Flush();"
+                "$buf=New-Object byte[] 65536;"
+                "while($null -ne ($line=[Console]::In.ReadLine())){"
+                "if($line -eq 'Q'){break}"
+                "elseif($line.StartsWith('W:')){$b=[Convert]::FromBase64String($line.Substring(2));$p.Write($b,0,$b.Length);[Console]::Out.WriteLine('OK');[Console]::Out.Flush()}"
+                "elseif($line.StartsWith('R:')){$want=[int]$line.Substring(2);if($want -gt 65536){$want=65536};"
+                "$avail=$p.BytesToRead;if($avail -gt 0){$toRead=[Math]::Min($avail,$want);$n=$p.Read($buf,0,$toRead);"
+                "[Console]::Out.WriteLine('D:'+[Convert]::ToBase64String($buf,0,$n))}else{[Console]::Out.WriteLine('D:')};"
+                "[Console]::Out.Flush()}"
+                "}$p.Close()"
+            )
+            self._ps_proc = subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-Command", ps_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            ready = self._ps_proc.stdout.readline().strip()
+            if ready != "READY":
+                err = self._ps_proc.stderr.read()
+                self._ps_proc.kill()
+                self._ps_proc = None
+                raise OSError(f"Failed to open {port} via powershell.exe: ready={ready!r} err={err!r}")
+            return
         try:
             import serial  # type: ignore
 
@@ -96,6 +128,15 @@ class SerialPort:
             self._handle = fd
 
     def write(self, data: bytes) -> None:
+        if self._ps_proc is not None:
+            import base64
+            assert self._ps_proc.stdin is not None and self._ps_proc.stdout is not None
+            self._ps_proc.stdin.write("W:" + base64.b64encode(data).decode("ascii") + "\n")
+            self._ps_proc.stdin.flush()
+            resp = self._ps_proc.stdout.readline().strip()
+            if resp != "OK":
+                raise OSError(f"COM write failed: {resp!r}")
+            return
         if self._pyserial is not None:
             self._pyserial.write(data)
             self._pyserial.flush()
@@ -110,7 +151,20 @@ class SerialPort:
         else:
             os.write(self._handle, data)
 
-    def read_some(self, n: int = 4096) -> bytes:
+    def read_some(self, n: int = 65536) -> bytes:
+        if self._ps_proc is not None:
+            import base64
+            assert self._ps_proc.stdin is not None and self._ps_proc.stdout is not None
+            self._ps_proc.stdin.write(f"R:{n}\n")
+            self._ps_proc.stdin.flush()
+            line = self._ps_proc.stdout.readline().strip()
+            if line.startswith("D:"):
+                b64 = line[2:]
+                if not b64:
+                    time.sleep(0.015)
+                    return b""
+                return base64.b64decode(b64)
+            return b""
         if self._pyserial is not None:
             return self._pyserial.read(n)
         if os.name == "nt":
@@ -130,6 +184,16 @@ class SerialPort:
                 return b""
 
     def close(self) -> None:
+        if self._ps_proc is not None:
+            try:
+                if self._ps_proc.stdin is not None:
+                    self._ps_proc.stdin.write("Q\n")
+                    self._ps_proc.stdin.flush()
+                self._ps_proc.wait(timeout=2.0)
+            except Exception:
+                self._ps_proc.kill()
+            self._ps_proc = None
+            return
         if self._pyserial is not None:
             self._pyserial.close()
         elif self._handle is not None:
@@ -177,7 +241,7 @@ def read_bin_frame(sp: SerialPort, timeout: float = 30.0):
     deadline = time.monotonic() + timeout
     hdr = None
     while time.monotonic() < deadline:
-        chunk = sp.read_some(8192)
+        chunk = sp.read_some(65536)
         if chunk:
             buf.extend(chunk)
         if hdr is None:

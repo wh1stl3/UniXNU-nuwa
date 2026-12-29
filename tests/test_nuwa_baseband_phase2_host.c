@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "NuwaBasebandLoc.h"
+#include "NuwaBasebandQmi.h"
 
 static void test_mp_assign_validator(void) {
     const uint64_t base = 0x81480000ull;
@@ -120,12 +121,44 @@ static void test_rmtfs_path_mapping(void) {
     assert(nuwa_rmtfs_path_to_idx(NULL) == -1);
 }
 
+static void test_dms_set_op_mode_builder(void) {
+    uint8_t buf[16];
+    assert(nuwa_qmi_build_dms_set_op_mode(buf, 10u, 1u, 0x00u) == 0u);
+    size_t n = nuwa_qmi_build_dms_set_op_mode(buf, sizeof(buf), 0x1234u, 0x00u);
+    assert(n == 11u);
+    assert(buf[0] == 0x00u);
+    assert(nuwa_qmi_rd16(buf + 1u) == 0x1234u);
+    assert(nuwa_qmi_rd16(buf + 3u) == NUWA_QMI_DMS_SET_OPERATING_MODE);
+    assert(nuwa_qmi_rd16(buf + 5u) == 4u);
+    assert(buf[7] == 0x01u && nuwa_qmi_rd16(buf + 8u) == 1u && buf[10] == 0x00u);
+}
+
+static void test_tftp_rel_mapping(void) {
+    char out[128];
+    assert(nuwa_tftp_rel_to_modem_path("firmware/image/mcfg_sw.mbn", out, sizeof(out)) == 1);
+    assert(strcmp(out, "image/mcfg_sw.mbn") == 0);
+    assert(nuwa_tftp_rel_to_modem_path("vendor/firmware_mnt/image/modemr.jsn", out, sizeof(out)) == 1);
+    assert(strcmp(out, "image/modemr.jsn") == 0);
+    assert(nuwa_tftp_rel_to_modem_path("vendor/firmware/foo.bin", out, sizeof(out)) == 1);
+    assert(strcmp(out, "image/foo.bin") == 0);
+    assert(nuwa_tftp_rel_to_modem_path("firmware/bar.bin", out, sizeof(out)) == 1);
+    assert(strcmp(out, "image/bar.bin") == 0);
+    assert(nuwa_tftp_rel_to_modem_path("image/already.mbn", out, sizeof(out)) == 1);
+    assert(strcmp(out, "image/already.mbn") == 0);
+    assert(nuwa_tftp_rel_to_modem_path("other/file.bin", out, sizeof(out)) == 1);
+    assert(strcmp(out, "other/file.bin") == 0);
+    assert(nuwa_tftp_rel_to_modem_path("", out, sizeof(out)) == 0);
+    assert(nuwa_tftp_rel_to_modem_path(NULL, out, sizeof(out)) == 0);
+}
+
 int main(void) {
     test_mp_assign_validator();
     test_loc_builders_and_parser();
     test_gnss_sleep_gate();
     test_qmi_resp_ok_and_backoff();
     test_rmtfs_path_mapping();
+    test_dms_set_op_mode_builder();
+    test_tftp_rel_mapping();
     printf("test_nuwa_baseband_phase2_host: PASS\n");
     return 0;
 }
