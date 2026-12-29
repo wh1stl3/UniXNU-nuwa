@@ -351,8 +351,9 @@ static inline unsigned sheng_gpu_thermal_cap_level(
         static const int32_t kTrips[3] SHENG_THERMAL_RO_CONST = {72000, 76000, 80000};
         static const uint8_t kTierCap[4] SHENG_THERMAL_RO_CONST = {8u, 7u, 6u, 5u};
         static const int32_t kHyst = 2000;
-        unsigned tier = 0u;
+        unsigned tier = st->tier;
         if (gpu_mc != THERMAL_NONE) {
+            tier = 0u;
             for (unsigned t = 0u; t < 3u; ++t) {
                 const int32_t thr = st->tier > t ? kTrips[t] - kHyst : kTrips[t];
                 if (gpu_mc < thr) break;
@@ -474,10 +475,10 @@ static inline uint32_t nuwa_thermal_level_slew_step(
     uint64_t *last_drop_ms,
     uint64_t now_ms)
 {
-    if (raw_level >= 3u) {
+    if (raw_level >= 3u && raw_level >= current_level) {
         if (pending_level) *pending_level = raw_level;
         if (pending_count) *pending_count = 0u;
-        return (raw_level > current_level) ? raw_level : current_level;
+        return raw_level;
     }
     if (raw_level > current_level) {
         if (pending_level && pending_count) {

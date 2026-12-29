@@ -83,6 +83,7 @@ static inline int thermal_pick(const uint32_t *status, unsigned reads, int32_t *
         }
     }
     for (unsigned i = 1; i < reads; ++i) {
+        if (status[i] == 0u) continue; /* reject repeated dead zero reads without VALID bit */
         if ((status[i] & THERMAL_STATUS_TEMP_MASK) == (status[i - 1] & THERMAL_STATUS_TEMP_MASK)) {
             const int32_t v = thermal_status_mc(status[i]);
             if (v != THERMAL_NONE) { *mc = v; return 1; }

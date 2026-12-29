@@ -43,6 +43,7 @@
 extern "C" {
 volatile int nuwa_baseband_ipcc_armed = 0;
 extern volatile int32_t native_adsp_stats[16];
+extern bool nuwa_backlight_display_powered(void);
 extern void sheng_adsp_ipcc_enable(uint32_t client, uint32_t signal);
 extern void sheng_adsp_ipcc_send(uint32_t client, uint32_t signal);
 extern int sheng_adsp_qmp_send(const char *msg);
@@ -83,6 +84,8 @@ constexpr int64_t kScmEbusy = -12;
 constexpr uint32_t kSmp2pReady = 1u << 1;
 constexpr uint16_t kSmemHostApps = 0u;
 constexpr uint16_t kSmemHostMpss = 1u;
+constexpr uint16_t kSmp2pOutItem = 0x1acu;
+constexpr uint16_t kSmp2pInItem = 0x1b3u;
 constexpr uint16_t kGlinkDescItem = 478u;
 constexpr uint16_t kGlinkTxItem = 479u;
 constexpr uint16_t kGlinkRxItem = 480u;
@@ -121,6 +124,9 @@ struct qcom_rmtfs_state gRmtfs;
 struct qcom_tftp_state gTftp;
 QcomSmem gSmem = {};
 QcomSmemPartition gMpssPart = {};
+QcomSmp2p gSmp2p = {};
+int gSmp2pOutEntry = -1;
+bool gSmp2pOutReady = false;
 QcomGlink gGlink = {};
 QcomGlinkChannel *gIpcrtrCh = nullptr;
 uint8_t *gIpcrtrIntents = nullptr;
@@ -134,9 +140,11 @@ uint32_t gLastAnnouncedHello = 0u;
 uint32_t gSrvCount = 0u;
 uint32_t gSrvIds[6] = {};
 uint32_t gLocReady = 0u;
+uint32_t gLocFixCount = 0u;
+uint32_t gServRegReqs = 0u, gRmtfsReqs = 0u, gTftpReqs = 0u;
 uint32_t gQrtrTxOk = 0u, gQrtrTxFail = 0u;
 uint16_t gQmiTxn = 1u;
-constexpr unsigned kTxSlots = 24u;
+constexpr unsigned kTxSlots = 64u;
 constexpr size_t kTxCap = 4096u;
 uint8_t *gTxBuf = nullptr;
 uint32_t gTxLen[kTxSlots] = {};
@@ -403,15 +411,6 @@ static volatile uint8_t *findSmemItem(uint16_t item, uint32_t *sizeOut) {
 static uint8_t *gRmtfsRamBuf[4] = {};
 static uint32_t gRmtfsRamSize[4] = {};
 
-static bool strContains(const char *hay, const char *needle) {
-    if (!hay || !needle) return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; ++p) {
-        if (strncmp(p, needle, nlen) == 0) return true;
-    }
-    return false;
-}
-
 static void preloadRmtfsPartitions() {
     static const char *const kParts[4] = { "modemst1", "modemst2", "fsc", "fsg" };
     if (!&native_ufs_part_find || !&native_ufs_part_read) return;
@@ -445,11 +444,7 @@ static void preloadRmtfsPartitions() {
 
 static int rmtfsOpenFile(void *, const char *path, uint32_t *fileId, uint32_t *sectorsOut) {
     if (!path || !fileId || !sectorsOut) return -1;
-    static const char *const kParts[4] = { "modemst1", "modemst2", "fsc", "fsg" };
-    int idx = -1;
-    for (int i = 0; i < 4; ++i) {
-        if (strContains(path, kParts[i])) { idx = i; break; }
-    }
+    const int idx = nuwa_rmtfs_path_to_idx(path);
     if (idx < 0 || !gRmtfsRamBuf[idx]) return -1;
     *fileId = static_cast<uint32_t>(idx + 1);
     *sectorsOut = gRmtfsRamSize[idx] / 512u;
@@ -472,12 +467,11 @@ static int rmtfsWriteSectorsRamOnly(void *, uint32_t fileId, uint32_t sector, ui
                                     uint64_t /*srcPhys*/, const void *srcVirt) {
     /* HARD SAFETY RED LINE: write to RAM copy ONLY — NEVER write UFS! */
     int idx = static_cast<int>(fileId) - 1;
-    if (idx < 0 || idx >= 4 || !srcVirt || !gRmtfsRamBuf[idx]) return 0;
+    if (idx < 0 || idx >= 4 || !srcVirt || !gRmtfsRamBuf[idx]) return -1;
     uint64_t off = static_cast<uint64_t>(sector) * 512u;
     uint64_t len = static_cast<uint64_t>(count) * 512u;
-    if (off < gRmtfsRamSize[idx] && len <= gRmtfsRamSize[idx] - off) {
-        copyFromDevice64(gRmtfsRamBuf[idx] + off, reinterpret_cast<uintptr_t>(srcVirt), static_cast<size_t>(len));
-    }
+    if (off >= gRmtfsRamSize[idx] || len > gRmtfsRamSize[idx] - off) return -1;
+    copyFromDevice64(gRmtfsRamBuf[idx] + off, reinterpret_cast<uintptr_t>(srcVirt), static_cast<size_t>(len));
     return 0;
 }
 
@@ -596,24 +590,34 @@ static void onQrtrData(void *, uint32_t dstPort, uint32_t srcNode,
                        uint32_t srcPort, const void *body, uint32_t len) {
     const uint8_t *data = static_cast<const uint8_t *>(body);
     if (dstPort == kServRegPort) {
+        ++gServRegReqs;
         uint32_t respLen = 0u, found = 0u;
         if (qcom_servreg_serve(data, len, gRspBuf, sizeof(gRspBuf), &respLen, &found) && respLen > 0u) {
             qrtr_send_data(&gQrtr, kServRegPort, srcNode, srcPort, gRspBuf, respLen);
         }
     } else if (dstPort == kRmtfsPort) {
+        ++gRmtfsReqs;
         uint32_t respLen = qcom_rmtfs_serve(&gRmtfs, data, len, gRspBuf, sizeof(gRspBuf));
         if (respLen > 0u) {
             qrtr_send_data(&gQrtr, kRmtfsPort, srcNode, srcPort, gRspBuf, respLen);
         }
     } else if (dstPort == kTftpPortRo || dstPort == kTftpPortRoAlt || (dstPort >= 0x4010u && dstPort <= 0x4017u)) {
+        ++gTftpReqs;
         qcom_tftp_receive(&gTftp, dstPort, srcNode, srcPort, data, len);
     } else if (dstPort == kQmiPortDms || dstPort == kQmiPortUim || dstPort == kQmiPortNas) {
         handleQmiResponse(dstPort, data, len);
     } else if (dstPort == kQmiPortLoc && len >= 7u) {
-        /* Read-only QMI LOC status/ack; never print raw lat/lon coordinates. */
+        /* Read-only QMI LOC status/ack; verify QMI result==0 and NEVER print raw lat/lon coordinates. */
         const uint16_t msgId = nuwa_loc_rd16(data + 3u);
-        if (msgId == NUWA_QMI_LOC_REG_EVENTS_REQ) gLocReady |= 2u;
-        else if (msgId == NUWA_QMI_LOC_SET_OP_MODE_REQ) gLocReady |= 4u;
+        if (data[0] == 0x02u && nuwa_qmi_resp_ok(data, len)) {
+            if (msgId == NUWA_QMI_LOC_REG_EVENTS_REQ) gLocReady |= 2u;
+            else if (msgId == NUWA_QMI_LOC_SET_OP_MODE_REQ) gLocReady |= 4u;
+        } else if (msgId == NUWA_QMI_LOC_POSITION_IND) {
+            NuwaGnssFix fix = {};
+            if (nuwa_loc_parse_pos_ind(data, len, &fix) == 0 && fix.valid) {
+                ++gLocFixCount;
+            }
+        }
     }
 }
 
@@ -649,11 +653,44 @@ static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
     }
 }
 
-static void announceHostServices(uint32_t dstNode) {
+static void announceHostServicesTo(uint32_t dstNode) {
     (void)qrtr_send_new_server(&gQrtr, dstNode, 0x40u, 1u, 1u, kServRegPort);
     (void)qrtr_send_new_server(&gQrtr, dstNode, 0x0eu, 1u, 0u, kRmtfsPort);
     (void)qrtr_send_new_server(&gQrtr, dstNode, 0x1000u, 1u, 0u, kTftpPortRo);
     (void)qrtr_send_new_server(&gQrtr, dstNode, 0x1000u, 3u, 0u, kTftpPortRoAlt);
+}
+
+static void announceHostServices(uint32_t /*dstNode*/) {
+    announceHostServicesTo(QRTR_NODE_BCAST);
+    if (gQrtr.remote_node_known) {
+        announceHostServicesTo(gQrtr.remote_node);
+    }
+    if (gQrtr.peer_node_known && gQrtr.peer_node != gQrtr.remote_node) {
+        announceHostServicesTo(gQrtr.peer_node);
+    }
+}
+
+static void sendWantedLookups() {
+    static const struct {
+        uint32_t service, version, instance;
+    } kWanted[] = {
+        { 0x00u, 0u, 0u },   /* wildcard */
+        { 0x02u, 0u, 0u },   /* DMS */
+        { 0x0bu, 0u, 0u },   /* UIM */
+        { 0x0bu, 1u, 0u },
+        { 0x0bu, 1u, 2u },
+        { 0x03u, 0u, 0u },   /* NAS */
+        { 0x03u, 1u, 0u },
+        { 0x10u, 0u, 0u },   /* LOC */
+        { 0x10u, 2u, 0u },
+    };
+    for (unsigned i = 0u; i < sizeof(kWanted) / sizeof(kWanted[0]); ++i) {
+        const uint32_t s = kWanted[i].service, v = kWanted[i].version, inst = kWanted[i].instance;
+        (void)qrtr_send_lookup(&gQrtr, s, v, inst);
+        if (gQrtr.peer_node_known && gQrtr.peer_node != gQrtr.remote_node) {
+            (void)qrtr_send_lookup_to(&gQrtr, gQrtr.peer_node, s, v, inst);
+        }
+    }
 }
 
 static void onQrtrLookup(void *, uint32_t service, uint32_t /*verInst*/, uint32_t node) {
@@ -673,10 +710,55 @@ static void onQrtrLookup(void *, uint32_t service, uint32_t /*verInst*/, uint32_
 static void onGlinkState(void *, QcomGlinkChannel *, int up) {
     gGlinkUp = (up != 0);
     gStatus.glink_up = gGlinkUp ? 1u : 0u;
+    if (!gGlinkUp) {
+        gQrtrReady = false;
+        gLastAnnouncedHello = 0u;
+        gTxHead = 0u;
+        gTxCount = 0u;
+    }
 }
 
 static void onGlinkRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     if (data && length > 0u) (void)qrtr_receive(&gQrtr, data, length);
+}
+
+static bool initModemSmp2pOut() {
+    if (gSmp2pOutReady) return true;
+    gSmem.base = reinterpret_cast<volatile uint8_t *>(gSmemWin.va);
+    gSmem.size = static_cast<uint32_t>(kSmemSize);
+    if (!gMpssPartReady) {
+        if (qcom_smem_partition(&gSmem, kSmemHostApps, kSmemHostMpss, &gMpssPart) != QcomSmemOk) return false;
+        gMpssPartReady = true;
+    }
+    if (allocSmemItem(kSmp2pOutItem, QCOM_SMP2P_ITEM_BYTES) != 0) return false;
+    volatile uint8_t *out = findSmemItem(kSmp2pOutItem, nullptr);
+    if (!out) return false;
+    qcom_smp2p_init_out(&gSmp2p, reinterpret_cast<volatile uint32_t *>(out), kSmemHostApps, kSmemHostMpss);
+    gSmp2pOutEntry = qcom_smp2p_add_entry(&gSmp2p, "master-kernel");
+    gSmp2pOutReady = true;
+    return true;
+}
+
+static bool serviceSmp2p() {
+    if (!gSmp2pOutReady && !initModemSmp2pOut()) return false;
+    if (!gSmp2p.in) {
+        uint32_t inSz = 0u;
+        volatile uint8_t *in = findSmemItem(kSmp2pInItem, &inSz);
+        if (!in || inSz < QCOM_SMP2P_ITEM_BYTES) return false;
+        volatile uint32_t *in32 = reinterpret_cast<volatile uint32_t *>(in);
+        if (qcom_smp2p_check_in(in32, kSmemHostApps, kSmemHostMpss) != 0) return false;
+        gSmp2p.in = in32;
+    }
+    uint32_t val = 0u, changed = 0u;
+    if (qcom_smp2p_service(&gSmp2p, "slave-kernel", &val, &changed)) {
+        kickSmp2p();
+    }
+    gStatus.smp_in = val;
+    if ((val & kSmp2pReady) != 0u) {
+        if (gStatus.state < 3u) gStatus.state = 3u;
+        return true;
+    }
+    return false;
 }
 
 static void setupModemGlink() {
@@ -696,16 +778,17 @@ static void setupModemGlink() {
         if (!gIpcrtrIntents) return;
     }
     if (allocSmemItem(kGlinkDescItem, 32u) != 0 || allocSmemItem(kGlinkTxItem, kGlinkFifoBytes) != 0) return;
-    uint32_t txSz = 0u, rxSz = 0u;
-    volatile uint8_t *descRaw = findSmemItem(kGlinkDescItem, nullptr);
+    uint32_t descSz = 0u, txSz = 0u, rxSz = 0u;
+    volatile uint8_t *descRaw = findSmemItem(kGlinkDescItem, &descSz);
     volatile uint8_t *txf = findSmemItem(kGlinkTxItem, &txSz);
     volatile uint8_t *rxf = findSmemItem(kGlinkRxItem, &rxSz);
-    if (!descRaw || !txf) return;
+    if (!descRaw || descSz < 16u || !txf || txSz < kGlinkFifoBytes || (txSz & (txSz - 1u)) != 0u) return;
+    const bool rxOk = (rxf != nullptr && rxSz >= 1024u && (rxSz & (rxSz - 1u)) == 0u);
     volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(descRaw);
     const QcomGlinkFifo tx = { &d[1], &d[0], txf, txSz };
-    const QcomGlinkFifo rx = { &d[3], &d[2], rxf, rxf ? rxSz : 0u };
+    const QcomGlinkFifo rx = { &d[3], &d[2], rxOk ? rxf : nullptr, rxOk ? rxSz : 0u };
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
-    gGlinkRxBound = (rxf != nullptr && rxSz > 0u);
+    gGlinkRxBound = rxOk;
     static const QcomGlinkClient kClient = { onGlinkState, onGlinkRx };
     gIpcrtrCh = qcom_glink_channel(&gGlink, "IPCRTR", kIpcrtrIntentSize, kIpcrtrIntentCount,
                                    gIpcrtrIntents, &kClient, nullptr, 1);
@@ -717,13 +800,15 @@ static void pollModemGlink() {
     if (!gGlinkRxBound) {
         uint32_t rxSz = 0u;
         volatile uint8_t *rxf = findSmemItem(kGlinkRxItem, &rxSz);
-        if (rxf && rxSz > 0u) {
+        if (rxf && rxSz >= 1024u && (rxSz & (rxSz - 1u)) == 0u) {
             qcom_glink_set_rx(&gGlink, rxf, rxSz);
             gGlinkRxBound = true;
         }
     }
     flushQrtrTx();
+    __asm__ volatile("dmb ish" ::: "memory");
     qcom_glink_poll(&gGlink);
+    __asm__ volatile("dmb ish" ::: "memory");
     flushQrtrTx();
     if (gGlinkUp) {
         if (!gQrtr.hello_sent) {
@@ -738,10 +823,8 @@ static void pollModemGlink() {
             gStatus.qrtr_up = 1u;
             if (gStatus.state < 4u) gStatus.state = 4u;
             announceHostServices(QRTR_NODE_BCAST);
-            (void)qrtr_send_lookup(&gQrtr, 0u, 0u, 0u);
-            if (gQrtr.peer_node_known && gQrtr.peer_node != gQrtr.remote_node) {
-                (void)qrtr_send_lookup_to(&gQrtr, gQrtr.peer_node, 0u, 0u, 0u);
-            }
+            flushQrtrTx();
+            sendWantedLookups();
         }
         flushQrtrTx();
     }
@@ -910,6 +993,9 @@ static void mpssThread(void *, wait_result_t) {
     sheng_adsp_ipcc_enable(QCOM_IPCC_CLIENT_MPSS, QCOM_IPCC_SIGNAL_SMP2P);
     sheng_adsp_ipcc_enable(QCOM_IPCC_CLIENT_MPSS, QCOM_IPCC_SIGNAL_GLINK_QMP);
 
+    /* Allocate outbound SMP2P item (0x1ac) BEFORE starting MPSS so it sees it at boot. */
+    (void)initModemSmp2pOut();
+
     /* 4. Stage & boot modem_dtb (PAS 0x26), then modem (PAS 4) strictly read-only. */
     gDiagStep = 6u;
     zeroDevice64(gLowMetaWin.va, FUXI_MODEM_LOW_META_SPAN);
@@ -958,14 +1044,19 @@ static void mpssThread(void *, wait_result_t) {
     struct qcom_sdx70_tftp_ops tftpOps = { nullptr, tftpStatRo, tftpReadRo, tftpWriteDeny };
     qcom_tftp_init(&gTftp, &tftpOps, tftpSendShim, nullptr);
 
-    /* Wait up to 5 s for SMP2P ready before starting GLINK IPCRTR (matching AdspProbe). */
-    for (int i = 0; i < 5; ++i) {
+    /* Wait up to 10 s for real SMP2P ready bit (0x1b3 "slave-kernel") before starting GLINK. */
+    bool smpReady = false;
+    for (int i = 0; i < 10; ++i) {
         uint32_t ev = waitEvents(1000u);
-        if (ev & kMpssEvSmp2p) {
-            gStatus.smp_in |= kSmp2pReady;
-            if (gStatus.state < 3u) gStatus.state = 3u;
+        (void)ev;
+        if (serviceSmp2p()) {
+            smpReady = true;
             break;
         }
+    }
+    if (!smpReady) {
+        gStatus.err = 31u;
+        return;
     }
 
     /* Event-driven loop: sleeps cleanly in thread_block() during screen-off deep sleep. */
@@ -973,15 +1064,27 @@ static void mpssThread(void *, wait_result_t) {
         setupModemGlink();
         pollModemGlink();
     }
+    uint32_t backoffStep = 0u;
+    uint32_t lookupRounds = 0u;
     for (;;) {
-        uint32_t waitMs = (gGlinkEnabled && (!gQrtrReady || gTxCount > 0u || gQrtr.hello_reply_owed)) ? 50u : 60000u;
+        const uint32_t dispOn = nuwa_backlight_display_powered() ? 1u : 0u;
+        const bool needActive = gGlinkEnabled && (!gQrtrReady || gTxCount > 0u || gQrtr.hello_reply_owed);
+        const uint32_t waitMs = needActive ? nuwa_bb_handshake_backoff_ms(backoffStep, dispOn) :
+                                (gGlinkEnabled && gQrtrReady && dispOn && lookupRounds < 15u && !(gStatus.dms_ok && gStatus.uim_ok && gStatus.nas_ok) ? 2000u : 60000u);
         uint32_t ev = waitEvents(waitMs);
         if (ev & kMpssEvSmp2p) {
-            gStatus.smp_in |= kSmp2pReady;
-            if (gStatus.state < 3u) gStatus.state = 3u;
+            (void)serviceSmp2p();
         }
         if (gGlinkEnabled) {
             pollModemGlink();
+            if (gQrtrReady && !gStatus.dms_ok && lookupRounds < 15u && dispOn) {
+                ++lookupRounds;
+                announceHostServices(QRTR_NODE_BCAST);
+                sendWantedLookups();
+                flushQrtrTx();
+            }
+            if (ev != 0u) backoffStep = 0u;
+            else if (needActive && backoffStep < 4u) ++backoffStep;
         }
     }
 }
@@ -1027,7 +1130,7 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
         return;
     }
     snprintf(buf, cap,
-             "BB st=%u step=%u err=%u dsm=%d rmt=%d dtb=%d mod=%d qmp=%d rail=%d smp=%x glk=%u srv=%u[%x,%x,%x,%x] pn=%u tx=%u/%u rx=%u h=%u/%u d=%x u=%x n=%x l=%x %s",
+             "BB st=%u step=%u err=%u dsm=%d rmt=%d dtb=%d mod=%d qmp=%d rail=%d smp=%x glk=%u srv=%u[%x,%x,%x,%x] pn=%u tx=%u/%u rx=%u h=%u/%u sr=%u/%u/%u d=%x u=%x n=%x l=%x/%u %s",
              gStatus.state, gDiagStep, gStatus.err,
              gDiagDsm, gDiagRmt, gDiagDtb, gDiagMod, gDiagQmp, gDiagRail,
              gStatus.smp_in, gStatus.glink_up, gSrvCount,
@@ -1035,6 +1138,7 @@ extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {
              gQrtr.peer_node,
              gQrtrTxOk, gQrtrTxFail, gQrtr.rx,
              gQrtr.hello_sent, gQrtr.hello_received,
-             gStatus.dms_ok, gStatus.uim_ok, gStatus.nas_ok, gLocReady,
+             gServRegReqs, gRmtfsReqs, gTftpReqs,
+             gStatus.dms_ok, gStatus.uim_ok, gStatus.nas_ok, gLocReady, gLocFixCount,
              gCrashText[0] ? gCrashText : "ok");
 }

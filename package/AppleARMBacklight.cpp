@@ -915,6 +915,10 @@ extern "C" void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, in
     if (hz120Rc) *hz120Rc = 3;
 }
 
+extern "C" bool nuwa_backlight_display_powered(void) {
+    return __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void nuwa_backlight_prewake(void) {
     if (gPanel && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) &&
         &nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()) {

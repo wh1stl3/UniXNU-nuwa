@@ -25,6 +25,8 @@ static uint32_t gUcOpens = 0;
 static uint32_t gUcEmCalls = 0;
 static char gUcWho[17] = "-";
 static uint32_t gUcLastType = 0;
+static IOLock *gUcStreamLock = nullptr;
+static uint64_t gStreamOwnerGen = 0;
 
 static void nuwa_cam_update_diag_text(void) {
     if (strncmp(native_cam_probe_text, "CAM live", 8) == 0) return;
@@ -36,6 +38,7 @@ class NuwaCameraUserClient : public IOUserClient {
     OSDeclareDefaultStructors(NuwaCameraUserClient)
 private:
     bool mOwnsStream = false;
+    uint64_t mStreamGen = 0;
 public:
     bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
         char who[17] = {};
@@ -56,17 +59,21 @@ public:
                             IOExternalMethodDispatch *, OSObject *, void *) override {
         gUcEmCalls++;
         if (selector == 0) {
-            if (!nuwa_cam_stream_start) return kIOReturnNotReady;
+            if (!nuwa_cam_stream_start || !gUcStreamLock) return kIOReturnNotReady;
             uint32_t sensorId = (args && args->scalarInputCount >= 1) ? (uint32_t)args->scalarInput[0] : 1u;
             uint32_t modeId = (args && args->scalarInputCount >= 2) ? (uint32_t)args->scalarInput[1] : 0u;
             uint32_t w = 0, h = 0, stride = 0;
+            IOLockLock(gUcStreamLock);
             int rc = nuwa_cam_stream_start(sensorId, modeId, &w, &h, &stride);
             IOLog("[nuwa-camera] stream_start(s=%u m=%u) -> %d\n", sensorId, modeId, rc);
             if (rc != 0) {
                 snprintf(native_cam_probe_text, 256, "CAM uc=%u em=%u s=%u rc=%d", gUcOpens, gUcEmCalls, sensorId, rc);
+                IOLockUnlock(gUcStreamLock);
                 return kIOReturnError;
             }
             mOwnsStream = true;
+            mStreamGen = ++gStreamOwnerGen;
+            IOLockUnlock(gUcStreamLock);
             if (args && args->scalarOutput && args->scalarOutputCount >= 3) {
                 args->scalarOutput[0] = w;
                 args->scalarOutput[1] = h;
@@ -76,8 +83,13 @@ public:
             return kIOReturnSuccess;
         }
         if (selector == 1) {
-            if (mOwnsStream && nuwa_cam_stream_stop) nuwa_cam_stream_stop();
-            mOwnsStream = false;
+            if (gUcStreamLock) {
+                IOLockLock(gUcStreamLock);
+                if (mOwnsStream && mStreamGen == gStreamOwnerGen && nuwa_cam_stream_stop) nuwa_cam_stream_stop();
+                mOwnsStream = false;
+                mStreamGen = 0;
+                IOLockUnlock(gUcStreamLock);
+            }
             return kIOReturnSuccess;
         }
         if (selector == 99) return kIOReturnSuccess;
@@ -93,8 +105,13 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn clientClose(void) override {
-        if (mOwnsStream && nuwa_cam_stream_stop) nuwa_cam_stream_stop();
-        mOwnsStream = false;
+        if (gUcStreamLock) {
+            IOLockLock(gUcStreamLock);
+            if (mOwnsStream && mStreamGen == gStreamOwnerGen && nuwa_cam_stream_stop) nuwa_cam_stream_stop();
+            mOwnsStream = false;
+            mStreamGen = 0;
+            IOLockUnlock(gUcStreamLock);
+        }
         terminate();
         return kIOReturnSuccess;
     }
@@ -129,6 +146,7 @@ extern "C" void nuwa_camera_service_init_and_start(void) {
 }
 
 extern "C" void nuwa_camera_service_start(void) {
+    if (!gUcStreamLock) gUcStreamLock = IOLockAlloc();
     AppleH16CamIn *cam = OSTypeAlloc(AppleH16CamIn);
     if (!cam || !cam->init() || !cam->attach(IOService::getPlatform())) {
         if (cam) cam->release();

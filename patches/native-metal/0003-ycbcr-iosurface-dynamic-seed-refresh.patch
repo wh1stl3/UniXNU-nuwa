@@ -167,7 +167,7 @@
 +                _ycbcrScratchBytes = needBytes;
 +            }
 +        }
-+        if (_ycbcrScratch && IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
++        if (_ycbcrScratch && _ycbcrScratchBytes >= needBytes && IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
 +            const uint8_t *yBase = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 0);
 +            const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
 +            const size_t yH = IOSurfaceGetHeightOfPlane(surf, 0);

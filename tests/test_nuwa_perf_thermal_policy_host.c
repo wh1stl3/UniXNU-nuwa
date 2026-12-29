@@ -18,6 +18,14 @@ static void test_thermal_level_slew(void) {
 	assert(nuwa_thermal_level_slew_step(2u, 0u, &pend, &cnt, &last_drop, 1500ull) == 2u);
 	assert(nuwa_thermal_level_slew_step(2u, 0u, &pend, &cnt, &last_drop, 1800ull) == 1u);
 	assert(nuwa_thermal_level_slew_step(1u, 0u, &pend, &cnt, &last_drop, 2300ull) == 0u);
+	/* Recovery from L4 -> L3 must step down after 500 ms cooldown. */
+	assert(nuwa_thermal_level_slew_step(4u, 3u, &pend, &cnt, &last_drop, 2900ull) == 3u);
+	/* Missing GPU reading (THERMAL_NONE) preserves previously crossed thermal tier. */
+	struct sheng_gpu_thermal_state gst = {};
+	assert(sheng_gpu_thermal_cap_level(&gst, 81000, 0u, 8u, 1) == 5u);
+	assert(gst.tier == 3u);
+	assert(sheng_gpu_thermal_cap_level(&gst, THERMAL_NONE, 0u, 8u, 1) == 5u);
+	assert(gst.tier == 3u);
 }
 
 static void test_opp_cap_slew(void) {

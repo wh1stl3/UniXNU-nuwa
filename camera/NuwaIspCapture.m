@@ -219,15 +219,35 @@ static inline const uint8_t *nuwa_live_latest_src_ex(uint32_t *outW, uint32_t *o
     if (ctrlOff) {
         const uint32_t *ctrl = (const uint32_t *)(gLiveRawBuf + ctrlOff);
         if (ctrl[0] == 0x4E574332u) {
-            uint32_t slot = __atomic_load_n(&ctrl[1], __ATOMIC_ACQUIRE) & 1u;
-            bayer = __atomic_load_n(&ctrl[3], __ATOMIC_RELAXED);
-            gLiveBayerOrder = bayer;
-            if (bayer == 1u) {
-                sw = 4080u; sh = 2296u; sstr = 5104u;
-            } else {
-                sw = 3264u; sh = 1836u; sstr = 4080u;
+            bool got = false;
+            for (int tries = 0; tries < 3; ++tries) {
+                uint32_t seq1 = __atomic_load_n(&ctrl[2], __ATOMIC_ACQUIRE);
+                if (seq1 == 0u) return NULL;
+                uint32_t gen1 = __atomic_load_n(&ctrl[5], __ATOMIC_ACQUIRE);
+                uint32_t slot = __atomic_load_n(&ctrl[1], __ATOMIC_ACQUIRE) & 1u;
+                uint32_t b = __atomic_load_n(&ctrl[3], __ATOMIC_RELAXED);
+                uint32_t sid = __atomic_load_n(&ctrl[4], __ATOMIC_RELAXED);
+                uint32_t cw = __atomic_load_n(&ctrl[6], __ATOMIC_RELAXED);
+                uint32_t ch = __atomic_load_n(&ctrl[7], __ATOMIC_RELAXED);
+                uint32_t cstr = __atomic_load_n(&ctrl[8], __ATOMIC_RELAXED);
+                uint32_t seq2 = __atomic_load_n(&ctrl[2], __ATOMIC_ACQUIRE);
+                uint32_t gen2 = __atomic_load_n(&ctrl[5], __ATOMIC_ACQUIRE);
+                if (seq2 == seq1 && gen2 == gen1) {
+                    bayer = b;
+                    gLiveBayerOrder = bayer;
+                    if (sid >= 1u && sid <= 3u && cw >= 4u && cw <= 4096u && ch >= 4u && cstr > 0u && cstr <= 8192u) {
+                        sw = cw; sh = ch; sstr = cstr;
+                    } else if (bayer == 1u) {
+                        sw = 4080u; sh = 2296u; sstr = 5104u;
+                    } else {
+                        sw = 3264u; sh = 1836u; sstr = 4080u;
+                    }
+                    src = gLiveRawBuf + (size_t)slot * slotStride;
+                    got = true;
+                    break;
+                }
             }
-            src = gLiveRawBuf + (size_t)slot * slotStride;
+            if (!got) return NULL;
         }
     }
     if (outW) *outW = sw;
@@ -988,13 +1008,19 @@ static CVPixelBufferRef nuwa_create_filled_pixel_buffer(NuwaStreamStorage *st,
                 size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
                 uint8_t *uvPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
                 size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-                if (!yPlane || yStride < actualW) {
+                const bool ten = nuwa_camera_is_10bit_biplanar(actualFmt) != 0;
+                const size_t minYStride = ten ? ((size_t)actualW * 2u) : (size_t)actualW;
+                const size_t minUvStride = ten ? ((((size_t)actualW + 1u) & ~1u) * 2u) : (((size_t)actualW + 1u) & ~1u);
+                if (!yPlane || !uvPlane || yStride < minYStride || uvStride < minUvStride) {
                     static uint32_t sStrideWarn = 0;
                     if (__atomic_fetch_add(&sStrideWarn, 1u, __ATOMIC_RELAXED) < 8u) {
-                        nuwa_cam_log("stream(%s) WARN planar fill skipped fmt=0x%08x %ux%u yPlane=%p yStride=%zu uvStride=%zu",
+                        nuwa_cam_log("stream(%s) WARN planar fill skipped fmt=0x%08x %ux%u yPlane=%p uvPlane=%p yStride=%zu uvStride=%zu min=%zu/%zu",
                                      st->isFront ? "Front-WHITE" : "Back-BLUE",
-                                     (unsigned)actualFmt, actualW, actualH, yPlane, yStride, uvStride);
+                                     (unsigned)actualFmt, actualW, actualH, yPlane, uvPlane, yStride, uvStride, minYStride, minUvStride);
                     }
+                    CVPixelBufferUnlockBaseAddress(pb, 0);
+                    CVPixelBufferRelease(pb);
+                    return NULL;
                 }
                 if (useLive) {
                     os_unfair_lock_lock(&gLiveLock);

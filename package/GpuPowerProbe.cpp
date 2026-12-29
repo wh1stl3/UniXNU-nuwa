@@ -2410,8 +2410,11 @@ void gpuDcvsThread(void *, wait_result_t) {
             const uint32_t hidEv = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];
             if (hidEv != touches) {
                 touches = hidEv;
-                /* Reset stale idle poll history on touch edge for instant first-frame GPU ramp. */
-                for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 16000000ull; spanWork[i] = 0; }
+                /* Reset stale idle poll history ONLY on true idle -> touch-down edge;
+                 * continuous touch-move keeps accumulated spanBusy/spanWork intact (#43). */
+                if (t >= touchEnd && idle) {
+                    for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 16000000ull; spanWork[i] = 0; }
+                }
                 if (dispOn) {
                     if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
                     touchEnd = t + boostAbs;
@@ -2419,11 +2422,14 @@ void gpuDcvsThread(void *, wait_result_t) {
             }
         }
         {
+            static uint32_t lastThermSampleCount = 0u;
             ShengThermalBoostSnapshot tsnap = {};
             if (sheng_thermal_boost_snapshot(&tsnap)) {
                 uint64_t thermNowNs = 0;
                 absolutetime_to_nanoseconds(mach_absolute_time(), &thermNowNs);
-                if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull)) {
+                if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull) &&
+                    tsnap.sample_count != lastThermSampleCount) {
+                    lastThermSampleCount = tsnap.sample_count;
                     const uint64_t thermNowMs = thermNowNs / 1000000ull;
                     slewThermLevel = nuwa_thermal_level_slew_step(
                         slewThermLevel, tsnap.pressure_level,
@@ -2495,7 +2501,7 @@ void gpuDcvsThread(void *, wait_result_t) {
                 active ? 1u : 0u, dispOn ? 1u : 0u,
                 (t < touchEnd || t < wakeEnd) ? 1u : 0u,
                 cur, busyPm, lightActive ? 1u : 0u, videoActive,
-                bestDispAgeNs) != 0u || (dispOn && !videoActive && bestDispAgeNs <= 1200000000ull);
+                bestDispAgeNs) != 0u;
             const bool wantPause = sheng_gpu_ifpc_should_pause(
                 cur, floor, busyPm, interactiveGpu ? 1 : 0, dispOn ? 0 : 1,
                 quiet, pausedNow ? 1 : 0) != 0;

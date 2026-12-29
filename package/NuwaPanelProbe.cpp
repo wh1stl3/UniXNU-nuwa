@@ -402,7 +402,6 @@ extern "C" void nuwa_panel_set_ar_div(uint32_t div) {
         PE_parse_boot_argn("nuwa-panel-ltpo-min", &m, sizeof m);
         sAllow10 = (m == 10u) ? 1 : 0;
         sDropEn = v ? 1 : 0;
-        if (!gArLock) gArLock = IOSimpleLockAlloc();
         nuwa_ltpo_init(&gLtpoState, static_cast<uint32_t>(sAllow10));
     }
     if (!sDropEn || !gArLock) return;
@@ -662,6 +661,7 @@ extern "C" int nuwa_panel_level(uint32_t level) {
 static void mdpBoostThread(void *, wait_result_t);
 
 extern "C" void sheng_dpu_probe(void) {
+    if (!gArLock) gArLock = IOSimpleLockAlloc();
     unsigned mode = 0;
     PE_parse_boot_argn("nuwa-panel-hz", &mode, sizeof(mode));
     if (mode == 0u) return;

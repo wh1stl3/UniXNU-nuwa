@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "NuwaUfsAsyncCore.h"
 
 struct stress_ctx {
@@ -501,6 +502,73 @@ static void test_watchdog_race_and_validate_ex(void) {
 	assert(!nuwa_ufs_cb_ring_pop(&r, &it));
 }
 
+static void test_wave1_range_lock_eligible_quarantine_and_blank(void) {
+	/* 1. Shared-READ / Exclusive-WRITE range lock */
+	struct nuwa_rb_range_table rt;
+	nuwa_rb_range_init(&rt);
+	int r1 = nuwa_rb_range_try_acquire(&rt, 10u, 20u, false);
+	int r2 = nuwa_rb_range_try_acquire(&rt, 15u, 25u, false);
+	assert(r1 >= 0 && r2 >= 0 && r1 != r2); /* concurrent readers allowed */
+	assert(nuwa_rb_range_try_acquire(&rt, 18u, 19u, true) < 0); /* writer blocked by reader */
+	nuwa_rb_range_release(&rt, r1);
+	assert(nuwa_rb_range_try_acquire(&rt, 18u, 19u, true) < 0); /* still blocked by r2 */
+	nuwa_rb_range_release(&rt, r2);
+	int w1 = nuwa_rb_range_try_acquire(&rt, 18u, 19u, true);
+	assert(w1 >= 0);
+	assert(nuwa_rb_range_try_acquire(&rt, 18u, 18u, false) < 0); /* reader blocked by in-flight write */
+	assert(nuwa_rb_range_try_acquire(&rt, 19u, 30u, true) < 0); /* overlapping writer blocked */
+	assert(nuwa_rb_range_try_acquire(&rt, 20u, 30u, false) >= 0); /* disjoint reader allowed */
+	nuwa_rb_range_release(&rt, w1);
+	assert(nuwa_rb_range_try_acquire(&rt, 18u, 18u, false) >= 0);
+
+	/* 2. Stale UTRLDBR snapshot must NOT harvest newly submitted slot not in eligible_mask */
+	struct nuwa_ufs_pool p;
+	nuwa_ufs_pool_init(&p, NUWA_UFS_POOL_SLOTS);
+	nuwa_ufs_pool_mark_async_active(&p, 2);
+	const uint32_t elig = __atomic_load_n(&p.active_async_mask, __ATOMIC_ACQUIRE);
+	/* Simulate concurrent submission on another core setting slot 7 active after snapshot */
+	nuwa_ufs_pool_mark_async_active(&p, 7);
+	const uint32_t stale_dbr = 0u; /* both 2 and 7 appear 0 in stale snapshot */
+	const uint32_t harvested = nuwa_ufs_isr_harvest_async_eligible(&p, elig, stale_dbr);
+	assert(harvested == (1u << 2)); /* ONLY slot 2 harvested; slot 7 remains active */
+	assert((__atomic_load_n(&p.active_async_mask, __ATOMIC_ACQUIRE) & (1u << 7)) != 0u);
+
+	/* 3. Slot generation increments monotonically */
+	assert(nuwa_ufs_pool_bump_gen(&p, 7) == 1u);
+	assert(nuwa_ufs_pool_bump_gen(&p, 7) == 2u);
+
+	/* 4. UTRLCLR timeout quarantine poisons host and blocks further allocations */
+	struct nuwa_ufs_req_group g;
+	nuwa_ufs_req_group_init(&g, 2u);
+	nuwa_ufs_pool_quarantine_slot(&p, 7, true);
+	nuwa_ufs_req_group_mark_quarantined(&g);
+	assert((p.quarantined_mask & (1u << 7)) != 0u);
+	assert((p.poisoned_mask & (1u << 7)) != 0u);
+	assert(p.host_poisoned == 1u);
+	assert(g.quarantined == 1u);
+	assert(nuwa_ufs_pool_try_take(&p, false) == -1);
+	assert(nuwa_ufs_pool_try_take(&p, true) == -1);
+
+	/* 5. 3-state forceImmIrq helper */
+	assert(nuwa_ufs_want_imm_irq(NUWA_UFS_IRQ_IMM, 1, 16u, 8u) == true);
+	assert(nuwa_ufs_want_imm_irq(NUWA_UFS_IRQ_COALESCED, 0, 1u, 8u) == false);
+	assert(nuwa_ufs_want_imm_irq(NUWA_UFS_IRQ_AUTO, 1, 12u, 8u) == false); /* coalesce at high QD */
+	assert(nuwa_ufs_want_imm_irq(NUWA_UFS_IRQ_AUTO, 1, 4u, 8u) == true);   /* imm at low QD */
+	assert(nuwa_ufs_want_imm_irq(NUWA_UFS_IRQ_AUTO, 0, 16u, 8u) == true);  /* imm when IACR off */
+
+	/* 6. Blank vs ForeignSeed block detection */
+	uint8_t blk[64];
+	memset(blk, 0x00, sizeof(blk));
+	assert(nuwa_persist_block_is_blank(blk, sizeof(blk)) == true);
+	memset(blk, 0xff, sizeof(blk));
+	assert(nuwa_persist_block_is_blank(blk, sizeof(blk)) == true);
+	blk[7] = 0x42u;
+	assert(nuwa_persist_block_is_blank(blk, sizeof(blk)) == false);
+	memset(blk, 0x00, sizeof(blk));
+	memcpy(blk, "SHNGDATA", 8);
+	assert(nuwa_persist_block_is_blank(blk, sizeof(blk)) == false);
+}
+
 int main(void) {
 	test_concurrent_slots_and_write_fairness();
 	test_async_chunk_planner();
@@ -511,6 +579,7 @@ int main(void) {
 	test_response_matrix_and_log_limit();
 	test_poison_isolation();
 	test_watchdog_race_and_validate_ex();
+	test_wave1_range_lock_eligible_quarantine_and_blank();
 	printf("test_nuwa_ufs_async_host: PASS\n");
 	return 0;
 }

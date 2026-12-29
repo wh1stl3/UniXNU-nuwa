@@ -796,7 +796,7 @@ void governorThread(void *, wait_result_t) {
     bool fastPoll = false, idlePoll = false, prevBoost = false;
     ShengThermalBoostSnapshot lastValidTsnap = {};
     bool haveLastValidTsnap = false;
-    uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0, psciStaticIdleNs = 0;
+    uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0, psciStaticIdleNs = 0, displayStaticIdleNs = 0;
     int appliedPsciMode = -1;
     bool spiParked = false;
     sheng_gold_shed_state goldShedSt = {};
@@ -868,6 +868,7 @@ void governorThread(void *, wait_result_t) {
             (wiOvrUntil != 0ULL && nowNsGov < wiOvrUntil) ? 1 : 0) != 0;
         const bool framing = displayOn && t < frameEnd;
         const bool boost = displayOn && (t < boostEnd || wiBoost);
+        const bool wasBoost = prevBoost;
         prevBoost = boost;
         static struct nuwa_video_tracker sVidTrk = {0u, 0u, 0ULL};
         const uint32_t vSess = (&vt_host_sessions) ? __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED) : 0u;
@@ -879,10 +880,11 @@ void governorThread(void *, wait_result_t) {
             __atomic_store_n(&nuwa_wi_overrun_until_ns, 0ULL, __ATOMIC_RELEASE);
             sQexpBoostUntilNs = 0ULL;
         } else if (boost) {
-            /* Keep WI/Prime touch boost window alive across continuous multi-swipe gestures (r2b parity). */
-            const uint64_t wantTb = nowNsGov + NUWA_WI_TOUCH_BOOST_NS;
+            /* Anchor WI/Prime touch boost strictly to real input/overrun edges (no per-tick snowball). */
+            const bool isEdge = (!wasBoost) || (displayOn && qexp >= 2u);
             const uint64_t curTb = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
-            if (wantTb > curTb) __atomic_store_n(&nuwa_sched_touch_boost_until_ns, wantTb, __ATOMIC_RELEASE);
+            const uint64_t nextTb = nuwa_pwr_sched_boost_edge(curTb, nowNsGov, isEdge ? 1u : 0u, 0u);
+            if (nextTb != curTb) __atomic_store_n(&nuwa_sched_touch_boost_until_ns, nextTb, __ATOMIC_RELEASE);
         }
         bool frameIdle250ms = true;
         if (displayOn) {
@@ -1239,10 +1241,17 @@ void governorThread(void *, wait_result_t) {
                 }
             }
         }
+        /* Track true display-on static idle separately from PSCI off idle so LTPO 60/30 Hz engages. */
+        if (displayOn && !boost && !framing && !heavyFraming && frameIdle250ms && quietIdle && !videoActive) {
+            displayStaticIdleNs += ns;
+        } else {
+            displayStaticIdleNs = 0;
+        }
         /* Drive OLED static-idle autorefresh divider (120 -> 60 -> 30 Hz) + 60fps video lock. */
         if (&nuwa_panel_set_ar_div) {
             const uint32_t wantDiv = nuwa_pwr_ltpo_target_div(
-                displayOn ? 1u : 0u, boost ? 1u : 0u, videoActive, quietIdle ? 1u : 0u, psciStaticIdleNs);
+                displayOn ? 1u : 0u, boost ? 1u : 0u, videoActive, quietIdle ? 1u : 0u,
+                displayOn ? displayStaticIdleNs : psciStaticIdleNs);
             nuwa_panel_set_ar_div(wantDiv);
         }
         if (gMemBcm.ready) {

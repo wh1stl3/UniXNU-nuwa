@@ -703,6 +703,18 @@
           "kind": "source"
         },
         {
+          "path": "package/passcode/NuwaAcmProbe.cpp",
+          "kind": "source"
+        },
+        {
+          "path": "package/passcode/NuwaAcmCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/passcode/NuwaPasscodeCore.h",
+          "kind": "source"
+        },
+        {
           "path": "package/LegacyDisplayProbe.cpp",
           "kind": "source"
         },

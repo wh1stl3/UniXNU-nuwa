@@ -49,14 +49,14 @@
  static struct nuwa_ufs_pool gAsyncPool = {};
 @@ -1296,6 +1329,10 @@
    const uint32_t dbr = read32 (gHost.hc, 0x58);
-   if (nuwa_ufs_isr_harvest_async (&gAsyncPool, dbr)) {
+   if (nuwa_ufs_isr_harvest_async_eligible (&gAsyncPool, asyncElig, dbr)) {
      thread_wakeup ((event_t) (uintptr_t) &gAsyncPendingEv);
 +  }
 +  const uint32_t benchMask = __atomic_load_n (&gBenchActiveHwMask, __ATOMIC_RELAXED);
 +  if (benchMask && (benchMask & ~dbr)) {
 +    thread_wakeup ((event_t) (uintptr_t) &gBenchWakeEv);
    }
-   uint32_t done = __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & ~dbr;
+   uint32_t done = syncElig & ~dbr;
    const uint64_t now = done ? mach_absolute_time () : 0;
 @@ -1975,6 +2012,7 @@
        gUfsVerReg = read32 (gHost.hc, 0x08);

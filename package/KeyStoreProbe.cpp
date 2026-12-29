@@ -11,6 +11,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
+extern "C" void nuwa_acm_probe(void);
 extern "C" {
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;
@@ -129,6 +130,7 @@ static void native_keyevents_probe(void) {
     native_keyevents_service = (uintptr_t)service;
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
+    if (native_aks_state_enabled()) nuwa_acm_probe();
 }
 volatile uint32_t native_keystore_stage;
 volatile int native_keystore_load_status = -1;

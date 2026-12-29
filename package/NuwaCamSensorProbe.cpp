@@ -334,7 +334,13 @@ struct NuwaCamDmaCtrl {
     volatile uint32_t latestReadySlot;
     volatile uint32_t frameSeq;
     volatile uint32_t bayerOrder; // 0 = BGGR (OV32C), 1 = GRBG (S5KJN1)
+    volatile uint32_t sensorId;   // 1 = OV32C, 2 = Ultra S5KJN1, 3 = Tele S5KJN1
+    volatile uint32_t generation; // monotonically incremented per stream_start
+    volatile uint32_t width;
+    volatile uint32_t height;
+    volatile uint32_t stride;
 };
+uint32_t gStreamGen = 0u;
 IOLock *gStreamLock = nullptr;
 IOBufferMemoryDescriptor *gCamDmaBuf = nullptr;
 IOMemoryMap *gCamDmaUncachedMap = nullptr;
@@ -903,6 +909,22 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     }
     configureWriter(phyId, false, stride, h);
 
+    if (gCamDmaUncachedVa) {
+        memset(gCamDmaUncachedVa, 0x5A, 4096);
+        memset(gCamDmaUncachedVa + kCamSlotStride, 0x5A, 4096);
+        auto *ctrl = reinterpret_cast<NuwaCamDmaCtrl *>(gCamDmaUncachedVa + kCamCtrlOffset);
+        ctrl->magic = kCamCtrlMagic;
+        ctrl->latestReadySlot = 0u;
+        ctrl->frameSeq = 0u;
+        ctrl->bayerOrder = isS5k ? 1u : 0u;
+        ctrl->sensorId = hwIdx;
+        ctrl->generation = ++gStreamGen;
+        ctrl->width = w;
+        ctrl->height = h;
+        ctrl->stride = stride;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+
     unsigned wrOk = 0;
     if (isS5k) {
         wrOk += applyS5kRegs(b, slave, kS5kjn1InitRegs, sizeof(kS5kjn1InitRegs) / sizeof(kS5kjn1InitRegs[0]));
@@ -917,16 +939,6 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
         (void)write16(b, slave, 0x0100u, 0x01u);
         gAecExp = 0x0520u;
         gAecGain = 0x0100u;
-    }
-
-    if (gCamDmaUncachedVa) {
-        memset(gCamDmaUncachedVa, 0x5A, 4096);
-        memset(gCamDmaUncachedVa + kCamSlotStride, 0x5A, 4096);
-        auto *ctrl = reinterpret_cast<NuwaCamDmaCtrl *>(gCamDmaUncachedVa + kCamCtrlOffset);
-        ctrl->magic = kCamCtrlMagic;
-        ctrl->latestReadySlot = 0u;
-        ctrl->frameSeq = 0u;
-        ctrl->bayerOrder = isS5k ? 1u : 0u;
     }
     gWriteSlot = 0u;
     gActiveSensor = hwIdx;

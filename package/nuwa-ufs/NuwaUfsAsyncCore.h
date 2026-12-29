@@ -32,6 +32,87 @@ extern "C" {
 #define NUWA_UFS_ASYNC_MAX_REQS      32u
 #define NUWA_UFS_ASYNC_CHUNK_BLOCKS  256u /* 1 MiB per UFSHCI slot (kXferMax) */
 #define NUWA_UFS_ASYNC_MAX_CHUNKS    4u   /* 4 * 1 MiB = 4 MiB max per async bio */
+#define NUWA_RB_MAX_RANGES           64u
+
+/* 3-state IRQ policy for hostDescIssue() */
+#define NUWA_UFS_IRQ_COALESCED       0
+#define NUWA_UFS_IRQ_IMM             1
+#define NUWA_UFS_IRQ_AUTO            (-1)
+
+/* Shared-READ / Exclusive-WRITE page range lock table for RamBlock. */
+struct nuwa_rb_range {
+	uint64_t first;
+	uint64_t last;
+	uint8_t  used;
+	uint8_t  is_write;
+};
+
+struct nuwa_rb_range_table {
+	struct nuwa_rb_range slots[NUWA_RB_MAX_RANGES];
+};
+
+static inline void nuwa_rb_range_init(struct nuwa_rb_range_table *t) {
+	if (!t) return;
+	for (uint32_t k = 0u; k < NUWA_RB_MAX_RANGES; ++k) {
+		t->slots[k].first = 0u;
+		t->slots[k].last = 0u;
+		t->slots[k].used = 0u;
+		t->slots[k].is_write = 0u;
+	}
+}
+
+/* Returns acquired slot in [0..NUWA_RB_MAX_RANGES-1], or -1 on conflict/full.
+ * Caller serializes with rangeLock. */
+static inline int nuwa_rb_range_try_acquire(struct nuwa_rb_range_table *t,
+                                            uint64_t first,
+                                            uint64_t last,
+                                            bool is_write) {
+	if (!t || first > last) return -1;
+	int free_slot = -1;
+	for (uint32_t k = 0u; k < NUWA_RB_MAX_RANGES; ++k) {
+		const struct nuwa_rb_range *r = &t->slots[k];
+		if (!r->used) {
+			if (free_slot < 0) free_slot = (int)k;
+			continue;
+		}
+		if (r->first <= last && first <= r->last) {
+			if (is_write || r->is_write) {
+				return -1;
+			}
+		}
+	}
+	if (free_slot < 0) return -1;
+	t->slots[free_slot].first = first;
+	t->slots[free_slot].last = last;
+	t->slots[free_slot].used = 1u;
+	t->slots[free_slot].is_write = is_write ? 1u : 0u;
+	return free_slot;
+}
+
+static inline void nuwa_rb_range_release(struct nuwa_rb_range_table *t, int slot) {
+	if (!t || slot < 0 || (uint32_t)slot >= NUWA_RB_MAX_RANGES) return;
+	t->slots[slot].used = 0u;
+	t->slots[slot].is_write = 0u;
+}
+
+static inline bool nuwa_ufs_want_imm_irq(int force_imm_irq,
+                                         int iacr_enabled,
+                                         uint32_t active_slots,
+                                         uint32_t thresh) {
+	if (force_imm_irq > 0) return true;
+	if (force_imm_irq == 0) return false;
+	return (!iacr_enabled) || (active_slots < thresh);
+}
+
+static inline bool nuwa_persist_block_is_blank(const uint8_t *block, uint32_t len) {
+	if (!block || len == 0u) return false;
+	const uint8_t first = block[0];
+	if (first != 0x00u && first != 0xffu) return false;
+	for (uint32_t i = 1u; i < len; ++i) {
+		if (block[i] != first) return false;
+	}
+	return true;
+}
 
 enum nuwa_ufs_res {
 	NUWA_UFS_RES_OK         = 0,
@@ -46,14 +127,17 @@ struct nuwa_ufs_pool {
 	volatile uint32_t active_async_mask;
 	volatile uint32_t pending_async_mask;
 	volatile uint32_t poisoned_mask;
+	volatile uint32_t quarantined_mask;
 	volatile uint32_t host_poisoned;
 	volatile uint32_t err_log_count;
+	volatile uint32_t slot_gen[32];
 };
 
 struct nuwa_ufs_req_group {
 	uint32_t          total_chunks;
 	volatile uint32_t done_chunks;
 	volatile int32_t  first_err;
+	volatile uint32_t quarantined;
 };
 
 /* Thread-agnostic writer/flush drain gate replacing cross-thread IORWLock.
@@ -130,8 +214,17 @@ static inline void nuwa_ufs_pool_init(struct nuwa_ufs_pool *p, uint32_t usable_s
 	__atomic_store_n(&p->active_async_mask, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&p->pending_async_mask, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&p->poisoned_mask, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p->quarantined_mask, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&p->host_poisoned, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&p->err_log_count, 0u, __ATOMIC_RELEASE);
+	for (uint32_t i = 0u; i < 32u; ++i) {
+		__atomic_store_n(&p->slot_gen[i], 0u, __ATOMIC_RELEASE);
+	}
+}
+
+static inline uint32_t nuwa_ufs_pool_bump_gen(struct nuwa_ufs_pool *p, int slot) {
+	if (!p || slot < 0 || (uint32_t)slot >= 32u) return 0u;
+	return __atomic_add_fetch(&p->slot_gen[(uint32_t)slot], 1u, __ATOMIC_ACQ_REL);
 }
 
 static inline bool nuwa_ufs_pool_try_reserve_writes(struct nuwa_ufs_pool *p, uint32_t count) {
@@ -205,6 +298,19 @@ static inline void nuwa_ufs_pool_poison_slot(struct nuwa_ufs_pool *p, int slot, 
 	}
 }
 
+static inline void nuwa_ufs_pool_quarantine_slot(struct nuwa_ufs_pool *p, int slot, bool is_write) {
+	if (!p || slot < 0 || (uint32_t)slot >= 32u) return;
+	const uint32_t bit = 1u << (uint32_t)slot;
+	__atomic_fetch_or(&p->quarantined_mask, bit, __ATOMIC_RELEASE);
+	__atomic_fetch_or(&p->poisoned_mask, bit, __ATOMIC_RELEASE);
+	__atomic_fetch_and(&p->active_async_mask, ~bit, __ATOMIC_RELEASE);
+	__atomic_fetch_and(&p->free_mask, ~bit, __ATOMIC_RELEASE);
+	__atomic_store_n(&p->host_poisoned, 1u, __ATOMIC_RELEASE);
+	if (is_write) {
+		nuwa_ufs_pool_release_writes(p, 1u);
+	}
+}
+
 static inline void nuwa_ufs_pool_mark_async_active(struct nuwa_ufs_pool *p, int slot) {
 	if (!p || slot < 0 || (uint32_t)slot >= 32u) return;
 	__atomic_fetch_or(&p->active_async_mask, 1u << (uint32_t)slot, __ATOMIC_RELEASE);
@@ -215,13 +321,18 @@ static inline void nuwa_ufs_pool_mark_async_active_mask(struct nuwa_ufs_pool *p,
 	__atomic_fetch_or(&p->active_async_mask, mask, __ATOMIC_RELEASE);
 }
 
-// ISR/watchdog helper: atomically removes completed bits from active_async_mask and adds to pending.
-// Guarantees each completed slot is harvested & woken EXACTLY once.
-static inline uint32_t nuwa_ufs_isr_harvest_async(struct nuwa_ufs_pool *p, uint32_t utrldbr) {
+// ISR/watchdog helper: only considers bits present in `eligible_mask` (snapshotted BEFORE reading
+// UTRLDBR with a barrier). Guarantees newly submitted bits racing with a CAS retry are NEVER
+// harvested against a stale doorbell snapshot.
+static inline uint32_t nuwa_ufs_isr_harvest_async_eligible(struct nuwa_ufs_pool *p,
+                                                           uint32_t eligible_mask,
+                                                           uint32_t utrldbr) {
 	if (!p) return 0u;
+	const uint32_t target = eligible_mask & ~utrldbr;
+	if (target == 0u) return 0u;
 	uint32_t active = __atomic_load_n(&p->active_async_mask, __ATOMIC_ACQUIRE);
 	for (;;) {
-		const uint32_t done = active & ~utrldbr;
+		const uint32_t done = active & target;
 		if (done == 0u) return 0u;
 		if (__atomic_compare_exchange_n(&p->active_async_mask, &active, active & ~done, false,
 		                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -229,6 +340,13 @@ static inline uint32_t nuwa_ufs_isr_harvest_async(struct nuwa_ufs_pool *p, uint3
 			return done;
 		}
 	}
+}
+
+// Convenience wrapper; kernel callers with HW doorbell MUST snapshot eligible_mask before read32(0x58).
+static inline uint32_t nuwa_ufs_isr_harvest_async(struct nuwa_ufs_pool *p, uint32_t utrldbr) {
+	if (!p) return 0u;
+	const uint32_t eligible = __atomic_load_n(&p->active_async_mask, __ATOMIC_ACQUIRE);
+	return nuwa_ufs_isr_harvest_async_eligible(p, eligible, utrldbr);
 }
 
 static inline uint32_t nuwa_ufs_take_pending_async(struct nuwa_ufs_pool *p) {
@@ -348,6 +466,12 @@ static inline void nuwa_ufs_req_group_init(struct nuwa_ufs_req_group *g, uint32_
 	g->total_chunks = total_chunks;
 	__atomic_store_n(&g->done_chunks, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g->first_err, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g->quarantined, 0u, __ATOMIC_RELEASE);
+}
+
+static inline void nuwa_ufs_req_group_mark_quarantined(struct nuwa_ufs_req_group *g) {
+	if (!g) return;
+	__atomic_store_n(&g->quarantined, 1u, __ATOMIC_RELEASE);
 }
 
 // Returns true ONLY when the final chunk completes (ensuring caller never frees DMA buffers early).

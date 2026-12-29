@@ -200,16 +200,21 @@ void publishBoostSnapshot(uint32_t sampleCount) {
 }
 
 volatile bool gThermalDisplayOn = true;
+volatile uint32_t gThermalWakeEv = 0u;
 
 extern "C" void nuwa_thermal_display_power(bool on) {
     __atomic_store_n(&gThermalDisplayOn, on, __ATOMIC_RELEASE);
+    if (on) {
+        thread_wakeup((event_t)(uintptr_t)&gThermalWakeEv);
+    }
 }
 
 void samplerThread(void *, wait_result_t) {
     unsigned tickAccumMs = 500u;
     for (;;) {
         const unsigned effMs = __atomic_load_n(&gThermalDisplayOn, __ATOMIC_ACQUIRE) ? gPeriodMs : (gPeriodMs < 5000u ? 5000u : gPeriodMs);
-        IOSleep(effMs);
+        assert_wait_timeout((event_t)(uintptr_t)&gThermalWakeEv, THREAD_UNINT, effMs, NSEC_PER_MSEC);
+        thread_block(THREAD_CONTINUE_NULL);
         sheng_thermal_sample();
         tickAccumMs += effMs;
         if (tickAccumMs >= 500u) {

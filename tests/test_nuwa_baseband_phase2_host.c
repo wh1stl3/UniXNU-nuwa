@@ -82,10 +82,50 @@ static void test_gnss_sleep_gate(void) {
     assert(g.streaming == 0u);
 }
 
+static void test_qmi_resp_ok_and_backoff(void) {
+    /* Valid QMI response with result == 0 */
+    uint8_t ok[14] = { 0x02u, 1u, 0u, 0x21u, 0u, 7u, 0u, 0x02u, 4u, 0u, 0u, 0u, 0u, 0u };
+    assert(nuwa_qmi_resp_ok(ok, sizeof(ok)) == 1);
+
+    /* QMI error result == 1 */
+    uint8_t err[14] = { 0x02u, 1u, 0u, 0x21u, 0u, 7u, 0u, 0x02u, 4u, 0u, 1u, 0u, 57u, 0u };
+    assert(nuwa_qmi_resp_ok(err, sizeof(err)) == 0);
+
+    /* Request / truncated */
+    uint8_t req[14] = { 0x00u, 1u, 0u, 0x21u, 0u, 7u, 0u, 0x02u, 4u, 0u, 0u, 0u, 0u, 0u };
+    assert(nuwa_qmi_resp_ok(req, sizeof(req)) == 0);
+    assert(nuwa_qmi_resp_ok(ok, 10u) == 0);
+
+    /* Exponential backoff: screen-off is always 60 s; screen-on steps 50 -> 250 -> 1000 -> 5000 ms */
+    assert(nuwa_bb_handshake_backoff_ms(0u, 0u) == 60000u);
+    assert(nuwa_bb_handshake_backoff_ms(2u, 0u) == 60000u);
+    assert(nuwa_bb_handshake_backoff_ms(0u, 1u) == 50u);
+    assert(nuwa_bb_handshake_backoff_ms(1u, 1u) == 250u);
+    assert(nuwa_bb_handshake_backoff_ms(2u, 1u) == 1000u);
+    assert(nuwa_bb_handshake_backoff_ms(3u, 1u) == 5000u);
+    assert(nuwa_bb_handshake_backoff_ms(99u, 1u) == 5000u);
+}
+
+static void test_rmtfs_path_mapping(void) {
+    assert(nuwa_rmtfs_path_to_idx("/boot/modem_fs1") == 0);
+    assert(nuwa_rmtfs_path_to_idx("/boot/modem_fs2") == 1);
+    assert(nuwa_rmtfs_path_to_idx("/boot/modem_fsc") == 2);
+    assert(nuwa_rmtfs_path_to_idx("/boot/modem_fsg") == 3);
+    assert(nuwa_rmtfs_path_to_idx("modemst1") == 0);
+    assert(nuwa_rmtfs_path_to_idx("modemst2") == 1);
+    assert(nuwa_rmtfs_path_to_idx("fsc") == 2);
+    assert(nuwa_rmtfs_path_to_idx("fsg") == 3);
+    assert(nuwa_rmtfs_path_to_idx("/boot/unknown") == -1);
+    assert(nuwa_rmtfs_path_to_idx("") == -1);
+    assert(nuwa_rmtfs_path_to_idx(NULL) == -1);
+}
+
 int main(void) {
     test_mp_assign_validator();
     test_loc_builders_and_parser();
     test_gnss_sleep_gate();
+    test_qmi_resp_ok_and_backoff();
+    test_rmtfs_path_mapping();
     printf("test_nuwa_baseband_phase2_host: PASS\n");
     return 0;
 }

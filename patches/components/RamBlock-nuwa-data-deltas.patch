@@ -78,8 +78,8 @@ diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
            native_data_persist_state = 4;
 @@ -272,7 +299,12 @@ public:
          } else if (result == persist::Open::Kept) {
-           if (mode == 2 && overlayBits && stage) {
-             // nuwa: first-boot auto-initialisation of an empty or foreign store in write mode.
+           if (mode == 2 && overlayBits && stage && overlay.header == 1 && overlay.headerBlank) {
+             // nuwa: first-boot auto-initialisation of a provably blank new store in write mode only.
 +            const uint64_t resetT0 = mach_absolute_time();
              result = overlay.open(ops, pages, seedHash, false, overlayBits, true);
 +            const uint64_t resetT1 = mach_absolute_time();
@@ -313,9 +313,25 @@ diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
 diff --git a/PersistOverlay.h b/PersistOverlay.h
 --- a/PersistOverlay.h
 +++ b/PersistOverlay.h
-@@ -97,21 +97,46 @@ struct Overlay {
+@@ -80,3 +80,4 @@ struct Overlay {
+   uint64_t dirtyBlocks = 0;        // marked entries of `dirty`
+   bool readOnly = true, active = false;
++  bool headerBlank = false;        // true iff block 0 is all 0x00 or all 0xFF
+   int header = -1;                 // checkHeader result at open
+@@ -94,23 +95,61 @@ struct Overlay {
+     if (dirty) memset (dirty, 0, bb);
+     uint8_t block[kBlock];
++    headerBlank = false;
      if (!pages || !ops.read (0, 1, block)) return Open::Failed;
      header = checkHeader (block, pages, seed, &generation);
++    if (header == 1) {
++      const uint8_t b0 = block[0];
++      if (b0 == 0x00 || b0 == 0xff) {
++        bool allSame = true;
++        for (uint32_t i = 1; i < kBlock; ++i) { if (block[i] != b0) { allSame = false; break; } }
++        headerBlank = allSame;
++      }
++    }
      if (header == 0 && reset && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
 +    constexpr uint64_t kBitmapBatch = 128;
      if (header == 0) {
@@ -357,6 +373,10 @@ diff --git a/PersistOverlay.h b/PersistOverlay.h
 -    // disk has 1680 bitmap blocks, and that many forced-unit-access writes held the medium long enough for the root volumes that
 -    // share it to miss their publication deadline.
 -    if (!ops.write (1, static_cast<uint32_t> (bb), bitmap)) return Open::Failed;
++    // Invalidate header block 0 BEFORE clearing the bitmap so a power loss mid-reset
++    // never leaves an old valid header paired with a half-cleared bitmap.
++    memset (block, 0, kBlock);
++    if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
 +    // Write the cleared bitmap in 128-block (512 KiB) batches so 210 GiB (1680 blocks)
 +    // or 450 GiB (3600 blocks) finishes in a handful of transfers.
 +    for (uint64_t b = 0; b < bb;) {

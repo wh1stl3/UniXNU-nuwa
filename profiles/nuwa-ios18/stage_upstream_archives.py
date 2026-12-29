@@ -33,13 +33,23 @@ def main() -> int:
         ctx.tree / 'drivers/RamBlock',
         BOARD_ROOT / 'patches/components/RamBlock-nuwa-auto-init.patch',
         'NativeRamBlock.cpp',
-        'persistent store initialised for this seed',
+        'kept foreign/non-blank store',
     )
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',
         BOARD_ROOT / 'patches/components/RamBlock-nuwa-readv8.patch',
         'NativeRamBlock.cpp',
         'kReadExtra = 7',
+    )
+    shutil.copy2(
+        BOARD_ROOT / 'package/nuwa-ramblock/NuwaDataDelta.h',
+        ctx.tree / 'drivers/RamBlock/NuwaDataDelta.h',
+    )
+    apply_patch_in_private_dir(
+        ctx.tree / 'drivers/RamBlock',
+        BOARD_ROOT / 'patches/components/RamBlock-nuwa-data-deltas.patch',
+        'NativeRamBlock.cpp',
+        'nuwa_data_deltas_blob',
     )
     sync_private_copy(UPSTREAM_ROOT / 'drivers/Adreno740', ctx.tree / 'drivers/Adreno740')
     am_link = ctx.tree / 'drivers/AdrenoMetal'

@@ -4,6 +4,7 @@
 #include <stdio.h>
 
 #include "../package/ThermalProbe.h"
+#include "../package/ThermalLevel.h"
 
 int main(void) {
     /* Normal positive and negative temperatures (tenths of C in 12-bit signed) */
@@ -29,6 +30,35 @@ int main(void) {
 
     uint32_t agreed_ok[3] = { 0x12cu, 0x1c2u, 0x1c2u };
     assert(thermal_pick(agreed_ok, 3u, &out) == 1 && out == 45000);
+
+    /* Repeated raw zeros without VALID bit must be rejected */
+    uint32_t dead_zeros[3] = { 0u, 0u, 0u };
+    assert(thermal_pick(dead_zeros, 3u, &out) == 0);
+
+    /* Once SoC enters critical sleeping, THERMAL_NONE must NOT clear sleeping */
+    struct thermal_level_state tls;
+    struct thermal_level_ext_state ext;
+    thermal_level_init(&tls);
+    thermal_level_ext_init(&ext);
+    int32_t hot_groups[THERMAL_GROUPS];
+    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) hot_groups[g] = THERMAL_NONE;
+    hot_groups[THERMAL_GROUP_CPU_D2] = THERMAL_LEVEL_SOC_CRIT_MC + 1000;
+    struct thermal_level_ext_input in1 = { THERMAL_NONE, -1, 1000000000ull };
+    (void)thermal_level_step_multi(&tls, &ext, hot_groups, 1, 1u, &in1);
+    in1.now_ns = 1000000000ull + THERMAL_LEVEL_CRIT_HOLD_NS + 1ull;
+    assert(thermal_level_step_multi(&tls, &ext, hot_groups, 1, 2u, &in1) == THERMAL_LEVEL_SLEEPING);
+    assert(ext.sleeping == 1u);
+    int32_t none_groups[THERMAL_GROUPS];
+    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) none_groups[g] = THERMAL_NONE;
+    in1.now_ns += 1000000000ull;
+    assert(thermal_level_step_multi(&tls, &ext, none_groups, 0, 2u, &in1) == THERMAL_LEVEL_SLEEPING);
+    assert(ext.sleeping == 1u);
+    /* Valid cool reading clears sleeping */
+    int32_t cool_groups[THERMAL_GROUPS];
+    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) cool_groups[g] = 45000;
+    in1.now_ns += 1000000000ull;
+    (void)thermal_level_step_multi(&tls, &ext, cool_groups, 1, 3u, &in1);
+    assert(ext.sleeping == 0u);
 
     printf("PASS test_nuwa_thermal_probe_host\n");
     return 0;

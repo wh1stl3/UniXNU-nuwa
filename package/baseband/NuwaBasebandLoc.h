@@ -202,6 +202,53 @@ static inline int nuwa_gnss_gate_step(NuwaGnssGate *g) {
     return 0;
 }
 
+/* Validates a QMI response packet (ctl_flag == 0x02) contains TLV 0x02 with result == 0. */
+static inline int nuwa_qmi_resp_ok(const uint8_t *buf, size_t len) {
+    if (!buf || len < 7u || buf[0] != 0x02u) return 0;
+    const uint16_t tlv_len = nuwa_loc_rd16(buf + 5u);
+    if (7u + (size_t)tlv_len > len) return 0;
+    size_t off = 7u;
+    const size_t end = 7u + (size_t)tlv_len;
+    while (off + 3u <= end) {
+        const uint8_t tag = buf[off++];
+        const uint16_t sz = nuwa_loc_rd16(buf + off);
+        off += 2u;
+        if (off + sz > end) return 0;
+        if (tag == 0x02u && sz >= 4u) {
+            return nuwa_loc_rd16(buf + off) == 0u ? 1 : 0;
+        }
+        off += sz;
+    }
+    return 0;
+}
+
+/* Exponential handshake backoff: screen-off sleeps 60 s (pure IPCC IRQ wakeup);
+ * screen-on steps 50 -> 250 -> 1000 -> 5000 ms to eliminate permanent 20 Hz polling. */
+static inline uint32_t nuwa_bb_handshake_backoff_ms(uint32_t step, uint32_t display_on) {
+    if (!display_on) return 60000u;
+    if (step == 0u) return 50u;
+    if (step == 1u) return 250u;
+    if (step == 2u) return 1000u;
+    return 5000u;
+}
+
+/* Maps SDX70 MPSS RMTFS paths (/boot/modem_fs1, /boot/modem_fs2, /boot/modem_fsc, /boot/modem_fsg)
+ * or GPT names (modemst1, modemst2, fsc, fsg) to RAM copy index [0..3], or -1 if unknown. */
+static inline int nuwa_rmtfs_path_to_idx(const char *path) {
+    if (!path || !path[0]) return -1;
+    static const char *const kPrimary[4] = { "modem_fs1", "modem_fs2", "modem_fsc", "modem_fsg" };
+    static const char *const kAlt[4]     = { "modemst1",  "modemst2",  "fsc",       "fsg" };
+    for (int i = 0; i < 4; ++i) {
+        const size_t l1 = strlen(kPrimary[i]);
+        const size_t l2 = strlen(kAlt[i]);
+        for (const char *p = path; *p; ++p) {
+            if (strncmp(p, kPrimary[i], l1) == 0) return i;
+            if (strncmp(p, kAlt[i], l2) == 0) return i;
+        }
+    }
+    return -1;
+}
+
 /* Validates SM8550 MP_ASSIGN SMC register layout to prevent the x5=0 TZ reset bug. */
 static inline int nuwa_bb_validate_mp_assign_args(uint64_t x0, uint64_t x1, uint64_t x2,
                                                   uint64_t x3, uint64_t x4, uint64_t x5,

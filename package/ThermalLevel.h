@@ -48,11 +48,12 @@ static inline const struct thermal_level_trip *thermal_level_trips_of(unsigned i
     return thermal_level_input_group[input] == THERMAL_GROUP_GPU ? thermal_level_gpu_trips : thermal_level_cpu_trips;
 }
 
-/* One input: the trip points crossed, given how many were crossed before. */
+/* One input: the trip points crossed, given how many were crossed before.
+ * Missing sensor (THERMAL_NONE) preserves previously crossed trips instead of clearing limits. */
 static inline unsigned thermal_level_input(unsigned crossed, int32_t mc, const struct thermal_level_trip *trips)
 {
     unsigned level = 0;
-    if (mc == THERMAL_NONE) return 0;
+    if (mc == THERMAL_NONE) return crossed;
     for (unsigned t = 0; t < THERMAL_LEVEL_TRIPS; ++t) {
         const int32_t threshold = crossed > t ? trips[t].mc - trips[t].hysteresis_mc : trips[t].mc;
         if (mc < threshold) break;
@@ -215,6 +216,7 @@ struct thermal_level_ext_state {
     uint8_t crossed[THERMAL_LEVEL_EXT_SOURCES];
     int32_t reading[THERMAL_LEVEL_EXT_SOURCES];
     uint8_t crit_active;
+    uint8_t crit_sources; /* bit 0 = SoC, bit 1 = battery */
     uint8_t sleeping;
     uint64_t crit_since_ns;
 };
@@ -226,6 +228,7 @@ static inline void thermal_level_ext_init(struct thermal_level_ext_state *ext)
         ext->reading[i] = THERMAL_NONE;
     }
     ext->crit_active = 0;
+    ext->crit_sources = 0;
     ext->sleeping = 0;
     ext->crit_since_ns = 0;
 }
@@ -298,11 +301,14 @@ static inline unsigned thermal_level_step_multi(
 
     const int soc_crit = soc_max_mc != THERMAL_NONE && soc_max_mc >= THERMAL_LEVEL_SOC_CRIT_MC;
     const int batt_crit = batt_mc != THERMAL_NONE && batt_mc >= THERMAL_LEVEL_BATT_CRIT_MC;
-    const int soc_safe = soc_max_mc == THERMAL_NONE || soc_max_mc < THERMAL_LEVEL_SOC_CRIT_RESUME_MC;
-    const int batt_safe = batt_mc == THERMAL_NONE || batt_mc < THERMAL_LEVEL_BATT_CRIT_RESUME_MC;
+    /* A source that entered critical MUST report a valid reading below resume threshold (never THERMAL_NONE). */
+    const int soc_safe = (!(ext->crit_sources & 1u)) || (soc_max_mc != THERMAL_NONE && soc_max_mc < THERMAL_LEVEL_SOC_CRIT_RESUME_MC);
+    const int batt_safe = (!(ext->crit_sources & 2u)) || (batt_mc != THERMAL_NONE && batt_mc < THERMAL_LEVEL_BATT_CRIT_RESUME_MC);
     const uint64_t now_ns = in ? in->now_ns : 0ull;
 
     if (soc_crit || batt_crit) {
+        if (soc_crit) ext->crit_sources |= 1u;
+        if (batt_crit) ext->crit_sources |= 2u;
         if (!ext->crit_active) {
             ext->crit_active = 1u;
             ext->crit_since_ns = now_ns;
@@ -311,10 +317,12 @@ static inline unsigned thermal_level_step_multi(
         }
     } else if (!ext->sleeping) {
         ext->crit_active = 0u;
+        ext->crit_sources = 0u;
         ext->crit_since_ns = 0ull;
     } else if (soc_safe && batt_safe) {
         ext->sleeping = 0u;
         ext->crit_active = 0u;
+        ext->crit_sources = 0u;
         ext->crit_since_ns = 0ull;
     }
 

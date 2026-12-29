@@ -425,6 +425,7 @@ support.write_text(''.join(support_parts))
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 
 compile_cpp(KITS / 'KeyStoreProbe.cpp', OUT / 'KeyStoreProbe.o')
+compile_cpp(KITS / 'passcode/NuwaAcmProbe.cpp', OUT / 'NuwaAcmProbe.o')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents_late = ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.late.o'
 _late_transform_macho(ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.o', keyevents_late, '__GLOBAL__sub_I_NativeKeyStoreEvents.cpp')
@@ -1195,7 +1196,7 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
-     OUT / 'KeyStoreProbe.o', keyevents_late,
+     OUT / 'KeyStoreProbe.o', OUT / 'NuwaAcmProbe.o', keyevents_late,
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
      *sensor_hid_objects,
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
@@ -1245,6 +1246,9 @@ sources = [
     KITS / 'LegacyDisplayProbe.cpp',
     ABI_PATH,
     KITS / 'KeyStoreProbe.cpp',
+    KITS / 'passcode/NuwaAcmProbe.cpp',
+    KITS / 'passcode/NuwaAcmCore.h',
+    KITS / 'passcode/NuwaPasscodeCore.h',
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     abi_fixture('hid-device'),
     abi_fixture('hid-event'),

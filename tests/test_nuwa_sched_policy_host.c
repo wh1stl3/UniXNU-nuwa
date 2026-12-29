@@ -177,6 +177,15 @@ static void test_fuzz_invariants(void)
     }
 }
 
+static void test_prime_gpu_lease_unified_role(void)
+{
+    /* Both hint override and pick_p_idle must reserve Prime X3 for role >= 3 when gpu_lease is active. */
+    assert(nuwa_prime_should_override_hint(7u, NUWA_CPU_GOLD_MASK | NUWA_CPU_PRIME_BIT, 46u, 2u, false, true, true, false, true) == true);
+    assert(nuwa_prime_should_override_hint(7u, NUWA_CPU_GOLD_MASK | NUWA_CPU_PRIME_BIT, 46u, 3u, false, true, true, false, true) == false);
+    assert(nuwa_sched_pick_p_idle_cpu(NUWA_CPU_PRIME_BIT, NUWA_CPU_GOLD_MASK, 46u, 2u, -1, false, false, true, true, false, true) == -1);
+    assert(nuwa_sched_pick_p_idle_cpu(NUWA_CPU_PRIME_BIT, NUWA_CPU_GOLD_MASK, 46u, 3u, -1, false, false, true, true, false, true) == 7);
+}
+
 int main(void)
 {
     test_dual_gate_and_panel_dark();
@@ -186,6 +195,7 @@ int main(void)
     test_work_interval_and_cpufreq();
     test_conn_tg_matching();
     test_fuzz_invariants();
+    test_prime_gpu_lease_unified_role();
     puts("TEST_NUWA_SCHED_POLICY PASS");
     return 0;
 }

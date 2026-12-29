@@ -1,6 +1,15 @@
 --- a/NativeRamBlock.cpp
 +++ b/NativeRamBlock.cpp
-@@ -56,6 +56,7 @@
+@@ -23,7 +23,8 @@
+ #include <libkern/zlib.h>
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
+ #include "NuwaDataDelta.h"
++#include "NuwaUfsAsyncCore.h"
+ 
+ extern "C" {
+ extern unsigned long gPhysBase, gPhysSize;
+@@ -56,6 +57,7 @@
  int native_ufs_store_writev(const NativeUfsStoreWriteRun *, uint32_t, int) __attribute__((weak_import));
  int native_ufs_store_read_desc(uint64_t, uint32_t, IOMemoryDescriptor *, uint64_t) __attribute__((weak_import));
  int native_ufs_store_write_desc(uint64_t, uint32_t, IOMemoryDescriptor *, uint64_t, int) __attribute__((weak_import));
@@ -8,12 +17,12 @@
  int native_ufs_store_sync(void) __attribute__((weak_import));
  unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
  // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
-@@ -103,15 +104,17 @@
+@@ -103,15 +105,17 @@
    //    flush lock shared; a flush holds it exclusive, so every bit it writes names a page the sync before it made durable;
    //  - bitLock serializes Overlay::commitRun (bits, their bitmap blocks in write through, the dirty marks) and the flush timer state.
    // Lock order: page range, flush lock, bitLock; flushMutex before the flush lock. Reads take none of them.
 -  static constexpr uint32_t kStagePool = 16, kRanges = 32;
-+  static constexpr uint32_t kStagePool = 16, kRanges = 64;
++  static constexpr uint32_t kStagePool = 16, kRanges = NUWA_RB_MAX_RANGES;
    static constexpr uint64_t kMaxTransferBytes = 4ull << 20;   // the request size published to IOBlockStorageDriver
    static constexpr unsigned kReadExtra = 7;   // extra stage buffers one read may borrow: 8 store runs in flight (ShengUfs kReadPipe)
    static constexpr unsigned kWriteExtra = 7;  // extra stage buffers one write may borrow: 8 store runs in flight (ShengUfs kWritePipe)
@@ -26,7 +35,8 @@
 +  // Thread-agnostic WriteFlushGate replacing IORWLock flushRw so async writes can enter on the
 +  // caller thread and drain on ufs-completion preCb without triggering XNU cross-thread lck_rw_done panic.
 +  uint32_t activeWriters = 0, flushWaiters = 0, flushActive = 0;
-   struct PageRange { uint64_t first, last; bool used; } ranges[kRanges] = {};
+-  struct PageRange { uint64_t first, last; bool used; } ranges[kRanges] = {};
++  nuwa_rb_range_table rangeTable = {};
    uint32_t inflight = 0;   // direct requests running without the gate (gate held to change it)
    bool storeAttached = false;
 @@ -155,10 +158,42 @@
@@ -82,12 +92,30 @@
      IOLockUnlock(flushMutex);
      return ok;
    }
-@@ -222,6 +257,29 @@
+@@ -222,28 +257,48 @@
    void giveStage(uint8_t *buffer) {
      IOLockLock(poolLock);
      for (unsigned k = 0; k < stageCount; ++k) if (stagePool[k] == buffer) stageFree |= 1u << k;
-+    IOLockWakeup(poolLock, &stageFree, true);
-+    IOLockUnlock(poolLock);
+     IOLockWakeup(poolLock, &stageFree, true);
+     IOLockUnlock(poolLock);
+   }
++  int takeRange(uint64_t first, uint64_t last, bool isWrite) {
++    IOLockLock(rangeLock);
++    for (;;) {
++      const int slot = nuwa_rb_range_try_acquire(&rangeTable, first, last, isWrite);
++      if (slot >= 0) {
++        IOLockUnlock(rangeLock);
++        return slot;
++      }
++      IOLockSleep(rangeLock, &rangeTable, THREAD_UNINT);
++    }
++  }
++  void giveRangeSlot(int slot) {
++    if (slot < 0) return;
++    IOLockLock(rangeLock);
++    nuwa_rb_range_release(&rangeTable, slot);
++    IOLockWakeup(rangeLock, &rangeTable, false);
++    IOLockUnlock(rangeLock);
 +  }
 +  int tryTakeStageDmaIdx() {
 +    IOLockLock(poolLock);
@@ -105,13 +133,35 @@
 +    IOLockUnlock(poolLock);
 +    return found;
 +  }
+-  void takeRange(uint64_t first, uint64_t last) {
+-    IOLockLock(rangeLock);
+-    for (;;) {
+-      int slot = -1;
+-      bool busy = false;
+-      for (unsigned k = 0; k < kRanges; ++k) {
+-        if (!ranges[k].used) { if (slot < 0) slot = static_cast<int>(k); continue; }
+-        if (ranges[k].first <= last && first <= ranges[k].last) busy = true;
+-      }
+-      if (!busy && slot >= 0) { ranges[slot] = {first, last, true}; break; }
+-      IOLockSleep(rangeLock, ranges, THREAD_UNINT);
+-    }
+-    IOLockUnlock(rangeLock);
+-  }
+-  void giveRange(uint64_t first, uint64_t last) {
+-    IOLockLock(rangeLock);
+-    for (unsigned k = 0; k < kRanges; ++k)
+-      if (ranges[k].used && ranges[k].first == first && ranges[k].last == last) { ranges[k].used = false; break; }
+-    IOLockWakeup(rangeLock, ranges, false);
+-    IOLockUnlock(rangeLock);
+-  }
 +  void giveStageIdx(int idx) {
 +    if (idx < 0 || static_cast<unsigned>(idx) >= stageCount) return;
 +    IOLockLock(poolLock);
 +    stageFree |= (1u << static_cast<unsigned>(idx));
-     IOLockWakeup(poolLock, &stageFree, true);
-     IOLockUnlock(poolLock);
-   }
++    IOLockWakeup(poolLock, &stageFree, true);
++    IOLockUnlock(poolLock);
++  }
+   struct BitCommit {
 @@ -548,7 +606,7 @@
        physical < gPhysBase || bytes > gPhysSize || physical - gPhysBase > gPhysSize - bytes) { nuwa_ram_block_reject = 4; return false; }
    memory = reinterpret_cast<uint8_t *>(ml_static_ptovirt(physical));
@@ -121,7 +171,7 @@
    uint64_t logical=bytes;
    bool deltaApplied = false;
    if(packedInput){
-@@ -723,6 +781,192 @@
+@@ -723,6 +781,217 @@
    if (direct) {
      ++inflight;
      IOLockUnlock(gate);
@@ -157,6 +207,7 @@
 +          uint64_t bytes, entered, waited, first, last;
 +          uint32_t pages;
 +          int stageIdx;
++          int rangeSlot;
 +          volatile uint32_t commitFailed;
 +        };
 +        static AsyncBioCtx sCtxPool[32];
@@ -178,45 +229,68 @@
 +          ac->last = last;
 +          ac->pages = pages;
 +          ac->stageIdx = -1;
++          ac->rangeSlot = -1;
 +          __atomic_store_n(&ac->commitFailed, 0U, __ATOMIC_RELAXED);
 +
 +          if (!outReq) {
-+            const int arc = native_ufs_store_desc_async(
-+                0, persist::pageBlock(overlay.pages, first), pages, buffer, 0, 0,
-+                nullptr,
-+                [](void *p, int err) {
-+                  AsyncBioCtx *c = static_cast<AsyncBioCtx *>(p);
-+                  NativeRamBlock *self = c->self;
-+                  const IOReturn st = (err == 0) ? kIOReturnSuccess : kIOReturnIOError;
-+                  const uint64_t actual = (st == kIOReturnSuccess) ? c->bytes : 0;
-+                  if (st == kIOReturnSuccess) __atomic_fetch_add(&native_data_persist_loaded, c->pages, __ATOMIC_RELAXED);
-+                  const uint64_t spent = mach_absolute_time() - c->entered;
-+                  const uint64_t waitedTicks = c->waited;
-+                  __atomic_fetch_add(&native_data_io_reads, 1, __ATOMIC_RELAXED);
-+                  __atomic_fetch_add(&native_data_io_read_bytes, c->bytes, __ATOMIC_RELAXED);
-+                  __atomic_fetch_add(&native_data_io_read_ticks, spent, __ATOMIC_RELAXED);
-+                  __atomic_fetch_add(&native_ram_block_reads, 1, __ATOMIC_RELAXED);
-+                  __atomic_fetch_add(&native_data_io_gate_ticks, waitedTicks, __ATOMIC_RELAXED);
-+                  for (uint64_t seen = __atomic_load_n(&native_data_io_max_ticks, __ATOMIC_RELAXED); spent > seen &&
-+                       !__atomic_compare_exchange_n(&native_data_io_max_ticks, &seen, spent, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}
-+                  if (st) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
-+                  IOStorageCompletion comp = c->comp;
-+                  __atomic_store_n(&c->inUse, 0U, __ATOMIC_RELEASE);
-+                  IOLockLock(self->gate);
-+                  if (!--self->inflight && !self->online) IOLockWakeup(self->gate, &self->inflight, false);
-+                  IOLockUnlock(self->gate);
-+                  comp.action(comp.target, comp.parameter, st, actual);
-+                }, ac);
-+            if (arc == 0) return kIOReturnSuccess;
-+            __atomic_store_n(&ac->inUse, 0U, __ATOMIC_RELEASE);
++            const uint64_t rt0 = mach_absolute_time();
++            const int rslot = takeRange(first, last, false);
++            ac->waited += mach_absolute_time() - rt0;
++            bool stillPresent = overlay.active && first + pages <= overlay.pages;
++            for (uint32_t i = 0; stillPresent && i < pages; ++i) {
++              if (!overlay.has(first + i)) stillPresent = false;
++            }
++            if (!stillPresent) {
++              giveRangeSlot(rslot);
++              __atomic_store_n(&ac->inUse, 0U, __ATOMIC_RELEASE);
++            } else {
++              ac->rangeSlot = rslot;
++              auto readPreCb = [](void *p, int) {
++                AsyncBioCtx *c = static_cast<AsyncBioCtx *>(p);
++                NativeRamBlock *self = c->self;
++                self->giveRangeSlot(c->rangeSlot);
++                c->rangeSlot = -1;
++              };
++              const int arc = native_ufs_store_desc_async(
++                  0, persist::pageBlock(overlay.pages, first), pages, buffer, 0, 0,
++                  readPreCb,
++                  [](void *p, int err) {
++                    AsyncBioCtx *c = static_cast<AsyncBioCtx *>(p);
++                    NativeRamBlock *self = c->self;
++                    const IOReturn st = (err == 0) ? kIOReturnSuccess : kIOReturnIOError;
++                    const uint64_t actual = (st == kIOReturnSuccess) ? c->bytes : 0;
++                    if (st == kIOReturnSuccess) __atomic_fetch_add(&native_data_persist_loaded, c->pages, __ATOMIC_RELAXED);
++                    const uint64_t spent = mach_absolute_time() - c->entered;
++                    const uint64_t waitedTicks = c->waited;
++                    __atomic_fetch_add(&native_data_io_reads, 1, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&native_data_io_read_bytes, c->bytes, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&native_data_io_read_ticks, spent, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&native_ram_block_reads, 1, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&native_data_io_gate_ticks, waitedTicks, __ATOMIC_RELAXED);
++                    for (uint64_t seen = __atomic_load_n(&native_data_io_max_ticks, __ATOMIC_RELAXED); spent > seen &&
++                         !__atomic_compare_exchange_n(&native_data_io_max_ticks, &seen, spent, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}
++                    if (st) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
++                    IOStorageCompletion comp = c->comp;
++                    __atomic_store_n(&c->inUse, 0U, __ATOMIC_RELEASE);
++                    IOLockLock(self->gate);
++                    if (!--self->inflight && !self->online) IOLockWakeup(self->gate, &self->inflight, false);
++                    IOLockUnlock(self->gate);
++                    comp.action(comp.target, comp.parameter, st, actual);
++                  }, ac);
++              if (arc == 0) return kIOReturnSuccess;
++              giveRangeSlot(rslot);
++              __atomic_store_n(&ac->inUse, 0U, __ATOMIC_RELEASE);
++            }
 +          } else {
 +            const uint64_t wt0 = mach_absolute_time();
-+            takeRange(first, last);
++            /* Enter WriteFlushGate BEFORE takeRange so blocked writers are always ordered ahead of flush. */
 +            beginWrite();
++            const int rslot = takeRange(first, last, true);
 +            ac->waited += mach_absolute_time() - wt0;
++            ac->rangeSlot = rslot;
 +            if (__atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) {
++              giveRangeSlot(rslot);
 +              endWrite();
-+              giveRange(first, last);
 +              __atomic_store_n(&ac->inUse, 0U, __ATOMIC_RELEASE);
 +            } else {
 +              auto writePreCb = [](void *p, int err) {
@@ -249,8 +323,9 @@
 +                  native_data_persist_state = 5;
 +                  __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
 +                }
++                self->giveRangeSlot(c->rangeSlot);
++                c->rangeSlot = -1;
 +                self->endWrite();
-+                self->giveRange(c->first, c->last);
 +              };
 +              auto writeCb = [](void *p, int err) {
 +                AsyncBioCtx *c = static_cast<AsyncBioCtx *>(p);
@@ -303,8 +378,8 @@
 +                }
 +              }
 +              if (arc == 0) return kIOReturnSuccess;
++              giveRangeSlot(rslot);
 +              endWrite();
-+              giveRange(first, last);
 +              __atomic_store_n(&ac->inUse, 0U, __ATOMIC_RELEASE);
 +            }
 +          }
@@ -314,50 +389,78 @@
      uint64_t done = 0, waited = gated - entered;
      const IOReturn result = directReadWrite(buffer, block * 512, bytes, &done, &waited);
      const uint64_t spent = mach_absolute_time() - entered;
-@@ -851,7 +1091,7 @@
+@@ -838,49 +1076,55 @@
+   // Fast zero-copy direct DMA path for page-aligned requests (eliminates stagePool lock + memcpy).
+   if ((offset & 4095) == 0 && (bytes & 4095) == 0 && bytes >= 4096) {
+     const uint32_t pages = static_cast<uint32_t>(bytes / 4096);
+     if (!write && &native_ufs_store_read_desc) {
++      const uint64_t rt0 = mach_absolute_time();
++      const int rslot = takeRange(first, last, false);
++      *waited += mach_absolute_time() - rt0;
+       bool allPresent = overlay.active && first + pages <= overlay.pages;
+       for (uint32_t i = 0; allPresent && i < pages; ++i) {
+         if (!overlay.has(first + i)) allPresent = false;
+       }
+       if (allPresent && native_ufs_store_read_desc(persist::pageBlock(overlay.pages, first), pages, buffer, 0)) {
+         __atomic_fetch_add(&native_data_persist_loaded, pages, __ATOMIC_RELAXED);
++        giveRangeSlot(rslot);
+         *actual = bytes;
+         return kIOReturnSuccess;
+       }
++      giveRangeSlot(rslot);
      } else if (write && &native_ufs_store_write_desc && overlay.active && !overlay.readOnly && first + pages <= overlay.pages) {
        const uint64_t wt0 = mach_absolute_time();
-       takeRange(first, last);
+-      takeRange(first, last);
 -      IORWLockRead(flushRw);
 +      beginWrite();
++      const int rslot = takeRange(first, last, true);
        *waited += mach_absolute_time() - wt0;
        if (native_ufs_store_write_desc(persist::pageBlock(overlay.pages, first), pages, buffer, 0, writeBack ? 1 : 0)) {
          StoreOps store; store.cached = writeBack;
-@@ -863,24 +1103,24 @@
+         BitCommit commit = {this, store};
+         const bool committed = commit(first, pages);
+         if (committed) {
+           *actual = bytes;
+           __atomic_fetch_add(&native_data_persist_writes, pages, __ATOMIC_RELAXED);
            __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
            native_data_persist_present = overlay.present;
            if (writeBack) { IOLockLock(bitLock); unflushed = true; armFlush(); IOLockUnlock(bitLock); }
 -          IORWLockUnlock(flushRw);
+-          giveRange(first, last);
++          giveRangeSlot(rslot);
 +          endWrite();
-           giveRange(first, last);
            return kIOReturnSuccess;
          }
          __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
          native_data_persist_state = 5;
          __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
 -        IORWLockUnlock(flushRw);
+-        giveRange(first, last);
++        giveRangeSlot(rslot);
 +        endWrite();
-         giveRange(first, last);
          return kIOReturnIOError;
        }
 -      IORWLockUnlock(flushRw);
+-      giveRange(first, last);
++      giveRangeSlot(rslot);
 +      endWrite();
-       giveRange(first, last);
      }
    }
    const uint64_t t0 = mach_absolute_time();
    uint8_t *buf = takeStage();
 -  if (write) { takeRange(first, last); IORWLockRead(flushRw); }
-+  if (write) { takeRange(first, last); beginWrite(); }
++  if (write) beginWrite();
++  const int rslot = takeRange(first, last, write);
    *waited += mach_absolute_time() - t0;
    StoreOps store; store.cached = writeBack;
    BitCommit commit = {this, store};
-@@ -912,7 +1152,7 @@
+@@ -912,7 +1152,8 @@
      // Write back: durable on the next synchronize, or on the idle timer.
      if (writeBack) { IOLockLock(bitLock); unflushed = true; armFlush(); IOLockUnlock(bitLock); }
    }
 -  if (write) { IORWLockUnlock(flushRw); giveRange(first, last); }
-+  if (write) { endWrite(); giveRange(first, last); }
++  giveRangeSlot(rslot);
++  if (write) endWrite();
    giveStage(buf);
    return *actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
  }

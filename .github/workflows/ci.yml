@@ -77,6 +77,7 @@ jobs:
           run_test test_nuwa_camera_wave2_host tests/test_nuwa_camera_wave2_host.c package/nuwa-usb-debug/NuwaAutotestCore.c -Ipackage/nuwa-usb-debug -std=c11
           run_test test_nuwa_baseband_phase2_host tests/test_nuwa_baseband_phase2_host.c -Ipackage/baseband -std=c11
           run_test test_nuwa_passcode_escape_host tests/test_nuwa_passcode_escape_host.c -Ipackage -std=c11
+          run_test test_nuwa_passcode_acm_host tests/test_nuwa_passcode_acm_host.c -Ipackage -std=c11
           python3 -m unittest scripts/tests/test_nuwa_net_log_objects.py
           rm -f /tmp/nuwa_ci_test
 
@@ -87,5 +88,5 @@ jobs:
           if git grep -nE '(-Wno-[a-z0-9-]+)' -- 'package/' 'tests/' 'scripts/' ':!scripts/build-nuwa-legacy-display-27.py'; then
             echo "Note: review any -Wno-* flags above."
           fi
-          ! git ls-files | grep -E '\.(img|bin|mbn|elf|ipsw|dmg|dylib)$'
+          ! git ls-files | grep -vE '^scripts/policies/ios-18\.6\.2-22G100/(OS|SystemOS)/(manifest\.header|trusted-key)\.bin$' | grep -E '\.(img|bin|mbn|elf|ipsw|dmg|dylib)$'
           echo "HYGIENE_OK"

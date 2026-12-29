@@ -235,9 +235,6 @@ static void rtcPersistThread(void *, wait_result_t) {
 	IOSleep(1500);
 
 	// 1. Boot-time restore if valid offset file exists
-	uint64_t bootNs = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &bootNs);
-	const uint64_t bootSec = bootNs / 1000000000ULL;
 	const uint32_t bootRaw = __atomic_load_n(&nuwa_rtc_raw, __ATOMIC_RELAXED);
 	if (__atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) > 0 && bootRaw > 0u) {
 		uint8_t rec[NUWA_RTC_RECORD_BYTES];
@@ -250,14 +247,16 @@ static void rtcPersistThread(void *, wait_result_t) {
 		}
 	}
 
-	// 2. Runtime monitor: detect wall-clock jumps >= 2s (Settings / NTP / rtc-set) and persist async
+	// 2. Runtime monitor: fast 2s check during first 30s, then 30s steady-state to avoid needless wakeups;
+	// re-sample hardware PMK8550 RTC so deep sleep does not drift monotonic delta.
+	uint32_t polls = 0u;
 	for (;;) {
-		IOSleep(2000);
-		if (__atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) <= 0 || bootRaw == 0u) continue;
-		uint64_t nowNs = 0;
-		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-		const uint64_t nowSec = nowNs / 1000000000ULL;
-		const uint32_t raw = bootRaw + static_cast<uint32_t>(nowSec > bootSec ? (nowSec - bootSec) : 0ULL);
+		IOSleep(polls < 15u ? 2000u : 30000u);
+		++polls;
+		samplePmk8550Rtc();
+		if (__atomic_load_n(&nuwa_rtc_status, __ATOMIC_RELAXED) <= 0) continue;
+		const uint32_t raw = __atomic_load_n(&nuwa_rtc_raw, __ATOMIC_RELAXED);
+		if (raw == 0u) continue;
 		clock_sec_t curSec = 0;
 		clock_usec_t curUsec = 0;
 		clock_get_calendar_microtime(&curSec, &curUsec);

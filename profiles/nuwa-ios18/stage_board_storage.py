@@ -148,7 +148,7 @@ def main() -> int:
         ctx.tree / 'drivers/RamBlock',
         BOARD_ROOT / 'patches/components/RamBlock-nuwa-auto-init.patch',
         'NativeRamBlock.cpp',
-        'persistent store initialised for this seed',
+        'kept foreign/non-blank store',
     )
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',
@@ -159,6 +159,10 @@ def main() -> int:
     shutil.copy2(
         BOARD_ROOT / 'package/nuwa-ramblock/NuwaDataDelta.h',
         ctx.tree / 'drivers/RamBlock/NuwaDataDelta.h',
+    )
+    shutil.copy2(
+        BOARD_ROOT / 'package/nuwa-ufs/NuwaUfsAsyncCore.h',
+        ctx.tree / 'drivers/RamBlock/NuwaUfsAsyncCore.h',
     )
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',

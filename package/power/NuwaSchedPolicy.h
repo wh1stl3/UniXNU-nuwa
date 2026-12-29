@@ -152,6 +152,9 @@ static inline bool nuwa_prime_should_override_hint(uint32_t hint_cpu,
     if (!burst_active && eff_pri < NUWA_SCHED_FG_PRI && role < 2u) {
         return true;
     }
+    if (gpu_lease && role < 3u) {
+        return true;
+    }
     return false;
 }
 
@@ -221,7 +224,8 @@ static inline int nuwa_sched_pick_p_idle_cpu(uint64_t idle_map,
         return -1;
     }
     const bool prime_idle = (idle_map & NUWA_CPU_PRIME_BIT) != 0ULL;
-    if (prime_idle &&
+    const bool prime_reserved = gpu_lease && role < 3u && other_online != 0ULL;
+    if (prime_idle && !prime_reserved &&
         nuwa_prime_dual_gate_pick(eff_pri, role, panel_dark, touch_boost, gpu_lease,
                                   compute_burst, bg_iso_en, true)) {
         return (int)NUWA_CPU_PRIME;
@@ -247,7 +251,8 @@ static inline int nuwa_sched_pick_p_idle_cpu(uint64_t idle_map,
 
     /* Only Prime 7 (or non-Gold) is idle. */
     if (prime_idle && other_online != 0ULL && eff_pri < NUWA_SCHED_RT_PRI) {
-        if (panel_dark || nuwa_prime_bg_blocked(eff_pri, bg_iso_en, touch_boost || gpu_lease || compute_burst)) {
+        const bool prime_reserved = gpu_lease && role < 3u;
+        if (panel_dark || prime_reserved || nuwa_prime_bg_blocked(eff_pri, bg_iso_en, touch_boost || gpu_lease || compute_burst)) {
             return -1;
         }
     }
