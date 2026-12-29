@@ -115,6 +115,8 @@ extern volatile int32_t nuwa_sensor_stats[16] __attribute__((weak_import));
 extern volatile int32_t nuwa_sensor_accel[3] __attribute__((weak_import));
 extern volatile int32_t nuwa_sensor_gyro[3] __attribute__((weak_import));
 extern volatile uint32_t nuwa_sensor_als __attribute__((weak_import));
+extern volatile int32_t nuwa_sensor_prox_state[4] __attribute__((weak_import));
+extern volatile uint32_t native_sensor_hid[5][5] __attribute__((weak_import));
 extern char nuwa_sensor_chip[64] __attribute__((weak_import));
 extern char nuwa_sensor_frpc_trace[2048] __attribute__((weak_import));
 void nuwa_cam_status_row(char *buf, size_t cap) __attribute__((weak_import));
@@ -1660,7 +1662,7 @@ static void dumpStatusToUsb() {
 		if (&nuwa_sensor_stats[0] != nullptr) {
 			char srow[240];
 			snprintf(srow, sizeof(srow),
-			         "SENS st=%d err=%d pers=%d/%d wr=0 rpc=%d/%d q190=%d fnd=%#x str=%#x acc=%d,%d,%d gyr=%d,%d,%d als=%u ori=%d/%d ov=%d chip=%s\r\n",
+			         "SENS st=%d err=%d pers=%d/%d wr=0 rpc=%d/%d q190=%d fnd=%#x str=%#x acc=%d,%d,%d gyr=%d,%d,%d als=%u ori=%d/%d ov=%d prox=%d/%d/%d/%d chip=%s\r\n",
 			         nuwa_sensor_stats[0], nuwa_sensor_stats[1],
 			         nuwa_sensor_stats[2], nuwa_sensor_stats[3],
 			         nuwa_sensor_stats[4], nuwa_sensor_stats[5],
@@ -1673,8 +1675,23 @@ static void dumpStatusToUsb() {
 			         (&nuwa_sensor_gyro[0] != nullptr ? nuwa_sensor_gyro[2] : 0),
 			         (&nuwa_sensor_als != nullptr ? nuwa_sensor_als : 0u),
 			         nuwa_sensor_stats[12], nuwa_sensor_stats[13], nuwa_sensor_stats[14],
+			         (&nuwa_sensor_prox_state[0] != nullptr ? nuwa_sensor_prox_state[0] : 0),
+			         (&nuwa_sensor_prox_state[0] != nullptr ? nuwa_sensor_prox_state[1] : 0),
+			         (&nuwa_sensor_prox_state[0] != nullptr ? nuwa_sensor_prox_state[2] : 0),
+			         (&nuwa_sensor_prox_state[0] != nullptr ? nuwa_sensor_prox_state[3] : 0),
 			         (&nuwa_sensor_chip[0] != nullptr && nuwa_sensor_chip[0] ? nuwa_sensor_chip : "-"));
 			logRingPush(srow, strlen(srow));
+		}
+		if (&native_sensor_hid[0][0] != nullptr) {
+			char hrow[180];
+			snprintf(hrow, sizeof(hrow),
+			         "SHID acc=%u/%u/%u/%u/%x gyr=%u/%u/%u/%u/%x ori=%u/%u/%u/%u/%x als=%u/%u/%u/%u/%x prox=%u/%u/%u/%u/%x\r\n",
+			         native_sensor_hid[0][0], native_sensor_hid[0][1], native_sensor_hid[0][2], native_sensor_hid[0][3], native_sensor_hid[0][4],
+			         native_sensor_hid[1][0], native_sensor_hid[1][1], native_sensor_hid[1][2], native_sensor_hid[1][3], native_sensor_hid[1][4],
+			         native_sensor_hid[2][0], native_sensor_hid[2][1], native_sensor_hid[2][2], native_sensor_hid[2][3], native_sensor_hid[2][4],
+			         native_sensor_hid[3][0], native_sensor_hid[3][1], native_sensor_hid[3][2], native_sensor_hid[3][3], native_sensor_hid[3][4],
+			         native_sensor_hid[4][0], native_sensor_hid[4][1], native_sensor_hid[4][2], native_sensor_hid[4][3], native_sensor_hid[4][4]);
+			logRingPush(hrow, strlen(hrow));
 		}
 		if (&native_adreno_fence_wait[0] != nullptr) {
 			char frow[160];

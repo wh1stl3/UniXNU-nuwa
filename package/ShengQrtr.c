@@ -104,11 +104,20 @@ static void linkReceive(void *context, const uint8_t *data, uint32_t length)
     counters();
 }
 
+static void sensor_port_noop(void *context, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length)
+{
+    (void)context; (void)q; (void)port; (void)node; (void)from; (void)data; (void)length;
+}
+
 void sheng_qrtr_start(void)
 {
     static const ShengAdspClient client = {linkState, linkReceive};
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
+    /* Pre-register sensor client ports before IPCRTR opens so runtime add_client never mutates local_count. */
+    for (uint32_t port = 0x4100u; port <= 0x4103u; ++port) {
+        (void)qcom_qrtr_add_service(&gQrtr, 0u, 0u, port, sensor_port_noop, NULL);
+    }
     gChannel = sheng_adsp_channel("IPCRTR", 2048, 12, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
 }
@@ -121,6 +130,13 @@ QcomQrtr *sheng_qrtr_get(void)
 int sheng_qrtr_add_client(uint32_t port, QcomQrtrReceive receive, void *context)
 {
     if (!gChannel || !receive) return -1;
+    for (unsigned i = 0; i < gQrtr.local_count; ++i) {
+        if (gQrtr.local[i].port == port) {
+            gQrtr.local[i].context = context;
+            __atomic_store_n(&gQrtr.local[i].receive, receive, __ATOMIC_RELEASE);
+            return 0;
+        }
+    }
     return qcom_qrtr_add_service(&gQrtr, 0u, 0u, port, receive, context);
 }
 

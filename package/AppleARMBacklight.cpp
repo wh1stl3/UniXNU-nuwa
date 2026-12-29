@@ -57,6 +57,7 @@ extern "C" void nuwa_gpu_display_power(bool on);
 extern "C" void nuwa_thermal_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_touch_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_sleep_on_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_sensors_display_power(int on) __attribute__((weak_import));
 extern "C" void nuwa_vblank_set_suspended(bool suspended) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
@@ -798,7 +799,8 @@ public:
         if (gPanel) {
             if (goal == 0) {
                 if (__atomic_exchange_n(&gDisplayPowered, false, __ATOMIC_ACQ_REL)) {
-                    /* Immediately arm tap-to-wake on display off instead of waiting 1.5s. */
+                    /* Immediately arm tap-to-wake and stop non-wakeup sensors 1.5s before PSCI mode=2. */
+                    if (&nuwa_sensors_display_power) nuwa_sensors_display_power(0);
                     if (&nuwa_touch_display_power) nuwa_touch_display_power(false);
                 }
             } else {
@@ -810,6 +812,7 @@ public:
                     if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);
                     if (&nuwa_touch_display_power) nuwa_touch_display_power(true);
                     if (&nuwa_sleep_on_display_power) nuwa_sleep_on_display_power(true);
+                    if (&nuwa_sensors_display_power) nuwa_sensors_display_power(1);
                     const uint64_t wakeTs = mach_continuous_time();
                     __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
                     setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);

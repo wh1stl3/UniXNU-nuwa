@@ -6,12 +6,23 @@
 //   Reads nuwa's stock ODM/vendor configs from the in-memory SSCPACK1 image generated at
 //   build time by scripts/prepare-nuwa-stock-sensors.py (zero vendor binaries in Git,
 //   zero writes to physical UFS persist).
-//   Once QRTR 0x190 (sns_client) comes UP, discovers accel / gyro / ambient_light via
-//   SUID lookup, streams accel+gyro (25 Hz) and als (on-change), feeds accel into
-//   SensorsOrient (SnoState), and exports telemetry to COM3/COM5 (`SENS` / `ADSP`).
+//
+// Wave 1 (#11 + #30):
+//   - Maps the 8 MiB FastRPC arena via IODeviceMemory::withRange(kIOMapAnywhere |
+//     kIOMapWriteCombineCache) and zeroes it with 8-byte volatile writes + dsb sy
+//     (never bzero/memset/DC ZVA on Device-GRE).
+//   - Single-threaded QRTR TX ownership: onSscPacket() (ADSP thread) only records
+//     discovered SUIDs/samples and wakes nuwa-sensors-rpc; all SSC enable/disable
+//     requests are sent from sensorWorker().
+//   - Clean screen-off stop / screen-on resume via NuwaSensorSleepPolicy.h so
+//     non-wakeup sensors (accel/gyro/als) stop before PSCI mode=2 (1500 ms early).
+//   - Adds TCS3720 proximity channel (SUID "proximity", SSC_MSG_PROXIMITY_EVENT 769 /
+//     RECURRENT 1031) gated by NuwaProxHidPolicy.h DetectionMode (NEAR=0x0440, FAR=0x0).
 //
 // Gated by boot-arg `sensors=0` to disable (default 1 when absent).
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -33,9 +44,11 @@ extern "C" {
 #include "SensorsFixed.h"
 #include "SensorsOrient.h"
 #include "NuwaStockSensors.h"
+#include "NuwaSensorSleepPolicy.h"
+#include "NuwaProxHidPolicy.h"
+#include "NuwaSensorHid.h"
 
 extern volatile int32_t native_adsp_stats[16];
-QcomQrtr *sheng_qrtr_get(void);
 int sheng_qrtr_add_client(uint32_t port, QcomQrtrReceive receive, void *context);
 int sheng_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
 int sheng_qrtr_find_service(uint32_t service, uint32_t *out_node, uint32_t *out_port);
@@ -47,17 +60,23 @@ void nuwa_fastrpc_set_state(void (*fn)(void *, int));
 // Telemetry read by NuwaUsbDebug (`SENS` row):
 // [0] stage (0 off, 1 rpc_ready, 2 fastrpc_attach, 3 rev_loop, 4 q190_up, 5 streaming, negative=err)
 // [1] err, [2] pack_ok, [3] pack_bytes, [4] fastrpc_rx/opens, [5] apps_std_calls,
-// [6] q190_up, [7] found_mask (b0=accel,b1=gyro,b2=als), [8] stream_mask,
+// [6] q190_up, [7] found_mask (b0=accel,b1=gyro,b2=als,b3=prox), [8] stream_mask,
 // [9] ev_accel, [10] ev_gyro, [11] ev_als, [12] orient_state, [13] orient_changes,
 // [14] rpc_missing, [15] persist_writes (ALWAYS 0)
 volatile int32_t nuwa_sensor_stats[16];
 volatile int32_t nuwa_sensor_accel[3];
 volatile int32_t nuwa_sensor_gyro[3];
 volatile uint32_t nuwa_sensor_als;
+// [0] near (0/1), [1] raw_adc, [2] detection_mode (0/1/2), [3] slp_off_count
+volatile int32_t nuwa_sensor_prox_state[4];
 char nuwa_sensor_chip[64];
 char nuwa_sensor_frpc_trace[2048];
 
 void nuwa_sensor_probe(void);
+void nuwa_sensors_display_power(int on);
+void nuwa_sensors_set_prox_mode(uint64_t mode);
+int nuwa_sensors_copy_prox_event(uint32_t type, uint16_t *mask_out, uint32_t *level_out);
+int nuwa_sensors_is_busy(void);
 }
 
 namespace {
@@ -76,21 +95,31 @@ static_assert((kArenaPa & kPageMask) == 0, "FastRPC arena PA must be 4 KiB align
 static_assert((SSR_ARENA_BYTES & (kFastRpcPage - 1u)) == 0, "FastRPC arena size must be 4 KiB aligned");
 static_assert((SSR_BOUNCE & (kFastRpcPage - 1u)) == 0, "FastRPC bounce size must be 4 KiB aligned");
 
-enum Kind { kAccel = 0, kGyro = 1, kAls = 2, kKindCount = 3 };
-const char *const kKindType[kKindCount] = {"accel", "gyro", "ambient_light"};
+enum Kind { kAccel = 0, kGyro = 1, kAls = 2, kProx = 3, kKindCount = 4 };
+static_assert(static_cast<unsigned>(kKindCount) == static_cast<unsigned>(NUWA_SNS_COUNT), "Kind matches NuwaSnsChannel");
+const char *const kKindType[kKindCount] = {"accel", "gyro", "ambient_light", "proximity"};
 
 SsrCore *gCore = nullptr;
 IOMemoryMap *gArenaMap = nullptr;
 volatile uint32_t gPending = 0u;
 volatile uint32_t gSnsUp = 0u;
 volatile uint32_t gFoundMask = 0u;
-volatile uint32_t gStreamMask = 0u;
+volatile uint32_t gDisplayOn = 1u;
+volatile uint32_t gProxModePending = 0u;
+volatile uint64_t gProxModeValue = 0u;
+volatile uint32_t gSnsCtrlDirty = 0u;
+volatile uint32_t gSleepOffCount = 0u;
+
 uint32_t gSnsNode = 0u, gSnsPort = 0u;
 SscSuid gSuid[kKindCount];
 SnoState gOrient;
 SfxAxes gAxes[3];
 uint16_t gTxn = 1u;
 uint32_t gSensorMode = 1u;
+
+NuwaSensorSleepState gSleep;
+NuwaProxState gProx;
+IOLock *gProxLock = nullptr;
 
 char gTraceBuf[2048];
 uint32_t gTraceLen = 0u;
@@ -99,6 +128,15 @@ static uint64_t nowMs(void *) {
     uint64_t ns = 0u;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000ULL;
+}
+
+static void zeroDevice(volatile void *base, size_t bytes) {
+    volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(base);
+    const size_t words = bytes / sizeof(uint64_t);
+    for (size_t i = 0; i < words; ++i) p[i] = 0ULL;
+    volatile uint8_t *tail = reinterpret_cast<volatile uint8_t *>(p + words);
+    for (size_t i = 0; i < (bytes & (sizeof(uint64_t) - 1u)); ++i) tail[i] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void wakeRpc() {
@@ -125,7 +163,16 @@ static int rpcSend(void *, const uint8_t *m, uint32_t n) {
     return (ch && m && n) ? (sheng_adsp_send(ch, m, n) ? -1 : 0) : -1;
 }
 
+static void reconcileStreams();
+
 static void rpcWait(void *, uint32_t ms) {
+    /* Run pending SSC enable/disable/sleep transitions on this single RPC thread immediately,
+     * even while ssr_core_step() stays blocked inside LISTENER_NEXT2. */
+    if (__atomic_load_n(&gSnsCtrlDirty, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gProxModePending, __ATOMIC_ACQUIRE)) {
+        reconcileStreams();
+    }
+    nuwa_sensor_hid_poll();
     if (__atomic_exchange_n(&gPending, 0u, __ATOMIC_SEQ_CST)) return;
     uint64_t deadline = 0u;
     clock_interval_to_deadline(ms ? ms : 1u, kMillisecondScale, &deadline);
@@ -136,6 +183,10 @@ static void rpcWait(void *, uint32_t ms) {
     }
     (void)thread_block(THREAD_CONTINUE_NULL);
     (void)__atomic_exchange_n(&gPending, 0u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gSnsCtrlDirty, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gProxModePending, __ATOMIC_ACQUIRE)) {
+        reconcileStreams();
+    }
 }
 
 static void rpcTrace(void *, const char *line) {
@@ -143,7 +194,6 @@ static void rpcTrace(void *, const char *line) {
     IOLog("%s\n", line);
     const size_t n = strlen(line);
     if (gTraceLen + n + 3u >= sizeof(gTraceBuf)) {
-        // Keep the latest ~1024 bytes so recent status/errors stay visible in COM adsp.
         const size_t keep = sizeof(gTraceBuf) / 2u;
         if (gTraceLen > keep) {
             memmove(gTraceBuf, gTraceBuf + (gTraceLen - keep), keep);
@@ -174,9 +224,9 @@ static void smmuWr(void *ctx, unsigned o, uint32_t v) {
 }
 
 static int rpcPrepare(void *) {
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kSmmuPhys, kSmmuSize, kIODirectionInOut);
-    IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : nullptr;
-    if (md) md->release();
+    IODeviceMemory *dm = IODeviceMemory::withRange(kSmmuPhys, kSmmuSize);
+    IOMemoryMap *map = dm ? dm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (dm) dm->release();
     if (!map) return -12;
     uint32_t mask = 0u;
     const char *why = "";
@@ -222,10 +272,12 @@ static void *rpcAlloc(void *, uint32_t bytes) {
     return bytes ? IOMallocZero(bytes) : nullptr;
 }
 
-static void sendSscReq(unsigned kind, const SscSuid *suid, uint32_t msgId, const uint8_t *pay, uint32_t payLen) {
-    if (!__atomic_load_n(&gSnsUp, __ATOMIC_ACQUIRE)) return;
+/* Called ONLY from sensorWorker() (single-threaded QRTR TX). */
+static void sendSscReq(unsigned kind, const SscSuid *suid, uint32_t msgId, uint32_t delivery,
+                       const uint8_t *pay, uint32_t payLen) {
+    if (!__atomic_load_n(&gSnsUp, __ATOMIC_ACQUIRE) || !suid) return;
     uint8_t reqPb[256];
-    const uint32_t rn = ssc_build_request(reqPb, sizeof(reqPb), suid, msgId, 0u, pay, payLen, -1);
+    const uint32_t rn = ssc_build_request(reqPb, sizeof(reqPb), suid, msgId, delivery, pay, payLen, -1);
     if (!rn) return;
     uint8_t qmi[320];
     const uint32_t qn = ssc_build_qmi_request(qmi, sizeof(qmi), gTxn++, reqPb, rn, -1);
@@ -233,6 +285,23 @@ static void sendSscReq(unsigned kind, const SscSuid *suid, uint32_t msgId, const
     (void)sheng_qrtr_send_data(kQrtrPortBase + kind, gSnsNode, gSnsPort, qmi, qn);
 }
 
+static void handleProxEvent(const uint8_t *payload, uint32_t length) {
+    SscProximityEvent pe;
+    if (ssc_parse_proximity_event(payload, length, &pe) != 0) return;
+    NuwaProxAction act = {};
+    if (gProxLock) IOLockLock(gProxLock);
+    nuwa_prox_on_ssc_sample(&gProx, pe.type, pe.raw_adc, &act);
+    nuwa_sensor_prox_state[0] = gProx.last_near;
+    nuwa_sensor_prox_state[1] = static_cast<int32_t>(gProx.last_raw_adc);
+    nuwa_sensor_prox_state[2] = static_cast<int32_t>(gProx.mode);
+    if (gProxLock) IOLockUnlock(gProxLock);
+    if (act.dispatch_now && &nuwa_sensor_hid_dispatch_proximity) {
+        nuwa_sensor_hid_dispatch_proximity(pe.type == SSC_PROXIMITY_NEAR ? 1 : 0,
+                                           static_cast<int32_t>(act.level));
+    }
+}
+
+/* Runs in ADSP GLINK RX callback thread: NEVER calls sheng_qrtr_send_data()! */
 static void onSscPacket(void *ctx, QcomQrtr *, uint32_t, uint32_t, uint32_t, const uint8_t *data, uint32_t length) {
     const unsigned kind = static_cast<unsigned>(reinterpret_cast<uintptr_t>(ctx));
     if (kind >= kKindCount) return;
@@ -254,20 +323,19 @@ static void onSscPacket(void *ctx, QcomQrtr *, uint32_t, uint32_t, uint32_t, con
             SscSuidEvent se;
             if (ssc_parse_suid_event(ev.payload, ev.length, &se) == 0 && se.count > 0u) {
                 gSuid[kind] = se.suid[0];
+                __asm__ volatile("dmb ishst" ::: "memory");
                 const uint32_t bit = 1u << kind;
                 if ((__atomic_fetch_or(&gFoundMask, bit, __ATOMIC_ACQ_REL) & bit) == 0u) {
-                    nuwa_sensor_stats[7] = static_cast<int32_t>(gFoundMask);
-                    if (kind == kAccel || kind == kGyro) {
-                        uint8_t cfg[32];
-                        const uint32_t cn = ssc_build_sensor_config(cfg, sizeof(cfg), sfx_float_from_ratio(25u, 1u));
-                        sendSscReq(kind, &gSuid[kind], SSC_MSG_SENSOR_CONFIG, cfg, cn);
-                    } else {
-                        sendSscReq(kind, &gSuid[kind], SSC_MSG_ON_CHANGE_CONFIG, nullptr, 0u);
-                    }
-                    __atomic_fetch_or(&gStreamMask, bit, __ATOMIC_RELEASE);
-                    nuwa_sensor_stats[8] = static_cast<int32_t>(gStreamMask);
-                    nuwa_sensor_stats[0] = 5;
+                    nuwa_sensor_stats[7] = static_cast<int32_t>(__atomic_load_n(&gFoundMask, __ATOMIC_ACQUIRE));
+                    __atomic_store_n(&gSnsCtrlDirty, 1u, __ATOMIC_RELEASE);
+                    wakeRpc();
                 }
+            }
+        } else if (kind == kProx &&
+                   (ev.msg_id == SSC_MSG_PROXIMITY_EVENT || ev.msg_id == SSC_MSG_PROXIMITY_RECURRENT)) {
+            if (nuwa_prox_should_route_769(1, evs.suid.low, evs.suid.high,
+                                           gSuid[kProx].low, gSuid[kProx].high)) {
+                handleProxEvent(ev.payload, ev.length);
             }
         } else if (ev.msg_id == SSC_MSG_SENSOR_EVENT) {
             SscSensorEvent se;
@@ -280,10 +348,16 @@ static void onSscPacket(void *ctx, QcomQrtr *, uint32_t, uint32_t, uint32_t, con
                 nuwa_sensor_accel[1] = mapped[1];
                 nuwa_sensor_accel[2] = mapped[2];
                 __atomic_add_fetch(&nuwa_sensor_stats[9], 1, __ATOMIC_RELAXED);
+                if (&nuwa_sensor_hid_dispatch_sample) {
+                    nuwa_sensor_hid_dispatch_sample(0u, mapped[0], mapped[1], mapped[2]);
+                }
                 const int next = sno_update(&gOrient, mapped[0], mapped[1], mapped[2], nowMs(nullptr));
                 if (next >= 0) {
                     nuwa_sensor_stats[12] = next;
                     __atomic_add_fetch(&nuwa_sensor_stats[13], 1, __ATOMIC_RELAXED);
+                    if (&nuwa_sensor_hid_dispatch_orientation) {
+                        nuwa_sensor_hid_dispatch_orientation(next);
+                    }
                 }
             } else if (kind == kGyro && se.count >= 3u) {
                 int32_t raw[3] = {sfx_fixed(se.data[0]), sfx_fixed(se.data[1]), sfx_fixed(se.data[2])};
@@ -293,12 +367,80 @@ static void onSscPacket(void *ctx, QcomQrtr *, uint32_t, uint32_t, uint32_t, con
                 nuwa_sensor_gyro[1] = mapped[1];
                 nuwa_sensor_gyro[2] = mapped[2];
                 __atomic_add_fetch(&nuwa_sensor_stats[10], 1, __ATOMIC_RELAXED);
+                if (&nuwa_sensor_hid_dispatch_sample) {
+                    nuwa_sensor_hid_dispatch_sample(1u, mapped[0], mapped[1], mapped[2]);
+                }
             } else if (kind == kAls && se.count >= 1u) {
-                nuwa_sensor_als = sfx_lux(se.data[0], 1000u);
+                const uint32_t lux = sfx_lux(se.data[0], 1000u);
+                nuwa_sensor_als = lux;
                 __atomic_add_fetch(&nuwa_sensor_stats[11], 1, __ATOMIC_RELAXED);
+                if (&nuwa_sensor_hid_dispatch_light) {
+                    nuwa_sensor_hid_dispatch_light(static_cast<int32_t>(lux));
+                }
             }
         }
     }
+}
+
+/* Single-threaded reconciliation of SSC subscriptions against sleep & prox policy. */
+static void reconcileStreams() {
+    if (!__atomic_load_n(&gSnsUp, __ATOMIC_ACQUIRE)) return;
+
+    if (__atomic_exchange_n(&gProxModePending, 0u, __ATOMIC_ACQ_REL)) {
+        const uint64_t val = __atomic_load_n(&gProxModeValue, __ATOMIC_ACQUIRE);
+        NuwaProxAction pact = {};
+        if (gProxLock) IOLockLock(gProxLock);
+        nuwa_prox_set_detection_mode(&gProx, val, &pact);
+        nuwa_sensor_prox_state[2] = static_cast<int32_t>(gProx.mode);
+        const int wanted = gProx.ssc_wanted;
+        if (gProxLock) IOLockUnlock(gProxLock);
+        gSleep.prox_wanted = wanted;
+        if (pact.dispatch_now && &nuwa_sensor_hid_dispatch_proximity) {
+            nuwa_sensor_hid_dispatch_proximity(pact.mask ? 1 : 0, static_cast<int32_t>(pact.level));
+        }
+    }
+
+    gSleep.q190_up = 1;
+    gSleep.display_on = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) ? 1 : 0;
+    gSleep.found_mask = __atomic_load_n(&gFoundMask, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gSnsCtrlDirty, 0u, __ATOMIC_RELEASE);
+
+    NuwaSensorSleepActions act;
+    nuwa_sns_sleep_recompute(&gSleep, &act);
+
+    for (unsigned k = 0; k < kKindCount; ++k) {
+        const uint32_t bit = 1u << k;
+        if (act.disable_mask & bit) {
+            sendSscReq(k, &gSuid[k], SSC_MSG_DISABLE_REQ, act.delivery[k], nullptr, 0u);
+            gSleep.active_mask &= ~bit;
+            if (k == kProx) {
+                if (gProxLock) IOLockLock(gProxLock);
+                gProx.ssc_active = 0;
+                if (gProxLock) IOLockUnlock(gProxLock);
+            }
+            if (!gSleep.display_on) {
+                nuwa_sensor_prox_state[3] = static_cast<int32_t>(__atomic_add_fetch(&gSleepOffCount, 1u, __ATOMIC_RELAXED));
+            }
+        }
+        if (act.enable_mask & bit) {
+            if (k == kAccel || k == kGyro) {
+                uint8_t cfg[32];
+                const uint32_t cn = ssc_build_sensor_config(cfg, sizeof(cfg), sfx_float_from_ratio(25u, 1u));
+                sendSscReq(k, &gSuid[k], SSC_MSG_SENSOR_CONFIG, act.delivery[k], cfg, cn);
+            } else {
+                sendSscReq(k, &gSuid[k], SSC_MSG_ON_CHANGE_CONFIG, act.delivery[k], nullptr, 0u);
+            }
+            gSleep.active_mask |= bit;
+            if (k == kProx) {
+                if (gProxLock) IOLockLock(gProxLock);
+                gProx.ssc_active = 1;
+                if (gProxLock) IOLockUnlock(gProxLock);
+            }
+            nuwa_sensor_stats[0] = 5;
+        }
+    }
+    nuwa_sensor_stats[7] = static_cast<int32_t>(gSleep.found_mask);
+    nuwa_sensor_stats[8] = static_cast<int32_t>(gSleep.active_mask);
 }
 
 static void startSscDiscovery() {
@@ -316,7 +458,7 @@ static void startSscDiscovery() {
         (void)sheng_qrtr_add_client(kQrtrPortBase + k, onSscPacket, reinterpret_cast<void *>(static_cast<uintptr_t>(k)));
         uint8_t pay[96];
         const uint32_t pn = ssc_build_suid_req(pay, sizeof(pay), kKindType[k], 1, 1);
-        sendSscReq(k, &lookupSuid, SSC_MSG_SUID_REQ, pay, pn);
+        sendSscReq(k, &lookupSuid, SSC_MSG_SUID_REQ, SSC_DELIVERY_NO_WAKEUP, pay, pn);
     }
 }
 
@@ -340,6 +482,13 @@ static void sensorWorker(void *, wait_result_t) {
     sfx_axes_identity(&gAxes[0]);
     sfx_axes_identity(&gAxes[1]);
     sfx_axes_identity(&gAxes[2]);
+    nuwa_sns_sleep_init(&gSleep, __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) ? 1 : 0);
+    unsigned proxAlways = 0u;
+    PE_parse_boot_argn("sensors-prox-always", &proxAlways, sizeof(proxAlways));
+    nuwa_prox_init(&gProx, proxAlways ? 1 : 0);
+    gSleep.prox_wanted = gProx.ssc_wanted;
+    gProxLock = IOLockAlloc();
+
     char axesArg[48] = {};
     if (PE_parse_boot_arg_str("nuwa-sensors-axes", axesArg, sizeof(axesArg))) {
         (void)sfx_axes_parse(axesArg, &gAxes[0], &gAxes[1], &gAxes[2]);
@@ -358,6 +507,7 @@ static void sensorWorker(void *, wait_result_t) {
         return;
     }
     startSscDiscovery();
+    reconcileStreams();
     if (gSensorMode < 2u) {
         thread_terminate(current_thread());
         return;
@@ -372,14 +522,18 @@ static void sensorWorker(void *, wait_result_t) {
         return;
     }
 
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kArenaPa, SSR_ARENA_BYTES, kIODirectionInOut);
-    gArenaMap = md ? md->map(kIOMapWriteCombineCache) : nullptr;
-    if (md) md->release();
+    IODeviceMemory *arenaDm = IODeviceMemory::withRange(kArenaPa, SSR_ARENA_BYTES);
+    gArenaMap = arenaDm ? arenaDm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    if (arenaDm) arenaDm->release();
     if (!gArenaMap) {
         nuwa_sensor_stats[1] = -12;
         thread_terminate(current_thread());
         return;
     }
+    /* Zero the entire 8 MiB FastRPC arena with volatile 64-bit stores + dsb sy
+     * (never bzero/memset/DC ZVA on Device-GRE memory). */
+    zeroDevice(reinterpret_cast<volatile void *>(gArenaMap->getVirtualAddress()), SSR_ARENA_BYTES);
+
     uint8_t *bounce = static_cast<uint8_t *>(IOMallocZero(SSR_BOUNCE));
     gCore = static_cast<SsrCore *>(IOMallocZero(sizeof(SsrCore)));
     if (!gCore || !bounce) {
@@ -414,15 +568,45 @@ static void sensorWorker(void *, wait_result_t) {
     for (;;) {
         publishRpcStats();
         startSscDiscovery();
+        reconcileStreams();
+        if (&nuwa_sensor_hid_poll) nuwa_sensor_hid_poll();
         if (!ssr_core_step(gCore)) break;
         publishRpcStats();
         startSscDiscovery();
+        reconcileStreams();
     }
     publishRpcStats();
     thread_terminate(current_thread());
 }
 
 } // namespace
+
+extern "C" void nuwa_sensors_display_power(int on) {
+    const uint32_t next = on ? 1u : 0u;
+    if (__atomic_exchange_n(&gDisplayOn, next, __ATOMIC_ACQ_REL) != next) {
+        __atomic_store_n(&gSnsCtrlDirty, 1u, __ATOMIC_RELEASE);
+        wakeRpc();
+    }
+}
+
+extern "C" void nuwa_sensors_set_prox_mode(uint64_t mode) {
+    __atomic_store_n(&gProxModeValue, mode, __ATOMIC_RELEASE);
+    __atomic_store_n(&gProxModePending, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSnsCtrlDirty, 1u, __ATOMIC_RELEASE);
+    wakeRpc();
+}
+
+extern "C" int nuwa_sensors_copy_prox_event(uint32_t type, uint16_t *mask_out, uint32_t *level_out) {
+    int ok = 0;
+    if (gProxLock) IOLockLock(gProxLock);
+    ok = nuwa_prox_copy_event(&gProx, type, mask_out, level_out);
+    if (gProxLock) IOLockUnlock(gProxLock);
+    return ok;
+}
+
+extern "C" int nuwa_sensors_is_busy(void) {
+    return nuwa_sns_sleep_is_busy(&gSleep) || __atomic_load_n(&gSnsCtrlDirty, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
 
 extern "C" void nuwa_sensor_probe(void) {
     static int started = 0;

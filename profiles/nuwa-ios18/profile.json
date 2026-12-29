@@ -535,6 +535,10 @@
           "kind": "source"
         },
         {
+          "path": "scripts/hid-event-22G100-d64ap.json",
+          "kind": "source"
+        },
+        {
           "path": "scripts/fileset-22G100-d64ap-symbols.json",
           "kind": "source"
         },

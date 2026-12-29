@@ -14,6 +14,8 @@
 #include <mach/mach_time.h>
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+extern "C" void nuwa_sensor_hid_static_init(void) __asm__("__GLOBAL__sub_I_NuwaSensorHid.cpp");
+extern "C" void nuwa_sensor_hid_set_provider(void *resource);
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" {
@@ -222,8 +224,12 @@ void native_hid_input_probe(void) {
         if(resource && sendHome==1 && native_hid_class_sizes[4]==208) {
             void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
             if(handle) {
-                native_hid_static_init();native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
+                native_hid_static_init();
+                nuwa_sensor_hid_static_init();
+                native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
                 if(!native_hid_input_meta_status) {
+                    resource->retain();
+                    nuwa_sensor_hid_set_provider(resource);
                     IOService *device=native_hid_input_allocate();
                     native_hid_input_object=(uintptr_t)device;
                     bool valid=device && device->metaCast("IOHIDDevice") && device->init();

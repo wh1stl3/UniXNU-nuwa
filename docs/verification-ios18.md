@@ -5,7 +5,7 @@
 ## 镜像与构建基线
 
 - 目标机型：Xiaomi 13 Pro (`nuwa` / `SM8550`)，OS：`ios-18.6.2-22G100`（`iPhone14,3` / `D64AP`），槽位：仅 `slot b`（`<nuwa-serial>`）
-- 当前干净镜像：`.cache/vendor_boot_ios18_final_clean.img`（`96 MiB`，SHA-256 `7a78977f622b523c8b10161580a49c1f181fe43f9baeaa31186ed85f3a401344`）
+- 当前干净镜像：`.cache/vendor_boot_ios18_w1_final.img`（`96 MiB`，SHA-256 `d43a8e672052791f17e69aa792dd933410f31005982596efd021eb189da0accd`）
 - GPU 加速栈：真 `arm64e` `NativeAdrenoMetal`（`6e484f5` + PR `#138` + 完整 7 站点 `0006` A740 `WMW+WFI`，`CDHash=486b121a23f25a751a79b175cefc8886016a2cfa`，`OVERLAY_OK entries=39 mach_o_cdhashes=12 air_cache=26234765`）
 
 ## 核心子系统基线
@@ -18,7 +18,8 @@
 | 内存与日志（`#32`/`#46`） | `MEM max=10170MB pg=4096/4096/4096 comp=2 kf=0x11060 cwp=0`；`NETLOG_SYSCTL PASS tcp/udp=0->1->1->0->0`、`klog tcp/udp=0`；`__ubsan_handle_` `0`、`tlbi rva*` `5`、LSE `2,595` | `device-verified` |
 | 触控/音频/马达 | `HID st=5 dp=1 poll=0 irq=1 cid=3640 ttw=2/0/6`（10 指+防误触+`10.0 pt` 键盘内缩）；DSP-bypass + `NuwaAudioGuard.h` `AUDIO st=60 rc=0 SPK amps=3 err=0`（`#1` 待实耳复核、`#2` 已闭环）；`HAPTICS st=3 err=0 flt=0` | `device-verified` |
 | 网络/蓝牙/视频 | `WIFI st=17 err=0`（`#36` 蓝点已闭环、`#15` 登录未闭环）、`BT st=2 drop=0`、`VPU st=6 state=2 err=0` | `device-verified` |
-| 深度睡眠与热稳态 | `final_clean` Boot 2 + 120s 熄屏：`SLEEP st=1 phase=1 entries=1 pwr_wakes=1 wifi_m3=0 usb_inh=1 asleep_ms=77206 spur=0 rc=0`、`BAT 100%/4467mV/ma=0`、`THERM 48.3/47.5/47.3°C`、`crashes=0`、`LAST_HANG none` | `device-verified` |
+| 传感器与接近（`#11`/`#30`） | `sensors=2` 默认开启：`SENS st=5 err=0 q190=1 fnd=0xf str=0x7 acc=832,-63100,-18437 gyr=-721,641,360 als=1 ori=1/1 chip=sscpack1`；熄屏 `NuwaSensorSleepPolicy.h` 干净停流（`str=0`）+ `armcpu_spi_park_to_boot(1)` 停泊 `spi_mask 0x1↔0x78`；`SHID acc=3/1104/0 gyr=3/1104/0 ori=3/1/0 als=3/0/1/9/e2 prox=3/0/1/1/e2`（5 路全挂 `IOHIDEventDriver`，`#30` 仅余 `qualifyDriver 0xE2`） | `device-verified` |
+| 深度睡眠与热稳态 | `w1_s2_r3` `SLEEP st=1 phase=1 entries=3 pwr_wakes=3 wifi_m3=0 usb_inh=3 asleep_ms=392464 spur=0 rc=0`、`PSCI mode=2 pd=122650 err=0`；`w1_final` 联合 `asleep_ms=220861 spur=0 rc=0`、`THERM 38.9°C`、`BAT 100%/4461mV/ma=0`、`crashes=0`、`LAST_HANG none` | `device-verified` |
 
 ## 4 轨 `NUWABIN1` 帧率基准（如实记录 `#43` 差距）
 
@@ -45,8 +46,8 @@
 
 - `y=1136` 仅覆盖滑块中段（满量程 `2047`）；`<3s` 唤醒 `slp=0/5/5/0 dbv=32/328 slp_err=0 cpy=0`、`>5s` 唤醒 `slp=0/6/6/0 dbv=32/328 slp_err=0 cpy=0`。
 
-## 主机 C 单测门禁（ASan+UBSan+`-Wall -Wextra -Werror`，`28/28` PASS + Python `5/5` OK）
+## 主机 C 单测门禁（ASan+UBSan+`-Wall -Wextra -Werror`，`29/29` PASS + Python `5/5` OK）
 
-- `tests/`（26 项）：`test_battery_wake_policy_host`、`test_nuwa_audio_guard_host`、`test_nuwa_audio_shutdown_host`、`test_nuwa_bt_sleep_policy_host`、`test_nuwa_button_core_host`、`test_nuwa_charge_policy_host`、`test_nuwa_cpumon_policy_host`、`test_nuwa_ftm5_irq_host`、`test_nuwa_gpu_ledger_host`、`test_nuwa_haptics_host`、`test_nuwa_rest_policy_host`、`test_nuwa_touch_edge_host`、`test_nuwa_wake_ramp_host`、`test_nuwa_backlight_curve_host`、`test_nuwa_power_opt_host`、`test_nuwa_wifi_scan_cursor_host`、`test_nuwa_ufs_async_host`、`test_nuwa_perf_thermal_policy_host`、`test_nuwa_sched_policy_host`、`test_nuwa_baseband_phase1_host`、`test_nuwa_boot_timing_host`、`test_nuwa_thermal_probe_host`、`test_nuwa_ufs_telemetry_host`、`test_nuwa_tlbirange_param_host`、`test_nuwa_pid1_trace_host`、`test_nuwa_net_log_sysctl_host`
+- `tests/`（27 项）：`test_battery_wake_policy_host`、`test_nuwa_audio_guard_host`、`test_nuwa_audio_shutdown_host`、`test_nuwa_bt_sleep_policy_host`、`test_nuwa_button_core_host`、`test_nuwa_charge_policy_host`、`test_nuwa_cpumon_policy_host`、`test_nuwa_ftm5_irq_host`、`test_nuwa_gpu_ledger_host`、`test_nuwa_haptics_host`、`test_nuwa_rest_policy_host`、`test_nuwa_touch_edge_host`、`test_nuwa_wake_ramp_host`、`test_nuwa_backlight_curve_host`、`test_nuwa_power_opt_host`、`test_nuwa_wifi_scan_cursor_host`、`test_nuwa_ufs_async_host`、`test_nuwa_perf_thermal_policy_host`、`test_nuwa_sched_policy_host`、`test_nuwa_baseband_phase1_host`、`test_nuwa_boot_timing_host`、`test_nuwa_thermal_probe_host`、`test_nuwa_ufs_telemetry_host`、`test_nuwa_tlbirange_param_host`、`test_nuwa_pid1_trace_host`、`test_nuwa_net_log_sysctl_host`、`test_nuwa_sensors_wave1_host`
 - `package/tests/`（2 项）：`test_nuwa_panel_ltpo_host`、`test_nuwa_ufs_window_host`
 - Python：`scripts/tests/test_nuwa_net_log_objects.py`（5/5 OK）

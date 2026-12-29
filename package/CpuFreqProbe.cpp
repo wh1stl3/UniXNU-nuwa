@@ -61,6 +61,7 @@ bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 extern volatile uint32_t armcpu_cpu_init_completed;
 extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
+extern int armcpu_spi_park_to_boot(int park) __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t nuwa_sched_diag[6] __attribute__((weak_import));
 
@@ -797,6 +798,7 @@ void governorThread(void *, wait_result_t) {
     bool haveLastValidTsnap = false;
     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0, psciStaticIdleNs = 0;
     int appliedPsciMode = -1;
+    bool spiParked = false;
     sheng_gold_shed_state goldShedSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
@@ -1210,20 +1212,30 @@ void governorThread(void *, wait_result_t) {
         fastPoll = displayOn && (heavyFraming || boost || busy[1] >= 400 || busy[2] >= 350);
         idlePoll = displayOn && !fastPoll && busy[0] < 200 &&
                    quietNs[1] >= 192000000ull && quietNs[2] >= 192000000ull;
-        /* Step 2: Keep PSCI in shallow WFI (mode=1) while bright and active/scrolling;
-         * switch to deep power-down (mode=2) only on screen-off or >= 2 s static idle. */
+        /* Wave 1 #11 Round 3: Always park peripheral SPIs (incl. ADSP IPCC SPI 229) onto CPU 0
+         * before allowing secondary cores into PSCI mode=2 power-down; reverse on wake. */
         if (gPsciActiveWfi && &armcpu_psci_idle_control) {
             if (!displayOn) {
                 psciStaticIdleNs = 2000000000ULL;
-            } else if (quietIdle && busy[1] < 250 && busy[2] < 250) {
-                psciStaticIdleNs += ns;
+                if (!spiParked && &armcpu_spi_park_to_boot) {
+                    armcpu_spi_park_to_boot(1);
+                    spiParked = true;
+                }
+                if (spiParked && appliedPsciMode != 2) {
+                    if (armcpu_psci_idle_control(1, 2) == 0) {
+                        appliedPsciMode = 2;
+                    }
+                }
             } else {
                 psciStaticIdleNs = 0;
-            }
-            const int wantPsciMode = (!displayOn || psciStaticIdleNs >= 2000000000ULL) ? 2 : 1;
-            if (wantPsciMode != appliedPsciMode) {
-                if (armcpu_psci_idle_control(1, wantPsciMode) == 0) {
-                    appliedPsciMode = wantPsciMode;
+                if (appliedPsciMode != 0) {
+                    if (armcpu_psci_idle_control(1, 0) == 0) {
+                        appliedPsciMode = 0;
+                    }
+                }
+                if (spiParked && &armcpu_spi_park_to_boot) {
+                    armcpu_spi_park_to_boot(0);
+                    spiParked = false;
                 }
             }
         }
@@ -1411,10 +1423,8 @@ extern "C" void nuwa_cpufreq_display_power(bool on) {
         __atomic_store_n(&nuwa_sched_compute_burst_until_ns, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&nuwa_wi_overrun_until_ns, 0ULL, __ATOMIC_RELEASE);
     }
-    if (on) {
-        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
-        thread_wakeup((event_t)&gGovWakeSeq);
-    }
+    __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gGovWakeSeq);
 }
 
 extern "C" void nuwa_cpufreq_wake(void) {

@@ -23,7 +23,8 @@ enum NuwaBusyKind {
     NUWA_BUSY_AUDIO   = 6,
     NUWA_BUSY_USB     = 7,
     NUWA_BUSY_UFS     = 8,
-    NUWA_BUSY_COUNT   = 9
+    NUWA_BUSY_SENSORS = 9,
+    NUWA_BUSY_COUNT   = 10
 };
 
 struct nuwa_rest_state {

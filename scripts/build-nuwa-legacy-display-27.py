@@ -880,16 +880,70 @@ hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
 hid_raw = (OUT / 'NativeHidInput.o').read_bytes()
 hid_found = object_symbols(hid_raw)
 hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
+# Wave 1 #30: compile NuwaSensorHid.cpp before generating hid-bindings.S so any
+# additional IOHIDDevice vtable slots (e.g. start/stop) also get verified trampolines.
+hid_event_path = abi_fixture('hid-event')
+hid_event = json.loads(hid_event_path.read_text()) if hid_event_path.is_file() else None
+HID_EVENT_HEADER = OUT / 'NuwaSensorEventAbi.h'
+hid_event_objects = []
+if hid_event:
+    require(hid_event.get('kernelcache_sha256') == hid_abi.get('kernelcache_sha256'),
+            'hid-event kernelcache pin matches hid-device')
+    ev_slide = int(hid_event.get('collection_slide', '0x0'), 16)
+    ev_driver_slots = [(int(t, 16) + ev_slide, int(d, 16)) for t, d in hid_event['driver_slots']]
+    ev_slot_count = int(hid_event['driver_slot_count'])
+    require(ev_slot_count == len(ev_driver_slots) == 220, 'hid-event driver slots')
+    require(all(d <= 0xffff for _, d in ev_driver_slots), 'hid-event slot diversity is 16-bit')
+    ev_methods = {k: int(v) for k, v in hid_event['driver_methods'].items()}
+    require(ev_methods == {'setProperties': 44, 'dispatchEvent': 198, 'copyEvent': 201},
+            'hid-event driver method slots')
+    ev_bindings = {n: int(v, 16) + ev_slide for n, v in hid_event['bindings'].items()}
+    for slot, name in ((44, '_nuwa_hid_driver_set_properties'), (198, '_nuwa_hid_driver_dispatch_event'),
+                       (201, '_nuwa_hid_driver_copy_event')):
+        require(ev_bindings.get(name) == ev_driver_slots[slot][0],
+                f'hid-event {name} matches driver slot {slot}')
+    tgt_rows = ',\n'.join(f'    {t:#x}ULL' for t, _ in ev_driver_slots)
+    div_rows = ',\n'.join(f'    {d:#x}u' for _, d in ev_driver_slots)
+    HID_EVENT_HEADER.write_text(
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n#pragma once\n#include <stdint.h>\n'
+        '#define NUWA_HID_EVENT_ABI 1\n'
+        f'static constexpr unsigned kNuwaDriverSlotCount = {ev_slot_count}u;\n'
+        f'static constexpr unsigned kNuwaDriverSetPropertiesSlot = {ev_methods["setProperties"]}u;\n'
+        f'static constexpr unsigned kNuwaDriverDispatchSlot = {ev_methods["dispatchEvent"]}u;\n'
+        f'static constexpr unsigned kNuwaDriverCopyEventSlot = {ev_methods["copyEvent"]}u;\n'
+        f'static constexpr uintptr_t kNuwaOriginalHidDriverVtable = {int(hid_event["driver_vtable"], 16) + ev_slide:#x}ULL;\n'
+        'static constexpr uintptr_t kNuwaDriverSlotTargets[kNuwaDriverSlotCount] = {\n' + tgt_rows + '\n};\n'
+        'static constexpr uint16_t kNuwaDriverSlotDiversities[kNuwaDriverSlotCount] = {\n' + div_rows + '\n};\n'
+    )
+    ev_text, ev_addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(ev_bindings.items()):
+        ev_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        ev_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (OUT / 'hid-event-bindings.S').write_text(ev_text)
+    (OUT / 'hid-event-addresses.S').write_text(ev_addresses)
+    for stem in ('hid-event-bindings', 'hid-event-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / f'{stem}.S', '-o', OUT / f'{stem}.o'])
+    hid_event_objects = [OUT / 'hid-event-bindings.o', OUT / 'hid-event-addresses.o']
+else:
+    HID_EVENT_HEADER.write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\n#pragma once\n#define NUWA_HID_EVENT_ABI 0\n')
+compile_c(KITS / 'sensors/NuwaSensorsHid.c', OUT / 'NuwaSensorsHid.o', extra=('-I', str(KITS / 'sensors')))
+compile_cpp(KITS / 'sensors/NuwaSensorHid.cpp', OUT / 'NuwaSensorHid.o',
+            extra=('-DNATIVE_HID_SOURCE_API=1', '-I', str(OUT), '-I', str(KITS / 'sensors')),
+            includes=('-I', str(hid_inc), '-idirafter', str(mac_kernel_hdrs)))
+sns_hid_raw = (OUT / 'NuwaSensorHid.o').read_bytes()
+sns_hid_found = object_symbols(sns_hid_raw)
+hid_objs = [(hid_raw, hid_found), (sns_hid_raw, sns_hid_found)]
 by_diversity = {}
 for i, (_, d) in enumerate(hid_slots):
     by_diversity.setdefault(d, []).append(i)
-vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
 slot_of = {}
-for vt_name in vtables:
-    for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
-        if entry and '11IOHIDDevice' in entry[0]:
-            require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: consistent slot')
-for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
+for obj_raw, obj_found in hid_objs:
+    for vt_name in [n for n, _, k in obj_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]:
+        for i, entry in enumerate(object_vtable(obj_raw, obj_found, vt_name, len(hid_slots))):
+            if entry and '11IOHIDDevice' in entry[0]:
+                require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: consistent slot')
+all_hid_undef = {n for _, obj_found in hid_objs for n, _, k in obj_found if k == 1 and '11IOHIDDevice' in n}
+for name in sorted(all_hid_undef - set(hid_bindings)):
     if name in slot_of:
         slot = slot_of[name]
     else:
@@ -898,14 +952,15 @@ for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in 
         slot = matches[0]
     require(slot not in hid_pure, f'{name}: concrete original slot')
     hid_bindings[name] = hid_slots[slot][0] + slide
-for vt_name in vtables:
-    entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
-    require(all(entries), f'{vt_name}: complete IOHIDDevice vtable')
-    for i, (name, word) in enumerate(entries):
-        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
-                f'{vt_name} slot {i} ({name}) diversity mismatch')
-        if '11IOHIDDevice' in name:
-            require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} binding mismatch')
+for obj_raw, obj_found in hid_objs:
+    for vt_name in [n for n, _, k in obj_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]:
+        entries = object_vtable(obj_raw, obj_found, vt_name, len(hid_slots))
+        require(all(entries), f'{vt_name}: complete IOHIDDevice vtable')
+        for i, (name, word) in enumerate(entries):
+            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
+                    f'{vt_name} slot {i} ({name}) diversity mismatch')
+            if '11IOHIDDevice' in name:
+                require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} binding mismatch')
 
 HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
 hid_text, hid_addresses = '.text\n.p2align 2\n', ''
@@ -921,6 +976,10 @@ for stem in ('hid-bindings', 'hid-addresses'):
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / f'{stem}.S', '-o', OUT / f'{stem}.o'])
 hid_late = OUT / 'NativeHidInput.late.o'
 _late_transform_macho(OUT / 'NativeHidInput.o', hid_late, '__GLOBAL__sub_I_NativeHidInput.cpp')
+
+nuwa_sensor_hid_late = OUT / 'NuwaSensorHid.late.o'
+_late_transform_macho(OUT / 'NuwaSensorHid.o', nuwa_sensor_hid_late, '__GLOBAL__sub_I_NuwaSensorHid.cpp')
+sensor_hid_objects = [nuwa_sensor_hid_late, OUT / 'NuwaSensorsHid.o', *hid_event_objects]
 
 # USB device & host mode: native SM8550 subclasses of AppleUSBXDCI & AppleUSBXHCI (USB 2.0 high-speed on nuwa).
 compile_c(ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c', OUT / 'Sm8550Gcc.o',
@@ -1138,6 +1197,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late,
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
+     *sensor_hid_objects,
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
      OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaCamSensorProbe.o', OUT / 'NuwaCameraProbe.o', camera_late, OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
 
@@ -1187,6 +1247,7 @@ sources = [
     KITS / 'KeyStoreProbe.cpp',
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     abi_fixture('hid-device'),
+    abi_fixture('hid-event'),
     hid_src,
     KITS / 'HidInputProbe.cpp',
     KITS / 'ButtonProbe.cpp',
@@ -1232,6 +1293,8 @@ sources = [
         'NuwaExt4Ro.c', 'NuwaExt4Ro.h', 'NuwaPersistOverlay.c', 'NuwaPersistOverlay.h',
         'SensorsPb.c', 'SensorsPb.h', 'SensorsSsc.c', 'SensorsSsc.h',
         'SensorsFixed.c', 'SensorsFixed.h', 'SensorsOrient.c', 'SensorsOrient.h',
+        'NuwaSensorSleepPolicy.h', 'NuwaProxHidPolicy.h',
+        'NuwaSensorsHid.c', 'NuwaSensorsHid.h', 'NuwaSensorHid.cpp', 'NuwaSensorHid.h',
         'NuwaSensorProbe.cpp',
     )),
     KITS / 'FatVolume.c',

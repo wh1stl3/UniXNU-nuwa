@@ -260,7 +260,7 @@ static int invoke(SsrCore *c, int kernel, uint32_t handle, uint32_t sc, const Ar
             continue;
         }
         if (__atomic_load_n(&c->link_changes, __ATOMIC_ACQUIRE) != c->seen_changes) return InvokeLink;
-        uint32_t ms = 1000;
+        uint32_t ms = (timeout_ms == 0u && !c->summary_due) ? 60000u : 1000u;
         const uint64_t waited = now(c) - since;
         if (timeout_ms) {
             if (waited >= timeout_ms) return InvokeTimeout;
