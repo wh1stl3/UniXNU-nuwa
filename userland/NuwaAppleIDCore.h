@@ -227,6 +227,25 @@ static inline bool nuwa_proc_is_icloud_align_client(const char *prog) {
            strcmp(prog, "com.apple.sbd") == 0;
 }
 
+static inline bool nuwa_header_should_strip_on_gsa(const char *key) {
+    if (!key || !key[0]) return false;
+    static const char *const kBaaPrefix = "x-apple-baa";
+    size_t plen = strlen(kBaaPrefix);
+    bool isBaa = true;
+    for (size_t i = 0; i < plen; ++i) {
+        if (!key[i] || nuwa_core_tolower(key[i]) != kBaaPrefix[i]) {
+            isBaa = false;
+            break;
+        }
+    }
+    if (isBaa) return true;
+    return nuwa_core_streq_ci(key, "x-apple-i-device-type") ||
+           nuwa_core_streq_ci(key, "x-mme-nas-e") ||
+           nuwa_core_streq_ci(key, "x-apple-i-srl-no") ||
+           nuwa_core_streq_ci(key, "x-apple-i-mlb") ||
+           nuwa_core_streq_ci(key, "x-apple-i-rom");
+}
+
 static inline bool nuwa_proc_is_ui_app(const char *prog) {
     if (!prog || !prog[0]) return false;
     static const char *const kUiApps[] = {

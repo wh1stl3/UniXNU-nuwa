@@ -118,6 +118,19 @@ static void test_host_and_proc_isolation(void) {
     assert(nuwa_host_is_icloud_content("cvws.icloud-content.com"));
     assert(!nuwa_host_is_icloud_content("evilicloud-content.com"));
 
+    assert(nuwa_header_should_strip_on_gsa("X-Apple-BAA-Cert"));
+    assert(nuwa_header_should_strip_on_gsa("x-apple-baa-sig"));
+    assert(nuwa_header_should_strip_on_gsa("X-Apple-I-Device-Type"));
+    assert(nuwa_header_should_strip_on_gsa("X-MMe-Nas-E"));
+    assert(nuwa_header_should_strip_on_gsa("X-Apple-I-SRL-NO"));
+    assert(nuwa_header_should_strip_on_gsa("X-Apple-I-MLB"));
+    assert(nuwa_header_should_strip_on_gsa("X-Apple-I-ROM"));
+    assert(!nuwa_header_should_strip_on_gsa("X-Apple-I-MD"));
+    assert(!nuwa_header_should_strip_on_gsa("X-Apple-I-MD-M"));
+    assert(!nuwa_header_should_strip_on_gsa("X-MMe-Client-Info"));
+    assert(!nuwa_header_should_strip_on_gsa(""));
+    assert(!nuwa_header_should_strip_on_gsa(NULL));
+
     assert(nuwa_host_is_gsa("gsa.apple.com", NULL));
     assert(nuwa_host_is_gsa("idmsa.apple.com", NULL));
     assert(nuwa_host_is_gsa("example.com", "https://example.com/grandslam/GsService2"));
