@@ -1,6 +1,6 @@
-# 2026-12-31 原生 16 KiB 暖态缓存基线、`kRequestSwapInfoA` 审计与 `NativeMetal` `0008` 暂存记录
+# 2026-12-31 原生 16 KiB 暖态缓存基线、`kRequestSwapInfoA` 审计与 `NativeMetal` `0008` A/B 验收
 
-> 本轮按用户指令在 `0008_gmem` 刷机前暂停收口；所有敏感标识统一使用 `<nuwa-serial>` / `<redacted>`，不含固件、二进制、真实序列号或实拍媒体。
+> 本轮所有敏感标识统一使用 `<nuwa-serial>` / `<redacted>`，不含固件、二进制、真实序列号或实拍媒体。
 
 ## 1. 范围锁定
 
@@ -39,11 +39,27 @@
   - `gpuaddon.bin`：`23,733,680 B`（`air-cache.nmpack=26,234,765 B`，`entries=40`，`mach_o_cdhashes=13`），`SHA-256=71d0a832a28b64c648dee39280ada823895288a97861e7ca99f67a9a4b0ea3f1`
   - `owner-trust.bundle`：`83,840 B`，`SHA-256=d876aa570650741a4fc7e0d4d5e593f57058928aa18d40173ac9235c863d8b32`
   - 更新文件：`profiles/nuwa-ios18/overlay-manifest.json`、`profiles/nuwa-ios18/profile.json`。
-- 已完成 `vendor_boot` 构建与暂存（`out/current -> .suite-klh98huj`）：
+- 已完成 `vendor_boot` 构建、暂存与 `nuwa` `slot b` 实机刷入（`out/current -> .suite-klh98huj`）：
   - `.cache/vendor_boot_ios18_16k_0008_gmem.img`：`100,663,296 B`，`SHA-256=4b15ea4d94e61a2e8d4266a55e72562b108b19587d1d5dddb6e3e5f4f783875d`。
-- **暂停点**：`0008_gmem` **尚未刷入 `nuwa` `slot b`，亦未执行凉态 4 轨 A/B 复测**，等待后续指令继续。
+  - 启动耗时 `23.9s` 上线 `COM5`，实拍核验 `1284×2856` 桌面清晰、零花屏/色偏。
+  - 首启核验：`ADDN files=40 wr=1 same=39 fail=0 err=0`、`MEM max=10154MB out=0MB ref=0 pg=16384/16384/16384`、`DPU9 reg=1 hbb=16 uerr=0 mix=0x102`、`PROF_UBWC mode=1 ready=1 flips=0 err=0 reg=0 hbb=16`、`DATA st=2 er=0`、`WIFI st=17 err=0`、`BT st=2`、`AUDIO st=60`、`SENS st=5 err=0`、`ACM st=1 kb=1/2 pw=0`、`METAL_CACHE_DENY_KLOG_HITS=0`、`LAST_HANG none`、`crashes=0`；重启后 `air-v3/` 与 `pso-v1/` 分片目录持久保留。
 
-## 5. `buildkit` `.git` 元数据导致缓存伪失效备注
+## 5. 凉态 4 轨 `NUWABIN1 REPEAT` A/B 对比（`warm_base` vs `0008_gmem` vs SD8G2 目标）
+
+> `0008_gmem` 起始温度 `THERM 48.7/47.5/48.1°C`（`COOL_TIMEOUT after 120s`，已接近 `<= 48°C` 阈值），与 `warm_base`（`47.1/46.7/47.7°C`）同温可比；下表 FPS / `1x%` / `p99` 取自 `REPEAT` 段，`slow` / `gpu_fence_late` 为整轨慢帧总数。
+
+| 轨道 | `warm_base` (`fix58_nmcache`) | **`0008_gmem`** | 变化 | SD8G2 目标 |
+| --- | ---: | ---: | ---: | --- |
+| `HOME_SWIPE10X` | `113.02 fps` / `1x=94.2%` / `p99=16.57 ms` / `slow=52` | **`115.72 fps` / `1x=96.4%` / `p99=16.54 ms` / `slow=41`** | **`+2.70 fps` (`+2.4%`)**, `slow -21.2%` | `>= 115 fps`, `1x >= 95%`, `p99 <= 16.7 ms` ✅ |
+| `CC_SWIPE` | `112.59 fps` / `1x=95.4%` / `p99=24.82 ms` / `slow=32` | **`114.22 fps` / `1x=97.1%` / `p99=16.58 ms` / `slow=19`** | **`+1.63 fps` (`+1.4%`)**, `slow -40.6%` | `>= 115 fps`, `1x >= 95%`, `p99 <= 16.7 ms`（`1x`/`p99` 已达标） |
+| `TODAY_VIEW` | `89.98 fps` / `1x=70.5%` / `p99=25.10 ms` / `slow=115` | **`104.42 fps` / `1x=92.3%` / `p99=41.29 ms` / `slow=35`** | **`+14.44 fps` (`+16.0%`)**, `slow -69.6%` | `avg 100–110 fps` ✅ |
+| `APP_LIBRARY` | `88.43 fps` / `1x=66.0%` / `p99=24.80 ms` / `slow=99` | **`104.32 fps` / `1x=86.4%` / `p99=24.79 ms` / `slow=47`** | **`+15.89 fps` (`+18.0%`)**, `slow -52.5%` | `avg 100–110 fps` ✅（`REPEAT max=24.80 ms`） |
+
+- `HOME_SWIPE10X` 第 4/6/8/10 段与 `CC_SWIPE` 第 3/5 段均达到 `121.1 fps` / `1x=100.0%`；全部剩余慢帧仍 100% 归因于 `gpu_fence_late`。
+- 测后 `PROF_GPU`: `opp=3 bw=2 cap=8 ifpc=1/2 fence=359/36/4121/4117`；`PROF_RECLAIM`: `calls=0 trig=0 throt=0`。
+- 测后稳态：`ADDN fail=0`、`DATA st=2 er=0`、`WIFI st=17 err=0`、`BT st=2`、`AUDIO st=60`、`ACM st=1 kb=1/2 pw=0`、`BAT 100% / 4474 mV / ma=635`、`THERM 50.3/49.5/50.1°C`（测后降温中）、`LAST_HANG none`、`crashes=0`。
+
+## 6. `buildkit` `.git` 元数据导致缓存伪失效备注
 
 - 本轮仅修改 `gpuaddon.bin` / `owner-trust.bundle`，且 `../UniXNU-sm8550-common` 与 `drivers/ShengHidInput` 工作区均干净无源码改动，但 `buildkit` 仍报：
   - `rebuild xnu-objects: input changed: sm8550 (f7c36c1b9699 -> c1981d33e144)`
@@ -51,10 +67,10 @@
   - `rebuild board-display: ... input changed: .../drivers/ShengHidInput (9a384c577a77 -> 24c92151afd0)`
 - 根因为 `buildkit/bk/key.py` 中 `input_digest()` 未跳过 `.git` 目录/子模块 `.git` 指针文件，叠加 `profile.json` 将整棵 `sm8550` 树作为 `xnu-headers`/`xnu-objects` 输入，导致本轮重跑了 `xnu-objects` → `xnu-headers` → `board-*` → `kernel-link` → `prelink` → `vendor_boot` 全链路（总耗时 15m4s）。建议在 `buildkit` 仓修复。
 
-## 6. 暂停前实机安全状态（`COM5` 只读核查）
+## 7. 收尾实机安全状态（`COM5` 只读核查）
 
-- 设备当前仍运行 `slot b` 的 `fix58_nmcache` 基线：
+- 设备当前运行 `slot b` 的 `0008_gmem`（`1284×2856`、`dpu-ubwc=1`）：
   - `ADDN files=40 wr=1 same=39 fail=0 err=0`、`DATA st=2 er=0`、`WIFI st=17 err=0`、`BT st=2`、`AUDIO st=60`、`SENS st=5 err=0`
   - `MEM max=10154MB out=0MB ref=0 pg=16384/16384/16384`、`DPU9 reg=1 hbb=16 uerr=0 mix=0x102`
-  - `ACM st=1 kb=1/2 pw=0`、`BAT pct=100% mv=4455 ma=19`、`THERM cpu=47.1C gpu=46.7C ddr=46.5C`、`SLEEP st=1 phase=1 entries=3 asleep_ms=66659`、`LAST_HANG none`
-- 已清理 `scratch/` 下全部 56 个临时 `.jpg`/`.mp4` 媒体文件（`REMAINING=0`）。
+  - `ACM st=1 kb=1/2 pw=0`、`BAT pct=100% mv=4474 ma=635`、`THERM cpu=50.3C gpu=49.5C ddr=50.1C`、`LAST_HANG none`、`crashes=0`
+- 已清理 `scratch/` 下全部临时 `.jpg`/`.mp4` 媒体文件（`REMAINING=0`）。
