@@ -2,13 +2,16 @@ diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
 index d0ae5c9..332e5e5 100644
 --- a/osfmk/arm/cpu_common.c
 +++ b/osfmk/arm/cpu_common.c
-@@ -879,7 +879,8 @@ assert_ml_cpu_signal_is_enabled(bool enabled)
+@@ -879,7 +879,10 @@ assert_ml_cpu_signal_is_enabled(bool enabled)
  {
  	if (enabled) {
  		assert((getCpuDatap()->cpu_signal & SIGPdisabled) == 0);
 -	} else {
+-		assert3u(getCpuDatap()->cpu_signal, ==, SIGPdisabled);
 +	} else if (os_atomic_load(&sheng_sigp_recovered, relaxed) == 0) {
-+		/* sheng (UniXNU): sheng_sigp_recover can enable a core that is on its way here, and a signal may then be pending. */
- 		assert3u(getCpuDatap()->cpu_signal, ==, SIGPdisabled);
++		/* nuwa/sheng (UniXNU): ArmCpu::initCPU() self-IPI may clear SIGPdisabled before
++		 * processor_cpu_reinit() asserts it is still set (early boot / reinit race). */
++		cpu_signal_t sig = getCpuDatap()->cpu_signal;
++		assert(sig == SIGPdisabled || sig == 0);
  	}
  }

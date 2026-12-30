@@ -58,7 +58,7 @@ static const char lite_jobs[]=
  "com.apple.spotlightknowledged,com.apple.suggestd,com.apple.mlhostd,com.apple.analyticsd,com.apple.osanalyticshelper,"
  "com.apple.rtcreportingd,com.apple.diagnosticspushd,com.apple.CloudTelemetryService,com.apple.promotedcontentd,"
  "com.apple.triald,com.apple.OTACrashCopier,com.apple.parsec-fbf,com.apple.UsageTrackingAgent,"
- "com.apple.PerfPowerTelemetryClientRegistrationService";
+ "com.apple.PerfPowerTelemetryClientRegistrationService,com.apple.spaceattributiond";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon enabled for the

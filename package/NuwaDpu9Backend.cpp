@@ -567,9 +567,15 @@ static void mapLayersToPanel(const Dpu9State &st, const native_dpu::LayerDesc *i
         out[i] = in[i];
         if (!scaleToPanel || !out[i].active) continue;
         auto &g = out[i].geom;
+        if (g.dx == 0u && g.dy == 0u && g.dw == st.topo.width && g.dh == st.topo.height) {
+            continue;
+        }
         if (g.dx == 0u && g.dy == 0u && g.dw == st.fbWidth && g.dh == st.fbHeight) {
             g.dw = st.topo.width;
             g.dh = st.topo.height;
+        } else if (g.dx + g.dw <= st.topo.width && g.dy + g.dh <= st.topo.height &&
+                   (g.dw > st.fbWidth || g.dh > st.fbHeight)) {
+            continue;
         } else {
             g.dx = uint32_t((uint64_t(g.dx) * st.topo.width) / st.fbWidth);
             g.dy = uint32_t((uint64_t(g.dy) * st.topo.height) / st.fbHeight);
@@ -1194,7 +1200,7 @@ void nuwa_dpu9_backend_probe(void) {
     if (!gUbwcLock) gUbwcLock = IOLockAlloc();
     unsigned ubwcMode = 1u;
     if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode))) {
-        if (ubwcMode > 2u) ubwcMode = 1u;
+        if (ubwcMode > 2u) ubwcMode = 2u;
     }
     __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
     if (!native_dpu_register_backend) {

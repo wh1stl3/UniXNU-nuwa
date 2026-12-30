@@ -1007,6 +1007,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaWifiOffloadPolicy.h",
+          "kind": "source"
+        },
+        {
           "path": "package/WifiScanResult.h",
           "kind": "source"
         },

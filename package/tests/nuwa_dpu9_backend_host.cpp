@@ -283,6 +283,41 @@ int main() {
         ops->stop(ops->context);
     }
 
-    std::printf("PASS: NuwaDpu9Backend host test (2-LM boot 1320x2934->1440x3200 preserve + NV12 split + UBWC 4.0 2-LM + 1-LM fallback + bk36 guard + linear PE_OVERRIDE)\n");
+    // F. 2-LM UBWC 4.0 with pre-mapped panel destination rect (1284x2856 -> 1440x3200, as flipScaled() passes).
+    // Regression guard for ubwc2 black screen where mapLayersToPanel() double-scaled 1440x3200 -> 1614x3585.
+    {
+        MockRegs mock;
+        resetCounters();
+        mock.mdss[kMdssUbwcDecHwVer] = 0x40030001u;
+        const uint32_t v0 = sm8550_dpu9::vigBase(0u);
+        const uint32_t v1 = sm8550_dpu9::vigBase(1u);
+        mock.mdp[v0 + sm8550_dpu9::kSsppSrcFormat] = 0x237ffu;
+        mock.mdp[v0 + sm8550_dpu9::kSsppSrcUnpackPat] = 0x03020001u;
+        gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mNow, mHbb, mBar};
+        assert(ops->start(ops->context, 1284u, 2856u, 120u));
+        gDpu9.topo = {1440u, 3200u, 2u};
+        gDpu9.liveSplit2Lm = true;
+        gDpu9.preservedBoot2Lm = false;
+        native_dpu::LayerDesc ubwcPreMapped{};
+        ubwcPreMapped.active = true;
+        ubwcPreMapped.format = native_dpu::kFmtBgra8;
+        ubwcPreMapped.stride = 5376u;
+        ubwcPreMapped.iova = 0x30000000u;
+        ubwcPreMapped.geom = {0, 0, 1284, 2856, 0, 0, 1440, 3200};
+        ubwcPreMapped.ubwc = {true, 102400u, 5376u, 128u, 102400u + 5376u * 2856u};
+        ubwcPreMapped.surface = {0x950000000ull, 0x950800000ull, 0x951000000ull, 0x30000000u, 4200u, 8u};
+        uint64_t hint = 0u;
+        assert(ops->canScanout(ops->context, &ubwcPreMapped, 1u));
+        assert(ops->present(ops->context, &ubwcPreMapped, 1u, false, &hint));
+        assert(native_dpu9_ubwc_diag[5] == 1u);
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcSize] == ((2856u << 16) | 642u));
+        assert(mock.mdp[v1 + sm8550_dpu9::kSsppSrcSize] == ((2856u << 16) | 642u));
+        assert(mock.mdp[v1 + sm8550_dpu9::kSsppSrcXy] == 642u);
+        assert(mock.mdp[v0 + kSsppSwPixExtC0Req] == ((2856u << 16) | 642u));
+        assert(mock.mdp[v1 + kSsppSwPixExtC0Req] == ((2856u << 16) | 642u));
+        ops->stop(ops->context);
+    }
+
+    std::printf("PASS: NuwaDpu9Backend host test (2-LM boot 1320x2934->1440x3200 preserve + NV12 split + UBWC 4.0 2-LM + 1-LM fallback + bk36 guard + linear PE_OVERRIDE + UBWC pre-mapped panel rect)\n");
     return 0;
 }

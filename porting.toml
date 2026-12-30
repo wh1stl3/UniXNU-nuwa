@@ -40,6 +40,13 @@ next_action = ["Keep porting.toml updated on each milestone commit."]
 
 [[area.evidence]]
 kind = "device"
+reference = "docs/2026-12-30-16k-ubwc-wifi-offload-opt-observation.md"
+command = "COM5 status && COM5 prof"
+revision = "74a45f22ff31d6e54d04dc378716e6dd83094f32"
+result = "Native 16 KiB CPU + 4 KiB SMMU ubwc5 on slot b (vendor_boot_ios18_16k_ubwc5.img, SHA-256 ac5adbe32fb696e4db707ca60d8d4b93881ce419dfaf60cf73847fccadbbb760): 2x consecutive clean cold boots (SIGP assert fix), crisp webcam-verified iOS 18.6.2 home screen, SPACEATTRIBUTION_KLOG_HITS=0, WifiNet HW checksum offload WIFI st=17 err=0, DPU9 reg=1 hbb=16 uerr=0 mix=0x102 (mapLayersToPanel fix, safe default dpu-ubwc=1), PROF_UBWC mode=1 ready=1 flips=0 err=0 reg=0 hbb=16, ADDN files=40 same=40 fail=0, DATA st=2 er=0, BT st=2, AUDIO st=60, ACM st=1 kb=1/2 pw=0, IOKIT busy=0, BAT 100%/4480mV/ma=646, THERM 48.3/46.7/47.7C, LAST_HANG none, crashes=0. Cool 4-track NUWABIN1 REPEAT: HOME_SWIPE10X 114.25 fps (1x=95.3%, slow=37), CC_SWIPE 114.46 fps (1x=96.2%, p99=16.56ms), TODAY_VIEW 95.54 fps (1x=81.7%), APP_LIBRARY 92.60 fps (1x=71.3%, ca_cpu_late=0)."
+
+[[area.evidence]]
+kind = "device"
 reference = "docs/2026-12-30-16k-dpu-ubwc-gpu-opt-observation.md"
 command = "COM5 status && COM5 prof"
 revision = "9213b11588a2a685963a17d0e56a89d154e4b6be"

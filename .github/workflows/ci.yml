@@ -85,6 +85,7 @@ jobs:
           run_test test_nuwa_metal_cache_policy_host tests/test_nuwa_metal_cache_policy_host.c -std=c11
           run_test test_nuwa_cpufreq_policy_host tests/test_nuwa_cpufreq_policy_host.c -std=c11
           run_test test_nuwa_wifi_scan_gen_host tests/test_nuwa_wifi_scan_gen_host.c -std=c11
+          run_test test_nuwa_wifi_offload_host tests/test_nuwa_wifi_offload_host.c -std=c11
           echo "=== test_nuwa_aks_keybag_host ==="
           if [ -d ../UniXNU/drivers/AppleKeyStoreState ]; then
             clang++ -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -std=c++17 -Ipackage -I../UniXNU/drivers/AppleKeyStoreState tests/test_nuwa_aks_keybag_host.cpp -o /tmp/nuwa_ci_test

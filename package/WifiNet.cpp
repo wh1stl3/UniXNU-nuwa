@@ -41,6 +41,7 @@ extern "C" {
 #include "WifiScanPolicy.h"
 #include "NuwaWifiScanCursor.h"
 #include "NuwaWifiScanGen.h"
+#include "NuwaWifiOffloadPolicy.h"
 #include "WifiProtocol.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
@@ -234,6 +235,7 @@ uint32_t gRxBatchSizes[7];   // batches of 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 6
 uint32_t gTxRefused;         // frames the module's transmit queue did not take
 // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
 bool gRxProfile;
+bool gHwCsum = true;
 struct { uint64_t alloc, copy, input; } gRxTime;
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
 int gAssocResult = kAssocPending;
@@ -654,7 +656,22 @@ void note_packet(void *context, size_t length, nw_packet_reader reader, bool out
     uint8_t frame[2000]; if (!reader(context, 0, frame, length)) note_frame(frame, length, out);
   } else note_frame(header, peek, out);
 }
-void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
+void apply_rx_csum(mbuf_t m, const uint8_t *frame, size_t held, size_t length, uint32_t csum_flags) {
+  switch (nuwa_wifi_rx_csum_classify(gHwCsum, frame, held, length, csum_flags)) {
+    case NUWA_RX_CSUM_IPV4_L4_GOOD:
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD | MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+      break;
+    case NUWA_RX_CSUM_IPV4_ONLY:
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD, 0u);
+      break;
+    case NUWA_RX_CSUM_IPV6_L4_GOOD:
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+      break;
+    default:
+      break;
+  }
+}
+void on_rx_packet_ex(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags) {
 #if SHENG_WIFI_ETHERNET
   if (!gIf) gIf = sheng_ethernet_ifnet();
 #endif
@@ -698,6 +715,7 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  apply_rx_csum(m, frame, held, length, csum_flags);
 #if !SHENG_WIFI_ETHERNET
   bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
 #endif
@@ -708,9 +726,10 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   if (length >= 128) __atomic_store_n(&gLastDataTrafficMs, continuous_ms(), __ATOMIC_RELAXED);
   if (gRxPendingPackets >= 64) flush_rx();
 }
+void on_rx_packet(void *context, size_t length, nw_packet_reader reader) { on_rx_packet_ex(context, length, reader, 0u); }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
-void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t *>(eth), length, flat_read); }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, nullptr };
+void on_rx(const uint8_t *eth, size_t length) { on_rx_packet_ex(const_cast<uint8_t *>(eth), length, flat_read, 0u); }
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, on_rx_packet_ex };
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
@@ -724,11 +743,25 @@ errno_t if_output(ifnet_t, mbuf_t m) {
 #if !SHENG_WIFI_ETHERNET
     if (gIf) bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0);
 #endif
+    uint32_t csumFlags = 0u;
+    if (gHwCsum) {
+      mbuf_csum_request_flags_t req = 0;
+      uint32_t val = 0;
+      mbuf_get_csum_requested(m, &req, &val);
+      csumFlags = nuwa_wifi_tx_csum_flags(true,
+          (req & MBUF_CSUM_REQ_TCP) != 0,
+          (req & MBUF_CSUM_REQ_UDP) != 0,
+          (req & MBUF_CSUM_REQ_TCPIPV6) != 0,
+          (req & MBUF_CSUM_REQ_UDPIPV6) != 0);
+    }
+    int wakeNeeded = 0;
     // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
-    if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
+    if (nw_wifi_tx_packet_ex(m, length, mbuf_read, mbuf_release, csumFlags, &wakeNeeded)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
     else {
       if (length >= 128) __atomic_store_n(&gLastDataTrafficMs, continuous_ms(), __ATOMIC_RELAXED);
-      ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;
+      ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0);
+      if (wakeNeeded) sheng_wifi_wake();
+      return 0;
     }
   }
   mbuf_freem(m);
@@ -1819,6 +1852,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   gScanCursorLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
   nuwa_scan_cursor_init(&gScanCursorTable);
   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
+  { uint32_t hwCsum = 1; PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum); gHwCsum = hwCsum != 0; }
 #if SHENG_WIFI_ETHERNET
   (void)if_event_stub;
   // ShengEthernet starts with the late probes, long before the module's firmware is up; it is waited for a little all the same.
@@ -1856,6 +1890,9 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   if (e || !ifp) { log(3, "wifi-net: ifnet allocation failed: %d", e); return; }
   ifnet_set_mtu(ifp, 1500); ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff); ifnet_set_baudrate(ifp, 54000000ULL);
   ifnet_set_hdrlen(ifp, 14); ifnet_set_addrlen(ifp, 6); ifnet_set_eflags(ifp, IFEF_ENQUEUE_MULTI, IFEF_ENQUEUE_MULTI);
+  if (gHwCsum) {
+    (void)ifnet_set_offload(ifp, IFNET_CSUM_TCP | IFNET_CSUM_UDP | IFNET_CSUM_TCPIPV6 | IFNET_CSUM_UDPIPV6);
+  }
   e = ifnet_attach(ifp, nullptr);
   if (e) { log(3, "wifi-net: ifnet attach failed: %d", e); ifnet_release(ifp); return; }
   ifnet_set_lladdr(ifp, mac, 6);
