@@ -438,7 +438,7 @@ static void btBringupThread(void *, wait_result_t) {
 	const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
 	                          static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
 	                          static_cast<IOOptionBits>(kIOMemoryMapperNone);
-	gBt.dma = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kDmaBytes, 4096u);
+	gBt.dma = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kDmaBytes, PAGE_SIZE);
 	if (!gBt.dma) {
 		gBt.err = -ENOMEM;
 		gBt.stage = 99u;

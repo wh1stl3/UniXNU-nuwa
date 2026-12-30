@@ -22,6 +22,10 @@ extern "C" {
 #define QCOM_TFTP_TRANSFER_SLOTS     8u
 #define QCOM_TFTP_DEFAULT_BLKSIZE    512u
 #define QCOM_TFTP_MAX_BLKSIZE        4096u
+#define QCOM_TFTP_DEFAULT_TIMEOUTMS  1000u
+#define QCOM_TFTP_MAX_TIMEOUTMS      255000u
+#define QCOM_TFTP_MAX_RSIZE          (100u << 20)
+#define QCOM_TFTP_WINDOW             1u
 
 enum {
     QCOM_TFTP_RRQ   = 1u,
@@ -36,7 +40,7 @@ struct qcom_tftp_transfer {
     uint8_t active, is_write, is_rw_overlay, sent_oack, eof;
     uint16_t block;
     uint32_t local_port, peer_node, peer_port;
-    uint32_t blksize, file_size, offset;
+    uint32_t blksize, file_size, offset, seek, limit, wsize, timeoutms, blocks;
     char path[192];
 };
 

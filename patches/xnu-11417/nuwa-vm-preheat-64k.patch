@@ -4,12 +4,16 @@
 
 --- a/osfmk/vm/vm_object.c
 +++ b/osfmk/vm/vm_object.c
-@@ -6685,7 +6685,7 @@
+@@ -6685,7 +6685,11 @@
  #else /* !XNU_TARGET_OS_OSX */
  unsigned int preheat_max_bytes = MAX_UPL_TRANSFER_BYTES;
  #endif /* !XNU_TARGET_OS_OSX */
 -unsigned int preheat_min_bytes = (1024 * 32);
++#if !defined(__ARM_16K_PG__)
 +TUNABLE_WRITEABLE(unsigned int, preheat_min_bytes, "nuwa-preheat-min", 1024 * 64);
++#else
++TUNABLE_WRITEABLE(unsigned int, preheat_min_bytes, "nuwa-preheat-min", 1024 * 32);
++#endif
  
  
  __private_extern__ void

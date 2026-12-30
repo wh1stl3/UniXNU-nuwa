@@ -389,7 +389,7 @@ bool ensureCamDmaReady() {
         gCamDmaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-            kCamDmaBytes, 0xFFFFFFFFFFULL);
+            kCamDmaBytes, 0xFFFFFFFFFFULL & ~static_cast<uint64_t>(PAGE_MASK));
         if (!gCamDmaBuf) return false;
         if (gCamDmaBuf->prepare() != kIOReturnSuccess) {
             gCamDmaBuf->release();

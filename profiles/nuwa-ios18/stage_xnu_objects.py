@@ -25,7 +25,7 @@ def main() -> int:
                           'except (OSError, EOFError, http.client.HTTPException) as error:')
                  .replace('for attempt in range(3):', 'for attempt in range(6):')
                  .replace('if attempt == 2:', 'if attempt == 5:')
-                 .replace('max_workers=4', 'max_workers=1'))
+                 .replace('max_workers=4', 'max_workers=8'))
         if ptxt2 != ptxt:
             prep.write_text(ptxt2)
     env['UNIXNU_PATCH_LIST'] = str(ux_patches.prepare(ctx, modules, env=env))

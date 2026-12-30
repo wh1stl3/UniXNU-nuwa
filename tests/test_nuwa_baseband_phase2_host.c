@@ -353,14 +353,26 @@ static void test_tftp_ram_overlay_and_candidates(void) {
         '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'o', 'p', 't', '.', 'b', 'i', 'n', 0,
         'o', 'c', 't', 'e', 't', 0,
         'b', 'l', 'k', 's', 'i', 'z', 'e', 0, '1', '0', '2', '4', 0,
+        't', 'i', 'm', 'e', 'o', 'u', 't', 'm', 's', 0, '2', '5', '0', '0', 0,
         't', 's', 'i', 'z', 'e', 0, '0', 0,
-        'R', 'S', 'I', 'Z', 'E', 0, '0', 0,
+        'R', 'S', 'I', 'Z', 'E', 0, '3', 0,
+        'S', 'E', 'E', 'K', 0, '1', 0,
         'W', 'S', 'I', 'Z', 'E', 0, '4', 0
     };
     qcom_tftp_receive(&st, 0x4003u, 2u, 0x5031u, rrq_opt, (uint32_t)sizeof(rrq_opt));
     assert(tc.last_op == QCOM_TFTP_OACK);
-    const char *expected_roack = "blksize\0""1024\0""tsize\0""5\0""rsize\0""5\0""wsize\0""1\0";
-    assert(tc.last_len == 2u + 37u && memcmp(tc.last_pkt + 2u, expected_roack, 37u) == 0);
+    /* Standard RFSA order: blksize, timeoutms, tsize (=5), wsize (=1), rsize (=3), seek (=1). */
+    const char *expected_roack = "blksize\0""1024\0""timeoutms\0""2500\0""tsize\0""5\0""wsize\0""1\0""rsize\0""3\0""seek\0""1\0";
+    assert(tc.last_len == 2u + 59u && memcmp(tc.last_pkt + 2u, expected_roack, 59u) == 0);
+    /* ACK 0 must emit DATA block 1 with bytes [1..3] ("234"), truncated by rsize=3 and seek=1. */
+    uint32_t rrq_port = tc.last_local_port;
+    const uint8_t ack0[] = { 0, QCOM_TFTP_ACK, 0, 0 };
+    qcom_tftp_receive(&st, rrq_port, 2u, 0x5031u, ack0, (uint32_t)sizeof(ack0));
+    assert(tc.last_op == QCOM_TFTP_DATA && tc.last_blk == 1u);
+    assert(tc.last_len == 4u + 3u && memcmp(tc.last_pkt + 4u, "234", 3u) == 0);
+    /* Re-issuing RRQ from same (peer_node, peer_port) must reclaim the exact same slot. */
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5031u, rrq_opt, (uint32_t)sizeof(rrq_opt));
+    assert(tc.last_op == QCOM_TFTP_OACK && tc.last_local_port == rrq_port);
     nuwa_tftp_ram_destroy(&tc.ov);
 }
 

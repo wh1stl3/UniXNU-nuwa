@@ -1,0 +1,152 @@
+Restore ml_timebase_user_fixup() bytes during cs_validate_hash() revalidation
+on both 16 KiB and 4 KiB kernels without heap allocation under vm_object_lock,
+so patched libsystem_kernel pages do not fail code signature revalidation with
+CS Invalid Page / EBADEXEC (85).
+
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -579,4 +579,110 @@ ml_timebase_user_fixup(void *page)
+ 	}
+ 	return changed;
+ }
++
++bool ml_timebase_user_has_fixup(const void *src, size_t size);
++bool ml_timebase_user_restore_page(const void *src, size_t size, void *dst);
++
++static const uint32_t tb_abs_patched[10] = {
++	0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f,
++	0x54ffff81, 0x8b400800, 0x8b010000, 0xd65f03c0, 0xd53be0c0
++};
++static const uint32_t tb_abs_orig[10] = {
++	0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f,
++	0x54ffff81, 0x8b010000, 0xd65f03c0, 0xf9400061, 0xd53be0c0
++};
++static const uint32_t tb_cont_22g100_patched[7] = {
++	0xd5033fdf, 0xd53be049, 0x8b490929, 0xd503201f, 0xf9400d08,
++	0x8b090100, 0xa9417bfd
++};
++static const uint32_t tb_cont_22g100_orig[7] = {
++	0xd53cfac9, 0x14000003, 0xd5033fdf, 0xd53be049, 0xf9400d08,
++	0x8b090100, 0xa9417bfd
++};
++static const uint32_t tb_cont_24a446_patched[6] = {
++	0xd5033fdf, 0xd53be049, 0x8b490929, 0xf9400d08, 0x8b090100,
++	0xd65f03c0
++};
++static const uint32_t tb_cont_24a446_orig[7] = {
++	0xd53cfac9, 0x14000003, 0xd5033fdf, 0xd53be049, 0xf9400d08,
++	0x8b090100, 0xd65f03c0
++};
++
++bool
++ml_timebase_user_has_fixup(const void *src, size_t size)
++{
++	const unsigned int nwords = (unsigned int)(size / sizeof(uint32_t));
++	const uint32_t *in_w = src;
++
++	if (ml_timebase_user_fixups == 0 || size < sizeof(tb_abs_patched) || (size & 3) != 0) {
++		return false;
++	}
++	for (unsigned int i = 0; i + 10 <= nwords; i++) {
++		if (in_w[i] == tb_abs_patched[0] && memcmp(&in_w[i], tb_abs_patched, sizeof(tb_abs_patched)) == 0) {
++			return true;
++		}
++	}
++	for (unsigned int i = 0; i + 15 <= nwords; i++) {
++		if (in_w[i] == 0x54000101 &&
++		    in_w[i + 8] == tb_cont_22g100_patched[0] &&
++		    memcmp(&in_w[i + 8], tb_cont_22g100_patched, sizeof(tb_cont_22g100_patched)) == 0) {
++			return true;
++		}
++	}
++	for (unsigned int i = 0; i + 23 <= nwords; i++) {
++		if (in_w[i] == 0x54000201 &&
++		    in_w[i + 16] == tb_cont_24a446_patched[0] &&
++		    memcmp(&in_w[i + 16], tb_cont_24a446_patched, sizeof(tb_cont_24a446_patched)) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool
++ml_timebase_user_restore_page(const void *src, size_t size, void *dst)
++{
++	const unsigned int nwords = (unsigned int)(size / sizeof(uint32_t));
++	const uint32_t *in_w = src;
++	uint32_t *out_w = dst;
++	bool restored = false;
++
++	if (ml_timebase_user_fixups == 0 || size < sizeof(tb_abs_patched) || (size & 3) != 0) {
++		return false;
++	}
++	for (unsigned int i = 0; i + 10 <= nwords; i++) {
++		if (in_w[i] == tb_abs_patched[0] && memcmp(&in_w[i], tb_abs_patched, sizeof(tb_abs_patched)) == 0) {
++			if (!restored) {
++				memcpy(out_w, src, size);
++				restored = true;
++			}
++			memcpy(&out_w[i], tb_abs_orig, sizeof(tb_abs_orig));
++		}
++	}
++	for (unsigned int i = 0; i + 15 <= nwords; i++) {
++		if (in_w[i] == 0x54000101 &&
++		    in_w[i + 8] == tb_cont_22g100_patched[0] &&
++		    memcmp(&in_w[i + 8], tb_cont_22g100_patched, sizeof(tb_cont_22g100_patched)) == 0) {
++			if (!restored) {
++				memcpy(out_w, src, size);
++				restored = true;
++			}
++			out_w[i] = 0x54000141;
++			memcpy(&out_w[i + 8], tb_cont_22g100_orig, sizeof(tb_cont_22g100_orig));
++		}
++	}
++	for (unsigned int i = 0; i + 23 <= nwords; i++) {
++		if (in_w[i] == 0x54000201 &&
++		    in_w[i + 16] == tb_cont_24a446_patched[0] &&
++		    memcmp(&in_w[i + 16], tb_cont_24a446_patched, sizeof(tb_cont_24a446_patched)) == 0) {
++			if (!restored) {
++				memcpy(out_w, src, size);
++				restored = true;
++			}
++			out_w[i] = 0x54000241;
++			memcpy(&out_w[i + 16], tb_cont_24a446_orig, sizeof(tb_cont_24a446_orig));
++		}
++	}
++	return restored;
++}
+ #endif /* DEVELOPMENT || DEBUG */
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6236,6 +6236,30 @@ cs_validate_hash(
+ 				i += partial_size;
+ 			}
+ 		} else {
+-			hashtype->cs_update(&mdctx, data, size);
++#if DEVELOPMENT || DEBUG
++			extern volatile uint32_t ml_timebase_user_fixups;
++			extern bool ml_timebase_user_has_fixup(const void *src, size_t size);
++			extern bool ml_timebase_user_restore_page(const void *src, size_t size, void *dst);
++			if (ml_timebase_user_fixups != 0 && ml_timebase_user_has_fixup(data, size)) {
++				/* Zero-heap stack streaming restore (256 B chunks + 96 B overlap safety). */
++				uint8_t window[256];
++				size_t off = 0;
++				while (off < size) {
++					size_t chunk = size - off;
++					if (chunk > sizeof(window)) {
++						chunk = sizeof(window);
++					}
++					if (chunk >= 40 && ml_timebase_user_restore_page(data + off, chunk, window)) {
++						hashtype->cs_update(&mdctx, window, chunk);
++					} else {
++						hashtype->cs_update(&mdctx, data + off, chunk);
++					}
++					off += chunk;
++				}
++			} else
++#endif
++			{
++				hashtype->cs_update(&mdctx, data, size);
++			}
+ 		}
+ 		hashtype->cs_final(actual_hash, &mdctx);

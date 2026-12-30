@@ -26,7 +26,7 @@ jobs:
           ref: main
           path: UniXNU
 
-      - name: Install clang and python
+      - name: Install clang, clang++, and python
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang python3
@@ -79,6 +79,15 @@ jobs:
           run_test test_nuwa_passcode_escape_host tests/test_nuwa_passcode_escape_host.c -Ipackage -std=c11
           run_test test_nuwa_passcode_acm_host tests/test_nuwa_passcode_acm_host.c -Ipackage -std=c11
           run_test test_nuwa_appleid_conf_host tests/test_nuwa_appleid_conf_host.c -Ipackage -Iuserland -std=c11
+          run_test test_nuwa_16k_pages_host tests/test_nuwa_16k_pages_host.c -std=c11
+          run_test test_nuwa_wave3_host tests/test_nuwa_wave3_host.c -std=c11
+          echo "=== test_nuwa_aks_keybag_host ==="
+          if [ -d ../UniXNU/drivers/AppleKeyStoreState ]; then
+            clang++ -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -std=c++17 -Ipackage -I../UniXNU/drivers/AppleKeyStoreState tests/test_nuwa_aks_keybag_host.cpp -o /tmp/nuwa_ci_test
+            /tmp/nuwa_ci_test
+          else
+            echo "SKIP: ../UniXNU/drivers/AppleKeyStoreState not present"
+          fi
           python3 -m unittest scripts/tests/test_nuwa_net_log_objects.py
           rm -f /tmp/nuwa_ci_test
 

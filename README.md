@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | 配置与引导 (`configuration` / `firmware`) | `device-verified` | `nuwa_ios18_defconfig`、`uefi-nuwa` (`nuwaPkg`)、自动 panic 摘要落回 `fastboot` |
 | CPU / 调频 / 休眠 (`cpu`) | `device-verified` | 8 核在线、SM8550 EPSS DVFS、`2-strike BG CPUMON`、`PSCI mode=2` 125s 深度睡眠零重启 |
-| 内存与 4K 兼容 (`memory`) | `device-verified` | `MEM max=10170MB`、`pg=4096/4096/4096 comp=2 kf=0x11060`、4K 压缩/空闲页水位 + 核心守护进程 Jetsam 保护 |
+| 内存与 16K 页表 (`memory`) | `device-verified` | 原生 **`16 KiB CPU + 4 KiB SMMU`**（`MEM max=10154MB pg=16384/16384/16384 comp=2 kf=0x11060`），8 核 `smp=1` 稳定进桌面 |
 | 存储与持久化 (`storage`) | `device-verified` | UFS 4.0 16/8 槽零拷贝 DMA、`poison=0/0/0`、`DATA st=2 er=0` |
 | 显示与 120 Hz (`display`) | `device-verified` | `1284×2856` 20:9 满屏、真 120 Hz、`DISP cpy=0`、`slp_err=0`（#31 4 层直扫 ABI 已实证、因 3 项硬阻塞暂缓） |
 | 触控、按键与马达 (`input`) | `device-verified` | ST FTM5 0 Hz 中断、双击亮屏、10 指防误触、`10.0 pt` 键盘内缩、`HAP525_HV` 精调 |
@@ -27,7 +27,7 @@
 | 音频与音量记忆 (`audio`) | `device-verified` | 纯净 DSP-bypass + `NuwaAudioGuard.h`、双 CS35L41、冷启音量零跳变 |
 | 电源、充电与电池统计 (`power`) | `device-verified` | `AppleSmartBattery` + `PerfPowerServices`（「设置 → 电池」正常显示）、BC1.2 `0x62` 实测 `6.86W`、旁路供电/80% 上限、`UCSI st=9`、`BAT upd=5/42` |
 | 传感器 / 摄像头 | `implemented` | ADSP Sensors (`q190=1`)；`OV32C`/`S5KJN1` 暗场无纯绿帧无条纹 (`w0=f101010`)，待白天复验成片 |
-| 蜂窝基带 (`cellular`) | `implemented` | SDX70 MPSS `glk=1`、TFTP `rm=0/3` 零 `/readonly/` 缺失（`m=5 om=134/3`，Phase 3 待推 `ONLINE`） |
+| 蜂窝基带 (`cellular`) | `implemented` | SDX70 MPSS `glk=1`、16 MiB 分块映射、TFTP `tr=13/6/3 rm=0/3` 零 `/readonly/` 缺失（`m=3 om=ff/0`，待推 `ONLINE`） |
 
 ## 前置条件与快速命令
 
@@ -45,12 +45,13 @@
   - Layer 2（`workflow_dispatch` 打包模板）：`.github/workflows/package.yml`
 - **仅刷 `slot b`（严禁触碰 `slot a`）**：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File scripts\flash_nuwa_slotb.ps1 -Image .cache\vendor_boot_ios18_wave3.img -WaitPort
+  powershell -ExecutionPolicy Bypass -File scripts\flash_nuwa_slotb.ps1 -Image .cache\vendor_boot_ios18_16k_rc4.img -WaitPort
   ```
 - **回退 Android**：`fastboot set_active a && fastboot reboot`
 
 ## 长期参考文档
 
+- [docs/2026-12-30-native-16k-observation.md](docs/2026-12-30-native-16k-observation.md) — 原生 `16 KiB CPU + 4 KiB SMMU` 实机验收与 3 轨 `NUWABIN1` 对比（`rc4`、`pg=16384/16384/16384`、`BB m=3 tr=13/6/3`）
 - [docs/2026-12-30-wave1-3-observation.md](docs/2026-12-30-wave1-3-observation.md) — Wave 1–3 无人值守实机验收记录（`#53`/`#54`/`#51` 闭环、`#55` 熔断、`#15`/`#21`/`#22`/`#16` 状态）
 - [docs/verification-ios18.md](docs/verification-ios18.md) — 实机验收基线与 4 轨 `NUWABIN1` 数据
 - [docs/llm-build-and-flash.md](docs/llm-build-and-flash.md) — 构建、提取、刷机与排错指南

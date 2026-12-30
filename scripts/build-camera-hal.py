@@ -110,7 +110,7 @@ def main():
                          f'{(hex(magic), hex(cputype), subtype)}')
 
     subprocess.run([
-        'codesign', '--force', '--sign', '-', '--pagesize', '4096',
+        'codesign', '--force', '--sign', '-', '--pagesize', '16384',
         '--identifier', BUNDLE_ID, str(dylib),
     ], check=True)
 

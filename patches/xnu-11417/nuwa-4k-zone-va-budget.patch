@@ -9,7 +9,7 @@ of kernel VA without changing ZONE_MAP_MAX (8 GiB wired limit).
  #define ZONE_MAP_VA_SIZE        (128ULL << 30)
  #else
  #define ZONE_MAP_MAX            (8ULL << 30)
-+#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY) && !__ARM_16K_PG__
 +/* The small address layout also holds a 10+ GiB physmap, compressor, and shared I/O heaps.
 + * Keep their VA available without changing the zone wired-memory limit. */
 +#define ZONE_MAP_VA_SIZE        (16ULL << 30)

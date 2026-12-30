@@ -12,6 +12,7 @@
 #include "BootPower.h"
 extern void nuwa_audio_reboot_quiesce(int atomic_ctx) __attribute__((weak_import));
 extern void nuwa_battery_prepare_reboot(void) __attribute__((weak_import));
+extern int nuwa_sleep_watchdog_healthy(void) __attribute__((weak_import));
 
 // Physical windows from the sheng devicetree (spmi@c400000 reg, reg-names core/chnls/obsrvr/cnfg).
 enum {SpmiCore = 0xc400000, SpmiCoreSize = 0x3000, SpmiObsrvr = 0xc440000, SpmiChnls = 0xc500000, SpmiCnfg = 0xc42d000, SpmiCnfgSize = 0x4000};
@@ -61,20 +62,31 @@ void boot_reset_install_platform(void) {
 // ml_io_map hands out permanent mappings (io_submap, KMA_PERMANENT) that ml_io_unmap cannot free: its kmem_free on kernel_map panics with the
 // map lock held (int-105 hung launchd that way). Mappings that are unmapped again must be unmappable ones (flags 7 = VM_WIMG_IO).
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
-static volatile uint32_t *map(uint64_t phys, uint64_t size) {return (volatile uint32_t *)ml_io_map_unmappable((vm_offset_t)phys, (vm_size_t)size, 7);}
+static volatile uint32_t *map_aligned(uint64_t phys, uint64_t size, vm_offset_t *out_base, vm_size_t *out_size) {
+  const uint64_t pgmask = (uint64_t)PAGE_MASK;
+  const uint64_t base_pa = phys & ~pgmask;
+  const uint64_t off = phys - base_pa;
+  const vm_size_t map_sz = (vm_size_t)((off + size + pgmask) & ~pgmask);
+  const vm_offset_t va = ml_io_map_unmappable((vm_offset_t)base_pa, map_sz, 7);
+  if (!va) return NULL;
+  *out_base = va;
+  *out_size = map_sz;
+  return (volatile uint32_t *)(va + off);
+}
 
 struct reset_maps {
   struct br_arbiter a;
   struct br_found f;
   volatile uint32_t *obs, *chn;
-  uint64_t obs_size, chn_size;
+  vm_offset_t core_base, cnfg_base, obs_base, chn_base;
+  vm_size_t core_size, cnfg_size, obs_size, chn_size;
   int find;   // br_find's result, -1 before it ran
 };
 static void unmap_all(struct reset_maps *m) {
-  if (m->a.core) ml_io_unmap((vm_offset_t)m->a.core, SpmiCoreSize);
-  if (m->a.cnfg) ml_io_unmap((vm_offset_t)m->a.cnfg, SpmiCnfgSize);
-  if (m->obs) ml_io_unmap((vm_offset_t)m->obs, (vm_size_t)m->obs_size);
-  if (m->chn) ml_io_unmap((vm_offset_t)m->chn, (vm_size_t)m->chn_size);
+  if (m->core_base) ml_io_unmap(m->core_base, m->core_size);
+  if (m->cnfg_base) ml_io_unmap(m->cnfg_base, m->cnfg_size);
+  if (m->obs_base) ml_io_unmap(m->obs_base, m->obs_size);
+  if (m->chn_base) ml_io_unmap(m->chn_base, m->chn_size);
   memset(m, 0, sizeof *m);
 }
 // Maps the arbiter, finds the SDAM's APID and maps its observer (and, when asked, read/write) channels. 0 = ready.
@@ -82,17 +94,17 @@ static int open_maps(struct reset_maps *m, int want_write) {
   memset(m, 0, sizeof *m);
   m->find = -1;
   m->a.ee = 0;   // qcom,ee = <0>
-  m->a.core = map(SpmiCore, SpmiCoreSize);
-  m->a.cnfg = map(SpmiCnfg, SpmiCnfgSize);
+  m->a.core = map_aligned(SpmiCore, SpmiCoreSize, &m->core_base, &m->core_size);
+  m->a.cnfg = map_aligned(SpmiCnfg, SpmiCnfgSize, &m->cnfg_base, &m->cnfg_size);
   if (!m->a.core || !m->a.cnfg) return 1;
   m->find = br_find(&m->a, &m->f);
   if (m->find) return 2;
-  m->obs_size = ((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1) + 0xfff) & ~0xfffull;
-  m->obs = map(SpmiObsrvr, m->obs_size);
+  const uint64_t obs_bytes = (uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1);
+  m->obs = map_aligned(SpmiObsrvr, obs_bytes, &m->obs_base, &m->obs_size);
   if (!m->obs) return 3;
   if (want_write) {
-    m->chn_size = (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1);
-    m->chn = map(SpmiChnls, m->chn_size);
+    const uint64_t chn_bytes = (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1);
+    m->chn = map_aligned(SpmiChnls, chn_bytes, &m->chn_base, &m->chn_size);
     if (!m->chn) return 4;
   }
   return 0;
@@ -152,8 +164,10 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   __atomic_store_n(&wdt_pinging, 1, __ATOMIC_RELEASE);
   while (!__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
          (!wdt_deadline || (watchdog_ticks() - start) / f < wdt_deadline)) {
-    smc2(BR_WDT_PING, 0, 0, NULL);
-    boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
+    if (!nuwa_sleep_watchdog_healthy || nuwa_sleep_watchdog_healthy()) {
+      smc2(BR_WDT_PING, 0, 0, NULL);
+      boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
+    }
     IOSleep(10000);
   }
   __atomic_store_n(&wdt_pinging, 0, __ATOMIC_RELEASE);

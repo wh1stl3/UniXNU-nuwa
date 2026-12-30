@@ -183,6 +183,61 @@ def main() -> int:
         if old_zeros in kb_txt:
             kb_file.write_text(kb_txt.replace(old_zeros, new_zeros, 1), encoding='utf-8')
 
+    # Clean the full 16 KiB page around const_boot_args (covers _cpu_ttep and tcr_el1_boot),
+    # ResetHandlerData, and bootstrap_pagetables to PoC before PSCI CPU_ON on 16K kernels.
+    sync_private_copy(UPSTREAM_ROOT / 'drivers/ArmCpu', ctx.tree / 'drivers/ArmCpu')
+    armcpu_cpp = ctx.tree / 'drivers/ArmCpu/ArmCpu.cpp'
+    if armcpu_cpp.is_file():
+        ac_txt = armcpu_cpp.read_text(encoding='utf-8')
+        old_clean = (
+            "  cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable\n"
+            "  cleanToMemory (ResetHandlerData, 0x1000);\n"
+            "  cleanToMemory (const_boot_args, 0x1000);"
+        )
+        new_clean = (
+            "  cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable\n"
+            "  cleanToMemory (reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(ResetHandlerData) & ~0x3FFFULL), 0x4000);\n"
+            "  cleanToMemory (reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(const_boot_args) & ~0x3FFFULL), 0x4000);\n"
+            "  cleanToMemory (nuwa_bootstrap_pagetables, 34u * 16384u);\n"
+            "  cleanToMemory (nuwa_native_pac_keys, 128u);"
+        )
+        old_sleep_clean = (
+            "    cleanToMemory (LowResetVectorBase, 0x10000);\n"
+            "    cleanToMemory (ResetHandlerData, 0x1000);\n"
+            "    cleanToMemory (const_boot_args, 0x1000);"
+        )
+        new_sleep_clean = (
+            "    cleanToMemory (LowResetVectorBase, 0x10000);\n"
+            "    cleanToMemory (reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(ResetHandlerData) & ~0x3FFFULL), 0x4000);\n"
+            "    cleanToMemory (reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(const_boot_args) & ~0x3FFFULL), 0x4000);\n"
+            "    cleanToMemory (nuwa_bootstrap_pagetables, 34u * 16384u);\n"
+            "    cleanToMemory (nuwa_native_pac_keys, 128u);"
+        )
+        if old_clean in ac_txt:
+            ac_txt = ac_txt.replace(
+                "static void cleanToMemory",
+                'extern "C" uint8_t nuwa_bootstrap_pagetables[] __asm__("_bootstrap_pagetables");\n'
+                'extern "C" uint64_t nuwa_native_pac_keys[] __asm__("_native_pac_keys");\n'
+                'static void cleanToMemory',
+                1,
+            )
+            ac_txt = ac_txt.replace(old_clean, new_clean, 1)
+            if old_sleep_clean in ac_txt:
+                ac_txt = ac_txt.replace(old_sleep_clean, new_sleep_clean, 1)
+            armcpu_cpp.write_text(ac_txt, encoding='utf-8')
+
+    # Ensure libpthread's private build script carries board/16K defines even if falling back off startup.o.json.
+    pthread_script = ctx.tree / 'scripts/build-libpthread-kernel.py'
+    if pthread_script.is_file():
+        pt_txt = pthread_script.read_text(encoding='utf-8')
+        defcfg = (BOARD_ROOT / 'configs/nuwa_ios18_defconfig').read_text(encoding='utf-8')
+        extra_pt = "'-DARM64_BOARD_CONFIG_BCM2837', "
+        if 'CONFIG_XNU_ARM64_16K_PAGES=y' in defcfg:
+            extra_pt += "'-DXNU_ARM64_16K_PAGES=1', "
+        needle_pt = "'-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DXNU_KERNEL_PRIVATE=1',"
+        if needle_pt in pt_txt and 'XNU_ARM64_16K_PAGES=1' not in pt_txt:
+            pthread_script.write_text(pt_txt.replace(needle_pt, f"{extra_pt}{needle_pt}", 1), encoding='utf-8')
+
     plan = [
         ('script', 'build-corecrypto-14.py', 'bk-up-01-corecrypto'),
         ('script', 'build-corecrypto-14.py --namespace', 'bk-up-02-corecrypto-ns'),

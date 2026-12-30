@@ -93,7 +93,6 @@ int qcom_tftp_sanitize_path(const char *raw, char *out, size_t out_cap, int *is_
         }
     }
     if (!rest || !rest[0]) return 0;
-    /* Reject path traversal */
     for (const char *p = rest; *p; ++p) {
         if (p[0] == '.' && p[1] == '.' && (p == rest || p[-1] == '/') &&
             (p[2] == '\0' || p[2] == '/'))
@@ -127,29 +126,102 @@ static void tftp_send_ack(struct qcom_tftp_state *st, uint32_t local_port,
     if (st->send) st->send(st->send_ctx, local_port, node, port, buf, 4u);
 }
 
-static void tftp_send_next_data(struct qcom_tftp_state *st, struct qcom_tftp_transfer *x)
+static int tftp_alloc_slot(struct qcom_tftp_state *st, uint32_t src_node, uint32_t src_port)
 {
-    if (!x->active || x->is_write || x->eof) return;
-    const uint32_t remain = x->offset < x->file_size ? x->file_size - x->offset : 0u;
+    /* Reclaim any previous session from the exact same peer (client aborted/restarted). */
+    for (int i = 0; i < (int)QCOM_TFTP_TRANSFER_SLOTS; ++i) {
+        if (st->slots[i].active && st->slots[i].peer_node == src_node &&
+            st->slots[i].peer_port == src_port) {
+            return i;
+        }
+    }
+    for (int i = 0; i < (int)QCOM_TFTP_TRANSFER_SLOTS; ++i) {
+        if (!st->slots[i].active) return i;
+    }
+    /* Reclaim a completed (eof) slot before evicting slot 0. */
+    for (int i = 0; i < (int)QCOM_TFTP_TRANSFER_SLOTS; ++i) {
+        if (st->slots[i].eof) return i;
+    }
+    return 0;
+}
+
+static uint32_t tftp_build_oack(uint8_t *oack, uint32_t cap,
+                                int want_blksize, uint32_t blksize,
+                                int want_timeoutms, uint32_t timeoutms,
+                                int want_tsize, uint32_t fsize,
+                                int want_wsize, uint32_t wsize,
+                                int want_rsize, uint32_t rsize,
+                                int want_seek, uint32_t seek)
+{
+    uint32_t off = 2u;
+    oack[0] = 0u;
+    oack[1] = (uint8_t)QCOM_TFTP_OACK;
+    /* Standard Qualcomm RFSA order (matching fuxi_tftp.h):
+     * blksize, timeoutms, tsize, wsize, rsize, seek. */
+    if (want_blksize) {
+        uint32_t next = tftp_append_opt_u32(oack, off, cap, "blksize", blksize);
+        if (next > off) off = next;
+    }
+    if (want_timeoutms) {
+        uint32_t next = tftp_append_opt_u32(oack, off, cap, "timeoutms", timeoutms);
+        if (next > off) off = next;
+    }
+    if (want_tsize) {
+        uint32_t next = tftp_append_opt_u32(oack, off, cap, "tsize", fsize);
+        if (next > off) off = next;
+    }
+    if (want_wsize) {
+        uint32_t next = tftp_append_opt_u32(oack, off, cap, "wsize", wsize);
+        if (next > off) off = next;
+    }
+    if (want_rsize) {
+        uint32_t next = tftp_append_opt_u32(oack, off, cap, "rsize", rsize);
+        if (next > off) off = next;
+    }
+    if (want_seek) {
+        uint32_t next = tftp_append_opt_u32(oack, off, cap, "seek", seek);
+        if (next > off) off = next;
+    }
+    return off;
+}
+
+static int tftp_send_block(struct qcom_tftp_state *st, struct qcom_tftp_transfer *x, uint16_t block)
+{
+    if (!x->active || x->is_write || block == 0u) return 0;
+    const uint32_t rel_off = (uint32_t)(block - 1u) * x->blksize;
+    const uint32_t remain = rel_off < x->limit ? x->limit - rel_off : 0u;
     const uint32_t want = remain < x->blksize ? remain : x->blksize;
     uint32_t got = 0u;
     if (want > 0u && st->ops.read_file) {
-        if (st->ops.read_file(st->ops.context, x->path, x->offset, st->pkt_buf + 4u, want, &got) != 0) {
+        if (st->ops.read_file(st->ops.context, x->path, x->seek + rel_off,
+                              st->pkt_buf + 4u, want, &got) != 0) {
             tftp_send_error(st, x->local_port, x->peer_node, x->peer_port, 1u, "read error");
-            x->active = 0;
-            return;
+            x->active = 0u;
+            return -1;
         }
     }
-    x->block++;
-    st->pkt_buf[0] = 0;
+    st->pkt_buf[0] = 0u;
     st->pkt_buf[1] = (uint8_t)QCOM_TFTP_DATA;
-    st->pkt_buf[2] = (uint8_t)(x->block >> 8);
-    st->pkt_buf[3] = (uint8_t)x->block;
-    x->offset += got;
+    st->pkt_buf[2] = (uint8_t)(block >> 8);
+    st->pkt_buf[3] = (uint8_t)block;
+    x->block = block;
+    x->offset = rel_off + got;
     if (got < x->blksize) x->eof = 1u;
     st->data_sent++;
-    if (st->send)
+    if (st->send) {
         st->send(st->send_ctx, x->local_port, x->peer_node, x->peer_port, st->pkt_buf, 4u + got);
+    }
+    return got < x->blksize ? 1 : 0;
+}
+
+static void tftp_send_window(struct qcom_tftp_state *st, struct qcom_tftp_transfer *x, uint16_t acked)
+{
+    const uint32_t win = x->wsize ? x->wsize : 1u;
+    for (uint32_t b = (uint32_t)acked + 1u; b <= (uint32_t)acked + win; ++b) {
+        if (x->blocks && b > x->blocks) break;
+        const int r = tftp_send_block(st, x, (uint16_t)b);
+        if (r != 0) break;
+    }
 }
 
 void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
@@ -160,7 +232,6 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
     const uint16_t op = (uint16_t)(((uint32_t)data[0] << 8) | data[1]);
 
     if (op == QCOM_TFTP_RRQ || op == QCOM_TFTP_WRQ) {
-        /* Locate NUL-terminated path + mode + optional RFC 2347 / Qualcomm options */
         const char *path_str = (const char *)(data + 2u);
         uint32_t pos = 2u;
         while (pos < length && data[pos] != 0) pos++;
@@ -168,12 +239,17 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
             tftp_send_error(st, dst_port, src_node, src_port, 4u, "bad path");
             return;
         }
-        pos++; /* skip NUL */
+        pos++;
         while (pos < length && data[pos] != 0) pos++;
-        if (pos < length) pos++; /* skip mode NUL */
+        if (pos < length) pos++;
 
         uint32_t blksize = QCOM_TFTP_DEFAULT_BLKSIZE;
-        int want_blksize = 0, want_tsize = 0, want_rsize = 0, want_wsize = 0, has_opts = 0;
+        uint32_t timeoutms = QCOM_TFTP_DEFAULT_TIMEOUTMS;
+        uint32_t req_rsize = 0u;
+        uint32_t req_seek = 0u;
+        uint32_t wsize = QCOM_TFTP_WINDOW;
+        int want_blksize = 0, want_timeoutms = 0, want_tsize = 0;
+        int want_rsize = 0, want_wsize = 0, want_seek = 0, has_opts = 0;
         while (pos < length) {
             const char *opt = (const char *)(data + pos);
             while (pos < length && data[pos] != 0) pos++;
@@ -184,37 +260,53 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
             if (pos >= length) break;
             pos++;
             if (tftp_strieq(opt, "blksize")) {
-                unsigned v = (unsigned)tftp_parse_u32(val);
+                uint32_t v = tftp_parse_u32(val);
                 if (v >= 8u) {
                     blksize = v > QCOM_TFTP_MAX_BLKSIZE ? QCOM_TFTP_MAX_BLKSIZE : v;
                     want_blksize = 1;
+                    has_opts = 1;
+                }
+            } else if (tftp_strieq(opt, "timeoutms")) {
+                uint32_t v = tftp_parse_u32(val);
+                if (v >= 1u && v <= QCOM_TFTP_MAX_TIMEOUTMS) {
+                    timeoutms = v;
+                    want_timeoutms = 1;
                     has_opts = 1;
                 }
             } else if (tftp_strieq(opt, "tsize")) {
                 want_tsize = 1;
                 has_opts = 1;
             } else if (tftp_strieq(opt, "rsize")) {
-                want_rsize = 1;
-                has_opts = 1;
+                uint32_t v = tftp_parse_u32(val);
+                if (v <= QCOM_TFTP_MAX_RSIZE) {
+                    req_rsize = v;
+                    want_rsize = 1;
+                    has_opts = 1;
+                }
             } else if (tftp_strieq(opt, "wsize")) {
-                want_wsize = 1;
+                uint32_t v = tftp_parse_u32(val);
+                if (v >= 1u) {
+                    wsize = v > QCOM_TFTP_WINDOW ? QCOM_TFTP_WINDOW : v;
+                    want_wsize = 1;
+                    has_opts = 1;
+                }
+            } else if (tftp_strieq(opt, "seek")) {
+                req_seek = tftp_parse_u32(val);
+                want_seek = 1;
                 has_opts = 1;
             }
         }
 
-        /* Allocate transfer slot first so even error replies use session local_port
-         * (required by Qualcomm SDX70 rfsa/TFTP client, matching QcomTftpQrtr.h:222). */
-        int idx = -1;
-        for (int i = 0; i < (int)QCOM_TFTP_TRANSFER_SLOTS; ++i) {
-            if (!st->slots[i].active) { idx = i; break; }
-        }
-        if (idx < 0) idx = 0;
+        const int idx = tftp_alloc_slot(st, src_node, src_port);
         struct qcom_tftp_transfer *x = &st->slots[idx];
         memset(x, 0, sizeof(*x));
         x->local_port = QCOM_TFTP_TRANSFER_PORT_BASE + (uint32_t)idx;
         x->peer_node = src_node;
         x->peer_port = src_port;
         x->blksize = blksize;
+        x->timeoutms = timeoutms;
+        x->wsize = wsize;
+        x->seek = req_seek;
 
         char rel[192];
         int is_rw = 0;
@@ -240,17 +332,15 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
             x->active = 1u;
             x->is_write = 1u;
             if (has_opts) {
-                uint8_t oack[128];
-                uint32_t off = 2u;
-                oack[0] = 0; oack[1] = (uint8_t)QCOM_TFTP_OACK;
-                if (want_blksize) {
-                    uint32_t next = tftp_append_opt_u32(oack, off, (uint32_t)sizeof(oack), "blksize", blksize);
-                    if (next > off) off = next;
-                }
-                if (want_wsize) {
-                    uint32_t next = tftp_append_opt_u32(oack, off, (uint32_t)sizeof(oack), "wsize", 1u);
-                    if (next > off) off = next;
-                }
+                uint8_t oack[192];
+                const uint32_t off = tftp_build_oack(
+                    oack, (uint32_t)sizeof(oack),
+                    want_blksize, blksize,
+                    want_timeoutms, timeoutms,
+                    0, 0u,
+                    want_wsize, wsize,
+                    0, 0u,
+                    want_seek, req_seek);
                 if (off > 2u) {
                     x->sent_oack = 1u;
                     if (st->send) st->send(st->send_ctx, x->local_port, src_node, src_port, oack, off);
@@ -276,34 +366,29 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
         }
         x->active = 1u;
         x->file_size = fsize;
+        x->limit = fsize > req_seek ? fsize - req_seek : 0u;
+        if (want_rsize && req_rsize > 0u && req_rsize < x->limit) {
+            x->limit = req_rsize;
+        }
+        x->blocks = blksize ? (x->limit / blksize + 1u) : 0u;
         if (has_opts) {
             uint8_t oack[192];
-            uint32_t off = 2u;
-            oack[0] = 0; oack[1] = (uint8_t)QCOM_TFTP_OACK;
-            if (want_blksize) {
-                uint32_t next = tftp_append_opt_u32(oack, off, (uint32_t)sizeof(oack), "blksize", blksize);
-                if (next > off) off = next;
-            }
-            if (want_tsize) {
-                uint32_t next = tftp_append_opt_u32(oack, off, (uint32_t)sizeof(oack), "tsize", fsize);
-                if (next > off) off = next;
-            }
-            if (want_rsize) {
-                uint32_t next = tftp_append_opt_u32(oack, off, (uint32_t)sizeof(oack), "rsize", fsize);
-                if (next > off) off = next;
-            }
-            if (want_wsize) {
-                uint32_t next = tftp_append_opt_u32(oack, off, (uint32_t)sizeof(oack), "wsize", 1u);
-                if (next > off) off = next;
-            }
+            const uint32_t off = tftp_build_oack(
+                oack, (uint32_t)sizeof(oack),
+                want_blksize, blksize,
+                want_timeoutms, timeoutms,
+                want_tsize, fsize,
+                want_wsize, wsize,
+                want_rsize && req_rsize > 0u, req_rsize,
+                want_seek && req_seek > 0u, req_seek);
             if (off > 2u) {
                 x->sent_oack = 1u;
                 if (st->send) st->send(st->send_ctx, x->local_port, src_node, src_port, oack, off);
             } else {
-                tftp_send_next_data(st, x);
+                tftp_send_window(st, x, 0u);
             }
         } else {
-            tftp_send_next_data(st, x);
+            tftp_send_window(st, x, 0u);
         }
         return;
     }
@@ -316,15 +401,17 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
 
     if (op == QCOM_TFTP_ACK && !x->is_write) {
         const uint16_t blk = (uint16_t)(((uint32_t)data[2] << 8) | data[3]);
-        if (blk == x->block) {
+        if ((uint32_t)blk >= x->blocks && x->blocks > 0u) {
+            x->active = 0u;
+        } else if (blk == x->block || (blk == 0u && x->sent_oack && x->block == 0u)) {
             if (x->eof) x->active = 0u;
-            else tftp_send_next_data(st, x);
+            else tftp_send_window(st, x, blk);
         }
     } else if (op == QCOM_TFTP_DATA && x->is_write) {
         const uint16_t blk = (uint16_t)(((uint32_t)data[2] << 8) | data[3]);
         const uint32_t payload = length - 4u;
         if (!x->is_rw_overlay || !st->ops.write_file ||
-            (payload > 0u && st->ops.write_file(st->ops.context, x->path, x->offset, data + 4u, payload) != 0)) {
+            (payload > 0u && st->ops.write_file(st->ops.context, x->path, x->seek + x->offset, data + 4u, payload) != 0)) {
             tftp_send_error(st, x->local_port, src_node, src_port, 3u, "write error");
             x->active = 0u;
             return;

@@ -51,6 +51,7 @@ extern "C" int nuwa_panel_open(void) __attribute__((weak_import));
 extern "C" int nuwa_panel_level(uint32_t) __attribute__((weak_import));
 extern "C" int nuwa_panel_sleep(bool sleep) __attribute__((weak_import));
 extern "C" bool nuwa_panel_is_sleeping(void) __attribute__((weak_import));
+extern "C" void nuwa_sleep_watchdog_panel_awake(void) __attribute__((weak_import));
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
@@ -183,6 +184,9 @@ void panelDsiWorker(void *, wait_result_t) {
                     sentLevel = stepLevel;
                     native_backlight_stats[2] = (int32_t)stepLevel;
                     native_backlight_stats[15] = native_backlight_stats[15] + 1;
+                    if (sentLevel > 0u && panelReady && nuwa_sleep_watchdog_panel_awake) {
+                        nuwa_sleep_watchdog_panel_awake();
+                    }
                 } else {
                     native_backlight_stats[5] = native_backlight_stats[5] + 1;
                 }

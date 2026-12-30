@@ -1,21 +1,23 @@
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
-@@ -843,12 +843,23 @@
+@@ -843,12 +843,25 @@
  
  #else
  
 -	if (compressor_pool_max_size > max_mem) {
 -		compressor_pool_max_size = max_mem;
 +	uint64_t effective_max_mem = max_mem;
-+#if !defined(__ARM_16K_PG__) && !defined(ARM_LARGE_MEMORY)
++#if !defined(ARM_LARGE_MEMORY)
 +	extern uint64_t arm_vm_outside_base, arm_vm_outside_end;
 +	if (arm_vm_outside_end > arm_vm_outside_base) {
 +		effective_max_mem += (arm_vm_outside_end - arm_vm_outside_base);
 +	}
++#if !defined(__ARM_16K_PG__)
 +	/* Cap 4 KiB compressor pool at 8 GiB to preserve dynamic kernel_map VA headroom. */
 +	if (effective_max_mem > (8ULL << 30)) {
 +		effective_max_mem = (8ULL << 30);
 +	}
++#endif
 +#endif
 +	if (compressor_pool_max_size > effective_max_mem) {
 +		compressor_pool_max_size = effective_max_mem;

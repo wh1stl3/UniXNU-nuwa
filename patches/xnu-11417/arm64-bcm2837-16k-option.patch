@@ -1,0 +1,46 @@
+Enable optional native 16 KiB CPU page translation on BCM2837 builds when
+XNU_ARM64_16K_PAGES=1 (CONFIG_XNU_ARM64_16K_PAGES=y) on xnu-11417 (iOS 18.6.2 / 22G100).
+
+Unlike xnu-12377, xnu-11417 lacks HAS_ARM_INDEPENDENT_TNSZ and
+__ARM64_PMAP_KERN_SUBPAGE_L1__. Keeping __ARM64_PMAP_SUBPAGE_L1__ = 1 gives
+T0SZ_BOOT = 25ULL and T1SZ_BOOT = 25ULL natively in osfmk/arm64/proc_reg.h,
+matching donor iPhone14,3 (H14.h / 22G100) 39-bit VA and 16-bit PAC [54:39].
+512 GiB TTBR0 covers all SM8550 (<40 GiB) physical addresses.
+
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -755,7 +755,8 @@
+ #
+ # Default SFLAGS
+ #
+-SFLAGS_GEN = -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS)
++SFLAGS_GEN = -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS) \
++	     $(filter -DXNU_ARM64_16K_PAGES=1,$(CFLAGS_EXTRA))
+ 
+ SFLAGS_RELEASE	=
+ SFLAGS_DEVELOPMENT	=
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -48,5 +48,12 @@
+  * this only sizes the per-CPU counter state. */
+ #define CPMU_PMC_COUNT 10
+ #endif /* ! ASSEMBLER */
++
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++/* Native 16 KiB CPU granule matching donor H14.h (22G100): keep
++ * __ARM64_PMAP_SUBPAGE_L1__ = 1 so T0SZ_BOOT = T1SZ_BOOT = 25ULL. */
++#define __ARM_16K_PG__                 1
++#define ARM_PARAMETERIZED_PMAP         1
++#endif
+ 
+ #endif /* ! _PEXPERT_ARM_BCM2837_H */
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -766,6 +766,7 @@ common_start:
+ 	// Enable NEON
+ 	mov		x0, #(CPACR_FPEN_ENABLE)
+ 	msr		CPACR_EL1, x0
++	isb		sy
+ #endif
+ 
+ 	// Clear thread pointer

@@ -1432,7 +1432,7 @@ extern "C" {char native_gpu_walk_row[80];}
 static bool walkProbe(NativeAdrenoVm *vm) {
     constexpr uint64_t kBase = 0x18100000;
     constexpr size_t kBytes = 2 * 4096;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, PAGE_SIZE));
     if (!buf) {snprintf(native_gpu_walk_row, sizeof native_gpu_walk_row, "W nomem -> off"); return false;}
     volatile uint32_t *A = reinterpret_cast<volatile uint32_t *>(buf), *B = A + 1024;
     for (unsigned i = 0; i < 1024; ++i) {A[i] = 0x66660000u | i; B[i] = 0;}
@@ -1487,7 +1487,7 @@ void coherenceProbe(NativeAdrenoVm *vm) {
     }
     constexpr uint64_t kIova = 0x18000000;
     constexpr size_t kBytes = 4 * 4096;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, PAGE_SIZE));
     NativeAdrenoMemory mem;
     uint64_t handle = 0;
     IOReturn st = buf ? mem.importTask(kernel_task, uint64_t(uintptr_t(buf)), kBytes, 40, kBytes) : kIOReturnNoMemory;

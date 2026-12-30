@@ -119,7 +119,7 @@ int32_t gDiagDsm = -99, gDiagRmt = -99, gDiagDtb = -99, gDiagMod = -99, gDiagQmp
 uint32_t gDiagStep = 0u;
 char gCrashText[48] = {};
 
-DevWin gSmemWin, gMutexWin, gLowMetaWin, gMpssDtbWin, gMpssWin, gRmtfsWin;
+DevWin gSmemWin, gMutexWin, gLowMetaWin, gRmtfsWin;
 uint64_t gRmtfsPa = kDefaultRmtfsPa;
 
 struct qrtr_state gQrtr;
@@ -162,14 +162,26 @@ uint8_t gBounceBuf[256u * 1024u];
 uint8_t gRspBuf[4096u];
 
 static bool mapWin(DevWin &w, uint64_t phys, uint64_t size, bool writeCombine) {
-    IODeviceMemory *m = IODeviceMemory::withRange(phys, size);
+    const uint64_t pageMask = static_cast<uint64_t>(PAGE_SIZE) - 1ULL;
+    const uint64_t alignedPhys = phys & ~pageMask;
+    const uint64_t off = phys - alignedPhys;
+    const uint64_t alignedSize = (off + size + pageMask) & ~pageMask;
+    IODeviceMemory *m = IODeviceMemory::withRange(alignedPhys, alignedSize);
     if (!m) return false;
     IOOptionBits opts = kIOMapAnywhere | (writeCombine ? kIOMapWriteCombineCache : kIOMapInhibitCache);
     w.map = m->map(opts);
     m->release();
     if (!w.map) return false;
-    w.va = static_cast<uintptr_t>(w.map->getVirtualAddress());
+    w.va = static_cast<uintptr_t>(w.map->getVirtualAddress()) + static_cast<uintptr_t>(off);
     return w.va != 0u;
+}
+
+static void unmapWin(DevWin &w) {
+    if (w.map) {
+        w.map->release();
+        w.map = nullptr;
+    }
+    w.va = 0u;
 }
 
 /* Strictly 8-byte aligned volatile copies for < 4 GiB Device-GRE/WC carveouts (no bzero/DC ZVA). */
@@ -284,7 +296,7 @@ static int assignRegion(uint64_t memAddr, uint64_t memSize,
     if (total > 4096ull) return -22;
     IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-        4096u, 0xfffffffffffff000ull);
+        PAGE_SIZE, ~static_cast<uint64_t>(PAGE_MASK));
     if (!buf || buf->prepare() != kIOReturnSuccess) {
         if (buf) buf->release();
         return -12;
@@ -996,8 +1008,9 @@ static int mdtFwRead(void *ctx, uint64_t offset, void *to, size_t length) {
 }
 
 static int stageSplitMdt(const char *fwSpec, uint32_t pasId, uint64_t metaPa, uintptr_t metaVa,
-                         uint64_t metaCap, uint64_t regionPa, uint64_t regionSize, uintptr_t regionVa,
+                         uint64_t metaCap, uint64_t regionPa, uint64_t regionSize,
                          int32_t *outX0) {
+    static constexpr uint64_t kWinChunk = 16ULL << 20;
     void *h = nullptr;
     uint64_t fwSize = 0;
     int fwRc = -1;
@@ -1047,7 +1060,17 @@ static int stageSplitMdt(const char *fwSpec, uint32_t pasId, uint64_t metaPa, ui
             return -12;
         }
     }
-    zeroDevice64(regionVa, static_cast<size_t>(regionSize));
+    for (uint64_t pos = 0; pos < regionSize; pos += kWinChunk) {
+        const uint64_t len = (regionSize - pos) > kWinChunk ? kWinChunk : (regionSize - pos);
+        DevWin tmp = {};
+        if (!mapWin(tmp, regionPa + pos, len, true)) {
+            sheng_fw_close(h);
+            return -14;
+        }
+        zeroDevice64(tmp.va, static_cast<size_t>(len));
+        cleanToPoc(reinterpret_cast<const void *>(tmp.va), static_cast<size_t>(len));
+        unmapWin(tmp);
+    }
     for (uint32_t i = 0; i < img.count; ++i) {
         const QcomMdtSegment &seg = img.segment[i];
         if (!seg.load || seg.file_size == 0) continue;
@@ -1068,11 +1091,17 @@ static int stageSplitMdt(const char *fwSpec, uint32_t pasId, uint64_t metaPa, ui
                 sheng_fw_close(h);
                 return -5;
             }
-            copyToDevice64(regionVa + static_cast<uintptr_t>(off + done), gBounceBuf, chunk);
+            DevWin tmp = {};
+            if (!mapWin(tmp, regionPa + off + done, chunk, true)) {
+                sheng_fw_close(h);
+                return -14;
+            }
+            copyToDevice64(tmp.va, gBounceBuf, chunk);
+            cleanToPoc(reinterpret_cast<const void *>(tmp.va), chunk);
+            unmapWin(tmp);
             done += chunk;
         }
     }
-    cleanToPoc(reinterpret_cast<const void *>(regionVa), static_cast<size_t>(regionSize));
     sheng_fw_close(h);
     return 0;
 }
@@ -1094,15 +1123,10 @@ static void mpssThread(void *, wait_result_t) {
     }
     gDiagStep = 1u;
     /* Map fixed low-DRAM & modem carveouts (write-combine, strictly below 4 GiB). */
-    if (!mapWin(gSmemWin, kSmemBase, kSmemSize, false) ||
-        !mapWin(gMutexWin, kTcsrMutexBase, kTcsrMutexSize, false) ||
-        !mapWin(gLowMetaWin, FUXI_MODEM_LOW_META_BASE, FUXI_MODEM_LOW_META_SPAN, true) ||
-        !mapWin(gMpssDtbWin, kMpssDtbBase, kMpssDtbSize, true) ||
-        !mapWin(gMpssWin, kMpssBase, kMpssSize, true) ||
-        !mapWin(gRmtfsWin, gRmtfsPa, kRmtfsSize, true)) {
-        gStatus.err = 2u;
-        return;
-    }
+    if (!mapWin(gSmemWin, kSmemBase, kSmemSize, false)) { gStatus.err = 101u; return; }
+    if (!mapWin(gMutexWin, kTcsrMutexBase, kTcsrMutexSize, false)) { gStatus.err = 102u; return; }
+    if (!mapWin(gLowMetaWin, FUXI_MODEM_LOW_META_BASE, FUXI_MODEM_LOW_META_SPAN, true)) { gStatus.err = 103u; return; }
+    if (!mapWin(gRmtfsWin, gRmtfsPa, kRmtfsSize, true)) { gStatus.err = 104u; return; }
 
     /* 1. Preload read-only RMTFS copies in 256-block chunks & zero RMTFS window before MP_ASSIGN. */
     preloadRmtfsPartitions();
@@ -1163,7 +1187,7 @@ static void mpssThread(void *, wait_result_t) {
     rc = stageSplitMdt("modem:modem_dtb", FUXI_MODEM_DTB_PAS,
                        fuxi_modem_low_meta_address(FuxiModemLowMetaDtb),
                        gLowMetaWin.va + FUXI_MODEM_LOW_META_DTB_OFFSET, 4096u,
-                       kMpssDtbBase, kMpssDtbSize, gMpssDtbWin.va, &gDiagDtb);
+                       kMpssDtbBase, kMpssDtbSize, &gDiagDtb);
     if (rc != 0) {
         gStatus.err = 10u + static_cast<uint32_t>((-rc) & 0xff);
         return;
@@ -1178,7 +1202,7 @@ static void mpssThread(void *, wait_result_t) {
     rc = stageSplitMdt("modem:modem", FUXI_MODEM_PAS,
                        fuxi_modem_low_meta_address(FuxiModemLowMetaImage),
                        gLowMetaWin.va + FUXI_MODEM_LOW_META_IMAGE_OFFSET, 8192u,
-                       kMpssBase, kMpssSize, gMpssWin.va, &gDiagMod);
+                       kMpssBase, kMpssSize, &gDiagMod);
     if (rc != 0) {
         gStatus.err = 20u + static_cast<uint32_t>((-rc) & 0xff);
         return;

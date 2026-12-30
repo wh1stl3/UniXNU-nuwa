@@ -85,7 +85,7 @@ diff -ruN a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  		return FALSE;
  	}
  
-@@ -7743,6 +7764,137 @@
+@@ -7743,6 +7764,139 @@
  }
  
  /*
@@ -144,7 +144,7 @@ diff -ruN a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +kern_return_t
 +pmap_adopt_outside_chunk(ppnum_t first_pn, unsigned int count)
 +{
-+	if (count != 16 && count != 512) {
++	if (count != 16 && count != 128 && count != 512) {
 +		return KERN_INVALID_ARGUMENT;
 +	}
 +	const pmap_paddr_t pa0 = ptoa(first_pn);
@@ -163,7 +163,8 @@ diff -ruN a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +		}
 +	} else {
 +		const unsigned int w0 = p0 / 64;
-+		for (unsigned int w = 0; w < 8; w++) {
++		const unsigned int nwords = count / 64;
++		for (unsigned int w = 0; w < nwords; w++) {
 +			if (os_atomic_load(&vm_outside_valid[w0 + w], relaxed) != 0) {
 +				return KERN_ALREADY_IN_SET;
 +			}
@@ -212,7 +213,8 @@ diff -ruN a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +		os_atomic_or(&vm_outside_valid[p0 / 64], 0xFFFFULL << (p0 % 64), release);
 +	} else {
 +		const unsigned int w0 = p0 / 64;
-+		for (unsigned int w = 0; w < 8; w++) {
++		const unsigned int nwords = count / 64;
++		for (unsigned int w = 0; w < nwords; w++) {
 +			os_atomic_store(&vm_outside_valid[w0 + w], ~0ULL, release);
 +		}
 +	}
@@ -576,16 +578,20 @@ diff -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
  	// segments should be placed earliest in the table to optimize lookup performance.
  	qsort(temp_ptov_table, PTOV_TABLE_SIZE, sizeof(temp_ptov_table[0]), cmp_ptov_entries);
-@@ -1921,6 +2131,17 @@
+@@ -1921,6 +2131,21 @@
  #else
  	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
  	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
 +	arm_vm_outside_init();
 +	if (arm_vm_outside_end != 0) {
-+		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_L1_OFFMASK)) - ((vm_map_address_t)4 << 30);
 +		const vm_map_size_t length = arm_vm_outside_end - arm_vm_outside_base;
-+
++#if __ARM_16K_PG__
++		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_TWIG_OFFMASK)) - ((vm_map_address_t)4 << 30);
++		arm_vm_outside_va = under - ROUND_TWIG(length);
++#else
++		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_L1_OFFMASK)) - ((vm_map_address_t)4 << 30);
 +		arm_vm_outside_va = under - ROUND_L1(length);
++#endif
 +		arm_vm_outside_va_end = arm_vm_outside_va + length;
 +		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {
 +			panic("%s: no addresses below the static region for the memory outside the span", __func__);
@@ -597,7 +603,7 @@ diff -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 diff -ruN a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -2042,6 +2042,160 @@
+@@ -2042,6 +2042,161 @@
  #endif /* defined(CONFIG_SPTM) */
  
  /*
@@ -672,16 +678,17 @@ diff -ruN a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +		pmap_paddr_t pa = base;
 +		while (pa < end) {
 +			const ppnum_t pn = (ppnum_t)atop(pa);
-+			const bool can_2m = ((pa & ((512ULL << PAGE_SHIFT) - 1)) == 0) &&
-+			    (end - pa >= (512ULL << PAGE_SHIFT));
-+			if (can_2m && pmap_adopt_outside_chunk(pn, 512) == KERN_SUCCESS) {
++			const unsigned int chunk_2m = (2U << 20) >> PAGE_SHIFT;
++			const bool can_2m = ((pa & ((2ULL << 20) - 1)) == 0) &&
++			    (end - pa >= (2ULL << 20));
++			if (can_2m && pmap_adopt_outside_chunk(pn, chunk_2m) == KERN_SUCCESS) {
 +				if (run_end > run_start) {
 +					ml_outside_create_range(run_start, run_end);
 +					run_start = run_end = 0;
 +				}
-+				ml_outside_create_range(pn, pn + 512);
-+				adopted += 512;
-+				pa += (512ULL << PAGE_SHIFT);
++				ml_outside_create_range(pn, pn + chunk_2m);
++				adopted += chunk_2m;
++				pa += (2ULL << 20);
 +				continue;
 +			}
 +			const bool can_64k = ((pa & ((16ULL << PAGE_SHIFT) - 1)) == 0) &&
@@ -750,7 +757,7 @@ diff -ruN a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	ml_outside_memory_pages = adopted;
 +	ml_outside_memory_refused = refused;
 +	printf("memory outside the span: %u pages (%u MiB) adopted, %u refused\n",
-+	    adopted, adopted >> 8, refused);
++	    adopted, adopted >> (20 - PAGE_SHIFT), refused);
 +}
 +STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, ml_adopt_outside_memory);
 +

@@ -111,6 +111,7 @@ nuwa-qcom-usb-debug.patch
 nuwa-audio-hal-nonunion.patch
 nuwa-camera-d64-mount.patch
 nuwa-virtual-timebase-24m.patch
+cshash-timebase-fixup-revalidation.patch
 nuwa-vmm-present-proc-filter.patch
 nuwa-adhoc-appbundles.patch
 nuwa-appleid-compat-inject.patch
@@ -141,3 +142,5 @@ nuwa-perf-strip-dev-overhead.patch
 nuwa-arm64-tlbirange.patch
 nuwa-addon-digest-fastpath.patch
 nuwa-bindfs-volattr-lsd.patch
+nuwa-32k-kernel-stack.patch
+arm64-bcm2837-16k-option.patch

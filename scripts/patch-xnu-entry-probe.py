@@ -362,13 +362,13 @@ def unixthread_pc(data):
 
 
 def rebase(kernel, data):
-    """The probe sites are fixed offsets from the entry; shift them for another kernel build.
+    """Dynamically locate entry/MMU/panic/vinfo sites and zero-padding caves.
 
-    _panic and _vinfo come from the symbol table when the kernel has one (the plain source
-    kernel does); the retained candidate layout is the unshifted case.
+    Works for both 4 KiB and 16 KiB kernels without relying on fixed 4 KiB offsets.
     """
     global ENTRY_VA, START_FIRST_CPU, MMU_ENABLE_VA, AFTER_MMU_VA, PANIC_VA, VINFO_VA, PANIC_CAVE_END, CAVES
-    delta = unixthread_pc(data) - ENTRY_VA
+    entry = unixthread_pc(data)
+    delta = entry - ENTRY_VA
     if delta:
         ENTRY_VA += delta
         START_FIRST_CPU += delta
@@ -403,6 +403,26 @@ def rebase(kernel, data):
         # mappings, then pin it to their retained GOP mapping. Ordinary source
         # kernels without the observer retain the original vinfo path.
         VINFO_VA = names.get('_boot_progress_panic_vinfo', names['_vinfo'])
+    # Dynamically find a contiguous zero-padding region after ENTRY_VA for stage caves
+    # and the panic screen (handles 4 KiB and 16 KiB alignment padding alike).
+    seg_end = next((base + min(vmsize, filesize) for base, vmsize, _, filesize in SEGMENTS
+                    if base <= entry < base + min(vmsize, filesize)), None)
+    if seg_end is not None:
+        cave_start = (entry + 0x7F) & ~0x7F
+        next_sym = min((va for va in names.values() if va > cave_start), default=seg_end)
+        scan_limit = min(seg_end, next_sym)
+        if scan_limit >= cave_start + 4 * CAVE_SIZE + 0x800:
+            # Verify at least 4 stage caves are zeroed; if not, keep advancing in 0x10 steps.
+            probe = cave_start
+            while probe + 4 * CAVE_SIZE <= scan_limit:
+                if not any(data[file_offset(probe):file_offset(probe) + 4 * CAVE_SIZE]):
+                    CAVES = {stage: probe + (stage - 1) * CAVE_SIZE for stage in (1, 2, 3, 4)}
+                    end_probe = probe + 4 * CAVE_SIZE
+                    while end_probe + 0x10 <= scan_limit - 0x10 and not any(data[file_offset(end_probe):file_offset(end_probe) + 0x10]):
+                        end_probe += 0x10
+                    PANIC_CAVE_END = end_probe
+                    break
+                probe += 0x10
     return names
 
 

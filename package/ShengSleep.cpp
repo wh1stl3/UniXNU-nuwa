@@ -269,13 +269,20 @@ void sleepPowerWorkerThread(void *, wait_result_t) {
                 IOLog("nuwa-sleep: wake #%u total_asleep_ms=%llu\n",
                       gPolicy.pwr_wakes, static_cast<unsigned long long>(gPolicy.total_asleep_ms));
             }
-            nuwa_sleep_wdg_clear_wake(&gWdg);
         }
         nuwa_sleep_wdg_clear_transition(&gWdg);
         IOLockUnlock(lock);
     }
 }
 }  // namespace
+
+extern "C" int nuwa_sleep_watchdog_healthy(void) {
+    return nuwa_sleep_wdg_should_ping(&gWdg, nowNs(), NUWA_SLEEP_WAKE_STUCK_NS);
+}
+
+extern "C" void nuwa_sleep_watchdog_panel_awake(void) {
+    nuwa_sleep_wdg_clear_wake(&gWdg);
+}
 
 extern "C" void nuwa_sleep_on_display_power(bool on) {
     __atomic_store_n(&gWantedDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);

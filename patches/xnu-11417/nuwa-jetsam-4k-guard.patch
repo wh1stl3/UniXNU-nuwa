@@ -1,10 +1,11 @@
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -122,7 +122,37 @@
+@@ -122,7 +122,41 @@
  	"",                                             /* Future kMemorystatusKilledConclaveLimit      */
  	"long-idle-exit",                               /* kMemorystatusKilledLongIdleExit				*/
  };
  
++#if !__ARM_16K_PG__
 +/* nuwa: protect critical core daemons (including amfid at Band 0) and Band 140+ on 4 KiB kernel (#32). */
 +static TUNABLE(int, nuwa_jetsam_protect, "jetsam-protect", 1);
 +
@@ -34,6 +35,9 @@
 +	    strcmp(name, "launchservicesd") == 0 ||
 +	    strcmp(name, "installd") == 0);
 +}
++#else
++static inline bool nuwa_jetsam_is_protected_proc(__unused proc_t p) { return false; }
++#endif /* !__ARM_16K_PG__ */
 +
  static const char *
  memorystatus_priority_band_name(int32_t priority)

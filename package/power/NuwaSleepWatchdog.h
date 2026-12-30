@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Pure-C wake-stuck watchdog health guard for ShengSleep (#54).
+/* Pure-C lock-free atomic wake-stuck watchdog health guard for ShengSleep & BootReset (#54).
  * During normal idle sleep, boot_reset_watchdog_ping() keeps the 30 s Gunyah WDT alive.
- * If a display wake or power transition stalls longer than timeout_ns, stop pinging so
- * the hardware watchdog recovers the device to fastboot instead of hanging forever. */
+ * If a display wake or power transition stalls longer than timeout_ns, both wdt_thread
+ * and ShengSleep::tick() stop pinging so the hardware watchdog recovers the device to fastboot. */
 #ifndef NUWA_SLEEP_WATCHDOG_H
 #define NUWA_SLEEP_WATCHDOG_H
 
@@ -17,41 +17,42 @@ typedef struct {
 
 static inline void nuwa_sleep_wdg_init(NuwaSleepWdgState *s) {
     if (!s) return;
-    s->wake_pending_since_ns = 0ULL;
-    s->transition_since_ns = 0ULL;
+    __atomic_store_n(&s->wake_pending_since_ns, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->transition_since_ns, 0ULL, __ATOMIC_RELEASE);
 }
 
 static inline void nuwa_sleep_wdg_note_wake_req(NuwaSleepWdgState *s, uint64_t now_ns) {
     if (!s) return;
-    if (s->wake_pending_since_ns == 0ULL) {
-        s->wake_pending_since_ns = now_ns ? now_ns : 1ULL;
-    }
+    const uint64_t stamp = now_ns ? now_ns : 1ULL;
+    uint64_t expected = 0ULL;
+    (void)__atomic_compare_exchange_n(&s->wake_pending_since_ns, &expected, stamp,
+                                      0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
 static inline void nuwa_sleep_wdg_clear_wake(NuwaSleepWdgState *s) {
     if (!s) return;
-    s->wake_pending_since_ns = 0ULL;
+    __atomic_store_n(&s->wake_pending_since_ns, 0ULL, __ATOMIC_RELEASE);
 }
 
 static inline void nuwa_sleep_wdg_note_transition(NuwaSleepWdgState *s, uint64_t now_ns) {
     if (!s) return;
-    s->transition_since_ns = now_ns ? now_ns : 1ULL;
+    __atomic_store_n(&s->transition_since_ns, now_ns ? now_ns : 1ULL, __ATOMIC_RELEASE);
 }
 
 static inline void nuwa_sleep_wdg_clear_transition(NuwaSleepWdgState *s) {
     if (!s) return;
-    s->transition_since_ns = 0ULL;
+    __atomic_store_n(&s->transition_since_ns, 0ULL, __ATOMIC_RELEASE);
 }
 
 static inline int nuwa_sleep_wdg_should_ping(const NuwaSleepWdgState *s, uint64_t now_ns, uint64_t timeout_ns) {
     if (!s) return 1;
     const uint64_t limit = timeout_ns ? timeout_ns : NUWA_SLEEP_WAKE_STUCK_NS;
-    if (s->wake_pending_since_ns != 0ULL && now_ns > s->wake_pending_since_ns &&
-        (now_ns - s->wake_pending_since_ns) >= limit) {
+    const uint64_t wake_since = __atomic_load_n(&s->wake_pending_since_ns, __ATOMIC_ACQUIRE);
+    if (wake_since != 0ULL && now_ns > wake_since && (now_ns - wake_since) >= limit) {
         return 0;
     }
-    if (s->transition_since_ns != 0ULL && now_ns > s->transition_since_ns &&
-        (now_ns - s->transition_since_ns) >= limit) {
+    const uint64_t trans_since = __atomic_load_n(&s->transition_since_ns, __ATOMIC_ACQUIRE);
+    if (trans_since != 0ULL && now_ns > trans_since && (now_ns - trans_since) >= limit) {
         return 0;
     }
     return 1;

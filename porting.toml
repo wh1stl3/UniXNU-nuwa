@@ -40,6 +40,13 @@ next_action = ["Keep porting.toml updated on each milestone commit."]
 
 [[area.evidence]]
 kind = "device"
+reference = "docs/2026-12-30-native-16k-observation.md"
+command = "COM5 status"
+revision = "f24002ebcddbf55b9cfa229a0f3b3be79cf44636"
+result = "Native 16 KiB CPU + 4 KiB SMMU on slot b (vendor_boot_ios18_16k_rc4.img, SHA-256 c0d32d9e217159dbb9d8f0e13e8a15667d730e81497b097bd811d4f8a6a5ef06): MEM max=10154MB pg=16384/16384/16384 comp=2 kf=0x11060, ADDN files=40 same=40 fail=0, DATA st=2 er=0, WIFI st=17, BT st=2, AUDIO st=60, IFPC req=1 st=2 fail=0, BB st=4 step=8 err=0 smp=6 glk=1 seen=7 m=3 om=ff/0 tr=13/6/3 rw=6/0 rm=0/3 d=7 u=3, ACM pw=0, IOKIT busy=0, BAT 100%/4485mV/ma=+562, THERM 47.1/47.1/47.3C, LAST_HANG none, crashes=0. HOME_SWIPE10X REPEAT 115.92 fps (1x=96.2%, p99=16.53ms)."
+
+[[area.evidence]]
+kind = "device"
 reference = "docs/2026-12-30-wave1-3-observation.md"
 command = "COM5 status"
 revision = "831c4c09b11678e875c34f028dba4ef5b31a0bea"

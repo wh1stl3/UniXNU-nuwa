@@ -24,6 +24,10 @@ def main() -> int:
     args = parser.parse_args()
 
     ctx = make_ctx()
+    for drv in ('AppleKeyStoreState', 'ArmCpu'):
+        drv_dir = ctx.tree / 'drivers' / drv
+        if drv_dir.exists() and not drv_dir.is_symlink() and drv_dir.is_dir():
+            shutil.rmtree(drv_dir)
     modules = assemble_tree(ctx)
     env = build_env(ctx, modules)
     env['UNIXNU_PATCH_LIST'] = str(ctx.work / 'xnu-patches.list')
