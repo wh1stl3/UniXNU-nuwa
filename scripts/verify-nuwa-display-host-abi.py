@@ -731,7 +731,7 @@ def main():
     if args.no_software_vsync:
         for item in [obj, *members]:
             inspect_no_software_vsync(base, item, driver=item in (obj, late))
-    subprocess.run(['llvm-ar', '--format=darwin', 'rcs', archive, *members], check=True)
+    subprocess.run(['llvm-ar', '--format=darwin', 'rcsD', archive, *members], check=True)
     audit = inspect_archive(base, archive, members, no_software_vsync=args.no_software_vsync)
     audit['no_software_vsync'] = args.no_software_vsync
     write_json(out / 'archive.json', audit)

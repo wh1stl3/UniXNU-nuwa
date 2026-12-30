@@ -73,10 +73,13 @@ def _compile_delta_blob(ctx, env: dict[str, str], storage_out: Path) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--xnu-objects', nargs='+', required=True)
+    parser.add_argument('--xnu-headers', nargs='+', required=False)
+    parser.add_argument('--xnu-objects', nargs='+', required=False)
     parser.add_argument('--output-archive', required=True)
     parser.add_argument('--output-policies', required=True)
     args = parser.parse_args()
+    if not args.xnu_headers and not args.xnu_objects:
+        parser.error('one of --xnu-headers or --xnu-objects is required')
 
     ctx = make_ctx()
     for drv in ('AppleKeyStoreState', 'ArmCpu'):
@@ -218,7 +221,7 @@ def main() -> int:
     llvm_ar = shutil.which('llvm-ar')
     if not llvm_ar:
         raise RuntimeError('llvm-ar not found on PATH')
-    run_cmd([llvm_ar, 'rcs', str(src_a), str(blob_o)], cwd=ctx.tree, env=env)
+    run_cmd([llvm_ar, 'rcsD', str(src_a), str(blob_o)], cwd=ctx.tree, env=env)
     catalog_output = ctx.tree / 'build/sheng-ufs/libShengUfs.a'
     catalog_output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src_a, catalog_output)

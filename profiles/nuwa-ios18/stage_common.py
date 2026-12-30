@@ -249,6 +249,25 @@ def build_env(ctx, modules):
     generated.mkdir(parents=True, exist_ok=True)
     env['UNIXNU_GENERATED_DIR'] = str(generated)
     env['PATH'] = ux_kernel.toolchain_path(env.get('PATH'))
+    ccache_bin = env.get('BK_OBJECT_CACHE_WRAPPER', '').strip()
+    ccache_dir = env.get('CCACHE_DIR', '').strip()
+    real_cross_clang = env.get('CROSS_CLANG', '').strip()
+    if ccache_bin and ccache_dir and real_cross_clang and Path(ccache_bin).is_file():
+        env['CCACHE_BASEDIR'] = '/'
+        env['CCACHE_NOHASHDIR'] = '1'
+        env['CCACHE_COMPILERCHECK'] = 'content'
+        env['CCACHE_SLOPPINESS'] = 'locale,time_macros'
+        wrap_dir = ctx.work / '.nuwa-ccache-bin'
+        wrap_dir.mkdir(parents=True, exist_ok=True)
+        wrap_path = wrap_dir / 'cross-clang'
+        wrap_body = (
+            '#!/bin/sh\n'
+            f'exec {shlex.quote(ccache_bin)} {shlex.quote(real_cross_clang)} "$@"\n'
+        )
+        if not wrap_path.is_file() or wrap_path.read_text(encoding='utf-8') != wrap_body:
+            wrap_path.write_text(wrap_body, encoding='utf-8')
+            wrap_path.chmod(0o755)
+        env['CROSS_CLANG'] = str(wrap_path)
     return env
 
 

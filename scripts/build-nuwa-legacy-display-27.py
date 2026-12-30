@@ -327,6 +327,14 @@ r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELO
 KITS = ROOT / 'kits/sheng'
 
 
+def _with_ccache(cmd):
+    ccache = os.environ.get('BK_OBJECT_CACHE_WRAPPER', '').strip()
+    cdir = os.environ.get('CCACHE_DIR', '').strip()
+    if ccache and cdir and Path(ccache).is_file() and cmd and str(cmd[0]) != ccache:
+        return [ccache, *cmd]
+    return cmd
+
+
 def compile_cpp(src, dst, extra=(), includes=()):
     cmd, args, i = [args0 for args0 in ([r['arguments'][0]] + list(includes))], r['arguments'], 1
     while i < len(args):
@@ -355,7 +363,7 @@ def compile_cpp(src, dst, extra=(), includes=()):
             '-I', str(ROOT / 'kits/Sm8550Platform/ipc'),
             '-I', str(ROOT / 'kits/Sm8550Platform/trustzone'),
             *extra]
-    run(cmd, cwd=r['directory'])
+    run(_with_ccache(cmd), cwd=r['directory'])
 
 
 legacy_display_extra = ()
@@ -498,32 +506,32 @@ hid_staged.write_text(hid_text)
 compile_cpp(hid_staged, OUT / 'NativeHidInput.o',
             extra=('-DNATIVE_HID_SOURCE_API=1',),
             includes=('-I', str(hid_inc), '-idirafter', str(mac_kernel_hdrs)))
-compile_cpp(KITS / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o')
-compile_cpp(KITS / 'ButtonProbe.cpp', OUT / 'ButtonProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'NuwaFtm5Touch.cpp', OUT / 'NuwaFtm5Touch.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'CpuFreqProbe.cpp', OUT / 'CpuFreqProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'ThermalProbe.cpp', OUT / 'ThermalProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'NuwaPanelProbe.cpp', OUT / 'NuwaPanelProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'NuwaHapticsProbe.cpp', OUT / 'NuwaHapticsProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'NuwaFlashProbe.cpp', OUT / 'NuwaFlashProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'NuwaCamSensorProbe.cpp', OUT / 'NuwaCamSensorProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'NuwaCameraProbe.cpp', OUT / 'NuwaCameraProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'NuwaCameraService.cpp', OUT / 'NuwaCameraService.o', ('-I', str(KITS)))
-camera_late = OUT / 'NuwaCameraService.late.o'
-_late_transform_macho(OUT / 'NuwaCameraService.o', camera_late, '__GLOBAL__sub_I_NuwaCameraService.cpp')
 dpu9_sources = []
 ENABLE_NUWA_DPU9 = (KITS / 'NuwaDpu9Backend.cpp').is_file() and (ROOT / 'kits/Sm8550Platform/dpu/Sm8550Dpu9Catalog.h').is_file()
 dpu9_objects = []
+_batch_jobs = [
+    (KITS / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', ()),
+    (KITS / 'ButtonProbe.cpp', OUT / 'ButtonProbe.o', ('-I', str(KITS))),
+    (KITS / 'NuwaFtm5Touch.cpp', OUT / 'NuwaFtm5Touch.o', ('-I', str(KITS))),
+    (KITS / 'CpuFreqProbe.cpp', OUT / 'CpuFreqProbe.o', ('-I', str(KITS))),
+    (KITS / 'ThermalProbe.cpp', OUT / 'ThermalProbe.o', ('-I', str(KITS))),
+    (KITS / 'NuwaPanelProbe.cpp', OUT / 'NuwaPanelProbe.o', ('-I', str(KITS))),
+    (KITS / 'NuwaHapticsProbe.cpp', OUT / 'NuwaHapticsProbe.o', ('-I', str(KITS))),
+    (KITS / 'NuwaFlashProbe.cpp', OUT / 'NuwaFlashProbe.o', ('-I', str(KITS))),
+    (KITS / 'NuwaCamSensorProbe.cpp', OUT / 'NuwaCamSensorProbe.o', ('-I', str(KITS))),
+    (KITS / 'NuwaCameraProbe.cpp', OUT / 'NuwaCameraProbe.o', ('-I', str(KITS))),
+    (KITS / 'NuwaCameraService.cpp', OUT / 'NuwaCameraService.o', ('-I', str(KITS))),
+    (KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS))),
+]
 if ENABLE_NUWA_DPU9:
     dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
-    compile_cpp(KITS / 'NuwaDpu9Backend.cpp', OUT / 'NuwaDpu9Backend.o', dpu9_extra)
+    _batch_jobs.append((KITS / 'NuwaDpu9Backend.cpp', OUT / 'NuwaDpu9Backend.o', dpu9_extra))
     dpu9_objects = [OUT / 'NuwaDpu9Backend.o']
     dpu9_sources = [
         KITS / 'NuwaDpu9Backend.cpp',
         ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
         *sorted((ROOT / 'kits/Sm8550Platform/dpu').glob('*.h')),
     ]
-compile_cpp(KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS)))
 vblank_sources = [KITS / 'NuwaVblank.cpp']
 gpu_includes = tuple(
     x for d in (
@@ -535,7 +543,15 @@ gpu_includes = tuple(
         'kits/Sm8550Platform',
     ) for x in ('-I', str(ROOT / d))
 )
-compile_cpp(KITS / 'GpuPowerProbe.cpp', OUT / 'GpuPowerProbe.o', gpu_includes)
+_batch_jobs.append((KITS / 'GpuPowerProbe.cpp', OUT / 'GpuPowerProbe.o', gpu_includes))
+import concurrent.futures as _cf
+_max_workers = max(1, min(len(_batch_jobs), int(os.environ.get('JOBS', str(os.cpu_count() or 8)))))
+with _cf.ThreadPoolExecutor(max_workers=_max_workers) as _pool:
+    _futs = [_pool.submit(compile_cpp, s, d, e) for s, d, e in _batch_jobs]
+    for _f in _futs:
+        _f.result()
+camera_late = OUT / 'NuwaCameraService.late.o'
+_late_transform_macho(OUT / 'NuwaCameraService.o', camera_late, '__GLOBAL__sub_I_NuwaCameraService.cpp')
 
 
 def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
@@ -563,7 +579,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
             '-I', str(ROOT / 'kits/Sm8550Platform/ipc'),
             '-I', str(ROOT / 'kits/Sm8550Platform/trustzone'),
             *extra]
-    run(cmd, cwd=rc['directory'])
+    run(_with_ccache(cmd), cwd=rc['directory'])
 
 
 # The audio DSP and the battery manager on it: the sources the sheng port runs. AdspProbe boots the DSP
@@ -631,7 +647,7 @@ def compile_cpp_asm(src, dst, extra=()):
         i += 1
     cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-    run(cmd, cwd=r['directory'])
+    run(_with_ccache(cmd), cwd=r['directory'])
 
 
 IOA2 = ROOT / 'drivers/NativeIOA2Audio'
@@ -1208,7 +1224,9 @@ compile_c(KITS / 'nuwa-usb-debug/NuwaAutotestCore.c', OUT / 'NuwaAutotestCore.o'
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
+_llvm_ar = shutil.which('llvm-ar')
+_ar_cmd = [_llvm_ar, 'rcsD'] if _llvm_ar else ['xcrun', 'ar', 'rcs']
+run([*_ar_cmd, archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', OUT / 'NuwaAcmProbe.o', keyevents_late,
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',

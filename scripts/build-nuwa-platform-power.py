@@ -303,7 +303,7 @@ public:
     require(text_section(raw) == text_section(late.read_bytes()), 'Late registration cannot change instructions')
     verify_late(late.read_bytes())
     archive = out / 'libNuwaPlatformPower.a'
-    run(['/usr/bin/llvm-ar', 'rcs', str(archive), str(late), str(out / 'original-bindings.o')])
+    run(['/usr/bin/llvm-ar', 'rcsD', str(archive), str(late), str(out / 'original-bindings.o')])
     report = {'source_sha256': hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
               'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
               'carrier_sha256': CARRIER_SHA,

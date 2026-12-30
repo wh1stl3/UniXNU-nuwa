@@ -209,7 +209,7 @@ def main():
     # Only the compiled late object is carried forward; its old absolute member
     # is discarded and replaced by the donor-derived bindings above.
     archive = out / 'libNuwaPlatformPower.a'
-    run('provider-archive', ['/usr/bin/llvm-ar', 'rcs', archive, provider / 'NuwaPlatformPower.late.o', out / 'original-bindings.o'])
+    run('provider-archive', ['/usr/bin/llvm-ar', 'rcsD', archive, provider / 'NuwaPlatformPower.late.o', out / 'original-bindings.o'])
     isolated = out / 'tree'
     source = isolated / 'iokit/Kernel/IOPlatformExpert.cpp'
     source.parent.mkdir(parents=True)

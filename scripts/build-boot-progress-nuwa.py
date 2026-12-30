@@ -119,7 +119,7 @@ def main():
 
     archive = out / 'libBootProgress.a'
     archive.unlink(missing_ok=True)
-    run('archive', ['/usr/bin/llvm-ar', 'rcs', archive, renderer_obj, stubs_obj])
+    run('archive', ['/usr/bin/llvm-ar', 'rcsD', archive, renderer_obj, stubs_obj])
     members = os.popen(f'/usr/bin/llvm-ar t {archive}').read().split()
     assert members == ['BootProgress.o', 'nuwa_boot_progress_stubs.o'], members
 

@@ -2,6 +2,7 @@
 """Buildkit stage: xnu-objects."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -9,10 +10,86 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stage_common import assemble_tree, build_env, make_ctx, run_cmd, sha256_file, ux_patches  # noqa: E402
 
 
+def _snapshot_tree_mtimes(root: Path) -> dict[str, tuple[int, int, int, str]]:
+    snap: dict[str, tuple[int, int, int, str]] = {}
+    if not root.is_dir():
+        return snap
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != '.git']
+        for name in filenames:
+            p = Path(dirpath) / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size > 8 * 1024 * 1024:
+                continue
+            rel = str(p.relative_to(root))
+            snap[rel] = (st.st_size, st.st_atime_ns, st.st_mtime_ns, '')
+    return snap
+
+
+def _restore_unchanged_postpatch_mtimes(work: Path, inc_ws: Path | None) -> int:
+    """Restore previous (atime_ns, mtime_ns) for post-patch files whose bytes match
+    the previous manifest stored in BK_INCREMENTAL_WORKSPACE, so make skips unchanged .c files."""
+    if inc_ws is None:
+        return 0
+    inc_ws.mkdir(parents=True, exist_ok=True)
+    manifest_path = inc_ws / 'xnu-postpatch-mtimes.json'
+    prev: dict[str, list] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                prev = loaded
+        except (OSError, ValueError):
+            prev = {}
+    cur: dict[str, list] = {}
+    restored = 0
+    for dirpath, dirnames, filenames in os.walk(work):
+        dirnames[:] = [d for d in dirnames if d != '.git']
+        for name in filenames:
+            if not name.endswith(('.c', '.cpp', '.cc', '.h', '.hpp', '.s', '.S', '.defs', '.mig', '.mk')):
+                continue
+            p = Path(dirpath) / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                st = p.stat()
+                digest = sha256_file(p)
+            except OSError:
+                continue
+            rel = str(p.relative_to(work))
+            entry = prev.get(rel)
+            atime_ns, mtime_ns = st.st_atime_ns, st.st_mtime_ns
+            if (isinstance(entry, list) and len(entry) == 4
+                    and entry[0] == st.st_size and entry[1] == digest):
+                old_atime, old_mtime = int(entry[2]), int(entry[3])
+                if (atime_ns, mtime_ns) != (old_atime, old_mtime):
+                    try:
+                        os.utime(p, ns=(old_atime, old_mtime))
+                        atime_ns, mtime_ns = old_atime, old_mtime
+                        restored += 1
+                    except OSError:
+                        pass
+            cur[rel] = [st.st_size, digest, atime_ns, mtime_ns]
+    tmp = manifest_path.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(cur, sort_keys=True) + '\n', encoding='utf-8')
+    tmp.replace(manifest_path)
+    return restored
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True)
     args = parser.parse_args()
+
+    inc_ws_raw = os.environ.get('BK_INCREMENTAL_WORKSPACE', '').strip()
+    inc_ws = Path(inc_ws_raw) if inc_ws_raw else None
+    if inc_ws is not None:
+        inc_ws.mkdir(parents=True, exist_ok=True)
 
     ctx = make_ctx()
     modules = assemble_tree(ctx)
@@ -31,6 +108,9 @@ def main() -> int:
     env['UNIXNU_PATCH_LIST'] = str(ux_patches.prepare(ctx, modules, env=env))
     run_cmd(['python3', ctx.tree / 'scripts/apply-nuwa-bootprogress-build-patch.py'],
             cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-xnu-bootprogress-patch.log')
+    restored = _restore_unchanged_postpatch_mtimes(ctx.tree / '.cache/xnu-work', inc_ws)
+    if inc_ws is not None:
+        (inc_ws / 'last-restore-count.txt').write_text(f'{restored}\n', encoding='utf-8')
 
     obj_dir = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     record = obj_dir / 'osfmk/DEVELOPMENT/startup.o.json'

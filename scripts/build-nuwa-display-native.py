@@ -605,7 +605,7 @@ def smp_gate_link(base, out, cwd, filelist, argv, *, smp_observe):
     command += ["-Wno-missing-designated-field-initializers", "-Wno-unused-but-set-global",
                 "-ffile-prefix-map=" + str(work) + "=" + str(tree)]
     run(command, cwd=cwd / "iokit/DEVELOPMENT")
-    run(["llvm-ar", "rcs", out / "libArmCpu.a", out / "ArmCpu.o"], cwd=armcpu_dir)
+    run(["llvm-ar", "rcsD", out / "libArmCpu.a", out / "ArmCpu.o"], cwd=armcpu_dir)
     force_at, = [i for i, arg in enumerate(argv)
                  if arg.startswith("-Wl,-force_load,") and arg.endswith("/build/armcpu/libArmCpu.a")]
     argv[force_at] = "-Wl,-force_load," + str(out / "libArmCpu.a")
@@ -1647,7 +1647,7 @@ def replay_r35(r35, linker, cpo, out, archive, native, *, cpu_only, candidate,
     if Counter(nm_rows(companion)) != Counter(before) - Counter(aliases):
         raise SystemExit("r35 renderer companion changed beyond the two external aliases")
     staged = staging / renderer.name
-    run(["llvm-ar", "rcs", staged, *members], cwd=staging)
+    run(["llvm-ar", "rcsD", staged, *members], cwd=staging)
     print("r35 renderer retains one prepare_scanout; display owns both early counters", flush=True)
     command = list(argv)
     command[force_at] = f"-Wl,-force_load,{staged}"

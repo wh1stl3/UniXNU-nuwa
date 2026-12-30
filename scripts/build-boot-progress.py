@@ -54,6 +54,10 @@ def compile_command(src, obj):
         i += 1
     result += ['-DXNU_BOOT_PROGRESS=1', '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror',
                '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(font)]
+    ccache = os.environ.get('BK_OBJECT_CACHE_WRAPPER', '').strip()
+    cdir = os.environ.get('CCACHE_DIR', '').strip()
+    if ccache and cdir and Path(ccache).is_file() and result and str(result[0]) != ccache:
+        result = [ccache, *result]
     return result
 
 
@@ -76,7 +80,7 @@ run('compile-BootProgressNuwaCompat', compile_command(compat_source, compat_obj)
 archive = OUT / 'libBootProgress.a'
 archive.unlink(missing_ok=True)
 ar = shutil.which('llvm-ar') or '/usr/bin/llvm-ar'
-subprocess.run([ar, 'rcs', str(archive), str(progress_obj), str(fault_obj), str(compat_obj)], check=True)
+subprocess.run([ar, 'rcsD', str(archive), str(progress_obj), str(fault_obj), str(compat_obj)], check=True)
 report = {
     'archive': str(archive),
     'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),

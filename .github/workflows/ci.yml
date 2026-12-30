@@ -35,73 +35,12 @@ jobs:
         run: |
           python3 UniXNU/scripts/porting-record.py check --device UniXNU-nuwa
 
-      - name: Run all 30 host C unit tests + Python test (ASan + UBSan + -Werror)
+      - name: Run all host C/C++ unit tests + Python tests (ASan + UBSan + -Werror)
         working-directory: UniXNU-nuwa
         run: |
           set -euo pipefail
-          run_test() {
-            local name="$1"; shift
-            echo "=== ${name} ==="
-            clang -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage -Ipackage/common -Ipackage/nuwa-touch "$@" -o /tmp/nuwa_ci_test
-            /tmp/nuwa_ci_test
-          }
-          run_test test_battery_wake_policy_host tests/test_battery_wake_policy_host.c
-          run_test test_nuwa_audio_guard_host tests/test_nuwa_audio_guard_host.c package/NuwaCs35l41.c -lm
-          run_test test_nuwa_audio_shutdown_host tests/test_nuwa_audio_shutdown_host.c
-          run_test test_nuwa_bt_sleep_policy_host tests/test_nuwa_bt_sleep_policy_host.c
-          run_test test_nuwa_button_core_host tests/test_nuwa_button_core_host.c
-          run_test test_nuwa_charge_policy_host tests/test_nuwa_charge_policy_host.c package/ShengBattmgr.c
-          run_test test_nuwa_cpumon_policy_host tests/test_nuwa_cpumon_policy_host.c
-          run_test test_nuwa_ftm5_irq_host tests/test_nuwa_ftm5_irq_host.c
-          run_test test_nuwa_gpu_ledger_host tests/test_nuwa_gpu_ledger_host.c
-          run_test test_nuwa_haptics_host tests/test_nuwa_haptics_host.c
-          run_test test_nuwa_rest_policy_host tests/test_nuwa_rest_policy_host.c
-          run_test test_nuwa_touch_edge_host tests/test_nuwa_touch_edge_host.c
-          run_test test_nuwa_wake_ramp_host tests/test_nuwa_wake_ramp_host.c
-          run_test test_nuwa_backlight_curve_host tests/test_nuwa_backlight_curve_host.c
-          run_test test_nuwa_power_opt_host tests/test_nuwa_power_opt_host.c
-          run_test test_nuwa_wifi_scan_cursor_host tests/test_nuwa_wifi_scan_cursor_host.c
-          run_test test_nuwa_ufs_async_host tests/test_nuwa_ufs_async_host.c -Ipackage/nuwa-ufs -pthread
-          run_test test_nuwa_perf_thermal_policy_host tests/test_nuwa_perf_thermal_policy_host.c
-          run_test test_nuwa_sched_policy_host tests/test_nuwa_sched_policy_host.c
-          run_test test_nuwa_baseband_phase1_host tests/test_nuwa_baseband_phase1_host.c package/baseband/NuwaBasebandGate.c package/baseband/NuwaModemQrtr.c package/baseband/NuwaModemRmtfs.c package/baseband/NuwaModemTftp.c -Ipackage/baseband
-          run_test test_nuwa_boot_timing_host tests/test_nuwa_boot_timing_host.c
-          run_test test_nuwa_thermal_probe_host tests/test_nuwa_thermal_probe_host.c
-          run_test test_nuwa_ufs_telemetry_host tests/test_nuwa_ufs_telemetry_host.c -Ipackage/nuwa-ufs
-          run_test test_nuwa_tlbirange_param_host tests/test_nuwa_tlbirange_param_host.c
-          run_test test_nuwa_pid1_trace_host tests/test_nuwa_pid1_trace_host.c
-          run_test test_nuwa_net_log_sysctl_host tests/test_nuwa_net_log_sysctl_host.c
-          run_test test_nuwa_panel_ltpo_host package/tests/test_nuwa_panel_ltpo_host.c
-          run_test test_nuwa_ufs_window_host package/tests/test_nuwa_ufs_window_host.c -Ipackage/nuwa-ufs
-          run_test test_nuwa_sensors_wave1_host tests/test_nuwa_sensors_wave1_host.c package/sensors/SensorsSsc.c package/sensors/SensorsPb.c package/sensors/NuwaSensorsHid.c -Ipackage/sensors -std=c11
-          run_test test_nuwa_camera_wave2_host tests/test_nuwa_camera_wave2_host.c package/nuwa-usb-debug/NuwaAutotestCore.c -Ipackage/nuwa-usb-debug -std=c11
-          run_test test_nuwa_baseband_phase2_host tests/test_nuwa_baseband_phase2_host.c package/baseband/NuwaModemTftp.c -Ipackage/baseband -std=c11
-          run_test test_nuwa_passcode_escape_host tests/test_nuwa_passcode_escape_host.c -Ipackage -std=c11
-          run_test test_nuwa_passcode_acm_host tests/test_nuwa_passcode_acm_host.c -Ipackage -std=c11
-          run_test test_nuwa_appleid_conf_host tests/test_nuwa_appleid_conf_host.c -Ipackage -Iuserland -std=c11
-          run_test test_nuwa_16k_pages_host tests/test_nuwa_16k_pages_host.c -std=c11
-          run_test test_nuwa_cshash_overlap_host tests/test_nuwa_cshash_overlap_host.c -std=c11
-          run_test test_nuwa_wave3_host tests/test_nuwa_wave3_host.c -std=c11
-          run_test test_nuwa_metal_cache_policy_host tests/test_nuwa_metal_cache_policy_host.c -std=c11
-          run_test test_nuwa_cpufreq_policy_host tests/test_nuwa_cpufreq_policy_host.c -std=c11
-          run_test test_nuwa_wifi_scan_gen_host tests/test_nuwa_wifi_scan_gen_host.c -std=c11
-          run_test test_nuwa_wifi_offload_host tests/test_nuwa_wifi_offload_host.c -std=c11
-          echo "=== test_nuwa_aks_keybag_host ==="
-          if [ -d ../UniXNU/drivers/AppleKeyStoreState ]; then
-            clang++ -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -std=c++17 -Ipackage -I../UniXNU/drivers/AppleKeyStoreState tests/test_nuwa_aks_keybag_host.cpp -o /tmp/nuwa_ci_test
-            /tmp/nuwa_ci_test
-          else
-            echo "SKIP: ../UniXNU/drivers/AppleKeyStoreState not present"
-          fi
-          echo "=== nuwa_dpu9_backend_host ==="
-          if [ -d ../UniXNU-sm8550-common/kits/Sm8550Platform ] && [ -d ../UniXNU/drivers/GopFramebuffer ]; then
-            clang++ -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -std=c++17 -DNUWA_DPU9_HOST_TEST -Dweak_import=weak -I../UniXNU/drivers/GopFramebuffer -I../UniXNU-sm8550-common/kits/Sm8550Platform package/tests/nuwa_dpu9_backend_host.cpp -o /tmp/nuwa_ci_test
-            /tmp/nuwa_ci_test
-          else
-            echo "SKIP: Sm8550Platform or GopFramebuffer not present"
-          fi
-          python3 -m unittest scripts/tests/test_nuwa_net_log_objects.py
-          rm -f /tmp/nuwa_ci_test
+          bash scripts/run_host_c_tests.sh
+          python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
       - name: Hygiene and privacy checks
         working-directory: UniXNU-nuwa

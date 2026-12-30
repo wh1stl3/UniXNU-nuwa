@@ -11,9 +11,12 @@ from stage_common import assemble_tree, build_env, make_ctx, run_cmd  # noqa: E4
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--xnu-objects', nargs='+', required=True)
+    parser.add_argument('--xnu-headers', nargs='+', required=False)
+    parser.add_argument('--xnu-objects', nargs='+', required=False)
     parser.add_argument('--output', required=True)
     args = parser.parse_args()
+    if not args.xnu_headers and not args.xnu_objects:
+        parser.error('one of --xnu-headers or --xnu-objects is required')
 
     ctx = make_ctx()
     modules = assemble_tree(ctx)

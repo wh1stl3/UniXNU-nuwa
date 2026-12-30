@@ -21,8 +21,223 @@
     }
   },
   "nodes": {
+    "xnu-headers": {
+      "relocatable": true,
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa-ios18/stage_xnu_headers.py",
+        "--output",
+        "{out}/xnu-headers.json"
+      ],
+      "inputs": [
+        {
+          "path": "profiles/nuwa-ios18/stage_common.py",
+          "kind": "source"
+        },
+        {
+          "path": "profiles/nuwa-ios18/xnu_header_patches.py",
+          "kind": "source"
+        },
+        {
+          "path": "profiles/nuwa-ios18/stage_xnu_headers.py",
+          "kind": "source"
+        },
+        {
+          "path": "configs/nuwa_ios18_defconfig",
+          "kind": "source"
+        },
+        {
+          "path": "feeds.toml",
+          "kind": "source"
+        },
+        {
+          "path": "profiles/nuwa-ios18/os-profile/profile.toml",
+          "kind": "source"
+        },
+        {
+          "path": "../../UniXNU-upstream/scripts/build-xnu-4k-baseline.sh",
+          "kind": "source"
+        },
+        {
+          "tree": "xnu"
+        },
+        {
+          "tree": "sm8550"
+        },
+        {
+          "path": "patches/xnu-11417/bcm2837-machine-config.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/cxx-flag-dependencies.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/external-archive-dependencies.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/public-entitlements-header.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/native-4k-bootstrap-capacity.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-8gib-bootstrap-tables.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/kernel-sdk-root.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/source-machine-layer.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/native-pac-keys.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/public-entitlements-v2-header.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/no-apple-cpu-counters.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/apple-only-core-type.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/optional-kernel-support-archive.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/public-missing-definitions.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/native-arm-pan.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/mockfs-test-file.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/native-4k-signature-hash-cache.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/native-4k-shared-region-slide.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/native-text-fixup.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/zzy-native-gpu-addon-mount.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/arm64e-threaded-starts.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/zzz-boot-progress.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/zzyf-sheng-amp.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/zzzz-sheng-ipados27-bringup.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/sheng-appsync-user-trust.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/sheng-headless-startup-checkpoints.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/arm64-hotpath-cache-idle.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/arm64-memorystatus-idle-warn.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/arm64-ui-critical-tg-ageout.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-union-one-volume.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-gear-pict-data.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-appleid-compat-inject.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-window-outside-memory-adoption.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-llvm-ptrauth-auth-null.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-iig-member-function-pac.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-block-descriptor-pac.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/window-memory-excluded-ranges.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-perf-strip-dev-overhead.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-arm64-tlbirange.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/nuwa-32k-kernel-stack.patch",
+          "kind": "patched-source"
+        },
+        {
+          "path": "patches/xnu-11417/arm64-bcm2837-16k-option.patch",
+          "kind": "patched-source"
+        }
+      ],
+      "outputs": [
+        "{out}/xnu-headers.json"
+      ]
+    },
     "xnu-objects": {
       "relocatable": true,
+      "incremental_tree": "xnu",
+      "object_cache": true,
       "command": [
         "python3",
         "-B",
@@ -76,18 +291,19 @@
     },
     "upstream-archives": {
       "relocatable": true,
+      "object_cache": true,
       "command": [
         "python3",
         "-B",
         "profiles/nuwa-ios18/stage_upstream_archives.py",
-        "--xnu-objects",
-        "{node:xnu-objects}",
+        "--xnu-headers",
+        "{node:xnu-headers}",
         "--output",
         "{out}/upstream-archives.json"
       ],
       "inputs": [
         {
-          "node": "xnu-objects",
+          "node": "xnu-headers",
           "kind": "generated"
         },
         {
@@ -145,12 +361,13 @@
     },
     "board-storage": {
       "relocatable": true,
+      "object_cache": true,
       "command": [
         "python3",
         "-B",
         "profiles/nuwa-ios18/stage_board_storage.py",
-        "--xnu-objects",
-        "{node:xnu-objects}",
+        "--xnu-headers",
+        "{node:xnu-headers}",
         "--output-archive",
         "{out}/libShengSourceStorage.a",
         "--output-policies",
@@ -158,7 +375,7 @@
       ],
       "inputs": [
         {
-          "node": "xnu-objects",
+          "node": "xnu-headers",
           "kind": "generated"
         },
         {
@@ -413,18 +630,19 @@
     },
     "board-bootprogress": {
       "relocatable": true,
+      "object_cache": true,
       "command": [
         "python3",
         "-B",
         "profiles/nuwa-ios18/stage_board_bootprogress.py",
-        "--xnu-objects",
-        "{node:xnu-objects}",
+        "--xnu-headers",
+        "{node:xnu-headers}",
         "--output",
         "{out}/libBootProgress.a"
       ],
       "inputs": [
         {
-          "node": "xnu-objects",
+          "node": "xnu-headers",
           "kind": "generated"
         },
         {
@@ -490,12 +708,13 @@
     },
     "board-display": {
       "relocatable": true,
+      "object_cache": true,
       "command": [
         "python3",
         "-B",
         "profiles/nuwa-ios18/stage_board_display.py",
-        "--xnu-objects",
-        "{node:xnu-objects}",
+        "--xnu-headers",
+        "{node:xnu-headers}",
         "--output-archive",
         "{out}/libNativeLegacyDisplay.late.a",
         "--output-report",
@@ -503,7 +722,7 @@
       ],
       "inputs": [
         {
-          "node": "xnu-objects",
+          "node": "xnu-headers",
           "kind": "generated"
         },
         {
@@ -1273,31 +1492,92 @@
         "{out}/kernel.json"
       ]
     },
-    "payload": {
+    "payload-base": {
       "relocatable": true,
       "command": [
         "python3",
         "-B",
         "profiles/nuwa-ios18/unixnu-payload.py",
-        "payload",
-        "--prelink",
-        "{node:prelink}",
-        "--board-storage",
-        "{node:board-storage}",
+        "payload-base",
         "--data-ramdisk",
         ".cache/ios18-runtime/data.dbr",
         "--gpu-addon",
         ".cache/ios18-runtime/gpuaddon.bin",
         "--trust-cache",
         ".cache/ios18-runtime/owner-trust.bundle",
-        "--output-payload",
-        "{out}/payload.img",
-        "--output-packed",
-        "{out}/payload.packed.img",
+        "--output",
+        "{out}/payload-base.img"
+      ],
+      "inputs": [
+        {
+          "path": "profiles/nuwa-ios18/unixnu-payload.py",
+          "kind": "source"
+        },
+        {
+          "path": ".cache/ios18-runtime/data.dbr",
+          "kind": "external",
+          "sha256": "bcae1cbd449d84017f757ccaef6359d1d315f479ad67bac2823ad70bffbfc437",
+          "origin": "external-input",
+          "provenance": {
+            "source": "macOS-VM iOS 18.6.2 (22G100) runtime seed builder",
+            "generation": "Prepared APFS Data volume seed (UUID 0BAA9208-4C2C-44A5-A57A-B134ABD0F66E) with skip_setup",
+            "irreproducible": "Generated on macOS host using hdiutil/newfs_apfs with owner-specific Data seed"
+          }
+        },
+        {
+          "path": ".cache/ios18-runtime/gpuaddon.bin",
+          "kind": "external",
+          "sha256": "1914a1bd5ee51a5df4cef00522deaec396d4f1365c876d6ae8b6ee6cf6b2b53e",
+          "origin": "external-input",
+          "provenance": {
+            "source": "macOS-VM iOS 18.6.2 (22G100) runtime addon bundle",
+            "generation": "Built NGPUADD2 Metal/Bluetooth runtime addon via make-gpu-addon.py on macOS host",
+            "irreproducible": "Requires macOS Xcode/Apple SDK toolchain on separate macOS-VM host"
+          }
+        },
+        {
+          "path": ".cache/ios18-runtime/owner-trust.bundle",
+          "kind": "external",
+          "sha256": "9c75b72d190112c7679f436acb44acebf95a4aad8be09f7162b1ad5582076ddc",
+          "origin": "external-input",
+          "provenance": {
+            "source": "Apple IPSW 22G100 trust caches + macOS-VM owner trust bundle",
+            "generation": "Assembled StaticTrustCache, SystemTrustCache, AppTrustCache and addon cdhashes",
+            "irreproducible": "Combines proprietary Apple trust caches with macOS-VM signed addon cdhashes"
+          }
+        }
+      ],
+      "outputs": [
+        "{out}/payload-base.img"
+      ]
+    },
+    "vendor_boot": {
+      "relocatable": true,
+      "command": [
+        "python3",
+        "-B",
+        "profiles/nuwa-ios18/unixnu-payload.py",
+        "vendor_boot",
+        "--payload-base",
+        "{node:payload-base}",
+        "--prelink",
+        "{node:prelink}",
+        "--board-storage",
+        "{node:board-storage}",
+        "--boot-args",
+        "profiles/nuwa-ios18/boot_args.json",
+        "--stock",
+        "backups/stock/vendor_boot_b.img",
+        "--output",
+        "{out}/vendor_boot.img",
         "--output-adt",
         "{out}/kernel.macho.adt"
       ],
       "inputs": [
+        {
+          "node": "payload-base",
+          "kind": "generated"
+        },
         {
           "node": "prelink",
           "kind": "generated"
@@ -1308,6 +1588,10 @@
         },
         {
           "path": "profiles/nuwa-ios18/unixnu-payload.py",
+          "kind": "source"
+        },
+        {
+          "path": "profiles/nuwa-ios18/boot_args.json",
           "kind": "source"
         },
         {
@@ -1335,69 +1619,6 @@
           "path": "dts"
         },
         {
-          "path": ".cache/ios18-runtime/data.dbr",
-          "kind": "external",
-          "sha256": "bcae1cbd449d84017f757ccaef6359d1d315f479ad67bac2823ad70bffbfc437",
-          "origin": "external-input",
-          "provenance": {
-            "source": "macOS-VM iOS 18.6.2 (22G100) runtime seed builder",
-            "generation": "Prepared APFS Data volume seed (UUID 0BAA9208-4C2C-44A5-A57A-B134ABD0F66E) with skip_setup",
-            "irreproducible": "Generated on macOS host using hdiutil/newfs_apfs with owner-specific Data seed"
-          }
-        },
-        {
-          "path": ".cache/ios18-runtime/gpuaddon.bin",
-          "kind": "external",
-          "sha256": "ecab6ccb23e4786ed5cf4e26ea0568272f1b8970296717a68099ad018e6cc38e",
-          "origin": "external-input",
-          "provenance": {
-            "source": "macOS-VM iOS 18.6.2 (22G100) runtime addon bundle",
-            "generation": "Built NGPUADD2 Metal/Bluetooth runtime addon via make-gpu-addon.py on macOS host",
-            "irreproducible": "Requires macOS Xcode/Apple SDK toolchain on separate macOS-VM host"
-          }
-        },
-        {
-          "path": ".cache/ios18-runtime/owner-trust.bundle",
-          "kind": "external",
-          "sha256": "17448636dd1196dd038e76b21080ab241717a52cc3339202ccc83d874d9cb096",
-          "origin": "external-input",
-          "provenance": {
-            "source": "Apple IPSW 22G100 trust caches + macOS-VM owner trust bundle",
-            "generation": "Assembled StaticTrustCache, SystemTrustCache, AppTrustCache and addon cdhashes",
-            "irreproducible": "Combines proprietary Apple trust caches with macOS-VM signed addon cdhashes"
-          }
-        }
-      ],
-      "outputs": [
-        "{out}/payload.img",
-        "{out}/payload.packed.img",
-        "{out}/kernel.macho.adt"
-      ]
-    },
-    "vendor_boot": {
-      "relocatable": true,
-      "command": [
-        "python3",
-        "-B",
-        "profiles/nuwa-ios18/unixnu-payload.py",
-        "vendor_boot",
-        "--payload",
-        "{node:payload}",
-        "--stock",
-        "backups/stock/vendor_boot_b.img",
-        "--output",
-        "{out}/vendor_boot.img"
-      ],
-      "inputs": [
-        {
-          "node": "payload",
-          "kind": "generated"
-        },
-        {
-          "path": "profiles/nuwa-ios18/unixnu-payload.py",
-          "kind": "source"
-        },
-        {
           "path": "backups/stock/vendor_boot_b.img",
           "kind": "external",
           "sha256": "9e40c619ac420274465d34a147c049553857989578a1c83a5ca7cc03df7dd002",
@@ -1410,7 +1631,8 @@
         }
       ],
       "outputs": [
-        "{out}/vendor_boot.img"
+        "{out}/vendor_boot.img",
+        "{out}/kernel.macho.adt"
       ]
     }
   }

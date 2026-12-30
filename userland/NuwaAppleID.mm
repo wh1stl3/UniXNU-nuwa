@@ -1125,6 +1125,7 @@ static NSURLRequest *nuwa_apply_wire_headers(NSURLRequest *req) {
 }
 
 static void nuwa_strip_baa_keys(NSMutableDictionary *dict);
+static void nuwa_strip_headers_from_mreq(NSMutableURLRequest *mreq);
 static void nuwa_set_ci_dict_value(NSMutableDictionary *dict, NSString *canonicalKey, id value);
 static id nuwa_get_ci_dict_value(NSDictionary *dict, NSString *key);
 static void nuwa_patch_gsa_header_dict(NSMutableDictionary *m, NSDictionary *ani, BOOL isGsa, BOOL isIcloudSetup);
@@ -1166,16 +1167,19 @@ static NSURLRequest *nuwa_align_ns_task_req(NSURLRequest *req) {
         nuwa_strip_baa_keys(m);
         int hasMd = (nuwa_get_ci_dict_value(m, @"X-Apple-I-MD") != nil &&
                      nuwa_get_ci_dict_value(m, @"X-Apple-I-MD-M") != nil) ? 1 : 0;
-        NSDictionary *ani = (isGsa || !hasMd) ? nuwa_fetch_unicorn_anisette() : nil;
+        BOOL needAni = (isGsa && (hasMd != 0 || mreq.HTTPBody.length > 0)) || (!isGsa && !hasMd);
+        NSDictionary *ani = needAni ? nuwa_fetch_unicorn_anisette() : nil;
         if (ani) {
             nuwa_patch_gsa_header_dict(m, ani, isGsa, isIcloud);
         }
+        nuwa_strip_headers_from_mreq(mreq);
         mreq.allHTTPHeaderFields = m;
         int hasCpd = 0;
         if (isGsa && mreq.HTTPBody.length > 0 && mreq.HTTPBody.length < 131072) {
             (void)nuwa_align_gsa_plist_body(mreq, ani, &hasCpd);
         }
         nuwa_apply_cached_identity_to_mreq(mreq, ani, "NSTaskAlign");
+        nuwa_strip_headers_from_mreq(mreq);
         char dh[64] = {}, dp[96] = {};
         nuwa_format_host_path(mreq.URL, dh, sizeof(dh), dp, sizeof(dp));
         nuwa_diag_write_line("NSTaskWire host=%s path=%s md=%d baa=%d hw=%d cpd=%d blen=%lu",
@@ -1401,6 +1405,27 @@ static void nuwa_strip_baa_keys(NSMutableDictionary *dict) {
     }
 }
 
+static void nuwa_strip_headers_from_mreq(NSMutableURLRequest *mreq) {
+    if (!mreq) return;
+    NSDictionary *all = mreq.allHTTPHeaderFields;
+    for (id k in [all.allKeys copy]) {
+        if (![k isKindOfClass:NSString.class]) continue;
+        if (nuwa_header_should_strip_on_gsa([(NSString *)k UTF8String])) {
+            [mreq setValue:nil forHTTPHeaderField:(NSString *)k];
+        }
+    }
+}
+
+static NSString *nuwa_sorted_header_keys_csv(NSDictionary *hdrs) {
+    if (![hdrs isKindOfClass:NSDictionary.class] || hdrs.count == 0) return @"";
+    NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithCapacity:hdrs.count];
+    for (id k in hdrs.allKeys) {
+        if ([k isKindOfClass:NSString.class]) [keys addObject:(NSString *)k];
+    }
+    [keys sortUsingSelector:@selector(caseInsensitiveCompare:)];
+    return [keys componentsJoinedByString:@","];
+}
+
 static BOOL nuwa_align_gsa_plist_body(NSMutableURLRequest *mreq, NSDictionary *ani, int *outHasCpd) {
     if (outHasCpd) *outHasCpd = 0;
     NSData *body = mreq.HTTPBody;
@@ -1552,6 +1577,7 @@ static void nuwa_patch_anisette_hdr_dict(NSMutableDictionary *m, NSDictionary *a
     NSMutableURLRequest *mreq = [req mutableCopy];
     NSMutableDictionary *m = mreq.allHTTPHeaderFields ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
     nuwa_patch_anisette_hdr_dict(m, ani, mreq.URL);
+    nuwa_strip_headers_from_mreq(mreq);
     mreq.allHTTPHeaderFields = m;
     return mreq;
 }
@@ -1625,6 +1651,13 @@ static void nuwa_log_http_resp_diag(const char *tag, NSURL *url, NSURLResponse *
     nuwa_diag_write_line("%s ok=%d http=%ld host=%s path=%s act=%s rsn=%s",
                          tag, ok ? 1 : 0, code, h, p,
                          mdAction.UTF8String ?: "", reason.UTF8String ?: "");
+    if (code == 433 && [resp isKindOfClass:NSHTTPURLResponse.class]) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        NSString *dateStr = hr.allHeaderFields[@"Date"] ?: hr.allHeaderFields[@"date"] ?: @"";
+        NSString *rkeys = nuwa_sorted_header_keys_csv(hr.allHeaderFields);
+        nuwa_diag_write_line("resp433 date=%s keys=%s",
+                             dateStr.UTF8String ?: "", rkeys.UTF8String ?: "");
+    }
 }
 
 static NSDictionary *nuwa_ak_sess_appleid_hdrs_sync(id self, SEL _cmd, id req) {
@@ -1756,6 +1789,7 @@ static void nuwa_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, N
                 NSMutableURLRequest *mr = [(NSURLRequest *)arg1 mutableCopy];
                 NSMutableDictionary *m = mr.allHTTPHeaderFields ? [mr.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
                 alignDict(m);
+                nuwa_strip_headers_from_mreq(mr);
                 mr.allHTTPHeaderFields = m;
                 out1 = [mr copy];
             }
@@ -1767,8 +1801,26 @@ static void nuwa_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, N
                 NSMutableURLRequest *mr = [(NSURLRequest *)arg2 mutableCopy];
                 NSMutableDictionary *m = mr.allHTTPHeaderFields ? [mr.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
                 alignDict(m);
+                nuwa_strip_headers_from_mreq(mr);
                 mr.allHTTPHeaderFields = m;
                 out2 = [mr copy];
+            }
+            {
+                NSDictionary *outHdrs = [out1 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out1
+                    : ([out1 isKindOfClass:NSURLRequest.class] ? [(NSURLRequest *)out1 allHTTPHeaderFields] : nil);
+                NSString *mdV = nuwa_get_ci_dict_value(outHdrs, @"X-Apple-I-MD");
+                NSString *mdmV = nuwa_get_ci_dict_value(outHdrs, @"X-Apple-I-MD-M");
+                NSString *rinfoV = nuwa_get_ci_dict_value(outHdrs, @"X-Apple-I-MD-RINFO");
+                NSString *ctV = nuwa_get_ci_dict_value(outHdrs, @"X-Apple-I-Client-Time");
+                NSString *okeys = nuwa_sorted_header_keys_csv(outHdrs);
+                NSString *origKeys = nuwa_sorted_header_keys_csv(task.originalRequest.allHTTPHeaderFields);
+                nuwa_diag_write_line("reqor_meta mdLen=%lu mdmLen=%lu rinfo=%s ct=%s",
+                                     (unsigned long)([mdV isKindOfClass:NSString.class] ? mdV.length : 0),
+                                     (unsigned long)([mdmV isKindOfClass:NSString.class] ? mdmV.length : 0),
+                                     [rinfoV isKindOfClass:NSString.class] ? rinfoV.UTF8String : "",
+                                     [ctV isKindOfClass:NSString.class] ? ctV.UTF8String : "");
+                nuwa_diag_write_line("reqor_keys orig=%s", origKeys.UTF8String ?: "");
+                nuwa_diag_write_line("reqor_keys out1=%s", okeys.UTF8String ?: "");
             }
         }
         if (completion) completion(ok, out1, out2);
@@ -2865,6 +2917,42 @@ static void nuwa_ak_add_local_lu_hdr(id self, SEL _cmd) {
     }
 }
 
+static IMP gOrigAkAddSrl = NULL, gOrigAkAddMlb = NULL, gOrigAkAddRom = NULL;
+static BOOL gHookedAkAddSrl = NO, gHookedAkAddMlb = NO, gHookedAkAddRom = NO;
+static void nuwa_ak_add_srl_hdr(id self, SEL _cmd) {
+    if (nuwa_proc_is_auth_client() && [self isKindOfClass:NSMutableURLRequest.class]) {
+        NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+        NSURL *url = mreq.URL;
+        if (url && nuwa_url_is_gsa_str(url.host, url.absoluteString)) {
+            [mreq setValue:nil forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
+            return;
+        }
+    }
+    if (gOrigAkAddSrl) ((void (*)(id, SEL))gOrigAkAddSrl)(self, _cmd);
+}
+static void nuwa_ak_add_mlb_hdr(id self, SEL _cmd) {
+    if (nuwa_proc_is_auth_client() && [self isKindOfClass:NSMutableURLRequest.class]) {
+        NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+        NSURL *url = mreq.URL;
+        if (url && nuwa_url_is_gsa_str(url.host, url.absoluteString)) {
+            [mreq setValue:nil forHTTPHeaderField:@"X-Apple-I-MLB"];
+            return;
+        }
+    }
+    if (gOrigAkAddMlb) ((void (*)(id, SEL))gOrigAkAddMlb)(self, _cmd);
+}
+static void nuwa_ak_add_rom_hdr(id self, SEL _cmd) {
+    if (nuwa_proc_is_auth_client() && [self isKindOfClass:NSMutableURLRequest.class]) {
+        NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+        NSURL *url = mreq.URL;
+        if (url && nuwa_url_is_gsa_str(url.host, url.absoluteString)) {
+            [mreq setValue:nil forHTTPHeaderField:@"X-Apple-I-ROM"];
+            return;
+        }
+    }
+    if (gOrigAkAddRom) ((void (*)(id, SEL))gOrigAkAddRom)(self, _cmd);
+}
+
 static void nuwa_ak_add_prov_udid_hdr(id self, SEL _cmd) {
     if (gOrigAkAddProvUDID) ((void (*)(id, SEL))gOrigAkAddProvUDID)(self, _cmd);
     if (!nuwa_proc_is_auth_client() || ![self isKindOfClass:NSMutableURLRequest.class]) return;
@@ -3327,6 +3415,9 @@ static void nuwa_install_ak_anisette_hooks(void) {
         nuwa_swizzle(mutReq, "ak_addDeviceUDIDHeader", (IMP)nuwa_ak_add_device_udid_hdr, &gOrigAkAddDeviceUDID, &gHookedAkAddDeviceUDID, "-[NSMutableURLRequest ak_addDeviceUDIDHeader]");
         nuwa_swizzle(mutReq, "ak_addProvisioningUDIDHeader", (IMP)nuwa_ak_add_prov_udid_hdr, &gOrigAkAddProvUDID, &gHookedAkAddProvUDID, "-[NSMutableURLRequest ak_addProvisioningUDIDHeader]");
         nuwa_swizzle(mutReq, "ak_addLocalUserUUIDHashHeader", (IMP)nuwa_ak_add_local_lu_hdr, &gOrigAkAddLocalLu, &gHookedAkAddLocalLu, "-[NSMutableURLRequest ak_addLocalUserUUIDHashHeader]");
+        nuwa_swizzle(mutReq, "ak_addDeviceSerialNumberHeader", (IMP)nuwa_ak_add_srl_hdr, &gOrigAkAddSrl, &gHookedAkAddSrl, "-[NSMutableURLRequest ak_addDeviceSerialNumberHeader]");
+        nuwa_swizzle(mutReq, "ak_addDeviceMLBHeader", (IMP)nuwa_ak_add_mlb_hdr, &gOrigAkAddMlb, &gHookedAkAddMlb, "-[NSMutableURLRequest ak_addDeviceMLBHeader]");
+        nuwa_swizzle(mutReq, "ak_addDeviceROMHeader", (IMP)nuwa_ak_add_rom_hdr, &gOrigAkAddRom, &gHookedAkAddRom, "-[NSMutableURLRequest ak_addDeviceROMHeader]");
     }
     const char *prog = getprogname();
     if (prog && !strcmp(prog, "akd")) {
