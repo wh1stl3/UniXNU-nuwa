@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -81,6 +82,55 @@ def _restore_unchanged_postpatch_mtimes(work: Path, inc_ws: Path | None) -> int:
     return restored
 
 
+def _sync_dir_files(src: Path, dst: Path, only_missing: bool = False) -> int:
+    if not src.is_dir():
+        return 0
+    copied = 0
+    for dirpath, _, filenames in os.walk(src):
+        rel_dir = Path(dirpath).relative_to(src)
+        target_dir = dst / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in filenames:
+            sp = Path(dirpath) / name
+            if sp.is_symlink() or not sp.is_file():
+                continue
+            dp = target_dir / name
+            if only_missing and dp.exists():
+                continue
+            try:
+                if dp.is_file() and dp.stat().st_size == sp.stat().st_size:
+                    continue
+                shutil.copy2(sp, dp)
+                copied += 1
+            except OSError:
+                pass
+    return copied
+
+
+def _restore_cached_xnu_headers(tree: Path, inc_ws: Path | None) -> int:
+    if inc_ws is None:
+        return 0
+    cache_root = inc_ws / 'xnu-restored-headers-cache'
+    if not cache_root.is_dir():
+        return 0
+    n = 0
+    n += _sync_dir_files(cache_root / 'sources', tree / '.cache/sources', only_missing=True)
+    n += _sync_dir_files(cache_root / 'DriverKit', tree / '.cache/xnu-work/iokit/DriverKit', only_missing=True)
+    n += _sync_dir_files(cache_root / 'TrustCache', tree / '.cache/xnu-work/EXTERNAL_HEADERS/TrustCache', only_missing=True)
+    return n
+
+
+def _save_cached_xnu_headers(tree: Path, inc_ws: Path | None) -> int:
+    if inc_ws is None:
+        return 0
+    cache_root = inc_ws / 'xnu-restored-headers-cache'
+    n = 0
+    n += _sync_dir_files(tree / '.cache/sources', cache_root / 'sources')
+    n += _sync_dir_files(tree / '.cache/xnu-work/iokit/DriverKit', cache_root / 'DriverKit')
+    n += _sync_dir_files(tree / '.cache/xnu-work/EXTERNAL_HEADERS/TrustCache', cache_root / 'TrustCache')
+    return n
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True)
@@ -105,7 +155,9 @@ def main() -> int:
                  .replace('max_workers=4', 'max_workers=8'))
         if ptxt2 != ptxt:
             prep.write_text(ptxt2)
+    _restore_cached_xnu_headers(ctx.tree, inc_ws)
     env['UNIXNU_PATCH_LIST'] = str(ux_patches.prepare(ctx, modules, env=env))
+    _save_cached_xnu_headers(ctx.tree, inc_ws)
     run_cmd(['python3', ctx.tree / 'scripts/apply-nuwa-bootprogress-build-patch.py'],
             cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-xnu-bootprogress-patch.log')
     restored = _restore_unchanged_postpatch_mtimes(ctx.tree / '.cache/xnu-work', inc_ws)
