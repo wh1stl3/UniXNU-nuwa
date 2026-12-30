@@ -26,10 +26,10 @@
       "target": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
       "mode": 493,
       "size": 16298464,
-      "sha256": "4680de907787cc6de020d4d525beb9486a684ea48469c36b11fae00f2affd3a1",
+      "sha256": "2b409367aab2f390627e030c5dd621c0e174c5a615da2df450d884228f4ec694",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "bb8163ffceab06f9a974b83930ebf78081c05d49"
+      "cdhash": "350330173a89dee3631e41a2a2accfe962fc1900"
     },
     {
       "subsystem": "gpu-nativemetal",
