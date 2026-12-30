@@ -42,3 +42,25 @@
 - 点击设置图标后 `Preferences`（`pid=340`, `thr=5`）：`tid=0x1142`（`pri=47` 主线程）、`tid=0x117a`（`pri=47`）、`tid=0x11a7`（`pri=31`）3 个线程同时等在 `hint=2`（Mach IPC），`tid=0x1175`/`0x117d` 等在 `hint=15`（workqueue）；
 - 同步 `iconservicesagen`（`pid=128`, `thr=3`）：全部线程仍处于 **`pri=4`（后台节流优先级）**，`tid=0x119c`（`pri=4`, `hint=10`）慢速响应图标请求。
 - 本轮未在设置冷启路径上做未经 Webcam 逐帧验证的收口改动，`#44` 保持打开并更新证据至 `nuwa/ISSUES.md`。
+
+## 5. `opt2` 增量收口：`#58` 根治连续双启、`#52` 项 ② 残余后缀、凉态 4 轨 `NUWABIN1 REPEAT` 精测与 `#44` 深审
+- **构建产物**：`.cache/vendor_boot_ios18_16k_opt2.img`（`100,663,296 B`，SHA-256 `0142b7f434aeff3616e0737583f1d59352cc3c5b73ff2299c1db72575fc522eb`，`buildkit` 全 9 节点 `partial=false`，零环境 key 抖动）。
+- **`#58` 根治（默认关闭 16K `outside memory` 采纳）**：
+  - `patches/xnu-11417/nuwa-window-outside-memory-adoption.patch` 在 `arm_vm_outside_init()` 加入 `#if __ARM_16K_PG__ uint32_t wanted = 0; #else uint32_t wanted = 1; #endif`（不增加 `board.toml` `BOOT_ARGS` 长度；显式 `memory-outside=1` 仍可开启）。
+  - **连续 2 次冷启实机验收（`slot b`）**：
+    - Boot 1：直达桌面，`MEM max=10154MB out=0MB ref=0 pg=16384/16384/16384`、`COH -> on`、`ADDN 40/40 fail=0`、`DATA st=2 er=0`、`WIFI st=17`、`BT st=2`、`AUDIO st=60`、`LAST_HANG none`、`crashes=0`、`BAT 100%/4468mV/ma=269`。
+    - Boot 2（`COM5 reboot` → `fastboot set_active b && reboot`）：`t=22.5s` 直达桌面，`MEM max=10154MB out=0MB ref=0`、`ADDN 40/40 fail=0`、`DATA st=2 er=0`、`WIFI st=17`、`BT st=2`、`AUDIO st=60`、`LAST_HANG none`、`crashes=0`、`BAT 100%/4454mV/ma=97`。
+  - `#58` 已闭环并从 `nuwa/ISSUES.md` 删除。
+- **`#52` 项 ② 残余后缀**：`nuwa-metal-cache-access.patch`、`package/NuwaMetalCachePolicy.h` 与 `tests/test_nuwa_metal_cache_policy_host.c` 补齐 `.idx.lock`（内核态 `strnstr`）与 `.mtlb`（ASan+UBSan+`-Werror` `PASS`）。
+- **凉态 4 轨 `NUWABIN1 REPEAT` 精测对比 `rc6`（起始 `THERM 47.5/47.1/47.3°C`，`BAT 100%/4466mV/ma=-12`）**：
+
+| 轨道 | `rc6` 基线 REPEAT | `opt2` REPEAT | 变化 |
+| --- | --- | --- | --- |
+| `HOME_SWIPE10X` | `116.22 fps (1x=96.2%)` | `114.25 fps (1x=95.3%, p99=16.60ms, 1%low=60.24, seg#4/6=121.0 100%)` | `-1.97 fps`（基本持平） |
+| `CC_SWIPE` | `118.44 fps (1x=98.1%)` | `114.46 fps (1x=96.2%, p99=16.56ms, 1%low=60.39, seg#5=121.0 100%)` | `-3.98 fps`（`seg#4 max=57.91ms`） |
+| `TODAY_VIEW` | `93.48 fps (1x=80.6%, slow=80)` | `95.54 fps (1x=81.7%, p99=33.14ms, slow=76)` | `+2.06 fps (+2.20%)` |
+| `APP_LIBRARY` | `72.09 fps (slow=105, ca_cpu_late=140ms)` | `92.60 fps (1x=71.3%, p99=24.80ms, max=33.05ms, slow=86, ca_cpu_late=0)` | `+20.51 fps (+28.45%)` |
+
+  - 全部 4 轨慢帧 100% 归因 `gpu_fence_late`（`ca_cpu_late=0`）。
+  - 测后桌面静置稳态：`CPUFREQ d0:v0@307 d1:v12@1920 d2:v0@595 L3:v0@307`、`BAT 100%/4462mV/ma=0`、`THERM 47.5/46.7/47.3°C`、`PROF_WIFI bg_throt=3 stale_ign=0`、`ACM st=1 kb=1/2 pw=0`、`IOKIT busy=0 (quiet)`、`crashes=0 failed=12 total=352`。
+- **`#44` 离线深审结论（`Gemini Neon (High)`）**：核查全部 147 个 XNU 补丁与 `userland/NuwaAppleID.mm`，确认无补丁抑制 QoS/turnstile/importance 继承；`iconservicesagen` 全员 `pri=4`（`MAXPRI_THROTTLE`/`TH_BUCKET_SHARE_BG`）属 iOS 18 `DARWIN_BG` + 异步 XPC 原生语义（连带受限于 E 核与 `TIER3` I/O 节流，且 `arm64-ui-critical-tg-ageout` 对 `BG` 桶不生效），`lsd.iconscache` 缓存已完整落盘（上百 `.isdata` + `626,688 B store.index`），`wifid`/`bluetoothd` 已豁免 E-only 且 `WifiNet` 扫频竞态已闭环。设置冷启分批回填属 iOS 18 `Preferences` 框架懒加载与多守护进程异步回调固有行为，XNU/板级侧无安全最小根因改动可彻底消除蹦字（未宣称闭环）。

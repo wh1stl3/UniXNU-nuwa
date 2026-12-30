@@ -39,6 +39,9 @@ int main(void) {
     assert(nuwa_mc_allow_path(NUWA_METAL_SHARED_CACHE_ROOT "/NativeAdrenoMetalV2-msl-modules/monolithic_metal.pcm.lock-1234", NULL, NULL));
     assert(nuwa_mc_allow_path(NUWA_METAL_SHARED_CACHE_ROOT "/NativeAdrenoMetalV2-msl-modules/modules.timestamp", NULL, NULL));
     assert(nuwa_mc_allow_path(NUWA_METAL_SHARED_CACHE_ROOT "/NativeAdrenoMetalV2-msl-modules/arbitrary_subdir", "NativeAdrenoMetalV2-msl-modules", NULL));
+    assert(nuwa_mc_allow_path(NUWA_METAL_SHARED_CACHE_ROOT "/pso-v2/cache.idx.lock", NULL, NULL));
+    assert(nuwa_mc_allow_path(NUWA_METAL_SHARED_CACHE_ROOT "/pso-v2/cache.idx.lock-1234", NULL, NULL));
+    assert(nuwa_mc_allow_path(NUWA_METAL_SHARED_CACHE_ROOT "/air-v3/shader.mtlb", NULL, NULL));
 
     /* Rejected paths */
     assert(!nuwa_mc_allow_path(NUWA_METAL_SHARED_CACHE_ROOT "_evil/pso-v2/ab/hash.nmpso", NULL, NULL));

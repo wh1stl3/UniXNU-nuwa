@@ -365,7 +365,7 @@ diff -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
   * Bounds of the kernelcache; used for accounting.
   */
  SECURITY_READ_ONLY_LATE(vm_offset_t) arm_vm_kernelcache_phys_start;
-@@ -591,6 +609,178 @@
+@@ -591,6 +609,182 @@
  
  #endif /* DEBUG */
  
@@ -423,7 +423,11 @@ diff -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 +	DTEntry chosen;
 +	const uint8_t *pairs, *reserved = NULL;
 +	unsigned int pairs_size, reserved_size = 0;
++#if __ARM_16K_PG__
++	uint32_t wanted = 0;
++#else
 +	uint32_t wanted = 1;
++#endif
 +	uint64_t base, end;
 +	pmap_paddr_t low = ~(pmap_paddr_t)0, high = 0;
 +

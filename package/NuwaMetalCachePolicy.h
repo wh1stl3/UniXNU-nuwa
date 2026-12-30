@@ -64,7 +64,9 @@ nuwa_mc_is_shared_cache_leaf(const char *vn, size_t vlen)
            (vlen > 4u && strcmp(vn + vlen - 4u, ".pso") == 0) ||
            (vlen > 4u && strcmp(vn + vlen - 4u, ".air") == 0) ||
            (vlen > 4u && strcmp(vn + vlen - 4u, ".tmp") == 0) ||
-           (vlen > 4u && strcmp(vn + vlen - 4u, ".idx") == 0);
+           (vlen > 4u && strcmp(vn + vlen - 4u, ".idx") == 0) ||
+           (vlen > 5u && strcmp(vn + vlen - 5u, ".mtlb") == 0) ||
+           strstr(vn, ".idx.lock") != NULL;
 }
 
 static inline bool

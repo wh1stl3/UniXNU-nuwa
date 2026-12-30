@@ -64,7 +64,7 @@ diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -918,10 +918,139 @@
+@@ -918,10 +918,141 @@
  	return result;
  }
  
@@ -129,7 +129,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	    (vlen > 4u && strcmp(vn + vlen - 4u, ".pso") == 0) ||
 +	    (vlen > 4u && strcmp(vn + vlen - 4u, ".air") == 0) ||
 +	    (vlen > 4u && strcmp(vn + vlen - 4u, ".tmp") == 0) ||
-+	    (vlen > 4u && strcmp(vn + vlen - 4u, ".idx") == 0);
++	    (vlen > 4u && strcmp(vn + vlen - 4u, ".idx") == 0) ||
++	    (vlen > 5u && strcmp(vn + vlen - 5u, ".mtlb") == 0) ||
++	    strnstr(vn, ".idx.lock", vlen) != NULL;
 +}
 +
 +static bool __attribute__((noinline))
