@@ -314,6 +314,24 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
                                              L.ubwc.flagPitch, uint64_t(L.geom.sx) + L.geom.sw,
                                              uint64_t(L.geom.sy) + L.geom.sh))
                     return false;
+                if (st.topo.mixers > 1u && L.geom.dw > st.topo.sliceWidth()) {
+                    const uint32_t sliceW = st.topo.sliceWidth();
+                    const uint32_t s0 = L.geom.dx / sliceW;
+                    const uint32_t s1 = (L.geom.dx + L.geom.dw - 1u) / sliceW;
+                    for (uint32_t s = s0; s <= s1; ++s) {
+                        const uint32_t lx0 = s * sliceW;
+                        const uint32_t lx1 = lx0 + sliceW;
+                        const uint32_t ox0 = (L.geom.dx > lx0) ? L.geom.dx : lx0;
+                        const uint32_t ox1 = (L.geom.dx + L.geom.dw < lx1) ? (L.geom.dx + L.geom.dw) : lx1;
+                        const uint32_t outW = ox1 - ox0;
+                        const uint32_t srcRelX = L.geom.dw ? uint32_t((uint64_t(ox0 - L.geom.dx) * L.geom.sw) / L.geom.dw) : 0u;
+                        const uint32_t srcW = L.geom.dw ? uint32_t((uint64_t(outW) * L.geom.sw) / L.geom.dw) : outW;
+                        const uint32_t srcX = L.geom.sx + srcRelX;
+                        if ((srcX & 15u) != 0u || (srcW & 15u) != 0u) {
+                            return false;
+                        }
+                    }
+                }
             } else if (!L.stride || L.stride < L.geom.sw * pf.bpp) {
                 return false;
             }
@@ -365,8 +383,10 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
                                       outW == sliceW && outH == st.topo.height;
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcSize,    (srcH << 16) | srcW);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcXy,      (srcY << 16) | srcX);
-        if (!preserveBootGeom) {
+        if (!preserveBootGeom || L.ubwc.active) {
             st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcImgSize, (L.geom.sh << 16) | L.geom.sw);
+        }
+        if (!preserveBootGeom) {
             st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutSize,    (outH << 16) | outW);
             st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutXy,      (lmY << 16) | lmX);
         }
@@ -1123,6 +1143,10 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_comp,
     if (out_comp) *out_comp = nullptr;
 #endif
     if (!anchor_pa) return false;
+    if (gDpu9.topo.mixers > 1u && gDpu9.fbWidth > 0u &&
+        ((gDpu9.fbWidth / gDpu9.topo.mixers) & 15u) != 0u) {
+        return false;
+    }
 #ifndef NUWA_DPU9_HOST_TEST
     if (!gUbwcLock) return false;
 #endif

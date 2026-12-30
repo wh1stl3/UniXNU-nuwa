@@ -130,6 +130,7 @@ arm64-commpage-crypto-from-isar0.patch
 nuwa-static-if-sched-hygiene-off.patch
 memwired-booter-size-accounting.patch
 nuwa-4k-zone-va-budget.patch
+nuwa-16k-kmem-meta-front-same-page.patch
 window-memory-excluded-ranges.patch
 nuwa-bindfs-vol-uuid.patch
 nuwa-bg-cpumon-2strike.patch

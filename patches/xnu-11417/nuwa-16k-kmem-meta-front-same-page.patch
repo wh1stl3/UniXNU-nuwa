@@ -1,0 +1,22 @@
+Prevent double-populating kmem_meta_range[i] page 0 when left and right
+metadata fronts share the same page (seen on nuwa 16 KiB when ptr_range_size
+shrinks below ~170.25 MiB, causing vm_resident.c:3044 assertion failure in
+kmem_metadata_init() -> kmem_init_meta_front()).
+
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -2720,8 +2720,12 @@ kmem_init_meta_front(
+ 	kmem_range_id_t         range_id,
+ 	bool                    from_right)
+ {
+-	kernel_memory_populate(trunc_page((vm_map_offset_t) meta), PAGE_SIZE,
+-	    KMA_KOBJECT | KMA_ZERO | KMA_NOFAIL, VM_KERN_MEMORY_OSFMK);
++	const vm_map_offset_t meta_page = trunc_page((vm_map_offset_t) meta);
++	if (!from_right ||
++	    meta_page != trunc_page(kmem_meta_range[range_id].min_address)) {
++		kernel_memory_populate(meta_page, PAGE_SIZE,
++		    KMA_KOBJECT | KMA_ZERO | KMA_NOFAIL, VM_KERN_MEMORY_OSFMK);
++	}
+ 	meta->km_page_marker = KMEM_META_START;
+ 	if (!from_right) {
+ 		meta++;

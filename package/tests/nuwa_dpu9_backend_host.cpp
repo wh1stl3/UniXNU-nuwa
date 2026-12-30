@@ -283,8 +283,9 @@ int main() {
         ops->stop(ops->context);
     }
 
-    // F. 2-LM UBWC 4.0 with pre-mapped panel destination rect (1284x2856 -> 1440x3200, as flipScaled() passes).
-    // Regression guard for ubwc2 black screen where mapLayersToPanel() double-scaled 1440x3200 -> 1614x3585.
+    // F. 2-LM UBWC 4.0 alignment guard & kSsppSrcImgSize check:
+    // - Non-16px-aligned 1284x2856 -> 1440x3200 (642 px/slice) must be rejected cleanly (avoids fsr=0x402 / uerr=3).
+    // - 16px-aligned 1440x3200 (720 px/slice) must be accepted with kSsppSrcImgSize written.
     {
         MockRegs mock;
         resetCounters();
@@ -298,23 +299,41 @@ int main() {
         gDpu9.topo = {1440u, 3200u, 2u};
         gDpu9.liveSplit2Lm = true;
         gDpu9.preservedBoot2Lm = false;
-        native_dpu::LayerDesc ubwcPreMapped{};
-        ubwcPreMapped.active = true;
-        ubwcPreMapped.format = native_dpu::kFmtBgra8;
-        ubwcPreMapped.stride = 5376u;
-        ubwcPreMapped.iova = 0x30000000u;
-        ubwcPreMapped.geom = {0, 0, 1284, 2856, 0, 0, 1440, 3200};
-        ubwcPreMapped.ubwc = {true, 102400u, 5376u, 128u, 102400u + 5376u * 2856u};
-        ubwcPreMapped.surface = {0x950000000ull, 0x950800000ull, 0x951000000ull, 0x30000000u, 4200u, 8u};
+        native_dpu::LayerDesc ubwcUnaligned{};
+        ubwcUnaligned.active = true;
+        ubwcUnaligned.format = native_dpu::kFmtBgra8;
+        ubwcUnaligned.stride = 5376u;
+        ubwcUnaligned.iova = 0x30000000u;
+        ubwcUnaligned.geom = {0, 0, 1284, 2856, 0, 0, 1440, 3200};
+        ubwcUnaligned.ubwc = {true, 102400u, 5376u, 128u, 102400u + 5376u * 2856u};
+        ubwcUnaligned.surface = {0x950000000ull, 0x950800000ull, 0x951000000ull, 0x30000000u, 4200u, 8u};
+        assert(!ops->canScanout(ops->context, &ubwcUnaligned, 1u));
+        assert(native_adreno_note_ubwc_surface(0x950000000ull, 102400u + 5376u * 2856u, 102400u, 5376u, 128u));
+        void *compTmp = nullptr;
+        assert(!native_dpu_retain_ubwc_companion(0x950000000ull, &compTmp, nullptr, nullptr, nullptr, nullptr));
+        native_adreno_clear_ubwc_surface(0x950000000ull);
+        ops->stop(ops->context);
+
+        assert(ops->start(ops->context, 1440u, 3200u, 120u));
+        gDpu9.topo = {1440u, 3200u, 2u};
+        gDpu9.liveSplit2Lm = true;
+        gDpu9.preservedBoot2Lm = false;
+        native_dpu::LayerDesc ubwcAligned{};
+        ubwcAligned.active = true;
+        ubwcAligned.format = native_dpu::kFmtBgra8;
+        ubwcAligned.stride = 5888u;
+        ubwcAligned.iova = 0x30000000u;
+        ubwcAligned.geom = {0, 0, 1440, 3200, 0, 0, 1440, 3200};
+        ubwcAligned.ubwc = {true, 102400u, 5888u, 128u, 102400u + 5888u * 3200u};
+        ubwcAligned.surface = {0x960000000ull, 0x960800000ull, 0x961000000ull, 0x30000000u, 4620u, 9u};
         uint64_t hint = 0u;
-        assert(ops->canScanout(ops->context, &ubwcPreMapped, 1u));
-        assert(ops->present(ops->context, &ubwcPreMapped, 1u, false, &hint));
+        assert(ops->canScanout(ops->context, &ubwcAligned, 1u));
+        assert(ops->present(ops->context, &ubwcAligned, 1u, false, &hint));
         assert(native_dpu9_ubwc_diag[5] == 1u);
-        assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcSize] == ((2856u << 16) | 642u));
-        assert(mock.mdp[v1 + sm8550_dpu9::kSsppSrcSize] == ((2856u << 16) | 642u));
-        assert(mock.mdp[v1 + sm8550_dpu9::kSsppSrcXy] == 642u);
-        assert(mock.mdp[v0 + kSsppSwPixExtC0Req] == ((2856u << 16) | 642u));
-        assert(mock.mdp[v1 + kSsppSwPixExtC0Req] == ((2856u << 16) | 642u));
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcImgSize] == ((3200u << 16) | 1440u));
+        assert(mock.mdp[v1 + sm8550_dpu9::kSsppSrcImgSize] == ((3200u << 16) | 1440u));
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcSize] == ((3200u << 16) | 720u));
+        assert(mock.mdp[v1 + sm8550_dpu9::kSsppSrcSize] == ((3200u << 16) | 720u));
         ops->stop(ops->context);
     }
 

@@ -1,7 +1,8 @@
-Reserve kernel VA for 10+ GiB physmap + compressor + kmem ranges on the small 4 KiB layout.
-Without ARM_LARGE_MEMORY, ZONE_MAP_VA_SIZE=24 GiB overflows kernel_map when physmap is 10 GiB
-(kmem_range_init underflow in kmem_ptr_range_0). Reducing ZONE_MAP_VA_SIZE to 16 GiB frees 8 GiB
-of kernel VA without changing ZONE_MAP_MAX (8 GiB wired limit).
+Reserve kernel VA for 10+ GiB physmap + compressor + kmem ranges on the small non-ARM_LARGE_MEMORY layout.
+Without ARM_LARGE_MEMORY (both 4 KiB and 16 KiB builds), ZONE_MAP_VA_SIZE=24 GiB squeezes kmem ranges
+when physmap is 10+ GiB (kmem_range_init underflow in kmem_ptr_range_0 and #58 kmem_metadata_init
+same-page double-populate in 16 KiB). Reducing ZONE_MAP_VA_SIZE to 16 GiB frees 8 GiB of kernel VA
+without changing ZONE_MAP_MAX (8 GiB wired limit).
 
 --- a/osfmk/kern/zalloc.c
 +++ b/osfmk/kern/zalloc.c
@@ -9,7 +10,7 @@ of kernel VA without changing ZONE_MAP_MAX (8 GiB wired limit).
  #define ZONE_MAP_VA_SIZE        (128ULL << 30)
  #else
  #define ZONE_MAP_MAX            (8ULL << 30)
-+#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY) && !__ARM_16K_PG__
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
 +/* The small address layout also holds a 10+ GiB physmap, compressor, and shared I/O heaps.
 + * Keep their VA available without changing the zone wired-memory limit. */
 +#define ZONE_MAP_VA_SIZE        (16ULL << 30)

@@ -157,6 +157,7 @@ run_c_test test_nuwa_metal_cache_policy_host tests/test_nuwa_metal_cache_policy_
 run_c_test test_nuwa_cpufreq_policy_host tests/test_nuwa_cpufreq_policy_host.c -std=c11
 run_c_test test_nuwa_wifi_scan_gen_host tests/test_nuwa_wifi_scan_gen_host.c -std=c11
 run_c_test test_nuwa_wifi_offload_host tests/test_nuwa_wifi_offload_host.c -std=c11
+run_c_test test_nuwa_kmem_meta_host tests/test_nuwa_kmem_meta_host.c -std=c11
 
 AKS_DIR=""
 for cand in ../UniXNU/drivers/AppleKeyStoreState ../../UniXNU-upstream/drivers/AppleKeyStoreState; do
