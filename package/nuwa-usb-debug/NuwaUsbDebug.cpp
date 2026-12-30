@@ -46,6 +46,7 @@ extern unsigned int arm_hardware_page_size;
 extern unsigned int kern_feature_overrides;
 extern int write_protect_c_segs __attribute__((weak_import));
 extern volatile uint32_t native_adreno_ledger_diag[4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_reclaim_diag[4] __attribute__((weak_import));
 extern volatile uint32_t nuwa_wifi_aj_stats[6];
 extern volatile uint32_t nuwa_wifi_scan_stats[7];
 extern volatile uint32_t nuwa_wifi_bg_scan_throttled __attribute__((weak_import));
@@ -115,6 +116,8 @@ extern volatile uint32_t nuwa_adsp_ipcc_id;
 extern volatile uint32_t nuwa_adsp_qmp_st;
 extern volatile uint32_t native_adreno_fence_wait[8];
 extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern volatile int32_t nuwa_sensor_stats[16] __attribute__((weak_import));
 extern volatile int32_t nuwa_sensor_accel[3] __attribute__((weak_import));
 extern volatile int32_t nuwa_sensor_gyro[3] __attribute__((weak_import));
@@ -2454,6 +2457,26 @@ static void handleBulkCmd(const char *cmd) {
 		snprintf(b, sizeof(b), "PROF_UFS dpu_st=%u\r\n",
 		         __atomic_load_n(&native_ufs_dpu_state, __ATOMIC_RELAXED));
 		logRingPush(b, strlen(b));
+		if (&native_dpu9_ubwc_diag[0] != nullptr) {
+			const int32_t um = (&native_dpu9_ubwc_mode != nullptr) ? __atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_RELAXED) : 0;
+			snprintf(b, sizeof(b), "PROF_UBWC mode=%d ready=%u flips=%u err=%u last=0x%x reg=%u hbb=%u\r\n",
+			         (int)um,
+			         __atomic_load_n(&native_dpu9_ubwc_diag[0], __ATOMIC_RELAXED),
+			         __atomic_load_n(&native_dpu9_ubwc_diag[5], __ATOMIC_RELAXED),
+			         __atomic_load_n(&native_dpu9_ubwc_diag[6], __ATOMIC_RELAXED),
+			         __atomic_load_n(&native_dpu9_ubwc_diag[7], __ATOMIC_RELAXED),
+			         __atomic_load_n(&native_dpu9_ubwc_diag[8], __ATOMIC_RELAXED),
+			         __atomic_load_n(&native_dpu9_ubwc_diag[9], __ATOMIC_RELAXED));
+			logRingPush(b, strlen(b));
+		}
+		if (&native_adreno_reclaim_diag[0] != nullptr) {
+			snprintf(b, sizeof(b), "PROF_RECLAIM calls=%u trig=%u throt=%u last=%u\r\n",
+			         __atomic_load_n(&native_adreno_reclaim_diag[0], __ATOMIC_RELAXED),
+			         __atomic_load_n(&native_adreno_reclaim_diag[1], __ATOMIC_RELAXED),
+			         __atomic_load_n(&native_adreno_reclaim_diag[2], __ATOMIC_RELAXED),
+			         __atomic_load_n(&native_adreno_reclaim_diag[3], __ATOMIC_RELAXED));
+			logRingPush(b, strlen(b));
+		}
 		logRingPush("PROF_END\r\n", 10);
 	} else if (strncmp(cmd, "stall ", 6) == 0) {
 		const char *arg = cmd + 6;

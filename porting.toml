@@ -40,6 +40,13 @@ next_action = ["Keep porting.toml updated on each milestone commit."]
 
 [[area.evidence]]
 kind = "device"
+reference = "docs/2026-12-30-16k-dpu-ubwc-gpu-opt-observation.md"
+command = "COM5 status && COM5 prof"
+revision = "9213b11588a2a685963a17d0e56a89d154e4b6be"
+result = "Native 16 KiB CPU + 4 KiB SMMU ubwc1 on slot b (vendor_boot_ios18_16k_ubwc1.img, SHA-256 0cf3fa0934be4c6006873739d57b85362e86b0b7c9dd7d3aa6d073fb0a09e6d3): DPU9 reg=1 hbb=16 uerr=0 mix=0x102, PROF_UBWC mode=1 ready=1 flips=0 err=0 reg=0 hbb=16, PROF_RECLAIM calls=0 trig=0 throt=0 last=0, GPUL=1315/0/0/0, ADDN files=40 same=40 fail=0, DATA st=2 er=0, WIFI st=17, BT st=2, AUDIO st=60, ACM st=1 kb=1/2 pw=0, IOKIT busy=0, IFPC fail=0, BAT 100%/4483mV/ma=550, THERM 47.9/47.5/47.7C, LAST_HANG none, crashes=0. Cool 4-track NUWABIN1 REPEAT: HOME_SWIPE10X 115.33 fps (1x=95.5%), CC_SWIPE 104.85 fps (1x=96.8%), TODAY_VIEW 94.82 fps (1x=80.7%), APP_LIBRARY 92.88 fps (1x=71.7%, max=24.83ms, ca_cpu_late=0)."
+
+[[area.evidence]]
+kind = "device"
 reference = "docs/2026-12-30-native-16k-observation.md"
 command = "COM5 status"
 revision = "d067efe6289784377e19361c78b32dde6d6040dc"

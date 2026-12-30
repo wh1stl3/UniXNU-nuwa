@@ -1,0 +1,18 @@
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -4440,6 +4440,15 @@
+ 	/* TODO: estimate wired memory recovered from zone_gc */
+ 	memorystatus_log("memorystatus: trimming kernel zone allocator\n");
+ 	zone_gc_trim();
++
++	/* nuwa: non-blocking GPU BO cache reclaim hook (zero locks; boot-arg nuwa-gpu-reclaim=0 disables). */
++	extern uint32_t nuwa_gpu_jetsam_reclaim(uint32_t reason) __attribute__((weak_import));
++	if (&nuwa_gpu_jetsam_reclaim != NULL) {
++		uint32_t reclaimed = nuwa_gpu_jetsam_reclaim(1u);
++		if (reclaimed != 0u) {
++			memorystatus_log("memorystatus: triggered nuwa GPU reclaim (%u)\n", reclaimed);
++		}
++	}
+ }
+ 
+ /*

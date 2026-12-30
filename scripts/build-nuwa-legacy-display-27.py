@@ -512,6 +512,17 @@ compile_cpp(KITS / 'NuwaCameraService.cpp', OUT / 'NuwaCameraService.o', ('-I', 
 camera_late = OUT / 'NuwaCameraService.late.o'
 _late_transform_macho(OUT / 'NuwaCameraService.o', camera_late, '__GLOBAL__sub_I_NuwaCameraService.cpp')
 dpu9_sources = []
+ENABLE_NUWA_DPU9 = (KITS / 'NuwaDpu9Backend.cpp').is_file() and (ROOT / 'kits/Sm8550Platform/dpu/Sm8550Dpu9Catalog.h').is_file()
+dpu9_objects = []
+if ENABLE_NUWA_DPU9:
+    dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
+    compile_cpp(KITS / 'NuwaDpu9Backend.cpp', OUT / 'NuwaDpu9Backend.o', dpu9_extra)
+    dpu9_objects = [OUT / 'NuwaDpu9Backend.o']
+    dpu9_sources = [
+        KITS / 'NuwaDpu9Backend.cpp',
+        ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
+        *sorted((ROOT / 'kits/Sm8550Platform/dpu').glob('*.h')),
+    ]
 compile_cpp(KITS / 'NuwaVblank.cpp', OUT / 'NuwaVblank.o', ('-I', str(KITS)))
 vblank_sources = [KITS / 'NuwaVblank.cpp']
 gpu_includes = tuple(
@@ -874,6 +885,8 @@ if BUILD == '22G100':
     aes_sources = [aes_abi_path, aes_src_dir / 'NativeAES.cpp', aes_src_dir / 'OriginalAESABI.h',
                    KITS / 'SoftwareAesProbe.cpp']
 
+if ENABLE_NUWA_DPU9:
+    stub_flags = ('-DNUWA_DPU9=1', *stub_flags)
 compile_cpp(KITS / 'NuwaStage1Stubs.cpp', OUT / 'NuwaStage1Stubs.o', stub_flags)
 
 hid_abi = json.loads(abi_fixture('hid-device').read_text())
@@ -1201,7 +1214,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
      *sensor_hid_objects,
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaCamSensorProbe.o', OUT / 'NuwaCameraProbe.o', camera_late, OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
+     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaCamSensorProbe.o', OUT / 'NuwaCameraProbe.o', camera_late, OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *dpu9_objects, *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
 
 if ENABLE_QCA_BT:
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()

@@ -92,6 +92,13 @@ jobs:
           else
             echo "SKIP: ../UniXNU/drivers/AppleKeyStoreState not present"
           fi
+          echo "=== nuwa_dpu9_backend_host ==="
+          if [ -d ../UniXNU-sm8550-common/kits/Sm8550Platform ] && [ -d ../UniXNU/drivers/GopFramebuffer ]; then
+            clang++ -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -std=c++17 -DNUWA_DPU9_HOST_TEST -Dweak_import=weak -I../UniXNU/drivers/GopFramebuffer -I../UniXNU-sm8550-common/kits/Sm8550Platform package/tests/nuwa_dpu9_backend_host.cpp -o /tmp/nuwa_ci_test
+            /tmp/nuwa_ci_test
+          else
+            echo "SKIP: Sm8550Platform or GopFramebuffer not present"
+          fi
           python3 -m unittest scripts/tests/test_nuwa_net_log_objects.py
           rm -f /tmp/nuwa_ci_test
 

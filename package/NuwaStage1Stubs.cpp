@@ -107,9 +107,11 @@ volatile uint32_t native_external_display_active = 0;
 // Stage 2B Wi-Fi MHI M3 hooks moved to WifiNet.cpp.
 
 #ifdef NUWA_IOS18_STAGE1
-// iOS 18.6.2 (22G100): linear GOP scanout (no DPU9), deferred Video/VPU.
+#ifndef NUWA_DPU9
+// iOS 18.6.2 (22G100): linear GOP scanout (no DPU9).
 volatile int32_t native_dpu9_stats[8] = {0};
-volatile uint32_t native_dpu9_ubwc_mode = 0;
+volatile int32_t native_dpu9_ubwc_mode = 0;
+#endif
 #ifndef NUWA_VBLANK
 void nuwa_vblank_get_stats(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
     if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0;

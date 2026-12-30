@@ -80,6 +80,14 @@ int main(void) {
     assert(!nuwa_jetsam_is_protected_name(""));
     assert(!nuwa_jetsam_is_protected_name(NULL));
 
+    /* 8. Non-blocking GPU jetsam reclaim rate-limit & threshold gate */
+    assert(!nuwa_gpu_reclaim_should_trigger(0u, 1000ULL, 0ULL, NUWA_GPU_RECLAIM_MIN_INTERVAL_MS, 512ULL, NUWA_GPU_RECLAIM_AVAIL_THRESH_MB));
+    assert(nuwa_gpu_reclaim_should_trigger(1u, 1000ULL, 0ULL, NUWA_GPU_RECLAIM_MIN_INTERVAL_MS, 512ULL, NUWA_GPU_RECLAIM_AVAIL_THRESH_MB));
+    assert(!nuwa_gpu_reclaim_should_trigger(1u, 1100ULL, 1000ULL, NUWA_GPU_RECLAIM_MIN_INTERVAL_MS, 512ULL, NUWA_GPU_RECLAIM_AVAIL_THRESH_MB));
+    assert(nuwa_gpu_reclaim_should_trigger(1u, 1200ULL, 1000ULL, NUWA_GPU_RECLAIM_MIN_INTERVAL_MS, 512ULL, NUWA_GPU_RECLAIM_AVAIL_THRESH_MB));
+    assert(!nuwa_gpu_reclaim_should_trigger(1u, 2000ULL, 1000ULL, NUWA_GPU_RECLAIM_MIN_INTERVAL_MS, 1500ULL, NUWA_GPU_RECLAIM_AVAIL_THRESH_MB));
+    assert(nuwa_gpu_reclaim_should_trigger(1u, 2000ULL, 1000ULL, NUWA_GPU_RECLAIM_MIN_INTERVAL_MS, 1024ULL, 0ULL));
+
     puts("TEST_NUWA_GPU_LEDGER PASS");
     return 0;
 }

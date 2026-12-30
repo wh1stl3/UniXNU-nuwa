@@ -51,6 +51,7 @@
 
 ## 长期参考文档
 
+- [docs/2026-12-30-16k-dpu-ubwc-gpu-opt-observation.md](docs/2026-12-30-16k-dpu-ubwc-gpu-opt-observation.md) — 16K DPU 9.0 UBWC 4.0 就绪（`ready=1 hbb=16 uerr=0`）、GPU `memstat_purge_caches()` 零锁主动回收、`ubwc1` 凉态 4 轨（`HOME 115.33 / APP_LIBRARY 92.88 fps`）、`NativeMetal@7b8620c` 与 `presentNotDue()` 审计结论
 - [docs/2026-12-30-16k-opt-diag-observation.md](docs/2026-12-30-16k-opt-diag-observation.md) — 16K 通用性能优化与诊断落地（`#58` 根治连续双启、Shared Metal Cache 白名单含 `.idx.lock`/`.mtlb`、`opt2` 凉态 4 轨 `NUWABIN1`: `APP_LIBRARY 92.60 fps (+28.45%)` / `TODAY_VIEW 95.54 fps`、`COM5 stall`/`prof`、`WifiNet` `bg_throt=3`、`#44` 深审结论）
 - [docs/2026-12-30-native-16k-observation.md](docs/2026-12-30-native-16k-observation.md) — 原生 `16 KiB CPU + 4 KiB SMMU` 实机验收（`rc6`、`gpu-owned-coherent=1`、真 32 KiB 栈、凉态 4 轨 `NUWABIN1`: `HOME 116.22 / CC 118.44 / TODAY 93.48 fps`、`BB om=134/3`）
 - [docs/2026-12-30-wave1-3-observation.md](docs/2026-12-30-wave1-3-observation.md) — Wave 1–3 无人值守实机验收记录（`#53`/`#54`/`#51` 闭环、`#55` 熔断、`#15`/`#21`/`#22`/`#16` 状态）

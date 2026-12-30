@@ -823,6 +823,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaDpu9Backend.cpp",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaStage1Stubs.cpp",
           "kind": "source"
         },

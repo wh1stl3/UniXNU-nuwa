@@ -20,6 +20,22 @@ extern "C" {
 #define NUWA_GPU_POST_FLOOR_MB_12G      448u
 #define NUWA_GPU_FLOOR_MB_8G            448u
 #define NUWA_GPU_POST_FLOOR_MB_8G       384u
+#define NUWA_GPU_RECLAIM_MIN_INTERVAL_MS 200u
+#define NUWA_GPU_RECLAIM_AVAIL_THRESH_MB 1024u
+
+static inline bool nuwa_gpu_reclaim_should_trigger(uint32_t enabled,
+                                                   uint64_t now_ms,
+                                                   uint64_t last_ms,
+                                                   uint32_t min_interval_ms,
+                                                   uint64_t avail_mb,
+                                                   uint64_t threshold_mb) {
+    if (enabled == 0u) return false;
+    if (threshold_mb > 0ULL && avail_mb > threshold_mb) return false;
+    if (last_ms > 0ULL && now_ms >= last_ms && (now_ms - last_ms) < (uint64_t)min_interval_ms) {
+        return false;
+    }
+    return true;
+}
 
 static inline uint64_t nuwa_gpu_pages_to_mb(uint64_t pages, uint32_t page_shift) {
     if (page_shift >= 20u) {

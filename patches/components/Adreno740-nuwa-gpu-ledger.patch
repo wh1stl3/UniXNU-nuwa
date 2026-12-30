@@ -11,7 +11,7 @@
       * Clients read it in Query and give their cached BOs back. */
 --- a/NativeAdrenoMemory.cpp
 +++ b/NativeAdrenoMemory.cpp
-@@ -1,12 +1,19 @@
+@@ -1,12 +1,21 @@
  /* SPDX-License-Identifier: MIT */
  #include "NativeAdrenoMemory.h"
  #include "NativeAdrenoPool.h"
@@ -25,19 +25,56 @@
 +extern "C" {
 +/* [0]=credit_ok, [1]=credit_err, [2]=guard_deny, [3]=last_err */
 +volatile uint32_t native_adreno_ledger_diag[4];
++/* [0]=calls, [1]=triggered, [2]=throttled, [3]=last_reason */
++volatile uint32_t native_adreno_reclaim_diag[4];
 +extern unsigned int memorystatus_available_pages __attribute__((weak_import));
 +extern unsigned int vm_page_wire_count __attribute__((weak_import));
 +}
  
  static bool outputWidth(unsigned bits)
  {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
-@@ -240,10 +247,31 @@
+@@ -86,7 +95,32 @@
+     NativeAdrenoNoteHolder(native_adreno_import_owners,pid,bytes);
+ }
+ }
+-bool NativeAdrenoMemory::memoryPressure() {return pressure;}
++bool NativeAdrenoMemory::memoryPressure() {return __atomic_load_n(&pressure,__ATOMIC_ACQUIRE);}
++extern "C" uint32_t nuwa_gpu_jetsam_reclaim(uint32_t reason)
++{
++    static int reclaimMode=-1;
++    static uint64_t lastReclaimMs=0ULL;
++    if(reclaimMode<0) {
++        uint32_t v=1u;
++        (void)PE_parse_boot_argn("nuwa-gpu-reclaim",&v,sizeof v);
++        reclaimMode=(v!=0u)?1:0;
++    }
++    __atomic_add_fetch(&native_adreno_reclaim_diag[0],1u,__ATOMIC_RELAXED);
++    __atomic_store_n(&native_adreno_reclaim_diag[3],reason,__ATOMIC_RELAXED);
++    uint64_t nowNs=0ULL;
++    absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
++    const uint64_t nowMs=nowNs/1000000ULL;
++    const uint64_t lastMs=__atomic_load_n(&lastReclaimMs,__ATOMIC_RELAXED);
++    const uint64_t availMb=(&memorystatus_available_pages)?nuwa_gpu_pages_to_mb((uint64_t)memorystatus_available_pages,(uint32_t)PAGE_SHIFT):0ULL;
++    if(!nuwa_gpu_reclaim_should_trigger((uint32_t)reclaimMode,nowMs,lastMs,NUWA_GPU_RECLAIM_MIN_INTERVAL_MS,availMb,NUWA_GPU_RECLAIM_AVAIL_THRESH_MB)) {
++        __atomic_add_fetch(&native_adreno_reclaim_diag[2],1u,__ATOMIC_RELAXED);
++        return 0u;
++    }
++    __atomic_store_n(&lastReclaimMs,nowMs,__ATOMIC_RELAXED);
++    __atomic_store_n(&pressure,true,__ATOMIC_RELEASE);
++    __atomic_add_fetch(&native_adreno_reclaim_diag[1],1u,__ATOMIC_RELAXED);
++    return 1u;
++}
+ /* Which DRAM pages this driver's own BOs hold, a bit a page over the kernel's physical range: an import (another task's pages) aliases
+  * one of them only where a bit is set, so proving an import exclusive costs its own pages, not the ranges mapped so far (every BO is
+  * scattered pages: a pairwise check over them ran out of budget on each import). Made on first use; without it every page counts as
+@@ -240,10 +274,31 @@
  }
  /* No task: the memory is mapped nowhere until a client view maps it. The cache mode is the memory entry's, so every mapping of it (the
   * client views) and the pages themselves take it. */
 -static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr)
+-{
 +static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr,bool is_compositor=false)
- {
++{
 +    static int ledgerMode=-1;
 +    static int guardMode=-1;
 +    if(ledgerMode<0) {
@@ -65,7 +102,7 @@
      if(write_combined)options|=kIOMapWriteCombineCache;
      /* Pageable pages arrive one by one (a BO averaged 69 spans); from `gpu-bo-contig` KiB up to 128 KiB a BO first asks for one
       * physically contiguous run (one span, one table walk), and a request the free memory cannot serve falls back to pageable pages.
-@@ -259,7 +287,7 @@
+@@ -259,7 +314,7 @@
      if(!backoff)nanoseconds_to_absolutetime(UINT64_C(5000000000),&backoff);
      const uint64_t now=mach_absolute_time();
      if(failedBytes && now-failedAt>=backoff)failedBytes=0;
@@ -74,7 +111,7 @@
          IOBufferMemoryDescriptor *run=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(nullptr,
              (options&~static_cast<IOOptionBits>(kIOMemoryPageable))|static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),bytes,UINT64_C(0xffffffffffff)&~uint64_t(NativeAdrenoCpuPageBytes()-1));
          if(run && run->prepare()==kIOReturnSuccess) {native_adreno_bo_contig[0]=native_adreno_bo_contig[0]+1;return run;}
-@@ -270,11 +298,24 @@
+@@ -270,11 +325,24 @@
      }
      IOBufferMemoryDescriptor *descriptor=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,NativeAdrenoCpuPageBytes());
      if(made)*made=mach_absolute_time();
@@ -100,7 +137,7 @@
  {
      if(!out || out->held() || !bytes || (bytes&4095) || (bits && !outputWidth(bits)))return kIOReturnBadArgument;
      const size_t backing=backingAllocationBytes(bytes);
-@@ -290,7 +331,7 @@
+@@ -290,7 +358,7 @@
          }
      }
      uint64_t made=0,wired=0;
@@ -109,9 +146,23 @@
      if(!descriptor)return kIOReturnNoMemory;
      if(!made)made=wired=mach_absolute_time();   /* a contiguous run: made and wired in one step */
      if(descriptor->getLength()!=backing) {descriptor->complete();descriptor->release();return kIOReturnUnsupported;}
+@@ -365,11 +433,11 @@
+         if(status!=kIOReturnSuccess) {write_combined_=false;(void)release();}
+     }
+     if(status!=kIOReturnSuccess) {
+-        pressure=true;
++        __atomic_store_n(&pressure,true,__ATOMIC_RELEASE);
+         native_adreno_bo_memory[2]=native_adreno_bo_memory[2]+1;native_adreno_bo_memory[3]=(uint32_t)status;
+         return status;
+     }
+-    pressure=false;
++    __atomic_store_n(&pressure,false,__ATOMIC_RELEASE);
+     const NativeAdrenoPhysicalSpan *owned_spans=backing_spans_?backing_spans_:spans_;
+     const size_t owned_count=backing_spans_?backing_span_count_:span_count_;
+     noteOwned(owned_spans,owned_count,true);owned_=true;
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
-@@ -1275,7 +1275,8 @@
+@@ -1276,7 +1276,8 @@
              /* Pool pages when the board registered some (zero-filled here), else the VM's. */
              if(!request.contiguous && request.bytes && !(request.bytes&4095) && request.bytes<=limit)
                  (void)NativeAdrenoMemory::prepareSystem((size_t)request.bytes,NativeAdrenoUserClient::systemWriteCombined(),&pages,bits,
