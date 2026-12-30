@@ -42,8 +42,8 @@ next_action = ["Keep porting.toml updated on each milestone commit."]
 kind = "device"
 reference = "docs/2026-12-30-native-16k-observation.md"
 command = "COM5 status"
-revision = "c8b338ab4ada7e649a7038ab5e46a003e052929c"
-result = "Native 16 KiB CPU + 4 KiB SMMU rc5 on slot b (vendor_boot_ios18_16k_rc5.img, SHA-256 582e9f76dac30e7810ae03367cd9df31cc774524ecca1ed07aa3469ac71294a5, assym.s KERNEL_STACK_SIZE=32768): MEM max=10154MB pg=16384/16384/16384 comp=2 kf=0x11060, ADDN files=40 same=40 fail=0, DATA st=2 er=0, WIFI st=17, BT st=2, AUDIO st=60, IFPC req=1 st=2, BB st=4 step=8 err=0 smp=6 glk=1 seen=7 m=3 om=134/3 tr=13/6/3 rw=6/0 rm=0/3 d=7 u=3, ACM pw=0, IOKIT busy=0, BAT 100%/4486mV/ma=+433, THERM 44.0/44.0/45.0C, LAST_HANG none, crashes=0. #54 3x <1.5s quick sleep/wake + 70s stay-awake PASS. HOME_SWIPE10X REPEAT 117.12 fps (1x=96.9%), CC_SWIPE 118.93 fps (1x=98.3%, max=16.61ms)."
+revision = "d067efe6289784377e19361c78b32dde6d6040dc"
+result = "Native 16 KiB CPU + 4 KiB SMMU rc6 with gpu-owned-coherent=1 on slot b (vendor_boot_ios18_16k_rc6.img, SHA-256 a5300a877b5447b06418946f9b8a63d1c9ad9191079683d7db65ea448eaccdaa, assym.s KERNEL_STACK_SIZE=32768): COH H d64/64 a1 r1024/0 w1024/1024 s0 k6 -> on, MEM max=10154MB pg=16384/16384/16384 comp=2 kf=0x11060, ADDN files=40 same=40 fail=0, DATA st=2 er=0, WIFI st=17, BT st=2, AUDIO st=60, IFPC req=1 st=2, BB st=4 step=8 err=0 smp=6 glk=1 seen=7 m=5 om=134/3 tr=13/6/3 rw=6/0 rm=0/3 d=7 u=3, ACM pw=0, IOKIT busy=0, BAT 100%/4465mV/ma=0, THERM 46.3/46.3/46.5C, LAST_HANG none, crashes=0. HOME_SWIPE10X 116.22 fps (1x=96.2%), CC_SWIPE 118.44 fps (1x=98.1%), TODAY_VIEW 93.48 fps (+5.50% vs coh=0, 1x=80.6% matching 4K 80.7%), APP_LIBRARY 72.09 fps."
 
 [[area.evidence]]
 kind = "device"
