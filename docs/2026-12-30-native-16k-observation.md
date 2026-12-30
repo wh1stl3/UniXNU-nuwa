@@ -10,13 +10,23 @@ Final image: `.cache/vendor_boot_ios18_16k_rc4.img` (`100,663,296 B`, SHA-256 `c
 4. **16K userspace resigning (`h0_match`)**: Fixed `scripts/resign_macho_16k.py` to update `LC_CODE_SIGNATURE` and `__LINKEDIT` in page 0 *before* hashing `[0, effective_limit)`. Verified all 13 Mach-O binaries (1,937 × 16 KiB pages 100% MATCH) and reassembled `gpuaddon.bin` / `owner-trust.bundle` (`--pagesize 16384`).
 5. **16K baseband `mapWin` & 264 MiB `gMpssWin`**: Aligned `mapWin()` in `package/baseband/NuwaBasebandProbe.cpp` to `PAGE_SIZE` and replaced the permanent 264 MiB `gMpssWin` mapping with 16 MiB chunked `mapWin`/`unmapWin` in `stageSplitMdt()`. Result: `BB st=4 step=8 err=0 smp=6 glk=1 srv=48[42,2b,f,ffe4] seen=7 m=3 om=ff/0 ne=14a tx=531/1 rx=126 sr=4/6/35 tr=13/6/3 rw=6/0 rm=0/3 d=7 u=3 n=0/3 l=0/0/0 ok`.
 
-## 4-Track `NUWABIN1` Comparison (Native 16K `rc4` vs 4K Baseline)
+## 4-Track `NUWABIN1` Comparison (Native 16K `rc4` Cooled vs 4K Baseline)
 
-| Track | 4K Baseline (`REPEAT`) | Native 16K `rc4` (`REPEAT`) | Delta | Notes |
-| --- | --- | --- | --- | --- |
-| `HOME_SWIPE10X` | `115.86 fps` (`1x=96.2%`, `p99=16.57ms`, `1%low=60.34fps`) | **`115.92 fps`** (`1x=96.2%`, `p99=16.53ms`, `1%low=60.50fps`) | `+0.05%` | `seg#5/7/9` hit `121.0–121.1 fps` (`100% 1x`) |
-| `APP_LIBRARY` | `90.41 fps` (`1x=68.2%`) | `74.78 fps` (`1x=57.4%`, `gpu_fence_late=111`) | `-17.3%` | Run back-to-back without cooldown (`THERM 61.6C`) |
-| `TODAY_VIEW` | `96.41 fps` (`1x=80.7%`) | `88.48 fps` (`1x=77.6%`, `ALL=90.95 fps`, `gpu_fence_late=86`) | `-8.2%` | Warm run; follow-up GPU BO 16K tuning |
+| Track | Start `THERM` | 4K Baseline (`REPEAT`) | Native 16K `rc4` (`REPEAT`) | Delta | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `HOME_SWIPE10X` | `47.9C` | `115.86 fps` (`1x=96.2%`, `p99=16.57ms`, `1%low=60.34fps`) | **`115.92 fps`** (`1x=96.2%`, `p99=16.53ms`, `1%low=60.50fps`) | `+0.05%` | `seg#5/7/9` hit `121.0–121.1 fps` (`100% 1x`) |
+| `CC_SWIPE` | `51.8C` | — | **`118.87 fps`** (`1x=98.4%`, `p99=16.55ms`, `1%low=60.41fps`) | — | `seg#5/6` hit **`121.0 fps` (`100% 1x`)** |
+| `APP_LIBRARY` | `46.3C` | `90.41 fps` (`1x=68.2%`) | `80.83 fps` (`1x=63.3%`, `p99=33.02ms`, `gpu_fence_late=99`) | `-10.6%` | Improved `+6.05 fps` over uncooled `61.6C` run (`74.78 fps`) |
+| `TODAY_VIEW` | `45.3C` | `96.41 fps` (`1x=80.7%`) | `78.66 fps` (`1x=63.8%`, `seg#5=86.8 fps`, `gpu_fence_late=109`; warm run `88.48 fps`) | `-18.4%` (`-8.2%` warm) | `gpu_fence_late`; follow-up GPU BO 16K tuning |
+
+## Phase 2 Spot-Checks on `rc4`
+
+- **Camera (`#16`)**: Opened Camera from lockscreen, switched `r1 -> f1 -> r2` with zero crashes and zero dark-green frames:
+  - `r1`: `CAM live s=3 done=1 w0=10101010 wmid=10101010 avg=0 max=0 exp=1e0 gain=40`
+  - `f1`: `CAM live s=1 done=3 w0=10101010 wmid=11101210 avg=0 max=0 exp=520 gain=100` (preview remained black in webcam capture; shutter photo skipped)
+  - `r2`: `CAM live s=3 done=0 w0=10100f10 wmid=117f1311 avg=0 max=0 exp=1e0 gain=40`
+- **Passcode (`#21`)**: Audited `AppleKeyStoreState` stack buffers (remaining: `NativeKeyStoreEvents.cpp:397` `outRaw[3584]`, `NativeKeyStoreRefKey.h:535,694` `outerScratch[1024]` / `blobRaw[1024]`). Navigated to Settings and scrolled to Passcode row; synthetic `COM5 tap` at `(720,1456)` / `(450,1460)` did not open the Passcode sheet. Device stays cleanly at `ACM st=1 kb=1/2 pw=0` for manual lifecycle test.
+- **Repo hygiene**: Committed `uefi-nuwa` `AGENTS.md` local doc link update (`d74cf9f` on `feat/ios-18.6.2-22g100`).
 
 ## Hardware & Gate Verification
 

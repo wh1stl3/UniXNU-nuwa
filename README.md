@@ -51,7 +51,7 @@
 
 ## 长期参考文档
 
-- [docs/2026-12-30-native-16k-observation.md](docs/2026-12-30-native-16k-observation.md) — 原生 `16 KiB CPU + 4 KiB SMMU` 实机验收与 3 轨 `NUWABIN1` 对比（`rc4`、`pg=16384/16384/16384`、`BB m=3 tr=13/6/3`）
+- [docs/2026-12-30-native-16k-observation.md](docs/2026-12-30-native-16k-observation.md) — 原生 `16 KiB CPU + 4 KiB SMMU` 实机验收与凉态 4 轨 `NUWABIN1` 对比（`rc4`、`pg=16384/16384/16384`、`CC_SWIPE 118.87 fps`、`HOME_SWIPE10X 115.92 fps`、`BB m=3 tr=13/6/3`）
 - [docs/2026-12-30-wave1-3-observation.md](docs/2026-12-30-wave1-3-observation.md) — Wave 1–3 无人值守实机验收记录（`#53`/`#54`/`#51` 闭环、`#55` 熔断、`#15`/`#21`/`#22`/`#16` 状态）
 - [docs/verification-ios18.md](docs/verification-ios18.md) — 实机验收基线与 4 轨 `NUWABIN1` 数据
 - [docs/llm-build-and-flash.md](docs/llm-build-and-flash.md) — 构建、提取、刷机与排错指南
