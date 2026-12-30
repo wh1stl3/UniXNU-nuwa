@@ -1,8 +1,7 @@
 diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 --- a/bsd/vfs/vfs_cache.c
 +++ b/bsd/vfs/vfs_cache.c
-@@ -3666,4 +3666,60 @@
- 	}
+@@ -3607,3 +3607,59 @@
  	lck_rw_done(&strtable_rw_lock);
  }
  #endif  /* DUMP_STRING_TABLE */
@@ -65,14 +64,110 @@ diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -1011,10 +1011,40 @@
+@@ -918,10 +918,139 @@
  	return result;
  }
  
 +/*
++ * nuwa: allow container-sandboxed apps and cross-UID daemons full lifecycle
++ * access to shared NativeMetal shader cache under:
++ *   /private/var/mobile/Library/Caches/com.nativeadreno.metal
++ * Guard vn_getpath() behind an O(1) v_name (and optional cnp) pre-filter so
++ * unrelated VFS hot-path calls never take the global namecache lock.
++ */
++static bool
++nuwa_path_prefix_match(const char *path, const char *prefix, size_t plen)
++{
++	return strncmp(path, prefix, plen) == 0 &&
++	    (path[plen] == '\0' || path[plen] == '/');
++}
++
++static bool
++nuwa_is_hex2(const char *s, size_t len)
++{
++	if (len != 2u) {
++		return false;
++	}
++	for (size_t i = 0u; i < 2u; ++i) {
++		char c = s[i];
++		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++nuwa_is_clang_pcm_name(const char *vn, size_t vlen)
++{
++	return strcmp(vn, "modules.timestamp") == 0 ||
++	    (vlen >= 20u && strncmp(vn, "monolithic_metal.pcm", 20u) == 0) ||
++	    (vlen > 4u && strcmp(vn + vlen - 4u, ".pcm") == 0) ||
++	    (vlen > 8u && strcmp(vn + vlen - 8u, ".pcm.tmp") == 0) ||
++	    (vlen > 10u && strcmp(vn + vlen - 10u, ".timestamp") == 0) ||
++	    strnstr(vn, ".pcm.lock", vlen) != NULL;
++}
++
++static bool
++nuwa_is_shared_cache_leaf(const char *vn, size_t vlen)
++{
++	if (!vn || vlen == 0u) {
++		return false;
++	}
++	return nuwa_is_hex2(vn, vlen) ||
++	    nuwa_is_clang_pcm_name(vn, vlen) ||
++	    strcmp(vn, "com.nativeadreno.metal") == 0 ||
++	    strcmp(vn, "pso-v2") == 0 || strcmp(vn, "pso-v1") == 0 ||
++	    strcmp(vn, "air-v3") == 0 || strcmp(vn, "nircache") == 0 ||
++	    strcmp(vn, "NativeAdrenoMetalV2-msl-modules") == 0 ||
++	    strcmp(vn, "NativeAdrenoMetalV2-msl-cache") == 0 ||
++	    (vlen >= 9u && strncmp(vn, ".nm_probe", 9u) == 0) ||
++	    (vlen > 6u && strcmp(vn + vlen - 6u, ".nmpso") == 0) ||
++	    (vlen > 6u && strcmp(vn + vlen - 6u, ".nmir3") == 0) ||
++	    (vlen > 5u && strcmp(vn + vlen - 5u, ".data") == 0) ||
++	    (vlen > 5u && strcmp(vn + vlen - 5u, ".lock") == 0) ||
++	    (vlen > 4u && strcmp(vn + vlen - 4u, ".pso") == 0) ||
++	    (vlen > 4u && strcmp(vn + vlen - 4u, ".air") == 0) ||
++	    (vlen > 4u && strcmp(vn + vlen - 4u, ".tmp") == 0) ||
++	    (vlen > 4u && strcmp(vn + vlen - 4u, ".idx") == 0);
++}
++
++static bool __attribute__((noinline))
++nuwa_is_shared_metal_cache_vnode(struct vnode *vp, struct componentname *cnp)
++{
++	static const char shared_root[] = "/private/var/mobile/Library/Caches/com.nativeadreno.metal";
++	static const char caches_root[] = "/private/var/mobile/Library/Caches";
++	static const char metal_dir[] = "com.nativeadreno.metal";
++	if (vp == NULL || vp->v_name == NULL) {
++		return false;
++	}
++	const char *vn = vp->v_name;
++	size_t vlen = strlen(vn);
++	bool parent_is_msl_modules = (vp->v_parent != NULL && vp->v_parent->v_name != NULL &&
++	    strcmp(vp->v_parent->v_name, "NativeAdrenoMetalV2-msl-modules") == 0);
++	bool creating_root = (cnp != NULL && cnp->cn_nameptr != NULL &&
++	    (size_t)cnp->cn_namelen == sizeof(metal_dir) - 1u &&
++	    strncmp(cnp->cn_nameptr, metal_dir, sizeof(metal_dir) - 1u) == 0 &&
++	    strcmp(vn, "Caches") == 0);
++	if (!parent_is_msl_modules && !creating_root && !nuwa_is_shared_cache_leaf(vn, vlen)) {
++		return false;
++	}
++	char path[256];
++	int pathlen = (int)sizeof(path);
++	if (vn_getpath(vp, path, &pathlen) != 0) {
++		return false;
++	}
++	if (creating_root) {
++		return strcmp(path, caches_root) == 0;
++	}
++	return nuwa_path_prefix_match(path, shared_root, sizeof(shared_root) - 1u);
++}
++
++/*
 + * nuwa (adapted from Kerfand-UniXNU-fuxi fuxi-metal-cache-access.patch):
-+ * Allow mobile (501) and root to use the native Metal shader cache directories strictly below Caches/tmp:
-+ * org.unixnu.metal and NativeAdrenoMetalV2-air-cache (observed denied in nuwa bk11 logs).
++ * Allow mobile (501), root, and cross-UID container clients to use native Metal
++ * shader cache directories strictly below Caches/tmp (including
++ * /private/var/mobile/Library/Caches/com.nativeadreno.metal).
 + */
 +extern bool vfs_vnode_in_metal_cache(struct vnode *vp, const char *child_name, int child_len);
 +static bool __attribute__((noinline))
@@ -90,6 +185,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	if (!IS_VALID_CRED(cred) || !mac_cred_check_enforce(cred)) {
 +		return false;
 +	}
++	if (nuwa_is_shared_metal_cache_vnode(vp, cnp)) {
++		return true;
++	}
 +	if (kauth_cred_getuid(cred) > 501) {
 +		return false;
 +	}
@@ -106,7 +204,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  	int mask;
-@@ -1110,6 +1140,9 @@
+@@ -1016,6 +1145,9 @@
  mac_vnode_check_create(vfs_context_t ctx, struct vnode *dvp,
      struct componentname *cnp, struct vnode_attr *vap)
  {
@@ -116,7 +214,17 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1181,6 +1214,9 @@
+@@ -1039,6 +1171,9 @@
+ mac_vnode_check_unlink(vfs_context_t ctx, struct vnode *dvp, struct vnode *vp,
+     struct componentname *cnp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, dvp, cnp)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1087,6 +1222,9 @@
  mac_vnode_check_deleteextattr(vfs_context_t ctx, struct vnode *vp,
      const char *name)
  {
@@ -126,7 +234,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1252,6 +1288,9 @@
+@@ -1158,6 +1296,9 @@
  mac_vnode_check_getattr(vfs_context_t ctx, struct ucred *file_cred,
      struct vnode *vp, struct vnode_attr *va)
  {
@@ -136,7 +244,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1275,6 +1314,9 @@
+@@ -1181,6 +1322,9 @@
  mac_vnode_check_getattrlist(vfs_context_t ctx, struct vnode *vp,
      struct attrlist *alist, uint64_t options)
  {
@@ -146,7 +254,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1571,6 +1613,9 @@
+@@ -1458,6 +1602,9 @@
  mac_vnode_check_getextattr(vfs_context_t ctx, struct vnode *vp,
      const char *name, struct uio *uio)
  {
@@ -156,7 +264,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1665,6 +1710,9 @@
+@@ -1552,6 +1699,9 @@
  int
  mac_vnode_check_listextattr(vfs_context_t ctx, struct vnode *vp)
  {
@@ -166,7 +274,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1688,6 +1736,9 @@
+@@ -1575,6 +1725,9 @@
  mac_vnode_check_lookup_preflight(vfs_context_t ctx, struct vnode *dvp,
      const char *path, size_t pathlen)
  {
@@ -176,7 +284,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1738,6 +1789,9 @@
+@@ -1598,6 +1751,9 @@
  mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
      struct componentname *cnp)
  {
@@ -186,7 +294,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1760,6 +1814,9 @@
+@@ -1620,6 +1776,9 @@
  int
  mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
  {
@@ -196,7 +304,17 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1809,6 +1866,9 @@
+@@ -1643,6 +1802,9 @@
+ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1667,6 +1829,9 @@
  int
  mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
  {
@@ -206,7 +324,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -1879,6 +1939,9 @@
+@@ -1737,6 +1902,9 @@
      struct vnode *fvp, struct componentname *fcnp, struct vnode *tdvp,
      struct vnode *tvp, struct componentname *tcnp)
  {
@@ -216,7 +334,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -2008,6 +2071,9 @@
+@@ -1866,6 +2034,9 @@
  mac_vnode_check_setattrlist(vfs_context_t ctx, struct vnode *vp,
      struct attrlist *alist)
  {
@@ -226,7 +344,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -2031,6 +2097,9 @@
+@@ -1889,6 +2060,9 @@
  mac_vnode_check_setextattr(vfs_context_t ctx, struct vnode *vp,
      const char *name, struct uio *uio)
  {
@@ -236,7 +354,17 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -2099,6 +2168,9 @@
+@@ -1934,6 +2108,9 @@
+ int
+ mac_vnode_check_setmode(vfs_context_t ctx, struct vnode *vp, mode_t mode)
+ {
++	if (fuxi_metal_cache_vnode(ctx, vp, NULL)) {
++		return 0;
++	}
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1957,6 +2134,9 @@
  mac_vnode_check_setowner(vfs_context_t ctx, struct vnode *vp, uid_t uid,
      gid_t gid)
  {
@@ -246,7 +374,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -2122,6 +2194,9 @@
+@@ -1980,6 +2160,9 @@
  mac_vnode_check_setutimes(vfs_context_t ctx, struct vnode *vp,
      struct timespec atime, struct timespec mtime)
  {
@@ -256,7 +384,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -2146,6 +2221,9 @@
+@@ -2004,6 +2187,9 @@
  mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
      struct vnode *vp)
  {
@@ -266,7 +394,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -2194,6 +2272,9 @@
+@@ -2051,6 +2237,9 @@
  mac_vnode_check_truncate(vfs_context_t ctx, struct ucred *file_cred,
      struct vnode *vp)
  {
@@ -276,7 +404,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	kauth_cred_t cred;
  	int error;
  
-@@ -2219,6 +2300,9 @@
+@@ -2076,6 +2265,9 @@
  mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
      struct vnode *vp)
  {

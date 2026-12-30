@@ -51,6 +51,7 @@
 
 ## 长期参考文档
 
+- [docs/2026-12-30-16k-opt-diag-observation.md](docs/2026-12-30-16k-opt-diag-observation.md) — 16K 通用性能优化与诊断落地（Shared Metal Cache 白名单与预建、`NuwaCpuFreqPolicy` 聚合/滑动窗、`COM5 stall`/`prof`、`WifiNet` generation 隔离/`bg_throt`、`#44` 抓栈、`vm_resident.c:3044` 实证）
 - [docs/2026-12-30-native-16k-observation.md](docs/2026-12-30-native-16k-observation.md) — 原生 `16 KiB CPU + 4 KiB SMMU` 实机验收（`rc6`、`gpu-owned-coherent=1`、真 32 KiB 栈、凉态 4 轨 `NUWABIN1`: `HOME 116.22 / CC 118.44 / TODAY 93.48 fps`、`BB om=134/3`）
 - [docs/2026-12-30-wave1-3-observation.md](docs/2026-12-30-wave1-3-observation.md) — Wave 1–3 无人值守实机验收记录（`#53`/`#54`/`#51` 闭环、`#55` 熔断、`#15`/`#21`/`#22`/`#16` 状态）
 - [docs/verification-ios18.md](docs/verification-ios18.md) — 实机验收基线与 4 轨 `NUWABIN1` 数据

@@ -48,6 +48,9 @@ extern int write_protect_c_segs __attribute__((weak_import));
 extern volatile uint32_t native_adreno_ledger_diag[4] __attribute__((weak_import));
 extern volatile uint32_t nuwa_wifi_aj_stats[6];
 extern volatile uint32_t nuwa_wifi_scan_stats[7];
+extern volatile uint32_t nuwa_wifi_bg_scan_throttled __attribute__((weak_import));
+extern volatile uint32_t nuwa_wifi_scan_stale_ignored __attribute__((weak_import));
+extern int nuwa_dump_proc_threads(const char *match, char *out, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_aks_opens __attribute__((weak_import));
 extern volatile uint32_t native_aks_calls __attribute__((weak_import));
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size);
@@ -813,11 +816,13 @@ enum PendingOp : uint8_t {
 	kPendCrash,
 	kPendTraceDump,
 	kPendProcs,
+	kPendStall,
 	kPendUfsBench,
 	kPendUfsWbench,
 	kPendSysctlU32,
 	kPendNetlogSysctlTest,
 };
+static char gPendStallTarget[48];
 static volatile uint32_t gUfsBenchRunning = 0u;
 
 static void ufsBenchThreadMain(void *, wait_result_t) {
@@ -1574,6 +1579,36 @@ static void runPendingOp() {
 		}
 		(void)usbStreamDrain();
 		const char *ftr = "=== TOP_CPU END ===\r\n";
+		logRingPush(ftr, strlen(ftr));
+		break;
+	}
+	case kPendStall: {
+		static char stallBuf[8192];
+		char hdr[96];
+		snprintf(hdr, sizeof(hdr), "=== STALL %s BEGIN ===\r\n", gPendStallTarget);
+		logRingPush(hdr, strlen(hdr));
+		if (&nuwa_dump_proc_threads != nullptr) {
+			stallBuf[0] = '\0';
+			const int n = nuwa_dump_proc_threads(gPendStallTarget, stallBuf, sizeof(stallBuf));
+			if (n > 0) {
+				size_t off = 0;
+				while (off < static_cast<size_t>(n)) {
+					size_t chunk = static_cast<size_t>(n) - off;
+					if (chunk > 512u) chunk = 512u;
+					(void)usbStreamDrain();
+					logRingPush(stallBuf + off, chunk);
+					off += chunk;
+				}
+			} else {
+				const char *none = "(no matching proc)\r\n";
+				logRingPush(none, strlen(none));
+			}
+		} else {
+			const char *na = "STALL unavailable\r\n";
+			logRingPush(na, strlen(na));
+		}
+		(void)usbStreamDrain();
+		const char *ftr = "=== STALL END ===\r\n";
 		logRingPush(ftr, strlen(ftr));
 		break;
 	}
@@ -2375,8 +2410,56 @@ static void handleBulkCmd(const char *cmd) {
 	} else if (strcmp(cmd, "top-cpu") == 0) {
 		__atomic_store_n(&gPendOp, kPendProcs, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "help") == 0) {
-		const char *r = "cmds: ping|status|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|touch-recover|passcode-clear|boot-time|pid1-trace|sysctl-u32|netlog-sysctl-test|ufs-bench|ufs-wbench|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
+		const char *r = "cmds: ping|status|prof|stall <name>|dpu|panel|fps|fps-reset|gpu|wifi|adsp|spk|rtc|rtc-set|bl|tap|swipe|key|touch-recover|passcode-clear|boot-time|pid1-trace|sysctl-u32|netlog-sysctl-test|ufs-bench|ufs-wbench|snap|ls|cat|klog|crash|last-hang|prev-log|trace-start|trace-stop|trace-dump|reboot|fastboot\r\n";
 		logRingPush(r, strlen(r));
+	} else if (strcmp(cmd, "prof") == 0) {
+		uint64_t nowNs = 0ULL;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+		char b[320];
+		snprintf(b, sizeof(b), "PROF_TS ns=%llu\r\n", (unsigned long long)nowNs);
+		logRingPush(b, strlen(b));
+		const uint32_t ifpcReq = (&native_gpu_ifpc[0] != nullptr) ? __atomic_load_n(&native_gpu_ifpc[0], __ATOMIC_RELAXED) : 0u;
+		const uint32_t ifpcSt = (&native_gpu_ifpc[1] != nullptr) ? __atomic_load_n(&native_gpu_ifpc[1], __ATOMIC_RELAXED) : 0u;
+		const uint32_t fw0 = (&native_adreno_fence_wait[0] != nullptr) ? __atomic_load_n(&native_adreno_fence_wait[0], __ATOMIC_RELAXED) : 0u;
+		const uint32_t fw1 = (&native_adreno_fence_wait[1] != nullptr) ? __atomic_load_n(&native_adreno_fence_wait[1], __ATOMIC_RELAXED) : 0u;
+		const uint32_t fw2 = (&native_adreno_fence_wait[2] != nullptr) ? __atomic_load_n(&native_adreno_fence_wait[2], __ATOMIC_RELAXED) : 0u;
+		const uint32_t fw3 = (&native_adreno_fence_wait[3] != nullptr) ? __atomic_load_n(&native_adreno_fence_wait[3], __ATOMIC_RELAXED) : 0u;
+		const uint32_t gCap = __atomic_load_n(&nuwa_therm_gpu_max_lvl, __ATOMIC_RELAXED);
+		uint64_t gTot = 0ULL, gBusy = 0ULL, opp[9] = {}, ioff = 0ULL, ion = 0ULL;
+		uint32_t gOpp = 0u, gBw = 0u;
+		if (&nuwa_gpu_pwr_snapshot) nuwa_gpu_pwr_snapshot(&gTot, &gBusy, opp, &ioff, &ion, &gOpp, &gBw);
+		snprintf(b, sizeof(b), "PROF_GPU opp=%u bw=%u cap=%u ifpc=%u/%u fence=%u/%u/%u/%u busy_ns=%llu tot_ns=%llu\r\n",
+		         gOpp, gBw, gCap, ifpcReq, ifpcSt, fw0, fw1, fw2, fw3,
+		         (unsigned long long)gBusy, (unsigned long long)gTot);
+		logRingPush(b, strlen(b));
+		const uint32_t s10 = (&nuwa_wifi_scan_stats[0] != nullptr) ? __atomic_load_n(&nuwa_wifi_scan_stats[0], __ATOMIC_RELAXED) : 0u;
+		const uint32_t s86 = (&nuwa_wifi_scan_stats[1] != nullptr) ? __atomic_load_n(&nuwa_wifi_scan_stats[1], __ATOMIC_RELAXED) : 0u;
+		const uint32_t st3 = (&nuwa_wifi_scan_stats[2] != nullptr) ? __atomic_load_n(&nuwa_wifi_scan_stats[2], __ATOMIC_RELAXED) : 0u;
+		const uint32_t spc = (&nuwa_wifi_scan_stats[3] != nullptr) ? __atomic_load_n(&nuwa_wifi_scan_stats[3], __ATOMIC_RELAXED) : 0u;
+		const uint32_t sair = (&nuwa_wifi_scan_stats[4] != nullptr) ? __atomic_load_n(&nuwa_wifi_scan_stats[4], __ATOMIC_RELAXED) : 0u;
+		const uint32_t bgTh = (&nuwa_wifi_bg_scan_throttled != nullptr) ? __atomic_load_n(&nuwa_wifi_bg_scan_throttled, __ATOMIC_RELAXED) : 0u;
+		const uint32_t stIgn = (&nuwa_wifi_scan_stale_ignored != nullptr) ? __atomic_load_n(&nuwa_wifi_scan_stale_ignored, __ATOMIC_RELAXED) : 0u;
+		snprintf(b, sizeof(b), "PROF_WIFI s10=%u s86=%u t3=%u pc=%u air=%u bg_throt=%u stale_ign=%u\r\n",
+		         s10, s86, st3, spc, sair, bgTh, stIgn);
+		logRingPush(b, strlen(b));
+		if (&nuwa_cpufreq_pwr_snapshot) {
+			uint64_t cTot = 0ULL, band[3][4] = {}, busy[3] = {}, memT[3] = {}, l3T[3] = {};
+			uint32_t curMhz[3] = {}, mTier = 0u, l3Mhz = 0u, sd[6] = {};
+			nuwa_cpufreq_pwr_snapshot(&cTot, band, busy, memT, l3T, curMhz, &mTier, &l3Mhz, sd);
+			snprintf(b, sizeof(b), "PROF_DDR mhz=%u/%u/%u mem_tier=%u l3_mhz=%u sd=%u,%u,%u,%u,%u,%u\r\n",
+			         curMhz[0], curMhz[1], curMhz[2], mTier, l3Mhz,
+			         sd[0], sd[1], sd[2], sd[3], sd[4], sd[5]);
+			logRingPush(b, strlen(b));
+		}
+		snprintf(b, sizeof(b), "PROF_UFS dpu_st=%u\r\n",
+		         __atomic_load_n(&native_ufs_dpu_state, __ATOMIC_RELAXED));
+		logRingPush(b, strlen(b));
+		logRingPush("PROF_END\r\n", 10);
+	} else if (strncmp(cmd, "stall ", 6) == 0) {
+		const char *arg = cmd + 6;
+		while (*arg == ' ') ++arg;
+		strlcpy(gPendStallTarget, arg, sizeof(gPendStallTarget));
+		__atomic_store_n(&gPendOp, kPendStall, __ATOMIC_RELEASE);
 	} else if (strcmp(cmd, "status") == 0) {
 		dumpStatusToUsb();
 	} else if (strcmp(cmd, "panel") == 0) {

@@ -40,6 +40,7 @@ extern "C" {
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
 #include "NuwaWifiScanCursor.h"
+#include "NuwaWifiScanGen.h"
 #include "WifiProtocol.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
@@ -64,6 +65,8 @@ extern "C" char native_wifi_note[128][112];
 extern "C" volatile uint32_t native_wifi_note_n;
 extern "C" volatile uint32_t nuwa_wifi_aj_stats[6];
 extern "C" volatile uint32_t nuwa_wifi_scan_stats[7];
+extern "C" volatile uint32_t nuwa_wifi_bg_scan_throttled = 0u;
+extern "C" volatile uint32_t nuwa_wifi_scan_stale_ignored = 0u;
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -239,6 +242,7 @@ bool gJoinPending;
 WifiAppleEventFilter gEventFilter = {};
 nuwa_scan_cursor_table gScanCursorTable;
 lck_mtx_t *gScanCursorLock;
+struct nuwa_wifi_scan_gen gScanGen = {};
 unsigned gScanning;
 void reset_scan_cursors() {
   if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
@@ -378,19 +382,38 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void finish_scan(bool fromHw) {
+thread_call_t gCachedScan;
+void finish_scan(bool fromHw, uint32_t gen) {
   if (fromHw) {
+    if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+    nuwa_wifi_scan_gen_finish_hw(&gScanGen);
     gHwScanActive = false;
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
     gLastHwScanDoneMs = continuous_ms();
     reset_scan_cursors();
+    post_event(kEvScanDone, nullptr, 0);
+    return;
   }
-  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
-  post_event(kEvScanDone, nullptr, 0);
+  bool shouldPost = false;
+  uint32_t stale = 0u;
+  if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+  shouldPost = nuwa_wifi_scan_gen_finish_cached(&gScanGen, gen) != 0;
+  stale = gScanGen.stale_ignored;
+  if (shouldPost) {
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+  }
+  if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
+  __atomic_store_n(&nuwa_wifi_scan_stale_ignored, stale, __ATOMIC_RELAXED);
+  if (shouldPost) {
+    post_event(kEvScanDone, nullptr, 0);
+  }
 }
-void on_scan_done() { finish_scan(true); }
+void on_scan_done() { finish_scan(true, 0u); }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
-thread_call_t gCachedScan;
-void cached_scan_done(thread_call_param_t, thread_call_param_t) { finish_scan(false); }
+void cached_scan_done(thread_call_param_t, thread_call_param_t p1) {
+  finish_scan(false, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
+}
 void on_connect_done(int result) {
   if (!gPower || gLinkSuppressed) {
     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
@@ -905,7 +928,12 @@ int apple80211(bool set, apple80211req &rq) {
       gUserJoin = true; gPower = requested;
       memset(&gAir, 0, sizeof gAir);
       gLastHwScanDoneMs = 0;
+      if (gCachedScan) thread_call_cancel(gCachedScan);
+      if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+      nuwa_wifi_scan_gen_power_off(&gScanGen);
       gHwScanActive = false;
+      __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+      if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
       log(6, "wifi-net: power set %u", in[2]);
       if (!gPower) disconnect_user();
       nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0);
@@ -981,11 +1009,26 @@ int apple80211(bool set, apple80211req &rq) {
       if (scanType == kScanTypeCached && bssCountNow > 0 && !sparseRescan) {
         __atomic_fetch_add(&nuwa_wifi_scan_stats[2], 1u, __ATOMIC_RELAXED);
         reset_scan_cursor_for_pid(proc_selfpid()); gResultsShown = 24;
-        if (!__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE)) {
+        uint32_t cgen = 0u;
+        int schedCached = 0;
+        if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+        if (!gScanGen.hw_active && !gScanGen.scanning) {
+          schedCached = nuwa_wifi_scan_gen_start_cached(&gScanGen, &cgen);
+          if (schedCached) __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
+        }
+        if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
+        if (schedCached) {
           if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
-          gScanning = 1;
-          uint64_t at; clock_interval_to_deadline(20, kMillisecondScale, &at);
-          thread_call_enter_delayed(gCachedScan, at);
+          if (gCachedScan) {
+            uint64_t at; clock_interval_to_deadline(20, kMillisecondScale, &at);
+            thread_call_enter1_delayed(gCachedScan, reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(cgen)), at);
+          } else {
+            if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+            (void)nuwa_wifi_scan_gen_finish_cached(&gScanGen, cgen);
+            __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+            if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
+            post_event(kEvScanDone, nullptr, 0);
+          }
         }
         return 0;
       }
@@ -995,10 +1038,31 @@ int apple80211(bool set, apple80211req &rq) {
       const uint64_t lastDataMs = __atomic_load_n(&gLastDataTrafficMs, __ATOMIC_RELAXED);
       if (!sparseRescan && !sheng_wifi_scan_on_air_ex(&gAir, link, now - gLinkUpMs, bssCountNow > 0, mhz, frequencies, now, lastDataMs)) {
         __atomic_fetch_add(&nuwa_wifi_scan_stats[3], 1u, __ATOMIC_RELAXED);
-        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+        if (nuwa_wifi_scan_is_data_throttled(link, now - gLinkUpMs, bssCountNow > 0, now, lastDataMs)) {
+          __atomic_fetch_add(&nuwa_wifi_bg_scan_throttled, 1u, __ATOMIC_RELAXED);
+        }
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        if (!gHwScanActive) gScanning = 1;
-        reset_scan_cursor_for_pid(proc_selfpid()); gResultsShown = 24; uint64_t at; clock_interval_to_deadline(350, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        reset_scan_cursor_for_pid(proc_selfpid()); gResultsShown = 24;
+        uint32_t cgen = 0u;
+        int schedCached = 0;
+        if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+        schedCached = nuwa_wifi_scan_gen_start_cached(&gScanGen, &cgen);
+        if (schedCached) __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
+        if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
+        if (schedCached) {
+          if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+          if (gCachedScan) {
+            uint64_t at; clock_interval_to_deadline(350, kMillisecondScale, &at);
+            thread_call_enter1_delayed(gCachedScan, reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(cgen)), at);
+          } else {
+            if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+            (void)nuwa_wifi_scan_gen_finish_cached(&gScanGen, cgen);
+            __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+            if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
+            post_event(kEvScanDone, nullptr, 0);
+          }
+        }
+        return 0; }
       // Bound full-band scans to kKnownChannelFreqs (26 ch, ~1.5 s) to avoid DFS+6 GHz 8.7-15.8 s timeouts.
       if (!frequencies || (sparseRescan && (scanType == kScanTypeCached || frequencies != 0u))) {
         const size_t nKnown = sizeof(kKnownChannelFreqs) / sizeof(kKnownChannelFreqs[0]);
@@ -1014,12 +1078,22 @@ int apple80211(bool set, apple80211req &rq) {
       }
       const uint64_t airNow = continuous_ms();
       __atomic_fetch_add(&nuwa_wifi_scan_stats[4], 1u, __ATOMIC_RELAXED);
-      gScanning = 1; gHwScanActive = true; reset_scan_cursors(); gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      if (gCachedScan) thread_call_cancel(gCachedScan);
+      uint32_t hwGen = 0u;
+      if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+      (void)nuwa_wifi_scan_gen_start_hw(&gScanGen, &hwGen);
+      gHwScanActive = true;
+      __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
+      if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
+      reset_scan_cursors(); gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) {
+        if (gScanCursorLock) lck_mtx_lock(gScanCursorLock);
+        nuwa_wifi_scan_gen_hw_failed(&gScanGen);
         gHwScanActive = false;
         __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        if (gScanCursorLock) lck_mtx_unlock(gScanCursorLock);
         if (type == kScanReqMultiple) __atomic_fetch_add(&nuwa_wifi_aj_stats[1], 1u, __ATOMIC_RELAXED);
         log(4, "wifi-net: scan submission failed: %d (ch=%u)", result, frequencies);
         return ENETDOWN;

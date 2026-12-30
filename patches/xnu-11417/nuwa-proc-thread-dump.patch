@@ -1,0 +1,176 @@
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -10650,3 +10650,85 @@
+ 	splx(s);
+ }
+ 
++
++#if defined(__arm64__)
++#include <mach/arm/thread_status.h>
++#endif
++
++struct nuwa_thr_snap {
++	uint64_t tid;
++	uint64_t wev;
++	uint64_t cont;
++	uint64_t pc;
++	uint64_t lr;
++	int state;
++	int pri;
++	unsigned hint;
++};
++
++/*
++ * nuwa: read-only bounded snapshot of a task's threads for COM5 `stall <name>`.
++ * Caller must hold a task reference (not a proc_lock or task_lock).
++ */
++int
++nuwa_dump_task_threads(task_t task, char *out, size_t cap)
++{
++	enum { kMaxSnap = 48 };
++	struct nuwa_thr_snap snaps[kMaxSnap];
++	unsigned n_snap = 0;
++	unsigned total_thr = 0;
++	thread_t th;
++
++	if (task == TASK_NULL || out == NULL || cap < 32) {
++		return 0;
++	}
++	task_lock(task);
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		total_thr++;
++		if (n_snap < kMaxSnap) {
++			struct nuwa_thr_snap *e = &snaps[n_snap++];
++			spl_t s = splsched();
++			thread_lock(th);
++			e->tid = thread_tid(th);
++			e->state = th->state;
++			e->pri = th->sched_pri;
++			e->hint = (unsigned)th->block_hint;
++			e->wev = (uint64_t)th->wait_event;
++			e->cont = (uint64_t)(uintptr_t)th->continuation;
++			e->pc = 0;
++			e->lr = 0;
++#if defined(__arm64__)
++			if (th->machine.upcb != NULL) {
++				arm_saved_state_t *iss = th->machine.upcb;
++				e->pc = get_saved_state_pc(iss);
++				e->lr = get_saved_state_lr(iss);
++			}
++#endif
++			thread_unlock(th);
++			splx(s);
++		}
++	}
++	task_unlock(task);
++
++	int pos = snprintf(out, cap, "thr=%u\r\n", total_thr);
++	if (pos < 0 || (size_t)pos >= cap) {
++		return (int)(cap - 1);
++	}
++	for (unsigned i = 0; i < n_snap && (size_t)pos < cap; ++i) {
++		const struct nuwa_thr_snap *e = &snaps[i];
++		int w = snprintf(out + pos, cap - (size_t)pos,
++		    "  tid=0x%llx st=0x%x pri=%d hint=%u wev=0x%llx cont=0x%llx pc=0x%llx lr=0x%llx\r\n",
++		    (unsigned long long)e->tid, (unsigned)e->state, e->pri, e->hint,
++		    (unsigned long long)e->wev, (unsigned long long)e->cont,
++		    (unsigned long long)e->pc, (unsigned long long)e->lr);
++		if (w <= 0) {
++			break;
++		}
++		if ((size_t)pos + (size_t)w >= cap) {
++			pos = (int)(cap - 1);
++			break;
++		}
++		pos += w;
++	}
++	return pos;
++}
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -6522,3 +6522,83 @@
+     CTLFLAG_RW | CTLFLAG_LOCKED, &total_corpses_allowed, DEFAULT_TOTAL_CORPSES_ALLOWED,
+     "Maximum in-flight corpse count");
+ #endif /* DEVELOPMENT || DEBUG */
++
++extern int nuwa_dump_task_threads(task_t task, char *out, size_t cap);
++
++static bool
++nuwa_str_icontains(const char *hay, const char *needle)
++{
++	if (!hay || !needle || !needle[0]) {
++		return false;
++	}
++	for (const char *h = hay; *h; ++h) {
++		const char *a = h;
++		const char *b = needle;
++		while (*a && *b) {
++			char ca = *a;
++			char cb = *b;
++			if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
++			if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
++			if (ca != cb) break;
++			a++;
++			b++;
++		}
++		if (*b == '\0') {
++			return true;
++		}
++	}
++	return false;
++}
++
++int
++nuwa_dump_proc_threads(const char *match, char *out, size_t cap)
++{
++	if (!match || !match[0] || !out || cap < 32) {
++		return 0;
++	}
++	bool all_digits = true;
++	int exact_pid = 0;
++	for (const char *s = match; *s; ++s) {
++		if (*s < '0' || *s > '9') {
++			all_digits = false;
++			break;
++		}
++		exact_pid = exact_pid * 10 + (*s - '0');
++	}
++	int pos = 0;
++	int start_pid = all_digits ? exact_pid : 1;
++	int end_pid = all_digits ? exact_pid : 1024;
++	for (int pid = start_pid; pid <= end_pid && (size_t)pos + 64 < cap; ++pid) {
++		if (pid <= 0) continue;
++		proc_t p = proc_find(pid);
++		if (!p) continue;
++		char nm[64] = {};
++		proc_name(pid, nm, (int)sizeof(nm));
++		if (!all_digits && !nuwa_str_icontains(nm, match)) {
++			proc_rele(p);
++			continue;
++		}
++		task_t t = proc_task(p);
++		if (t != TASK_NULL) {
++			task_reference(t);
++		}
++		proc_rele(p);
++		int w = snprintf(out + pos, cap - (size_t)pos, "PROC pid=%d name=%s ", pid, nm);
++		if (w > 0 && (size_t)pos + (size_t)w < cap) {
++			pos += w;
++		}
++		if (t != TASK_NULL) {
++			int tw = nuwa_dump_task_threads(t, out + pos, cap - (size_t)pos);
++			task_deallocate(t);
++			if (tw > 0) {
++				pos += tw;
++				if ((size_t)pos >= cap) pos = (int)(cap - 1);
++			}
++		} else {
++			int nw = snprintf(out + pos, cap - (size_t)pos, "thr=0\r\n");
++			if (nw > 0 && (size_t)pos + (size_t)nw < cap) pos += nw;
++		}
++	}
++	out[pos < (int)cap ? pos : (int)(cap - 1)] = '\0';
++	return pos;
++}

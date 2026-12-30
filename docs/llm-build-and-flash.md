@@ -44,6 +44,17 @@ clang -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage tests/tes
 scripts/package.sh --os ios-18.6.2-22G100 --check
 ```
 
+#### 本地 `buildkit`（`bk build`）前置检查与避坑清单（必做）
+1. **核对正确 ext4 绑定挂载**：每次 `bk build` 前运行 `wsl -e findmnt -n -o FSTYPE,SOURCE,TARGET <目录>`，确认以下三个目录均为 `ext4`（**切勿误传外层 `nuwa/.bk-*`**）：
+   - `/mnt/d/Code/PortingiOS/nuwa/UniXNU-nuwa/.bk-cache`
+   - `/mnt/d/Code/PortingiOS/nuwa/UniXNU-nuwa/.bk-work`
+   - `/mnt/d/Code/PortingiOS/nuwa/offline-sources`
+2. **固定代理环境**：必须显式导出 `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy=http://127.0.0.1:7890`；**严禁 `env -u` 清除代理**，否则 `prepare-xnu-source.py` 裸连 GitHub 会无限阻塞，且破坏缓存环境一致性。
+3. **固定 `wsl -u root` 与固定 `--cache-root` / `--work-root`**：统一传入 `UniXNU-nuwa/.bk-cache` 与 `UniXNU-nuwa/.bk-work`，避免 `HOME`/`TMPDIR` 漂移击穿缓存。
+4. **新增 `package/*.h` 头文件同步登记 `profile.json`**：凡新增被内核/包源码 `#include` 的头文件，必须同步写入 `profiles/nuwa-ios18/profile.json` 对应节点输入，并先跑 `PYTHONPATH=/mnt/d/Code/PortingiOS/buildkit python3 -m bk check inputs --profile profiles/nuwa-ios18/profile.json --deny-history`。
+5. **改 XNU 补丁先离线 `git apply --check`**：修改或新增 `patches/xnu-11417/*.patch` 后（建议用 Python `difflib.unified_diff` 基于 `offline-sources/xnu-11417.140.69` 只读生成），启动 `bk build` 前必须先执行 `git -C offline-sources/xnu-11417.140.69 apply --check <patch>` 验净。
+6. **构建后清理临时目录**：构建成功并写入 `.bk-cache` 后，清理失败残留 `.bk-work/build-*`，交付产物统一输出至单一固定路径 `out/current`。
+
 打包输出上限由 `board.toml` `[package] boot_partition_bytes = 100663296`（96 MiB）强约束，超出上限会直接被拒绝。
 
 ## 4. 刷机前置检查与红线分区禁区

@@ -999,6 +999,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaWifiScanGen.h",
+          "kind": "source"
+        },
+        {
           "path": "package/WifiScanResult.h",
           "kind": "source"
         },

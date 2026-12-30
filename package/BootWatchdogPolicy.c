@@ -182,6 +182,11 @@ static void nuwa_seed_time_and_location(proc_t p, uint64_t scratch) {
   {"/private/var/db/timed/Library/Preferences", 266, 266, 0755},
   {"/private/var/db/timezone", 0, 0, 0755},
   {"/private/var/mobile/Library/locationd", 501, 501, 0755},
+  {"/private/var/mobile/Library/Caches/com.nativeadreno.metal", 501, 501, 0777},
+  {"/private/var/mobile/Library/Caches/com.nativeadreno.metal/air-v3", 501, 501, 0777},
+  {"/private/var/mobile/Library/Caches/com.nativeadreno.metal/pso-v1", 501, 501, 0777},
+  {"/private/var/mobile/Library/Caches/com.nativeadreno.metal/pso-v2", 501, 501, 0777},
+  {"/private/var/mobile/Library/Caches/com.nativeadreno.metal/nircache", 501, 501, 0777},
  };
  // Preserve cache-mount env slots at scratch+0x400, +0x500, +0x600: only use +0x000 and +0x100 (< +0x300).
  for(unsigned i=0;i<sizeof(dirs)/sizeof(dirs[0]);++i) {

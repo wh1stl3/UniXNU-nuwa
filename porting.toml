@@ -33,7 +33,7 @@ paths = [
 inputs = ["board.toml", "configs/**", "dts/nuwa.dts", "profiles/nuwa-ios18/**"]
 configuration = ["os_profile = ios-18.6.2-22G100", "defconfig = nuwa_ios18_defconfig", "boot_partition_bytes = 100663296"]
 procedure = ["Validate porting.toml with porting-record.py check", "Build and pack via scripts/package.sh or buildkit"]
-findings = ["Aligned device.os_profile and [package.defconfig] to ios-18.6.2-22G100; added D14 llms.txt, build/flash guide, and Layer 1/2 GitHub Actions workflows."]
+findings = ["Aligned device.os_profile and [package.defconfig] to ios-18.6.2-22G100; added D14 llms.txt, build/flash guide (including 6 bk build preflight/proxy/patch rules), and Layer 1/2 GitHub Actions workflows. 2026-12-30: landed shared Metal cache whitelist/dirs (#52.2), NuwaCpuFreqPolicy cluster util + 4-tick qexp window + hoisted sampling, read-only COM5 stall/prof probes, and WifiNet scan generation isolation + bg_throt (#44/#52.5); verified on slot b with memory-outside=0 workaround for vm_resident.c:3044."]
 completion = ["iOS 18.6.2 22G100 boots cleanly on slot b with zero panics and crashes=0."]
 limits = ["Proprietary IPSW and vendor firmware remain out of tree per proprietary-files.txt."]
 next_action = ["Keep porting.toml updated on each milestone commit."]

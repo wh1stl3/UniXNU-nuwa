@@ -144,3 +144,4 @@ nuwa-addon-digest-fastpath.patch
 nuwa-bindfs-volattr-lsd.patch
 nuwa-32k-kernel-stack.patch
 arm64-bcm2837-16k-option.patch
+nuwa-proc-thread-dump.patch

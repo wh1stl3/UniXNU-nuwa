@@ -856,9 +856,27 @@ void governorThread(void *, wait_result_t) {
         const bool displayOn = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
         uint64_t nowNsGov = 0ULL;
         absolutetime_to_nanoseconds(t, &nowNsGov);
+        /* Hoist per-CPU utilization sampling BEFORE qexp window, idle fallback, and memBcm tier decisions. */
+        uint64_t busy[3] = {};
+        uint32_t cpuBusy[kCpus] = {};
+        for (unsigned c = 0; c < kCpus; ++c) {
+            const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];
+            lastIdle[c] = idle;
+            const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
+            cpuBusy[c] = (uint32_t)b;
+        }
+        for (unsigned d = 0; d < 3; ++d) {
+            busy[d] = nuwa_cpufreq_cluster_util_pm(cpuBusy, kDomainFirstCpu[d], kDomainCpus[d]);
+        }
+        uint32_t sumBusy = 0;
+        for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
+        const bool stBusy = displayOn && nuwa_cpufreq_single_thread_busy((uint32_t)busy[1], (uint32_t)busy[2]) != 0;
         const uint32_t qexp = __atomic_exchange_n(&gNuwaUiQuantumExpiries, 0u, __ATOMIC_RELAXED);
+        static struct nuwa_qexp_window sQexpWin = {};
         static uint64_t sQexpBoostUntilNs = 0ULL;
-        if (displayOn && qexp >= 2u) {
+        const bool qexpBurst = nuwa_qexp_window_step(
+            &sQexpWin, qexp, displayOn ? 1 : 0, (uint32_t)busy[1], (uint32_t)busy[2]) != 0;
+        if (qexpBurst) {
             sQexpBoostUntilNs = nowNsGov + NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS;
         }
         const uint64_t wiOvrUntil = __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_ACQUIRE);
@@ -881,7 +899,7 @@ void governorThread(void *, wait_result_t) {
             sQexpBoostUntilNs = 0ULL;
         } else if (boost) {
             /* Anchor WI/Prime touch boost strictly to real input/overrun edges (no per-tick snowball). */
-            const bool isEdge = (!wasBoost) || (displayOn && qexp >= 2u);
+            const bool isEdge = (!wasBoost) || qexpBurst;
             const uint64_t curTb = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
             const uint64_t nextTb = nuwa_pwr_sched_boost_edge(curTb, nowNsGov, isEdge ? 1u : 0u, 0u);
             if (nextTb != curTb) __atomic_store_n(&nuwa_sched_touch_boost_until_ns, nextTb, __ATOMIC_RELEASE);
@@ -913,22 +931,10 @@ void governorThread(void *, wait_result_t) {
                 ? (nowNsChk - sLastActiveDispNs) : UINT64_MAX;
             const uint64_t subAgeNs = (haveSubmit && nowNsChk >= lastSubmitNs) ? (nowNsChk - lastSubmitNs) : UINT64_MAX;
             const bool activeSub = (t < frameEnd);
-            frameIdle250ms = !boost && !activeSub &&
+            frameIdle250ms = !boost && !activeSub && !stBusy &&
                              (actDispAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS) &&
                              (subAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS || !framing);
         }
-        uint64_t busy[3] = {};
-        uint32_t cpuBusy[kCpus] = {};
-        for (unsigned c = 0; c < kCpus; ++c) {
-            const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];
-            lastIdle[c] = idle;
-            const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
-            const int d = kCpuDomain[c];
-            cpuBusy[c] = (uint32_t)b;
-            if (b > busy[d]) busy[d] = b;
-        }
-        uint32_t sumBusy = 0;
-        for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
         /* Arm sustained compute burst gate after >= 40 ms continuous bright P/Prime saturation. */
         static uint64_t sSatNs = 0ULL;
         if (displayOn && (busy[1] >= 850u || busy[2] >= 800u)) {
