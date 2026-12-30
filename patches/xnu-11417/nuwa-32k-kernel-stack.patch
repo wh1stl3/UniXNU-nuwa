@@ -13,11 +13,11 @@ diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
 + * (sleh.c), so all of them stay in sync with stack_init()'s default.
 + * RELEASE keeps the 16 KiB default.
 + */
-+#if (DEVELOPMENT || DEBUG) && !__ARM_16K_PG__
++#if DEVELOPMENT || DEBUG
 +#define KERNEL_STACK_MULTIPLIER (2)
 +#else
  #define KERNEL_STACK_MULTIPLIER (1)
-+#endif /* (DEVELOPMENT || DEBUG) && !__ARM_16K_PG__ */
++#endif /* DEVELOPMENT || DEBUG */
  #endif /* KERNEL_STACK_MULTIPLIER */
  # define KERNEL_STACK_SIZE      (4*4096*KERNEL_STACK_MULTIPLIER)
  #endif /* XNU_KERNEL_PRIVATE */

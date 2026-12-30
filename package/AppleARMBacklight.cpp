@@ -184,12 +184,12 @@ void panelDsiWorker(void *, wait_result_t) {
                     sentLevel = stepLevel;
                     native_backlight_stats[2] = (int32_t)stepLevel;
                     native_backlight_stats[15] = native_backlight_stats[15] + 1;
-                    if (sentLevel > 0u && panelReady && nuwa_sleep_watchdog_panel_awake) {
-                        nuwa_sleep_watchdog_panel_awake();
-                    }
                 } else {
                     native_backlight_stats[5] = native_backlight_stats[5] + 1;
                 }
+            }
+            if (sentLevel > 0u && nuwa_sleep_watchdog_panel_awake) {
+                nuwa_sleep_watchdog_panel_awake();
             }
             if (stepLevel > 0u && __atomic_exchange_n(&gPanelVblankWakeReq, 0u, __ATOMIC_ACQ_REL)) {
                 if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(false);

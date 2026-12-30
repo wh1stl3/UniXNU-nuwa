@@ -373,6 +373,24 @@ static void test_tftp_ram_overlay_and_candidates(void) {
     /* Re-issuing RRQ from same (peer_node, peer_port) must reclaim the exact same slot. */
     qcom_tftp_receive(&st, 0x4003u, 2u, 0x5031u, rrq_opt, (uint32_t)sizeof(rrq_opt));
     assert(tc.last_op == QCOM_TFTP_OACK && tc.last_local_port == rrq_port);
+
+    /* RRQ with rsize=0 must omit rsize from OACK and serve the entire file (matching fuxi_tftp.h). */
+    const uint8_t rrq_rsize0[] = {
+        0, QCOM_TFTP_RRQ,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'o', 'p', 't', '.', 'b', 'i', 'n', 0,
+        'o', 'c', 't', 'e', 't', 0,
+        'b', 'l', 'k', 's', 'i', 'z', 'e', 0, '1', '0', '2', '4', 0,
+        't', 's', 'i', 'z', 'e', 0, '0', 0,
+        'r', 's', 'i', 'z', 'e', 0, '0', 0
+    };
+    qcom_tftp_receive(&st, 0x4003u, 2u, 0x5032u, rrq_rsize0, (uint32_t)sizeof(rrq_rsize0));
+    assert(tc.last_op == QCOM_TFTP_OACK);
+    const char *expected_r0 = "blksize\0""1024\0""tsize\0""5\0";
+    assert(tc.last_len == 2u + 21u && memcmp(tc.last_pkt + 2u, expected_r0, 21u) == 0);
+    uint32_t r0_port = tc.last_local_port;
+    qcom_tftp_receive(&st, r0_port, 2u, 0x5032u, ack0, (uint32_t)sizeof(ack0));
+    assert(tc.last_op == QCOM_TFTP_DATA && tc.last_blk == 1u);
+    assert(tc.last_len == 4u + 5u && memcmp(tc.last_pkt + 4u, "12345", 5u) == 0);
     nuwa_tftp_ram_destroy(&tc.ov);
 }
 

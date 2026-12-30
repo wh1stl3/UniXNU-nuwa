@@ -699,7 +699,7 @@ static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t le
                 gStatus.dms_ok |= 2u;
                 gDmsModeSeen = gStatus.dms.operating_mode;
                 if (gOnlineEnabled && gDmsSetModeTries < 3u &&
-                    (gDmsModeSeen == 1u || gDmsModeSeen == 5u) && gDmsPort != 0u) {
+                    (gDmsModeSeen == 1u || gDmsModeSeen == 3u || gDmsModeSeen == 5u) && gDmsPort != 0u) {
                     uint8_t req[16];
                     size_t n = nuwa_qmi_build_dms_set_op_mode(req, sizeof(req), gQmiTxn++, 0x00u);
                     if (n > 0u && qrtr_send_data(&gQrtr, kQmiPortDms, gDmsNode, gDmsPort, req, static_cast<uint32_t>(n)) == 0) {
@@ -1261,7 +1261,7 @@ static void mpssThread(void *, wait_result_t) {
                                       (((gStatus.dms_ok & 2u) == 0u) || gDmsModeSeen >= 0x100u) &&
                                       dmsModeQueryTries < 10u;
         const bool needModeRetry = gOnlineEnabled && gQrtrReady && dispOn &&
-                                   (gDmsModeSeen == 1u || gDmsModeSeen == 5u) && gDmsPort != 0u &&
+                                   (gDmsModeSeen == 1u || gDmsModeSeen == 3u || gDmsModeSeen == 5u) && gDmsPort != 0u &&
                                    gDmsSetModeRc != 0u && gDmsSetModeTries < 3u;
         const bool needNasRetry = gQrtrReady && dispOn && gNasPort != 0u &&
                                   gDmsModeSeen == 0u &&

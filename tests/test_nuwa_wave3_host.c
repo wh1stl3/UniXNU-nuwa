@@ -40,6 +40,22 @@ static void test_sleep_watchdog(void) {
     assert(nuwa_sleep_wdg_should_ping(&s, 65000000000ULL, NUWA_SLEEP_WAKE_STUCK_NS) == 0);
     nuwa_sleep_wdg_clear_transition(&s);
     assert(nuwa_sleep_wdg_should_ping(&s, 65000000000ULL, NUWA_SLEEP_WAKE_STUCK_NS) == 1);
+
+    /* #54: Quick < 1.5s sleep/wake with unchanged brightness (stepLevel == sentLevel > 0)
+     * must still clear wake_pending_since_ns so 60s+ later it does NOT falsely reset. */
+    uint32_t sentLevel = 328u, stepLevel = 328u;
+    bool panelReady = true;
+    nuwa_sleep_wdg_note_wake_req(&s, 100000000000ULL);
+    if (panelReady) {
+        /* stepLevel == sentLevel -> hardware level write skipped, but wake MUST clear */
+        if (stepLevel != sentLevel) {
+            sentLevel = stepLevel;
+        }
+        if (sentLevel > 0u) {
+            nuwa_sleep_wdg_clear_wake(&s);
+        }
+    }
+    assert(nuwa_sleep_wdg_should_ping(&s, 165000000000ULL, NUWA_SLEEP_WAKE_STUCK_NS) == 1);
 }
 
 /* --- 2. Seqlock local-tmp snapshot test (NuwaUcsi.c contract) --- */

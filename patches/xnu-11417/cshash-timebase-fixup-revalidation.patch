@@ -1,17 +1,18 @@
 Restore ml_timebase_user_fixup() bytes during cs_validate_hash() revalidation
 on both 16 KiB and 4 KiB kernels without heap allocation under vm_object_lock,
-so patched libsystem_kernel pages do not fail code signature revalidation with
-CS Invalid Page / EBADEXEC (85).
+using a 256 B stack window with exact 92 B overlap matching so 40/60/92 B fixup
+sequences straddling any 256 B boundary are restored identically to full-page.
 
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -579,4 +579,110 @@ ml_timebase_user_fixup(void *page)
+@@ -579,4 +579,139 @@ ml_timebase_user_fixup(void *page)
  	}
  	return changed;
  }
 +
 +bool ml_timebase_user_has_fixup(const void *src, size_t size);
-+bool ml_timebase_user_restore_page(const void *src, size_t size, void *dst);
++bool ml_timebase_user_restore_window(const void *page, size_t page_size,
++    size_t win_off, void *dst, size_t win_len);
 +
 +static const uint32_t tb_abs_patched[10] = {
 +	0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f,
@@ -38,28 +39,49 @@ CS Invalid Page / EBADEXEC (85).
 +	0x8b090100, 0xd65f03c0
 +};
 +
++static inline void
++tb_patch_window_slice(uint8_t *dst, const uint8_t *page, size_t win_off,
++    size_t win_len, bool *restored, size_t byte_off, const void *repl,
++    size_t repl_len)
++{
++	const size_t win_end = win_off + win_len;
++	const size_t rep_end = byte_off + repl_len;
++	if (rep_end <= win_off || byte_off >= win_end) {
++		return;
++	}
++	if (!*restored) {
++		memcpy(dst, page + win_off, win_len);
++		*restored = true;
++	}
++	const size_t ov_start = byte_off > win_off ? byte_off : win_off;
++	const size_t ov_end = rep_end < win_end ? rep_end : win_end;
++	memcpy(dst + (ov_start - win_off),
++	    (const uint8_t *)repl + (ov_start - byte_off), ov_end - ov_start);
++}
++
 +bool
 +ml_timebase_user_has_fixup(const void *src, size_t size)
 +{
-+	const unsigned int nwords = (unsigned int)(size / sizeof(uint32_t));
++	const size_t nwords = size / sizeof(uint32_t);
 +	const uint32_t *in_w = src;
 +
 +	if (ml_timebase_user_fixups == 0 || size < sizeof(tb_abs_patched) || (size & 3) != 0) {
 +		return false;
 +	}
-+	for (unsigned int i = 0; i + 10 <= nwords; i++) {
-+		if (in_w[i] == tb_abs_patched[0] && memcmp(&in_w[i], tb_abs_patched, sizeof(tb_abs_patched)) == 0) {
++	for (size_t i = 0; i + 10 <= nwords; i++) {
++		if (in_w[i] == tb_abs_patched[0] &&
++		    memcmp(&in_w[i], tb_abs_patched, sizeof(tb_abs_patched)) == 0) {
 +			return true;
 +		}
 +	}
-+	for (unsigned int i = 0; i + 15 <= nwords; i++) {
++	for (size_t i = 0; i + 15 <= nwords; i++) {
 +		if (in_w[i] == 0x54000101 &&
 +		    in_w[i + 8] == tb_cont_22g100_patched[0] &&
 +		    memcmp(&in_w[i + 8], tb_cont_22g100_patched, sizeof(tb_cont_22g100_patched)) == 0) {
 +			return true;
 +		}
 +	}
-+	for (unsigned int i = 0; i + 23 <= nwords; i++) {
++	for (size_t i = 0; i + 23 <= nwords; i++) {
 +		if (in_w[i] == 0x54000201 &&
 +		    in_w[i + 16] == tb_cont_24a446_patched[0] &&
 +		    memcmp(&in_w[i + 16], tb_cont_24a446_patched, sizeof(tb_cont_24a446_patched)) == 0) {
@@ -70,47 +92,54 @@ CS Invalid Page / EBADEXEC (85).
 +}
 +
 +bool
-+ml_timebase_user_restore_page(const void *src, size_t size, void *dst)
++ml_timebase_user_restore_window(const void *page, size_t page_size,
++    size_t win_off, void *dst, size_t win_len)
 +{
-+	const unsigned int nwords = (unsigned int)(size / sizeof(uint32_t));
-+	const uint32_t *in_w = src;
-+	uint32_t *out_w = dst;
++	const uint8_t *page_b = page;
++	const uint32_t *in_w = page;
++	uint8_t *dst_b = dst;
++	const size_t nwords = page_size / sizeof(uint32_t);
++	const size_t max_seq = 92; /* 23 words (tb_cont_24a446) */
++	size_t scan_start_b = win_off > max_seq ? (win_off - max_seq) : 0;
++	size_t scan_end_b = win_off + win_len + max_seq;
 +	bool restored = false;
 +
-+	if (ml_timebase_user_fixups == 0 || size < sizeof(tb_abs_patched) || (size & 3) != 0) {
++	if (ml_timebase_user_fixups == 0 || page_size < sizeof(tb_abs_patched) ||
++	    (page_size & 3) != 0 || win_len == 0 || win_off + win_len > page_size) {
 +		return false;
 +	}
-+	for (unsigned int i = 0; i + 10 <= nwords; i++) {
-+		if (in_w[i] == tb_abs_patched[0] && memcmp(&in_w[i], tb_abs_patched, sizeof(tb_abs_patched)) == 0) {
-+			if (!restored) {
-+				memcpy(out_w, src, size);
-+				restored = true;
-+			}
-+			memcpy(&out_w[i], tb_abs_orig, sizeof(tb_abs_orig));
++	if (scan_end_b > page_size) {
++		scan_end_b = page_size;
++	}
++	const size_t i_start = scan_start_b / sizeof(uint32_t);
++	const size_t i_end = scan_end_b / sizeof(uint32_t);
++	for (size_t i = i_start; i < i_end && i + 10 <= nwords; i++) {
++		if (in_w[i] == tb_abs_patched[0] &&
++		    memcmp(&in_w[i], tb_abs_patched, sizeof(tb_abs_patched)) == 0) {
++			tb_patch_window_slice(dst_b, page_b, win_off, win_len, &restored,
++			    i * 4, tb_abs_orig, sizeof(tb_abs_orig));
 +		}
 +	}
-+	for (unsigned int i = 0; i + 15 <= nwords; i++) {
++	for (size_t i = i_start; i < i_end && i + 15 <= nwords; i++) {
 +		if (in_w[i] == 0x54000101 &&
 +		    in_w[i + 8] == tb_cont_22g100_patched[0] &&
 +		    memcmp(&in_w[i + 8], tb_cont_22g100_patched, sizeof(tb_cont_22g100_patched)) == 0) {
-+			if (!restored) {
-+				memcpy(out_w, src, size);
-+				restored = true;
-+			}
-+			out_w[i] = 0x54000141;
-+			memcpy(&out_w[i + 8], tb_cont_22g100_orig, sizeof(tb_cont_22g100_orig));
++			const uint32_t orig_br = 0x54000141;
++			tb_patch_window_slice(dst_b, page_b, win_off, win_len, &restored,
++			    i * 4, &orig_br, sizeof(orig_br));
++			tb_patch_window_slice(dst_b, page_b, win_off, win_len, &restored,
++			    (i + 8) * 4, tb_cont_22g100_orig, sizeof(tb_cont_22g100_orig));
 +		}
 +	}
-+	for (unsigned int i = 0; i + 23 <= nwords; i++) {
++	for (size_t i = i_start; i < i_end && i + 23 <= nwords; i++) {
 +		if (in_w[i] == 0x54000201 &&
 +		    in_w[i + 16] == tb_cont_24a446_patched[0] &&
 +		    memcmp(&in_w[i + 16], tb_cont_24a446_patched, sizeof(tb_cont_24a446_patched)) == 0) {
-+			if (!restored) {
-+				memcpy(out_w, src, size);
-+				restored = true;
-+			}
-+			out_w[i] = 0x54000241;
-+			memcpy(&out_w[i + 16], tb_cont_24a446_orig, sizeof(tb_cont_24a446_orig));
++			const uint32_t orig_br = 0x54000241;
++			tb_patch_window_slice(dst_b, page_b, win_off, win_len, &restored,
++			    i * 4, &orig_br, sizeof(orig_br));
++			tb_patch_window_slice(dst_b, page_b, win_off, win_len, &restored,
++			    (i + 16) * 4, tb_cont_24a446_orig, sizeof(tb_cont_24a446_orig));
 +		}
 +	}
 +	return restored;
@@ -118,7 +147,7 @@ CS Invalid Page / EBADEXEC (85).
  #endif /* DEVELOPMENT || DEBUG */
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
-@@ -6236,6 +6236,30 @@ cs_validate_hash(
+@@ -6236,6 +6236,31 @@ cs_validate_hash(
  				i += partial_size;
  			}
  		} else {
@@ -126,9 +155,10 @@ CS Invalid Page / EBADEXEC (85).
 +#if DEVELOPMENT || DEBUG
 +			extern volatile uint32_t ml_timebase_user_fixups;
 +			extern bool ml_timebase_user_has_fixup(const void *src, size_t size);
-+			extern bool ml_timebase_user_restore_page(const void *src, size_t size, void *dst);
++			extern bool ml_timebase_user_restore_window(const void *page,
++			    size_t page_size, size_t win_off, void *dst, size_t win_len);
 +			if (ml_timebase_user_fixups != 0 && ml_timebase_user_has_fixup(data, size)) {
-+				/* Zero-heap stack streaming restore (256 B chunks + 96 B overlap safety). */
++				/* Zero-heap stack streaming restore with exact 92 B cross-boundary overlap. */
 +				uint8_t window[256];
 +				size_t off = 0;
 +				while (off < size) {
@@ -136,7 +166,7 @@ CS Invalid Page / EBADEXEC (85).
 +					if (chunk > sizeof(window)) {
 +						chunk = sizeof(window);
 +					}
-+					if (chunk >= 40 && ml_timebase_user_restore_page(data + off, chunk, window)) {
++					if (ml_timebase_user_restore_window(data, size, off, window, chunk)) {
 +						hashtype->cs_update(&mdctx, window, chunk);
 +					} else {
 +						hashtype->cs_update(&mdctx, data + off, chunk);

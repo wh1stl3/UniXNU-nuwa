@@ -45,13 +45,13 @@
   - Layer 2（`workflow_dispatch` 打包模板）：`.github/workflows/package.yml`
 - **仅刷 `slot b`（严禁触碰 `slot a`）**：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File scripts\flash_nuwa_slotb.ps1 -Image .cache\vendor_boot_ios18_16k_rc4.img -WaitPort
+  powershell -ExecutionPolicy Bypass -File scripts\flash_nuwa_slotb.ps1 -Image .cache\vendor_boot_ios18_16k_rc5.img -WaitPort
   ```
 - **回退 Android**：`fastboot set_active a && fastboot reboot`
 
 ## 长期参考文档
 
-- [docs/2026-12-30-native-16k-observation.md](docs/2026-12-30-native-16k-observation.md) — 原生 `16 KiB CPU + 4 KiB SMMU` 实机验收与凉态 4 轨 `NUWABIN1` 对比（`rc4`、`pg=16384/16384/16384`、`CC_SWIPE 118.87 fps`、`HOME_SWIPE10X 115.92 fps`、`BB m=3 tr=13/6/3`）
+- [docs/2026-12-30-native-16k-observation.md](docs/2026-12-30-native-16k-observation.md) — 原生 `16 KiB CPU + 4 KiB SMMU` 实机验收（`rc5`、真 32 KiB 栈、`#55(R1)`/`#54` 闭环、凉态 4 轨 `NUWABIN1`: `HOME 117.12 / CC 118.93 fps`、`BB m=3 om=134/3`）
 - [docs/2026-12-30-wave1-3-observation.md](docs/2026-12-30-wave1-3-observation.md) — Wave 1–3 无人值守实机验收记录（`#53`/`#54`/`#51` 闭环、`#55` 熔断、`#15`/`#21`/`#22`/`#16` 状态）
 - [docs/verification-ios18.md](docs/verification-ios18.md) — 实机验收基线与 4 轨 `NUWABIN1` 数据
 - [docs/llm-build-and-flash.md](docs/llm-build-and-flash.md) — 构建、提取、刷机与排错指南
