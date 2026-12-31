@@ -2330,6 +2330,7 @@ volatile bool gGpuDisplayPowered = true;
 static volatile uint32_t gGpuDcvsWakeSeq;
 static volatile uint32_t gGpuDcvsWantInputWake;
 extern "C" volatile uint64_t nuwa_wi_overrun_until_ns __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_gpu_busy_pct __attribute__((weak_import));
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
     unsigned floor = bootArg("gpu-dcvs-min", 1);
@@ -2566,6 +2567,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         uint64_t nowNsDcvs = 0ULL;
         absolutetime_to_nanoseconds(t, &nowNsDcvs);
+        if (sumNs && &nuwa_gpu_busy_pct) {
+            const uint64_t pct = (sumBusy * 100ull) / sumNs;
+            __atomic_store_n(&nuwa_gpu_busy_pct, pct > 100ull ? 100u : (uint32_t)pct, __ATOMIC_RELAXED);
+        }
         const uint64_t wiOvrUntil = (&nuwa_wi_overrun_until_ns)
             ? __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_ACQUIRE) : 0ULL;
         const bool hurryActive = nuwa_gpu_hurry_is_active(&hurryState, nowNsDcvs, slewThermLevel, hurrySpeedEn) != 0;

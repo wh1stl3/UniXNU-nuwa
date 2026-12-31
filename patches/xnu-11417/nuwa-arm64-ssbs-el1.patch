@@ -1,0 +1,91 @@
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -54,6 +54,8 @@
+  * __ARM64_PMAP_SUBPAGE_L1__ = 1 so T0SZ_BOOT = T1SZ_BOOT = 25ULL. */
+ #define __ARM_16K_PG__                 1
+ #define ARM_PARAMETERIZED_PMAP         1
+ #endif
++
++#define HAS_ARM_FEAT_SSBS2             1
+ 
+ #endif /* ! _PEXPERT_ARM_BCM2837_H */
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -675,6 +675,9 @@
+ #if __ARM_ARCH_8_5__
+ #define SCTLR_EIS_DEFAULT         (0)
+ #define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#elif defined(HAS_ARM_FEAT_SSBS2) && HAS_ARM_FEAT_SSBS2
++#define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
+ #define SCTLR_DSSBS_DEFAULT       (0)
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -780,6 +780,16 @@ common_start:
+ 	msr		CPACR_EL1, x0
+ 	isb		sy
+ #endif
++
++#if defined(BCM2837) && defined(HAS_ARM_FEAT_SSBS2)
++	mrs		x9, ID_AA64PFR1_EL1
++	ubfx		x9, x9, #4, #4
++	cbz		x9, 1f
++	mov		x9, #(1 << PSR64_SSBS_SHIFT_64)
++	msr		S3_3_C4_C2_6, x9
++	isb		sy
++1:
++#endif
+ 
+ 	// Clear thread pointer
+ 	msr		TPIDR_EL1, xzr						// Set thread register
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -60,12 +60,12 @@
+ 	str		x$1, [$0, SS64_KERNEL_SP]
+ #if HAS_ARM_FEAT_SSBS2
+-#if APPLEVIRTUALPLATFORM
++#if APPLEVIRTUALPLATFORM || defined(BCM2837)
+ 	adrp	x$1, EXT(gARM_FEAT_SSBS)@page
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+ #endif
+-	mrs		x$1, SSBS
++	mrs		x$1, S3_3_C4_C2_6
+ 	lsr     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+ 	strb	w$1, [$0, SS64_KERNEL_SSBS]
+ 1:
+ #endif // HAS_ARM_FEAT_SSBS2
+@@ -122,12 +122,12 @@
+ 	mov		sp, x$1
+ #if HAS_ARM_FEAT_SSBS2
+-#if APPLEVIRTUALPLATFORM
++#if APPLEVIRTUALPLATFORM || defined(BCM2837)
+ 	adrp	x$1, EXT(gARM_FEAT_SSBS)@page
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+ #endif // APPLEVIRTUALPLATFORM
+ 	ldrb	w$1, [$0, SS64_KERNEL_SSBS]
+ 	lsl     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+-	msr		SSBS, x$1
++	msr		S3_3_C4_C2_6, x$1
+ 1:
+ #endif // HAS_ARM_FEAT_SSBS2
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -747,6 +747,9 @@ machine_stack_attach(
+ 	savestate->fp = 0;
+ 	savestate->sp = (uint64_t)kstackptr;
+ 	savestate->pc_was_in_userspace = false;
++#if HAS_ARM_FEAT_SSBS2
++	savestate->ssbs = 1;
++#endif
+ #if defined(HAS_APPLE_PAC)
+ 	/* Sign the initial kernel stack saved state */
+ 	uint64_t intr = ml_pac_safe_interrupts_disable();

@@ -25,11 +25,11 @@
       "source": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
       "target": "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
       "mode": 493,
-      "size": 16298464,
-      "sha256": "7ecd995136a1b25fcacb3a7886e3bd034eaef5c1cc66f378b4878ba427b8d5fe",
+      "size": 16298480,
+      "sha256": "626cceea14213668ef649f871f7de2d1ebf011ba247a0a64daee083e28a57dba",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "68dcdf233dcebe824c3b34ff4c291877a2a566d8"
+      "cdhash": "b614e9928f94c85325120112916b62b3ebd19dd2"
     },
     {
       "subsystem": "gpu-nativemetal",

@@ -61,7 +61,7 @@ extern "C" {
 
 /* Work Interval continuous-frame tracker thresholds */
 #define NUWA_WI_MIN_FRAME_NS       4000000ULL   /* 4 ms dedup floor */
-#define NUWA_WI_MAX_FRAME_NS       35000000ULL  /* 35 ms ceiling (~28.5 Hz); 10 Hz clock never boosts */
+#define NUWA_WI_MAX_FRAME_NS       50000000ULL  /* 50 ms run-gap ceiling (#62); 10 Hz clock (100 ms) never boosts */
 #define NUWA_WI_RUN_CAP            16u
 #define NUWA_WI_OVERRUN_PCT        85u
 #define NUWA_WI_OVERRUN_BOOST_NS   32000000ULL  /* 32 ms instant boost on overdue frame */
@@ -309,6 +309,18 @@ static inline bool nuwa_wi_frame_run_update(struct nuwa_wi_frame_tracker *tr,
     }
     tr->run_len[slot] = 1u;
     return false;
+}
+
+/* Gate WI overrun boost: require either a continuous frame run (>= 2 frames within 50 ms)
+ * or an active touch edge, so sparse 10 Hz static clock redraws on CA_RENDER/COMPOSITOR
+ * never spuriously boost CPU/Prime clocks while 120 Hz scroll stays zero-latency. */
+static inline bool nuwa_wi_should_boost_overrun(int slot,
+                                                bool cont_run,
+                                                bool overrun,
+                                                bool touch_active)
+{
+    (void)slot;
+    return overrun && (cont_run || touch_active);
 }
 
 static inline bool nuwa_wi_is_overrun(uint64_t start_ns,

@@ -153,6 +153,16 @@ def main() -> int:
                  .replace('for attempt in range(3):', 'for attempt in range(6):')
                  .replace('if attempt == 2:', 'if attempt == 5:')
                  .replace('max_workers=4', 'max_workers=8'))
+        if inc_ws is not None and (inc_ws / 'xnu-restored-headers-cache').is_dir():
+            local_cache = str(inc_ws / 'xnu-restored-headers-cache')
+            ptxt2 = ptxt2.replace(
+                "    data = fetch(entry['download_url'])\n",
+                f"    _lc = Path({local_cache!r}) / ('TrustCache' if destination.name == 'TrustCache' else 'DriverKit') / name\n"
+                "    if _lc.is_file():\n"
+                "        data = _lc.read_bytes()\n"
+                "    else:\n"
+                "        data = fetch(entry['download_url'])\n",
+            )
         if ptxt2 != ptxt:
             prep.write_text(ptxt2)
     _restore_cached_xnu_headers(ctx.tree, inc_ws)

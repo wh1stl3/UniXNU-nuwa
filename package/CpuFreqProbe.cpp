@@ -22,6 +22,7 @@
 #include "NuwaCpussLlcc.h"
 #include "power/NuwaSchedPolicy.h"
 #include "power/NuwaPowerOptPolicy.h"
+#include "power/NuwaPrimeParkPolicy.h"
 
 extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
 extern volatile uint32_t vt_host_sessions __attribute__((weak_import));
@@ -57,6 +58,7 @@ extern volatile uint32_t native_hid_input_events[8];
 extern volatile int32_t native_thermal_now[8];
 volatile uint32_t nuwa_therm_cpu_cap_pct = 100u;
 volatile uint32_t nuwa_therm_gpu_max_lvl = 8u;
+volatile uint32_t nuwa_gpu_busy_pct = 0u;
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 extern volatile uint32_t armcpu_cpu_init_completed;
 extern volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
@@ -189,7 +191,9 @@ static void nuwa_perfctl_wi_notify(perfcontrol_state_t /*unused*/,
     const uint64_t frameTs = (finishNs != 0ULL) ? finishNs : nowNs;
     const bool contRun = nuwa_wi_frame_run_update(&gNuwaWiTracker, slot, frameTs);
     const bool overrun = nuwa_wi_is_overrun(startNs, frameTs, deadlineNs);
-    if (overrun && (contRun || slot == 0 || slot == 3)) {
+    const uint64_t tbCur = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_ACQUIRE);
+    const bool touchActive = (tbCur != 0ULL && nowNs < tbCur);
+    if (nuwa_wi_should_boost_overrun(slot, contRun, overrun, touchActive)) {
         const uint64_t until = nowNs + NUWA_WI_OVERRUN_BOOST_NS;
         const uint64_t prevOvr = __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_RELAXED);
         if (until > prevOvr) __atomic_store_n(&nuwa_wi_overrun_until_ns, until, __ATOMIC_RELEASE);
@@ -836,6 +840,7 @@ void governorThread(void *, wait_result_t) {
     int appliedPsciMode = -1;
     bool spiParked = false;
     sheng_gold_shed_state goldShedSt = {};
+    struct nuwa_prime_park_state primeParkSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
@@ -1081,11 +1086,24 @@ void governorThread(void *, wait_result_t) {
         }
         const bool armInitDone = __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0;
         const bool schedReady = displayOn && ready[0] && ready[1] && ready[2] && kCpus == 8 && armInitDone;
-        const uint32_t wantRecMask = sheng_gold_shed_update_ex(
+        const uint32_t wantGoldRecMask = sheng_gold_shed_update_ex(
             &goldShedSt, gThermalLegacy ? 0u : gGoldShedMode, schedReady ? 1 : 0,
             heavyFraming ? 1 : 0, (uint32_t)busy[2],
             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
             capSnap ? capSnap->pressure_level : 0u, ns, d1SumBusy);
+        uint32_t d1MaxBusy = 0u;
+        for (unsigned c = 3; c <= 6; ++c) {
+            if (cpuBusy[c] > d1MaxBusy) d1MaxBusy = cpuBusy[c];
+        }
+        const uint32_t gpuBusyPct = __atomic_load_n(&nuwa_gpu_busy_pct, __ATOMIC_RELAXED);
+        const bool computeBurstActive = __atomic_load_n(&nuwa_sched_compute_burst_until_ns, __ATOMIC_ACQUIRE) > nowNsGov;
+        const bool wiOvrActive = wiOvrUntil != 0ULL && nowNsGov < wiOvrUntil;
+        const bool primeParked = nuwa_prime_park_update(
+            &primeParkSt, !gThermalLegacy, schedReady, displayOn,
+            ufsColdBoost, computeBurstActive, wiOvrActive,
+            boost, heavyFraming, (uint32_t)busy[2],
+            d1MaxBusy, d1SumBusy, gpuBusyPct, ns);
+        const uint32_t wantRecMask = nuwa_prime_park_combine_mask(wantGoldRecMask, primeParked);
         if (capSnap) {
             uint32_t minCpuCapPct = 100u;
             for (unsigned cd = 0; cd < 3; ++cd) {
@@ -1149,12 +1167,12 @@ void governorThread(void *, wait_result_t) {
                 }
             }
             /* Step 1: Never cliff-cut d1/d2 heavyFraming floor at 75 C; let smooth E-first thermal ramp handle heat. */
-            if (heavyFraming && (d > 0 || gThermalLegacy)) {
+            if (heavyFraming && (d > 0 || gThermalLegacy) && !(d == 2u && primeParked)) {
                 uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
                 if (!boost && busy[d] < (d == 2u ? 200u : 400u) && floorPct > (d == 2u ? 82u : 72u)) floorPct = (d == 2u ? 82u : 72u);
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
-            if (d > 0) {
+            if (d > 0 && !(d == 2u && primeParked)) {
                 quietNs[d] = busy[d] < 300 ? quietNs[d] + ns : 0;
                 const uint32_t polFloor = nuwa_cpufreq_domain_floor_pct(
                     d, heavyFraming ? 1 : 0, boost ? 1 : 0, displayOn ? 1 : 0, quietNs[d]);
@@ -1440,12 +1458,14 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     const uint64_t ageNs = s.sequence && nowNs >= s.sampleNs ? nowNs - s.sampleNs : 0;
     const uint32_t recMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
-    const uint32_t goldShed = (recMask == SHENG_CPU_MASK_SHED_A710_2) ? 2u :
-        ((recMask == SHENG_CPU_MASK_SHED_A710_1) ? 1u : 0u);
+    const uint32_t primePark = ((recMask & 0x80u) == 0u) ? 1u : 0u;
+    const uint32_t goldMask = recMask | 0x80u;
+    const uint32_t goldShed = (goldMask == SHENG_CPU_MASK_SHED_A710_2) ? 2u :
+        ((goldMask == SHENG_CPU_MASK_SHED_A710_1) ? 1u : 0u);
     size_t n = (size_t)snprintf(out, capacity,
-        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u gold_shed=%u rec_mask=0x%x\n",
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u gold_shed=%u prime_park=%u rec_mask=0x%x\n",
         s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
-        (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u, goldShed, recMask);
+        (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u, goldShed, primePark, recMask);
     const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A510/E", "A715+A710/M", "X3/P"};
     for (unsigned d = 0; d < 3 && n < capacity; ++d) {
         const DomainSnapshot &v = s.domain[d];

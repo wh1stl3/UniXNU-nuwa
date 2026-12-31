@@ -162,6 +162,7 @@ run_c_test test_nuwa_jetsam_policy_host tests/test_nuwa_jetsam_policy_host.c -st
 run_c_test test_nuwa_gpu_ifpc_align_host tests/test_nuwa_gpu_ifpc_align_host.c -std=c11
 run_c_test test_nuwa_gpu_hurry_policy_host tests/test_nuwa_gpu_hurry_policy_host.c -std=c11
 run_c_test test_nuwa_em_cycle_debounce_host tests/test_nuwa_em_cycle_debounce_host.c -std=c11
+run_c_test test_nuwa_prime_park_host tests/test_nuwa_prime_park_host.c -std=c11
 
 AKS_DIR=""
 for cand in ../UniXNU/drivers/AppleKeyStoreState ../../UniXNU-upstream/drivers/AppleKeyStoreState; do
