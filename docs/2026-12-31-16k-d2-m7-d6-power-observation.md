@@ -73,13 +73,17 @@
 | `HOME_SWIPE10X REPEAT` | `116.68 fps / slow=33` | **`116.70 fps / 1x=96.9% / slow=32`**（4 段 `120.9 fps / 100%`） | **+0.02 fps, -1 慢帧** |
 | `TODAY_VIEW` | `109.24 fps / slow=31` | **`108.68 fps (REPEAT 108.35) / slow=30`** | **-1 慢帧** |
 | `APP_LIBRARY` | `106.75 fps / slow=39` | **`106.97 fps (REPEAT 106.91) / slow=40`** | **+0.22 fps, +1 慢帧** |
-| **3 轨总慢帧** | `103` | **`102`** | **-1（零回退）** |
+| `CC_SWIPE`（热态注） | `120.88 fps / slow=2`（凉态 `46.7°C`） | `FIRST 120.98 fps / 1x=100.0% / max=8.53ms`；全程 `REPEAT 111.16 fps / slow=31`（起始 `64°C` → 结尾 **`81.7°C cap=69%`**） | 凉态首段满帧，热态降频拉高慢帧 |
+| **3 轨凉态总慢帧** | `103` | **`102`** | **-1（零回退）** |
 
 > 另注：`APP_LAUNCH_SETTINGS` 亦完成采样（`FIRST 106.40 fps / 1x=92.5%`，`seg#3–6` 为静态页 `20.0 fps / p50=49.59 ms`）。
 
-### 5.4 安全停测与待补项
-- 在 `APP_LIBRARY` 后 `BAT` 因满电（`100% / 4463 mV`）下 PMIC 限流降至 `icl=497 mA`，瞬时显示 `ma=-379 mA`（超过 `<= 100 mA` 净放电红线）。按硬红线要求立即执行 `fastboot` 重启并确认 `fe5ed56e fastboot` 停止后续实机测试。
-- **待补实机项（充电/限流恢复后）**：
-  1. `CC` 第 4 轨补测（完整凑齐 4 轨对照）；
-  2. 三方/重渲染 App 共享磁盘缓存 `air`/`pso` 二次启动命中率采样；
-  3. 最终候选镜像独立 120s `SLEEP` 唤醒测试（同时排查 `15e0eed` 基线既有 125s 唤醒断连重启问题）。
+### 5.4 缓存与电池安全停测记录
+- **二次启动与共享缓存检查**：`klog` 检查 `METAL_CACHE_DENY_KLOG_HITS=0`、`SIGBUS`/`Fosl` 零命中；`/private/var/mobile/Library/Caches/com.apple.metal` 返回 `rc=2`（尚未生成或目录不同），`/private/var/db/com.apple.metal` 受 `COM5 ls` 白名单限制返回 `ERR ls path denied`。
+- **电池安全硬红线停测**：
+  - 首轮 `APP_LIBRARY` 后满电（`100% / 4463 mV`）下 PMIC 限流降至 `icl=497 mA`，瞬时显示 `ma=-379 mA`，立即重启退回 `fastboot`；
+  - 复启补测 `CC_SWIPE` 时初始 `ma=+210 mA`，但因连续热态滑动升温至 `81.7°C` 且 `ma=-678 mA`（`> 100 mA` 净放电红线），已完成 `fastboot` 退回（`fe5ed56e`）停止实机测试。
+- **待补实机项（设备降温/充电限流恢复后）**：
+  1. 凉态（`~46°C`）补测 `CC_SWIPE` 第 4 轨以严格同温对齐 `15e0eed` 基线；
+  2. 通过白名单路径或重渲染/三方 App 二次启动实测共享磁盘缓存 `air`/`pso` 命中率 `> 0%`；
+  3. 最终候选镜像独立 120s `SLEEP` 唤醒测试（并排查 `15e0eed` 基线既有 125s 唤醒断连重启问题）。
