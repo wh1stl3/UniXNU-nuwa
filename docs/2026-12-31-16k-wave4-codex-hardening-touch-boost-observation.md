@@ -107,4 +107,15 @@
 
 ## 三、目标 5：`#59` Case ① 单行 `.c` XNU 补丁增量构建离线缓存实测
 
-（待代码提交后立即执行并回填本节实测数据。）
+- **基准提交**：`5092e3b`
+- **目标补丁**：`patches/xnu-11417/native-priv-work-interval.patch`（`xnu_header_patches.py` 分类中的纯 `.c` 补丁，仅修改 `bsd/kern/kern_priv.c`；临时追加 1 行 C 注释并同步 hunk header 行数）
+- **构建命令**：`bk build --profile profiles/nuwa-ios18/profile.json --cache-root /mnt/d/Code/PortingiOS/nuwa/UniXNU-nuwa/.bk-cache --work-root /mnt/d/Code/PortingiOS/nuwa/UniXNU-nuwa/.bk-work --to vendor_boot`
+- **实测结果**：
+  - **退出码 / 状态**：`rc=0`，`partial=false`
+  - **总耗时**：**`714 s`**（11m54s）
+  - **实际执行节点**：`executed=["xnu-objects", "kernel-link", "prelink", "vendor_boot"]`
+  - **复用节点**：`reused=["payload-base", "xnu-headers", "upstream-archives", "board-storage", "board-bootprogress", "board-display"]`
+  - **离线缓存结论**：成功命中 **`xnu-headers` 离线缓存**（以及全部上游与板级节点缓存），未触发全量头重编或 `board-display` 重编。
+- **还原与设备状态核验**：
+  - 退出时 `trap` 立即执行 `git checkout -- patches/xnu-11417/native-priv-work-interval.patch`，`git diff` 为空（`RESTORED_CLEAN=1`）。
+  - `slot b` 设备当前仍保持 v4 最终交付镜像（SHA-256 `54b2031949b6dd4fb11585a47989c3f6a505b842cebc2e29fb4008f123eb07d4`），未被本次只读基准测试刷写覆盖。
