@@ -201,10 +201,12 @@ void publishBoostSnapshot(uint32_t sampleCount) {
 
 volatile bool gThermalDisplayOn = true;
 volatile uint32_t gThermalWakeEv = 0u;
+volatile uint32_t gThermalWakeSeq = 0u;
 
 extern "C" void nuwa_thermal_display_power(bool on) {
     __atomic_store_n(&gThermalDisplayOn, on, __ATOMIC_RELEASE);
     if (on) {
+        __atomic_fetch_add(&gThermalWakeSeq, 1u, __ATOMIC_ACQ_REL);
         thread_wakeup((event_t)(uintptr_t)&gThermalWakeEv);
     }
 }
@@ -212,9 +214,17 @@ extern "C" void nuwa_thermal_display_power(bool on) {
 void samplerThread(void *, wait_result_t) {
     unsigned tickAccumMs = 500u;
     for (;;) {
-        const unsigned effMs = __atomic_load_n(&gThermalDisplayOn, __ATOMIC_ACQUIRE) ? gPeriodMs : (gPeriodMs < 5000u ? 5000u : gPeriodMs);
+        const uint32_t seenSeq = __atomic_load_n(&gThermalWakeSeq, __ATOMIC_ACQUIRE);
+        const bool dispOn = __atomic_load_n(&gThermalDisplayOn, __ATOMIC_ACQUIRE);
+        const unsigned effMs = dispOn ? gPeriodMs : (gPeriodMs < 5000u ? 5000u : gPeriodMs);
         assert_wait_timeout((event_t)(uintptr_t)&gThermalWakeEv, THREAD_UNINT, effMs, NSEC_PER_MSEC);
-        thread_block(THREAD_CONTINUE_NULL);
+        const uint32_t curSeq = __atomic_load_n(&gThermalWakeSeq, __ATOMIC_ACQUIRE);
+        const bool curDisp = __atomic_load_n(&gThermalDisplayOn, __ATOMIC_ACQUIRE);
+        if (thermal_wake_should_skip_block(seenSeq, curSeq, curDisp ? 1 : 0, (!dispOn) ? 1 : 0)) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        } else {
+            thread_block(THREAD_CONTINUE_NULL);
+        }
         sheng_thermal_sample();
         tickAccumMs += effMs;
         if (tickAccumMs >= 500u) {

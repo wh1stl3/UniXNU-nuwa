@@ -103,6 +103,11 @@ constexpr uint32_t kSsppRec1SrcXy     = 0x0168u;
 constexpr uint32_t kSsppRec1OutXy     = 0x016cu;
 constexpr uint32_t kSsppMultirectOp   = 0x0158u;
 
+// CTL_LAYER_EXT4 base offset (aligned with Linux dpu_hw_ctl.c for SM8550 DPU 9.0).
+// LM0..LM4 sit at 0x00b8 + s * 4; LM5 sits at 0x00e8.
+constexpr uint32_t kCtlLayerExt4      = 0x00b8u;
+constexpr uint32_t kCtlLayerExt4Lm5   = 0x00e8u;
+
 // CTL flush bits for Layer Mixers 0..1.
 // Note: BIT(31) in CTL_FLUSH is the CTL_INTF_FLUSH summary bit in DPU 9.0
 // (dpu_hw_ctl.c); it only clears once CTL_INTF_FLUSH is also written and cleared.
@@ -543,7 +548,8 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, 
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt0 + s * 4u, ext[1]);
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt1 + s * 4u, ext[2]);
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt2 + s * 4u, ext[3]);
-        st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt3 + s * 4u, ext[4]);
+        const uint32_t ext4Off = (s == 5u) ? kCtlLayerExt4Lm5 : (kCtlLayerExt4 + s * 4u);
+        st.io.wrMdp(st.io.cookie, ctl + ext4Off, ext[4]);
     }
 
     st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFetchPipeActive, fetchActive);

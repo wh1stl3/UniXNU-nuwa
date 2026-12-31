@@ -167,6 +167,7 @@ run_c_test test_nuwa_sleep_usb_poll_host tests/test_nuwa_sleep_usb_poll_host.c -
 run_c_test test_nuwa_gnss_loc_host tests/test_nuwa_gnss_loc_host.c -std=c11
 run_c_test test_nuwa_cam_imx989_host tests/test_nuwa_cam_imx989_host.c -std=c11
 run_c_test test_nuwa_gpu_dark_policy_host tests/test_nuwa_gpu_dark_policy_host.c -std=c11
+run_c_test test_nuwa_dwc3_recovery_host tests/test_nuwa_dwc3_recovery_host.c -Ipackage/nuwa-usb-debug -std=c11
 
 AKS_DIR=""
 for cand in ../UniXNU/drivers/AppleKeyStoreState ../../UniXNU-upstream/drivers/AppleKeyStoreState; do

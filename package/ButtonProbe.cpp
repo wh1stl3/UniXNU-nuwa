@@ -28,6 +28,7 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
 extern "C" void nuwa_thermal_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_bb_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_touch_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_backlight_prewake(void) __attribute__((weak_import));
 extern "C" void nuwa_spmi_lock(void);
@@ -295,6 +296,7 @@ void buttonsThread(void *, wait_result_t) {
                 nuwa_cpufreq_display_power(true);
                 nuwa_gpu_display_power(true);
                 if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);
+                if (&nuwa_bb_display_power) nuwa_bb_display_power(true);
                 if (&nuwa_touch_display_power) nuwa_touch_display_power(true);
             }
             gMissed += (uint32_t)__builtin_popcount(missed);
@@ -322,6 +324,7 @@ void buttonsThread(void *, wait_result_t) {
                 nuwa_cpufreq_display_power(true);
                 nuwa_gpu_display_power(true);
                 if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);
+                if (&nuwa_bb_display_power) nuwa_bb_display_power(true);
                 if (&nuwa_touch_display_power) nuwa_touch_display_power(true);
             }
             last = mask;
@@ -431,7 +434,9 @@ extern "C" void nuwa_pon_reasons_text(char *buf, size_t cap) {
         snprintf(buf, cap, "PON n/a");
         return;
     }
-    snprintf(buf, cap, "PON r=%02x wr=%02x poff=%02x flt=%02x/%02x s3=%02x",
+    /* PMK8550 PON offsets: 0x08=REASON1, 0x0a=WARM_RESET, 0x0c=POFF_REASON1,
+     * 0x0e=FAULT_REASON1, 0x0f=FAULT_REASON2, 0x10=IRQ RT_STS (not S3 reset). */
+    snprintf(buf, cap, "PON r=%02x wr=%02x poff=%02x flt=%02x/%02x rt=%02x",
              gPonReasons[0], gPonReasons[1], gPonReasons[2],
              gPonReasons[3], gPonReasons[4], gPonReasons[5]);
 }

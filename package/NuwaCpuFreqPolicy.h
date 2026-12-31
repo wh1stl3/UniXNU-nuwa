@@ -7,11 +7,12 @@
 
 #include <stdint.h>
 
-/* Active touch/scroll floor & cooldown windows (eliminates 64 ms transient frequency dips). */
-#define NUWA_CPUFREQ_TOUCH_FLOOR_PCT     75u
+/* Active touch/scroll floor & cooldown windows (iola1999 K90 gentle touch + half-frame rush, #62). */
+#define NUWA_CPUFREQ_TOUCH_FLOOR_PCT     60u           /* ~1681 MHz gentle d1 start on touch (#62) */
+#define NUWA_CPUFREQ_RUSH_FLOOR_PCT      75u           /* 75% floor on 50% half-frame rush / overrun (#62) */
 #define NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT  50u
 #define NUWA_CPUFREQ_TOUCH_BOOST_MS      500u          /* 500 ms touch boost window (#43) */
-#define NUWA_CPUFREQ_COOLDOWN_NS         250000000ULL  /* tightened 250 ms post-touch cooldown (#62) */
+#define NUWA_CPUFREQ_COOLDOWN_NS         350000000ULL  /* 350 ms post-touch cooldown bound to real touch end (#62) */
 #define NUWA_CPUFREQ_FRAME_IDLE_NS       250000000ULL  /* >= 250 ms without display flips before quiet idle */
 #define NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS 200000000ULL  /* hold OPP >= 200 ms while display is actively flipping */
 #define NUWA_CPUFREQ_IDLE_DOWN_HOLD_NS   64000000ULL   /* fast step-down only once screen is genuinely static */
@@ -56,26 +57,50 @@ static inline int nuwa_cpufreq_quiet_idle(
 
 /* Compute per-domain minimum frequency floor (% of domain non-turbo max):
  * - d0 (A510): 0% (purely utilization-driven, sheds power first under thermal pressure)
- * - d1/d2: >= 75% on touch boost, 50% on heavy_framing (never overwrites CpuFreqProbe's
- *   90%/82% relaxed Prime floor to 100%, #62), >= 50% during 250 ms post-touch cooldown. */
-static inline uint32_t nuwa_cpufreq_domain_floor_pct(
+ * - d2 parked: 0% (never falls into d0 floor branch, #63 P1-3)
+ * - d1/d2: gentle 50% heavy_framing / 55% touch boost start (~1401-1541 MHz on d1, #62),
+ *   lifted to 75% on 50% half-frame rush or 32 ms overrun (#62).
+ * - Cooldown 50% is strictly anchored to `since_touch_end_ns` (real touch/boost end timestamp),
+ *   never renewed by busy[d] < 300 so bright-screen idle drops cleanly to min OPP (#62). */
+static inline uint32_t nuwa_cpufreq_domain_floor_pct_ex(
     unsigned domain,
     int heavy_framing,
     int boost,
+    int rush_or_overrun,
     int display_on,
-    uint64_t quiet_ns)
+    int prime_parked,
+    uint64_t since_touch_end_ns)
 {
-    if (domain == 0u) return 0u;
+    if (domain == 0u || (domain == 2u && prime_parked)) return 0u;
     uint32_t pct = 0u;
     if (heavy_framing) {
         pct = 50u;
     }
     if (boost) {
         if (pct < NUWA_CPUFREQ_TOUCH_FLOOR_PCT) pct = NUWA_CPUFREQ_TOUCH_FLOOR_PCT;
-    } else if (display_on && quiet_ns < NUWA_CPUFREQ_COOLDOWN_NS) {
+    } else if (display_on && since_touch_end_ns < NUWA_CPUFREQ_COOLDOWN_NS) {
         if (pct < NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT) pct = NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT;
     }
+    if (display_on && rush_or_overrun) {
+        if (pct < NUWA_CPUFREQ_RUSH_FLOOR_PCT) pct = NUWA_CPUFREQ_RUSH_FLOOR_PCT;
+    }
     return pct;
+}
+
+static inline uint32_t nuwa_cpufreq_domain_floor_pct(
+    unsigned domain,
+    int heavy_framing,
+    int boost,
+    int display_on,
+    uint64_t since_touch_end_ns)
+{
+    return nuwa_cpufreq_domain_floor_pct_ex(
+        domain, heavy_framing, boost, 0, display_on, 0, since_touch_end_ns);
+}
+
+static inline int nuwa_cpufreq_should_apply_d0_floor(unsigned domain)
+{
+    return domain == 0u ? 1 : 0;
 }
 
 /* SM8550 ACV perfmode vote: only Tier 2 (68.8 GB/s) requests ACV=8; Tier 1 stays 0 (#62). */

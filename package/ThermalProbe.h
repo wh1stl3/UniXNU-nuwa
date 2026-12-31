@@ -249,4 +249,12 @@ typedef struct {
     uint32_t pressure_level;/* fused multi-source OSThermalPressureLevel (0..4) from ThermalLevel */
 } ShengThermalBoostSnapshot;
 
+/* Sequence check preventing lost display-on wakeup between reading display state and blocking. */
+static inline int thermal_wake_should_skip_block(uint32_t seen_seq, uint32_t cur_seq, int display_on, int slept_long)
+{
+    if (cur_seq != seen_seq) return 1;
+    if (display_on && slept_long) return 1;
+    return 0;
+}
+
 #endif

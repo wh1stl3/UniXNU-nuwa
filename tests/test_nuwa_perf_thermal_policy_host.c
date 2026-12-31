@@ -105,6 +105,22 @@ static void test_gpu_dcvs_and_gold_shed_62(void) {
 	assert(mask == SHENG_CPU_MASK_SHED_A710_1 && gs.active == 1u);
 	mask = sheng_gold_shed_update_ex(&gs, 1u, 1, 1, 800u, 1, 0, 3u, 0u, 16000000ull, 2200u);
 	assert(mask == SHENG_CPU_MASK_ALL && gs.active == 0u);
+
+	/* Wave 4 (#60 D7): decoupled CPU/GPU domain failsafe. */
+	assert(nuwa_thermal_cpu_domain_failsafe_pct(0u, 50000, 1) == 100u);
+	assert(nuwa_thermal_cpu_domain_failsafe_pct(0u, THERMAL_NONE, 1) == 75u);
+	assert(nuwa_thermal_cpu_domain_failsafe_pct(1u, THERMAL_NONE, 1) == 70u);
+	assert(nuwa_thermal_cpu_domain_failsafe_pct(2u, 50000, 0) == 70u);
+
+	struct sheng_gpu_thermal_state dgst = {};
+	/* Cool GPU stays unlocked even if global pressure is L2 (from hot CPU). */
+	assert(nuwa_thermal_gpu_domain_cap_level_decoupled(&dgst, 55000, 2u, 8u, 1, 1) == 8u);
+	/* Missing GPU sensor triggers GPU-only failsafe OPP 5. */
+	assert(nuwa_thermal_gpu_domain_cap_level_decoupled(&dgst, THERMAL_NONE, 0u, 8u, 1, 1) == 5u);
+	assert(nuwa_thermal_gpu_domain_cap_level_decoupled(&dgst, 55000, 0u, 8u, 1, 0) == 5u);
+	/* Board-level L3/L4 still overrides GPU for safety. */
+	assert(nuwa_thermal_gpu_domain_cap_level_decoupled(&dgst, 55000, 3u, 8u, 1, 1) == 4u);
+	assert(nuwa_thermal_gpu_domain_cap_level_decoupled(&dgst, 55000, 4u, 8u, 1, 1) == 1u);
 }
 
 int main(void) {

@@ -74,6 +74,11 @@ int main(void) {
     bat_crit.now_ns += THERMAL_LEVEL_CRIT_HOLD_NS + 1ull;
     assert(thermal_level_step_multi(&tls, &ext, cool_groups, 1, 6u, &bat_crit) == THERMAL_LEVEL_SLEEPING);
 
+    /* Wave 4 (#60 D7): wake sequence check prevents lost display-on wakeup. */
+    assert(thermal_wake_should_skip_block(1u, 1u, 1, 0) == 0);
+    assert(thermal_wake_should_skip_block(1u, 2u, 0, 1) == 1);
+    assert(thermal_wake_should_skip_block(1u, 1u, 1, 1) == 1);
+
     printf("PASS test_nuwa_thermal_probe_host\n");
     return 0;
 }

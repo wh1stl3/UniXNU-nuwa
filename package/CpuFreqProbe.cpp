@@ -20,6 +20,7 @@
 #include "ThermalPolicy.h"
 #include "NuwaCpuFreqPolicy.h"
 #include "NuwaCpussLlcc.h"
+#include "common/NuwaRpmhTcsPolicy.h"
 #include "power/NuwaSchedPolicy.h"
 #include "power/NuwaPowerOptPolicy.h"
 #include "power/NuwaPrimeParkPolicy.h"
@@ -174,6 +175,17 @@ static struct nuwa_wi_frame_tracker gNuwaWiTracker = {};
 static volatile uint32_t gNuwaUiQuantumExpiries = 0u;
 static volatile uint32_t gNuwaWiBoostEn = 1u;
 static volatile uint64_t gNuwaLastWiWakeNs = 0ULL;
+static volatile uint64_t gNuwaWiRushUntilNs = 0ULL;
+
+static inline void atomicMaxU64(volatile uint64_t *dst, uint64_t val)
+{
+    uint64_t cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
+    while (val > cur) {
+        if (__atomic_compare_exchange_n(dst, &cur, val, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
 
 static void nuwa_perfctl_wi_notify(perfcontrol_state_t /*unused*/,
                                    perfcontrol_work_interval_t wi)
@@ -190,17 +202,22 @@ static void nuwa_perfctl_wi_notify(perfcontrol_state_t /*unused*/,
     if (wi->deadline != 0ULL) absolutetime_to_nanoseconds(wi->deadline, &deadlineNs);
     const uint64_t frameTs = (finishNs != 0ULL) ? finishNs : nowNs;
     const bool contRun = nuwa_wi_frame_run_update(&gNuwaWiTracker, slot, frameTs);
+    const bool halfRush = nuwa_wi_is_half_frame_rush(startNs, frameTs, deadlineNs);
     const bool overrun = nuwa_wi_is_overrun(startNs, frameTs, deadlineNs);
     const uint64_t tbCur = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_ACQUIRE);
     const bool touchActive = (tbCur != 0ULL && nowNs < tbCur);
+    bool shouldWake = false;
+    if (nuwa_wi_should_rush(slot, contRun, halfRush, touchActive)) {
+        atomicMaxU64(&gNuwaWiRushUntilNs, nowNs + NUWA_WI_RUSH_BOOST_NS);
+        shouldWake = true;
+    }
     if (nuwa_wi_should_boost_overrun(slot, contRun, overrun, touchActive)) {
-        const uint64_t until = nowNs + NUWA_WI_OVERRUN_BOOST_NS;
-        const uint64_t prevOvr = __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_RELAXED);
-        if (until > prevOvr) __atomic_store_n(&nuwa_wi_overrun_until_ns, until, __ATOMIC_RELEASE);
-        const uint64_t tbUntil = nowNs + NUWA_WI_TOUCH_BOOST_NS;
-        const uint64_t prevTb = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
-        if (tbUntil > prevTb) __atomic_store_n(&nuwa_sched_touch_boost_until_ns, tbUntil, __ATOMIC_RELEASE);
+        atomicMaxU64(&nuwa_wi_overrun_until_ns, nowNs + NUWA_WI_OVERRUN_BOOST_NS);
+        atomicMaxU64(&nuwa_sched_touch_boost_until_ns, nowNs + NUWA_WI_TOUCH_BOOST_NS);
         __atomic_fetch_add(&nuwa_wi_overruns, 1u, __ATOMIC_RELAXED);
+        shouldWake = true;
+    }
+    if (shouldWake) {
         const uint64_t lastWk = __atomic_load_n(&gNuwaLastWiWakeNs, __ATOMIC_RELAXED);
         if (nowNs >= lastWk && (nowNs - lastWk) >= 8000000ULL) {
             __atomic_store_n(&gNuwaLastWiWakeNs, nowNs, __ATOMIC_RELAXED);
@@ -583,19 +600,34 @@ bool memBcmTcsComplete(unsigned cmdCount) {
 
 void reclaimMemBcmInFlight() {
     if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
+    static uint64_t sLastBusyWarnNs = 0ULL;
     const bool completed = memBcmTcsComplete(gMemBcm.inFlightCmds);
-    if (!completed) {
-        const uint64_t elapsed = bcmNowNs() - gMemBcm.inFlightStartNs;
-        if (elapsed < 200000000ull) return;
+    const uint64_t nowNs = bcmNowNs();
+    const uint64_t elapsed = (nowNs >= gMemBcm.inFlightStartNs) ? (nowNs - gMemBcm.inFlightStartNs) : 0ULL;
+    const uint32_t base = gMemBcm.layout.tcs_stride * kRscSharedTcs;
+    const uint32_t tcsStatus = completed ? 1u : rd32(gMemBcm.rscVa, kRscTcsOffset + base + gMemBcm.layout.status);
+    bool shouldWarn = false;
+    const enum nuwa_tcs_reclaim_action act = nuwa_mem_bcm_reclaim_decide(
+        completed, elapsed, tcsStatus, sLastBusyWarnNs, nowNs, &shouldWarn);
+    if (act == NUWA_TCS_RECLAIM_WAIT) return;
+    if (act == NUWA_TCS_RECLAIM_STILL_BUSY_KEEP_LOCK) {
+        if (shouldWarn) {
+            sLastBusyWarnNs = nowNs;
+            printf("[nuwa-cpufreq] memBcm TCS busy after %llu ms (st=0x%x), keeping AppsSmmuLock\n",
+                   (unsigned long long)(elapsed / 1000000ull), tcsStatus);
+        }
+        return;
+    }
+    if (act == NUWA_TCS_RECLAIM_FINISH_TIMEOUT_IDLE) {
         ++gMemBcm.timeouts;
         ++gMemBcm.fails;
-        printf("[nuwa-cpufreq] memBcm TCS timeout after %llu ms (to=%u), releasing AppsSmmuLock\n",
-               (unsigned long long)(elapsed / 1000000ull), gMemBcm.timeouts);
+        printf("[nuwa-cpufreq] memBcm TCS timeout after %llu ms (hw idle st=0x%x to=%u), releasing AppsSmmuLock\n",
+               (unsigned long long)(elapsed / 1000000ull), tcsStatus, gMemBcm.timeouts);
     }
     QcomRpmhWrite writes[16];
     const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
-    if (completed) {
+    if (act == NUWA_TCS_RECLAIM_FINISH_OK) {
         gMemBcm.tier = gMemBcm.pendingTier;
         gMemBcm.mc0Vote = gMemBcm.pendingMc0;
         gMemBcm.sh0Vote = gMemBcm.pendingSh0;
@@ -831,6 +863,7 @@ void governorThread(void *, wait_result_t) {
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
     uint64_t lastTouchEdgeNs = 0;
+    uint64_t boostEndedAtNs = 0ULL;
     uint32_t idleBoostWindows = 0;
     uint64_t prevUfsReads = 0, prevUfsReadBytes = 0, coldBoostUntilNs = 0;
     bool fastPoll = false, idlePoll = false, prevBoost = false;
@@ -943,6 +976,15 @@ void governorThread(void *, wait_result_t) {
         const bool boost = displayOn && (t < boostEnd || wiBoost || ufsColdBoost);
         const bool wasBoost = prevBoost;
         prevBoost = boost;
+        if (!displayOn) {
+            boostEndedAtNs = 0ULL;
+        } else if (wasBoost && !boost) {
+            boostEndedAtNs = nowNsGov;
+        }
+        const uint64_t sinceTouchEndNs = (boost || boostEndedAtNs == 0ULL || nowNsGov < boostEndedAtNs)
+            ? UINT64_MAX : (nowNsGov - boostEndedAtNs);
+        const uint64_t wiRushUntil = __atomic_load_n(&gNuwaWiRushUntilNs, __ATOMIC_ACQUIRE);
+        const bool wiRushActive = displayOn && wiRushUntil != 0ULL && nowNsGov < wiRushUntil;
         static struct nuwa_video_tracker sVidTrk = {0u, 0u, 0ULL};
         const uint32_t vSess = (&vt_host_sessions) ? __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED) : 0u;
         const uint32_t vFrames = (&vt_host_frames_out) ? __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED) : 0u;
@@ -951,6 +993,7 @@ void governorThread(void *, wait_result_t) {
             __atomic_store_n(&nuwa_sched_touch_boost_until_ns, 0ULL, __ATOMIC_RELEASE);
             __atomic_store_n(&nuwa_sched_compute_burst_until_ns, 0ULL, __ATOMIC_RELEASE);
             __atomic_store_n(&nuwa_wi_overrun_until_ns, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&gNuwaWiRushUntilNs, 0ULL, __ATOMIC_RELEASE);
             sQexpBoostUntilNs = 0ULL;
         } else if (boost) {
             /* Anchor WI/Prime touch boost strictly to real input/overrun edges (no per-tick snowball). */
@@ -1115,10 +1158,14 @@ void governorThread(void *, wait_result_t) {
             }
             const int32_t gmc = capSnap->gpu_mc;
             uint32_t gpuLvl = 8u;
-            if (gmc != kThermalNone) {
-                if (gmc >= 88000 || capSnap->pressure_level >= 4u) gpuLvl = 4u;
-                else if (gmc >= 84000 || capSnap->pressure_level >= 3u) gpuLvl = 6u;
-                else if (gmc >= 80000 || (pHotMc != kThermalNone && pHotMc >= 86000)) gpuLvl = 7u;
+            if (gmc == kThermalNone) {
+                gpuLvl = 5u; /* D7 (#60): GPU-only failsafe when GPU TSENS missing */
+            } else if (gmc >= 88000 || capSnap->pressure_level >= 4u) {
+                gpuLvl = 4u;
+            } else if (gmc >= 84000 || capSnap->pressure_level >= 3u) {
+                gpuLvl = 6u;
+            } else if (gmc >= 80000) {
+                gpuLvl = 7u; /* D7 (#60): decoupled from CPU pHotMc */
             }
             __atomic_store_n(&nuwa_therm_cpu_cap_pct, minCpuCapPct, __ATOMIC_RELAXED);
             __atomic_store_n(&nuwa_therm_gpu_max_lvl, gpuLvl, __ATOMIC_RELAXED);
@@ -1166,21 +1213,17 @@ void governorThread(void *, wait_result_t) {
                     fullState[d] += stateKHz / 1000;
                 }
             }
-            /* Step 1: Never cliff-cut d1/d2 heavyFraming floor at 75 C; let smooth E-first thermal ramp handle heat. */
+            /* Step 1: Gentle iola1999 K90 touch start (60%) + 50% half-frame rush (40 ms);
+             * genuine heavyFraming keeps gFramePct headroom so blurred widgets stay smooth (#62). */
+            const bool rushOrOvr = wiRushActive || wiOvrActive;
             if (heavyFraming && (d > 0 || gThermalLegacy) && !(d == 2u && primeParked)) {
                 uint32_t floorPct = (!gThermalLegacy && d == 2) ? gPrimeFramePct : gFramePct;
-                if (!boost && busy[d] < (d == 2u ? 200u : 400u) && floorPct > (d == 2u ? 82u : 72u)) floorPct = (d == 2u ? 82u : 72u);
+                if (!boost && busy[d] < (d == 2u ? 200u : 400u) && floorPct > (d == 2u ? 82u : 72u)) {
+                    floorPct = (d == 2u ? 82u : 72u);
+                }
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
-            if (d > 0 && !(d == 2u && primeParked)) {
-                quietNs[d] = busy[d] < 300 ? quietNs[d] + ns : 0;
-                const uint32_t polFloor = nuwa_cpufreq_domain_floor_pct(
-                    d, heavyFraming ? 1 : 0, boost ? 1 : 0, displayOn ? 1 : 0, quietNs[d]);
-                if (polFloor > 0u) {
-                    const uint32_t effFloor = boost ? (polFloor < NUWA_CPUFREQ_TOUCH_FLOOR_PCT ? NUWA_CPUFREQ_TOUCH_FLOOR_PCT : polFloor) : polFloor;
-                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * effFloor) ++want;
-                }
-            } else {
+            if (nuwa_cpufreq_should_apply_d0_floor(d)) {
                 if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000 && (!quietIdle || busy[0] >= 200u)) {
                     while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
                 }
@@ -1190,7 +1233,15 @@ void governorThread(void *, wait_result_t) {
                 if (d0HidPct > 0u) {
                     while (want + 1 < l.count && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[nonTurboMax] * d0HidPct) ++want;
                 }
+            } else if (!(d == 2u && primeParked)) {
+                const uint32_t polFloor = nuwa_cpufreq_domain_floor_pct_ex(
+                    d, heavyFraming ? 1 : 0, boost ? 1 : 0, rushOrOvr ? 1 : 0,
+                    displayOn ? 1 : 0, (d == 2u && primeParked) ? 1 : 0, sinceTouchEndNs);
+                if (polFloor > 0u) {
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * polFloor) ++want;
+                }
             }
+            (void)quietNs[d];
             if (!displayOn) {
                 const uint64_t offCap = (uint64_t)l.khz[nonTurboMax] / 2ull;
                 if (want > nonTurboMax) want = nonTurboMax;
@@ -1218,9 +1269,13 @@ void governorThread(void *, wait_result_t) {
                         while (want > 0 && l.khz[want] > capKHz) --want;
                     }
                 } else {
-                    const uint32_t capKHz = sheng_thermal_domain_cap_khz(
+                    const uint32_t fsPct = nuwa_thermal_cpu_domain_failsafe_pct(
+                        d, capSnap->cpu_mc[d], tsnapFresh ? 1 : 0);
+                    const uint32_t thermCapKHz = sheng_thermal_domain_cap_khz(
                         d, l.khz[nonTurboMax], gEFloorKHz, capSnap->cpu_mc[d], pHotMc,
                         capSnap->pressure_level, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
+                    const uint32_t fsCapKHz = (uint32_t)(((uint64_t)l.khz[nonTurboMax] * fsPct) / 100ull);
+                    const uint32_t capKHz = (fsCapKHz < thermCapKHz) ? fsCapKHz : thermCapKHz;
                     if (capKHz < l.khz[nonTurboMax]) {
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > 0 && l.khz[want] > capKHz) --want;

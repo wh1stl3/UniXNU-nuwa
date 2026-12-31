@@ -397,6 +397,39 @@ static inline unsigned sheng_gpu_thermal_cap_level(
     return cap < 1u ? 1u : cap;
 }
 
+/* D7 (#60): Decoupled single-domain CPU failsafe cap (%) when snapshot or domain sensor is missing.
+ * Never affects GPU domain. */
+static inline uint32_t nuwa_thermal_cpu_domain_failsafe_pct(
+    unsigned domain,
+    int32_t domain_mc,
+    int snapshot_valid)
+{
+    if (snapshot_valid && domain_mc != THERMAL_NONE) {
+        return 100u;
+    }
+    return (domain == 0u) ? 75u : 70u;
+}
+
+/* D7 (#60): Decoupled GPU thermal ceiling. Single-domain GPU sensor failure triggers GPU-only
+ * failsafe (OPP 5) without dragging CPU clocks down; board-level pressure only overrides at L3+. */
+static inline unsigned nuwa_thermal_gpu_domain_cap_level_decoupled(
+    struct sheng_gpu_thermal_state *st,
+    int32_t gpu_mc,
+    uint32_t pressure_level,
+    unsigned top_level,
+    int thermal_enabled,
+    int snapshot_valid)
+{
+    const unsigned effective_pressure = (pressure_level >= 3u) ? pressure_level : 0u;
+    if (thermal_enabled && (!snapshot_valid || gpu_mc == THERMAL_NONE)) {
+        unsigned cap = (top_level >= 5u) ? 5u : (top_level < 1u ? 1u : top_level);
+        if (effective_pressure == 3u && cap > 4u) cap = 4u;
+        if (effective_pressure >= 4u && cap > 1u) cap = 1u;
+        return cap;
+    }
+    return sheng_gpu_thermal_cap_level(st, gpu_mc, effective_pressure, top_level, thermal_enabled);
+}
+
 /* Decide GPU OPP level for one DCVS window; thermal_cap always overrides floor, touch boost, and wake boost. */
 struct sheng_gpu_dcvs_decision {
     unsigned want;

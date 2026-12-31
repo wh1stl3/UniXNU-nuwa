@@ -51,6 +51,7 @@ extern "C" void nuwa_cpufreq_display_power(bool on) __attribute__((weak_import))
 extern "C" void nuwa_backlight_prewake(void) __attribute__((weak_import));
 extern "C" void nuwa_gpu_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_thermal_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_bb_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_cpufreq_wake(void) __attribute__((weak_import));
 extern "C" void nuwa_gpu_dcvs_wake(void) __attribute__((weak_import));
 extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) __attribute__((weak_import));
@@ -985,6 +986,7 @@ void touchThread(void *, wait_result_t) {
                     if (&nuwa_cpufreq_display_power) nuwa_cpufreq_display_power(true);
                     if (&nuwa_gpu_display_power) nuwa_gpu_display_power(true);
                     if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);
+                    if (&nuwa_bb_display_power) nuwa_bb_display_power(true);
                     if (&nuwa_cpufreq_wake) nuwa_cpufreq_wake();
                     if (&nuwa_gpu_dcvs_wake) nuwa_gpu_dcvs_wake();
                     const bool ok = (&sheng_buttons_press) ? sheng_buttons_press(1u << 1, 25u) : false;
@@ -992,6 +994,7 @@ void touchThread(void *, wait_result_t) {
                         if (&nuwa_cpufreq_display_power) nuwa_cpufreq_display_power(false);
                         if (&nuwa_gpu_display_power) nuwa_gpu_display_power(false);
                         if (&nuwa_thermal_display_power) nuwa_thermal_display_power(false);
+                        if (&nuwa_bb_display_power) nuwa_bb_display_power(false);
                     }
                 }
                 if (!ttwStuckDisarmed && !__atomic_load_n(&gTouchDisplayOn, __ATOMIC_ACQUIRE)) {

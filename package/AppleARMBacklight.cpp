@@ -57,6 +57,7 @@ extern "C" uint64_t mach_continuous_time(void);
 extern "C" void nuwa_cpufreq_display_power(bool on);
 extern "C" void nuwa_gpu_display_power(bool on);
 extern "C" void nuwa_thermal_display_power(bool on) __attribute__((weak_import));
+extern "C" void nuwa_bb_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_touch_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_sleep_on_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_sensors_display_power(int on) __attribute__((weak_import));
@@ -502,6 +503,7 @@ class ShengBacklight : public IOService {
             nuwa_cpufreq_display_power(false);
             nuwa_gpu_display_power(false);
             if (&nuwa_thermal_display_power) nuwa_thermal_display_power(false);
+            if (&nuwa_bb_display_power) nuwa_bb_display_power(false);
             if (&nuwa_touch_display_power) nuwa_touch_display_power(false);
             if (nuwa_vblank_set_suspended) nuwa_vblank_set_suspended(true);
             __atomic_store_n(&gPanelSleepReq, 1u, __ATOMIC_RELEASE);
@@ -842,6 +844,7 @@ public:
                     nuwa_cpufreq_display_power(true);
                     nuwa_gpu_display_power(true);
                     if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);
+                    if (&nuwa_bb_display_power) nuwa_bb_display_power(true);
                     if (&nuwa_touch_display_power) nuwa_touch_display_power(true);
                     if (&nuwa_sleep_on_display_power) nuwa_sleep_on_display_power(true);
                     if (&nuwa_sensors_display_power) nuwa_sensors_display_power(1);

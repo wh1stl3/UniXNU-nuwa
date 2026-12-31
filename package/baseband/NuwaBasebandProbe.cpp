@@ -146,6 +146,20 @@ uint32_t gLocReady = 0u;
 uint32_t gLocFixCount = 0u;
 uint32_t gLocNode = 0u, gLocPort = 0u;
 struct nuwa_gnss_fsm gGnssFsm = {0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+IOLock *volatile gGnssLock = nullptr;
+
+static IOLock *ensureGnssLock(void) {
+    IOLock *l = __atomic_load_n(&gGnssLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gGnssLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
 uint32_t gDmsModeHist[4] = {0xffu, 0xffu, 0xffu, 0xffu};
 uint32_t gDmsModeHistCnt = 0u;
 uint32_t gServRegReqs = 0u, gRmtfsReqs = 0u, gTftpReqs = 0u;
@@ -779,6 +793,8 @@ static void onQrtrData(void *, uint32_t dstPort, uint32_t srcNode,
     } else if (dstPort == kQmiPortDms || dstPort == kQmiPortUim || dstPort == kQmiPortNas) {
         handleQmiResponse(dstPort, data, len);
     } else if (dstPort == kQmiPortLoc && len >= 7u) {
+        IOLock *gl = ensureGnssLock();
+        if (gl) IOLockLock(gl);
         ++gLocRx;
         /* Read-only QMI LOC status/ack; verify QMI result==0 and NEVER print raw lat/lon coordinates. */
         const uint16_t msgId = nuwa_loc_rd16(data + 3u);
@@ -815,6 +831,7 @@ static void onQrtrData(void *, uint32_t dstPort, uint32_t srcNode,
                 gGnssFsm.sv_used = fix.sv_used;
             }
         }
+        if (gl) IOLockUnlock(gl);
     }
 }
 
@@ -846,6 +863,8 @@ static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
         sendQmiGet(kQmiPortNas, node, port, NUWA_QMI_NAS_GET_SERVING_SYSTEM);
         sendQmiGet(kQmiPortNas, node, port, NUWA_QMI_NAS_GET_SIGNAL_INFO);
     } else if (service == NUWA_QMI_SVC_LOC && !(gLocReady & 1u)) {
+        IOLock *gl = ensureGnssLock();
+        if (gl) IOLockLock(gl);
         gSeenSvcMask |= 8u;
         gLocReady |= 1u;
         gLocNode = node;
@@ -857,6 +876,7 @@ static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
         if (n > 0u) (void)qrtr_send_data(&gQrtr, kQmiPortLoc, node, port, req, static_cast<uint32_t>(n));
         n = nuwa_loc_build_set_op_mode(req, sizeof(req), gQmiTxn++, NUWA_QMI_LOC_OP_STANDALONE);
         if (n > 0u) (void)qrtr_send_data(&gQrtr, kQmiPortLoc, node, port, req, static_cast<uint32_t>(n));
+        if (gl) IOLockUnlock(gl);
         /* Do NOT send START here — on-demand GNSS stays stopped when idle/screen-off. */
     }
 }
@@ -1382,8 +1402,29 @@ extern "C" void nuwa_baseband_start(void) {
     }
 }
 
+extern "C" void nuwa_bb_display_power(bool on) {
+    IOLock *gl = ensureGnssLock();
+    if (gl) IOLockLock(gl);
+    const enum nuwa_gnss_action act = nuwa_gnss_fsm_set_display(&gGnssFsm, on ? 1u : 0u);
+    int needFlush = 0;
+    if (act == NUWA_GNSS_ACT_STOP && gStarted && gQrtrReady && gLocPort != 0u) {
+        uint8_t req[40];
+        const size_t n = nuwa_loc_build_stop(req, sizeof(req), gQmiTxn++, 1u);
+        if (n > 0u && qrtr_send_data(&gQrtr, kQmiPortLoc, gLocNode, gLocPort, req, static_cast<uint32_t>(n)) == 0) {
+            needFlush = 1;
+        }
+    }
+    if (gl) IOLockUnlock(gl);
+    if (needFlush) flushQrtrTx();
+}
+
 extern "C" int nuwa_bb_gnss_ctl(int start) {
-    if (!gStarted || !gQrtrReady || gLocPort == 0u) return -19;
+    IOLock *gl = ensureGnssLock();
+    if (gl) IOLockLock(gl);
+    if (!gStarted || !gQrtrReady || gLocPort == 0u) {
+        if (gl) IOLockUnlock(gl);
+        return -19;
+    }
     const enum nuwa_gnss_action act = nuwa_gnss_fsm_set_lease(&gGnssFsm, start ? 1u : 0u);
     uint8_t req[40];
     size_t n = 0u;
@@ -1398,16 +1439,23 @@ extern "C" int nuwa_bb_gnss_ctl(int start) {
     } else if (act == NUWA_GNSS_ACT_STOP) {
         n = nuwa_loc_build_stop(req, sizeof(req), gQmiTxn++, 1u);
     } else {
+        if (gl) IOLockUnlock(gl);
         return 0;
     }
-    if (n == 0u) return -12;
+    if (n == 0u) {
+        if (gl) IOLockUnlock(gl);
+        return -12;
+    }
     const int rc = qrtr_send_data(&gQrtr, kQmiPortLoc, gLocNode, gLocPort, req, static_cast<uint32_t>(n));
+    if (gl) IOLockUnlock(gl);
     flushQrtrTx();
     return rc;
 }
 
 extern "C" void nuwa_bb_gnss_status(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
+    IOLock *gl = ensureGnssLock();
+    if (gl) IOLockLock(gl);
     /* Strictly redacted: NEVER prints latitude/longitude coordinates. */
     snprintf(buf, cap,
              "GNSS st=%u rdy=%u fb=%u rx=%u fix=%u/%u sv=%u err=%x/%x/%x/%x dmsh=%x,%x,%x,%x uim=%u/%u/%u",
@@ -1426,6 +1474,7 @@ extern "C" void nuwa_bb_gnss_status(char *buf, size_t cap) {
              static_cast<unsigned>(gStatus.uim.num_cards),
              static_cast<unsigned>(gStatus.uim.card_state),
              static_cast<unsigned>(gStatus.uim.app_state));
+    if (gl) IOLockUnlock(gl);
 }
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {

@@ -362,6 +362,32 @@ static inline bool nuwa_ufs_pool_claim_timeout(struct nuwa_ufs_pool *p, int entr
 	return (__atomic_fetch_and(&p->active_async_mask, ~bit, __ATOMIC_ACQ_REL) & bit) != 0u;
 }
 
+// Generation-checked watchdog timeout claim (P0-1 ABA fix): refuses to cancel a slot whose
+// generation counter changed because the original request completed and the slot was reused.
+static inline bool nuwa_ufs_pool_claim_timeout_gen(struct nuwa_ufs_pool *p, int entry, uint32_t expected_gen) {
+	if (!p || entry < 0 || (uint32_t)entry >= 32u) return false;
+	const uint32_t bit = 1u << (uint32_t)entry;
+	uint32_t active = __atomic_load_n(&p->active_async_mask, __ATOMIC_ACQUIRE);
+	for (;;) {
+		if ((active & bit) == 0u) return false;
+		if (__atomic_load_n(&p->slot_gen[(uint32_t)entry], __ATOMIC_ACQUIRE) != expected_gen) {
+			return false;
+		}
+		if (__atomic_compare_exchange_n(&p->active_async_mask, &active, active & ~bit, false,
+		                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			if (__atomic_load_n(&p->slot_gen[(uint32_t)entry], __ATOMIC_ACQUIRE) != expected_gen) {
+				return false;
+			}
+			return true;
+		}
+	}
+}
+
+/* Error code passed to preCb/cb when a timed-out slot is quarantined (hardware did not clear
+ * UTRLDBR): upper layers must drain WriteFlushGate/rangeLock/inflight to avoid permanent deadlock,
+ * while leaking/quarantining DMA bounce buffers so late DMA cannot corrupt reused memory. */
+#define NUWA_UFS_ERR_QUARANTINED (-58) /* -ESHUTDOWN */
+
 static inline enum nuwa_ufs_res nuwa_ufs_validate_response_ex(uint32_t ocs,
                                                               uint8_t upiu_type,
                                                               uint8_t upiu_flags,

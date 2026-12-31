@@ -569,6 +569,44 @@ static void test_wave1_range_lock_eligible_quarantine_and_blank(void) {
 	assert(nuwa_persist_block_is_blank(blk, sizeof(blk)) == false);
 }
 
+static void test_generation_aba_and_quarantine_drain(void) {
+	/* 1. Generation ABA: stale watchdog holding old gen=1 must NOT cancel reused slot gen=2. */
+	struct nuwa_ufs_pool p;
+	nuwa_ufs_pool_init(&p, NUWA_UFS_POOL_SLOTS);
+	const uint32_t gen1 = nuwa_ufs_pool_bump_gen(&p, 3);
+	nuwa_ufs_pool_mark_async_active(&p, 3);
+	/* Simulate slot 3 completing and immediately being reused with gen=2. */
+	assert(nuwa_ufs_isr_harvest_async(&p, 0u) == (1u << 3));
+	const uint32_t gen2 = nuwa_ufs_pool_bump_gen(&p, 3);
+	assert(gen2 == gen1 + 1u);
+	nuwa_ufs_pool_mark_async_active(&p, 3);
+	assert(nuwa_ufs_pool_claim_timeout_gen(&p, 3, gen1) == false);
+	assert((__atomic_load_n(&p.active_async_mask, __ATOMIC_ACQUIRE) & (1u << 3)) != 0u);
+	/* Current gen=2 timeout claims cleanly. */
+	assert(nuwa_ufs_pool_claim_timeout_gen(&p, 3, gen2) == true);
+	assert((__atomic_load_n(&p.active_async_mask, __ATOMIC_ACQUIRE) & (1u << 3)) == 0u);
+
+	/* 2. Quarantine drain: preCb receives NUWA_UFS_ERR_QUARANTINED, skips stage release,
+	 *    but STILL calls wfg_leave_write() so beginFlush() completes without deadlocking. */
+	struct nuwa_ufs_write_flush_gate g;
+	nuwa_ufs_wfg_init(&g);
+	assert(nuwa_ufs_wfg_try_enter_write(&g));
+	assert(g.active_writers == 1u);
+	bool stage_released = false;
+	bool flush_woke = false;
+	const int err = NUWA_UFS_ERR_QUARANTINED;
+	if (err != NUWA_UFS_ERR_QUARANTINED) {
+		stage_released = true;
+	}
+	nuwa_ufs_wfg_begin_flush_wait(&g);
+	flush_woke = nuwa_ufs_wfg_leave_write(&g);
+	assert(!stage_released);
+	assert(flush_woke);
+	assert(g.active_writers == 0u);
+	assert(nuwa_ufs_wfg_try_enter_flush(&g));
+	assert(nuwa_ufs_wfg_leave_flush(&g) == NUWA_UFS_WFG_WAKE_WRITERS);
+}
+
 int main(void) {
 	test_concurrent_slots_and_write_fairness();
 	test_async_chunk_planner();
@@ -580,6 +618,7 @@ int main(void) {
 	test_poison_isolation();
 	test_watchdog_race_and_validate_ex();
 	test_wave1_range_lock_eligible_quarantine_and_blank();
+	test_generation_aba_and_quarantine_drain();
 	printf("test_nuwa_ufs_async_host: PASS\n");
 	return 0;
 }

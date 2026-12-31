@@ -2543,15 +2543,22 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (sheng_thermal_boost_snapshot(&tsnap)) {
                 uint64_t thermNowNs = 0;
                 absolutetime_to_nanoseconds(mach_absolute_time(), &thermNowNs);
-                if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull) &&
-                    tsnap.sample_count != lastThermSampleCount) {
+                const bool snapFresh = sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull);
+                if (!snapFresh) {
+                    const uint64_t thermNowMs = thermNowNs / 1000000ull;
+                    const unsigned rawCap = nuwa_thermal_gpu_domain_cap_level_decoupled(
+                        &gpuThermal, THERMAL_NONE, slewThermLevel, kGpuTop, thermalCapEn ? 1 : 0, 0);
+                    lastThermalCap = nuwa_opp_cap_slew_step(
+                        lastThermalCap, rawCap, 1u, kGpuTop,
+                        slewThermLevel >= 3u ? 1 : 0, &slewCapStepMs, thermNowMs);
+                } else if (tsnap.sample_count != lastThermSampleCount) {
                     lastThermSampleCount = tsnap.sample_count;
                     const uint64_t thermNowMs = thermNowNs / 1000000ull;
                     slewThermLevel = nuwa_thermal_level_slew_step(
                         slewThermLevel, tsnap.pressure_level,
                         &slewThermPend, &slewThermCount, &slewThermDropMs, thermNowMs);
-                    const unsigned rawCap = sheng_gpu_thermal_cap_level(&gpuThermal, tsnap.gpu_mc, slewThermLevel,
-                                                                        kGpuTop, thermalCapEn ? 1 : 0);
+                    const unsigned rawCap = nuwa_thermal_gpu_domain_cap_level_decoupled(
+                        &gpuThermal, tsnap.gpu_mc, slewThermLevel, kGpuTop, thermalCapEn ? 1 : 0, 1);
                     lastThermalCap = nuwa_opp_cap_slew_step(
                         lastThermalCap, rawCap, 1u, kGpuTop,
                         slewThermLevel >= 3u ? 1 : 0, &slewCapStepMs, thermNowMs);

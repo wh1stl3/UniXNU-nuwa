@@ -63,6 +63,8 @@ extern "C" {
 #define NUWA_WI_MIN_FRAME_NS       4000000ULL   /* 4 ms dedup floor */
 #define NUWA_WI_MAX_FRAME_NS       50000000ULL  /* 50 ms run-gap ceiling (#62); 10 Hz clock (100 ms) never boosts */
 #define NUWA_WI_RUN_CAP            16u
+#define NUWA_WI_HALF_FRAME_PCT     50u          /* 50% frame budget (~4.17 ms at 120 Hz) half-frame rush (#62) */
+#define NUWA_WI_RUSH_BOOST_NS      40000000ULL  /* 40 ms rush window covering ~5 frames (smooth inertia, #62) */
 #define NUWA_WI_OVERRUN_PCT        85u
 #define NUWA_WI_OVERRUN_BOOST_NS   32000000ULL  /* 32 ms instant boost on overdue frame */
 #define NUWA_WI_COMPUTE_BURST_NS   300000000ULL /* 300 ms burst TTL */
@@ -264,6 +266,7 @@ static inline int nuwa_sched_pick_p_idle_cpu(uint64_t idle_map,
 struct nuwa_wi_frame_tracker {
     uint64_t last_ns[4];
     uint32_t run_len[4];
+    volatile uint32_t lock[4]; /* Lightweight per-slot spinlock for SMP wi_notify (#63 P1-4) */
 };
 
 /* Returns slot 0..3 for interactive WI types, or -1 if non-interactive. */
@@ -290,25 +293,34 @@ static inline bool nuwa_wi_frame_run_update(struct nuwa_wi_frame_tracker *tr,
     if (!tr || slot < 0 || slot >= 4 || now_ns == 0ULL) {
         return false;
     }
+    while (__atomic_exchange_n(&tr->lock[slot], 1u, __ATOMIC_ACQUIRE) != 0u) {
+        /* Scheduler callback context: brief spin only, never sleep. */
+    }
+    bool cont = false;
     const uint64_t prev = tr->last_ns[slot];
     if (prev == 0ULL || now_ns < prev) {
         tr->last_ns[slot] = now_ns;
         tr->run_len[slot] = 1u;
-        return false;
-    }
-    const uint64_t delta = now_ns - prev;
-    if (delta < NUWA_WI_MIN_FRAME_NS) {
-        return tr->run_len[slot] >= 2u; /* dedup */
-    }
-    tr->last_ns[slot] = now_ns;
-    if (delta <= NUWA_WI_MAX_FRAME_NS) {
-        if (tr->run_len[slot] < NUWA_WI_RUN_CAP) {
-            tr->run_len[slot]++;
+        cont = false;
+    } else {
+        const uint64_t delta = now_ns - prev;
+        if (delta < NUWA_WI_MIN_FRAME_NS) {
+            cont = tr->run_len[slot] >= 2u; /* dedup */
+        } else {
+            tr->last_ns[slot] = now_ns;
+            if (delta <= NUWA_WI_MAX_FRAME_NS) {
+                if (tr->run_len[slot] < NUWA_WI_RUN_CAP) {
+                    tr->run_len[slot]++;
+                }
+                cont = tr->run_len[slot] >= 2u;
+            } else {
+                tr->run_len[slot] = 1u;
+                cont = false;
+            }
         }
-        return tr->run_len[slot] >= 2u;
     }
-    tr->run_len[slot] = 1u;
-    return false;
+    __atomic_store_n(&tr->lock[slot], 0u, __ATOMIC_RELEASE);
+    return cont;
 }
 
 /* Gate WI overrun boost: require either a continuous frame run (>= 2 frames within 50 ms)
@@ -323,9 +335,19 @@ static inline bool nuwa_wi_should_boost_overrun(int slot,
     return overrun && (cont_run || touch_active);
 }
 
-static inline bool nuwa_wi_is_overrun(uint64_t start_ns,
-                                      uint64_t finish_ns,
-                                      uint64_t deadline_ns)
+static inline bool nuwa_wi_should_rush(int slot,
+                                       bool cont_run,
+                                       bool half_rush,
+                                       bool touch_active)
+{
+    (void)slot;
+    return half_rush && (cont_run || touch_active);
+}
+
+static inline bool nuwa_wi_is_budget_pct(uint64_t start_ns,
+                                         uint64_t finish_ns,
+                                         uint64_t deadline_ns,
+                                         uint32_t pct)
 {
     if (deadline_ns == 0ULL || deadline_ns <= start_ns || finish_ns <= start_ns) {
         return false;
@@ -335,14 +357,27 @@ static inline bool nuwa_wi_is_overrun(uint64_t start_ns,
     }
     const uint64_t budget = deadline_ns - start_ns;
     const uint64_t spent = finish_ns - start_ns;
-    /* Guard overflow for extreme durations */
     if (spent >= budget) {
         return true;
     }
-    if (spent <= (UINT64_MAX / 100ULL) && budget <= (UINT64_MAX / NUWA_WI_OVERRUN_PCT)) {
-        return spent * 100ULL >= budget * NUWA_WI_OVERRUN_PCT;
+    if (spent <= (UINT64_MAX / 100ULL) && pct > 0u && budget <= (UINT64_MAX / pct)) {
+        return spent * 100ULL >= budget * pct;
     }
-    return (spent / 100ULL) * 100ULL >= (budget / 100ULL) * NUWA_WI_OVERRUN_PCT;
+    return (spent / 100ULL) * 100ULL >= (budget / 100ULL) * pct;
+}
+
+static inline bool nuwa_wi_is_half_frame_rush(uint64_t start_ns,
+                                              uint64_t finish_ns,
+                                              uint64_t deadline_ns)
+{
+    return nuwa_wi_is_budget_pct(start_ns, finish_ns, deadline_ns, NUWA_WI_HALF_FRAME_PCT);
+}
+
+static inline bool nuwa_wi_is_overrun(uint64_t start_ns,
+                                      uint64_t finish_ns,
+                                      uint64_t deadline_ns)
+{
+    return nuwa_wi_is_budget_pct(start_ns, finish_ns, deadline_ns, NUWA_WI_OVERRUN_PCT);
 }
 
 /* ---------- Connectivity / sync thread group isolation ---------- */

@@ -1332,6 +1332,34 @@
         {
           "path": "package/power/ShengSleep.h",
           "kind": "source"
+        },
+        {
+          "path": "package/power/NuwaPrimeParkPolicy.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaGpuHurryPolicy.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaPasscodeEscapePolicy.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCamS5kjn1Tables.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaCamAecCore.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/power/NuwaSleepWatchdog.h",
+          "kind": "source"
+        },
+        {
+          "path": "package/NuwaGpuDarkPolicy.h",
+          "kind": "source"
         }
       ],
       "outputs": [

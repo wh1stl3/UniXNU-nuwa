@@ -124,9 +124,18 @@ static void test_work_interval_and_cpufreq(void)
     assert(!nuwa_wi_is_overrun(1000ULL, 2100ULL, 0ULL));
     assert(!nuwa_wi_is_overrun(2000ULL, 2100ULL, 1000ULL));
 
+    /* Wave 4 (#62): 50% half-frame rush (~4.17 ms at 120 Hz). */
+    assert(!nuwa_wi_is_half_frame_rush(1000ULL, 1499ULL, 2000ULL));
+    assert(nuwa_wi_is_half_frame_rush(1000ULL, 1500ULL, 2000ULL));
+    assert(nuwa_wi_is_half_frame_rush(1000ULL, 1800ULL, 2000ULL));
+    assert(!nuwa_wi_should_rush(0, false, true, false));
+    assert(nuwa_wi_should_rush(0, true, true, false));
+    assert(nuwa_wi_should_rush(0, false, true, true));
+    assert(!nuwa_wi_should_rush(0, true, false, true));
+
     assert(NUWA_CPUFREQ_TOUCH_BOOST_MS == 500u);
     assert(NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT == 50u);
-    assert(NUWA_CPUFREQ_COOLDOWN_NS == 250000000ULL);
+    assert(NUWA_CPUFREQ_COOLDOWN_NS == 350000000ULL);
     assert(NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS == 200000000ULL);
     assert(nuwa_cpufreq_wi_boost_active(0, 1, 1) == 0);
     assert(nuwa_cpufreq_wi_boost_active(1, 0, 0) == 0);

@@ -337,6 +337,26 @@ int main() {
         ops->stop(ops->context);
     }
 
-    std::printf("PASS: NuwaDpu9Backend host test (2-LM boot 1320x2934->1440x3200 preserve + NV12 split + UBWC 4.0 2-LM + 1-LM fallback + bk36 guard + linear PE_OVERRIDE + UBWC pre-mapped panel rect)\n");
+    // Regression check (#63 P1-2): ext[4] must be written to CTL_LAYER_EXT4 (0x00b8), never EXT3 (0x00b0).
+    {
+        MockRegs mock;
+        resetCounters();
+        gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mNow, mHbb, mBar};
+        gDpu9.topo = {1440u, 3200u, 2u};
+        sm8550_dpu9::rm::Plan extPlan{};
+        extPlan.count = 1u;
+        extPlan.items[0].pipe = 8u; // DMA4 -> encodes into ext[4]
+        extPlan.items[0].rect = 0u;
+        extPlan.items[0].slice = 0u;
+        extPlan.items[0].stage = 1u;
+        const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
+        mock.mdp[ctl + sm8550_dpu9::kCtlLayerExt3] = 0xdeadbeefu;
+        mock.mdp[ctl + kCtlLayerExt4] = 0u;
+        programCtl0Mixers(gDpu9, extPlan, false);
+        assert(mock.mdp[ctl + sm8550_dpu9::kCtlLayerExt3] == 0xdeadbeefu);
+        assert(mock.mdp[ctl + kCtlLayerExt4] == 1u);
+    }
+
+    std::printf("PASS: NuwaDpu9Backend host test (2-LM boot 1320x2934->1440x3200 preserve + NV12 split + UBWC 4.0 2-LM + 1-LM fallback + bk36 guard + linear PE_OVERRIDE + UBWC pre-mapped panel rect + EXT4 fix)\n");
     return 0;
 }

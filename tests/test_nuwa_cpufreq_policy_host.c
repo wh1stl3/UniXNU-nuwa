@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "NuwaCpuFreqPolicy.h"
+#include "common/NuwaRpmhTcsPolicy.h"
 
 static void test_cluster_util_pm(void) {
     const uint32_t migrated[8] = {100u, 50u, 20u, 450u, 400u, 0u, 0u, 900u};
@@ -57,17 +58,37 @@ static void test_bug_fixes_62(void) {
     assert(nuwa_cpufreq_acv_vote(1u) == 0u);
     assert(nuwa_cpufreq_acv_vote(2u) == 8u);
 
-    /* Bug 2: tightened post-touch cooldown floor 50% / 250 ms. */
+    /* Bug 2: post-touch cooldown floor 50% / 350 ms (bound to real touch end). */
     assert(NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT == 50u);
-    assert(NUWA_CPUFREQ_COOLDOWN_NS == 250000000ULL);
+    assert(NUWA_CPUFREQ_COOLDOWN_NS == 350000000ULL);
     assert(nuwa_cpufreq_domain_floor_pct(2u, 0, 0, 1, 100000000ULL) == 50u);
-    assert(nuwa_cpufreq_domain_floor_pct(2u, 0, 0, 1, 250000000ULL) == 0u);
+    assert(nuwa_cpufreq_domain_floor_pct(2u, 0, 0, 1, 350000000ULL) == 0u);
 
     /* Bug 3: heavy_framing must NOT overwrite Prime (domain 2) to 100%. */
     assert(nuwa_cpufreq_domain_floor_pct(2u, 1, 0, 1, 500000000ULL) == 50u);
     assert(nuwa_cpufreq_domain_floor_pct(1u, 1, 0, 1, 500000000ULL) == 50u);
-    assert(nuwa_cpufreq_domain_floor_pct(2u, 1, 1, 1, 0ULL) == 75u);
+    /* Wave 4 (#62): gentle touch start 60% (~1681 MHz on d1); half-frame rush/overrun lifts to 75%. */
+    assert(NUWA_CPUFREQ_TOUCH_FLOOR_PCT == 60u);
+    assert(nuwa_cpufreq_domain_floor_pct(2u, 1, 1, 1, 0ULL) == 60u);
+    assert(nuwa_cpufreq_domain_floor_pct_ex(1u, 0, 1, 0, 1, 0, 0ULL) == 60u);
+    assert(nuwa_cpufreq_domain_floor_pct_ex(1u, 0, 1, 1, 1, 0, 0ULL) == 75u);
+    assert(nuwa_cpufreq_domain_floor_pct_ex(2u, 1, 1, 1, 1, 1, 0ULL) == 0u);
     assert(nuwa_cpufreq_domain_floor_pct(0u, 1, 1, 1, 0ULL) == 0u);
+    /* Wave 4 (#63 P1-3): only domain 0 enters d0 floor branch. */
+    assert(nuwa_cpufreq_should_apply_d0_floor(0u) == 1);
+    assert(nuwa_cpufreq_should_apply_d0_floor(1u) == 0);
+    assert(nuwa_cpufreq_should_apply_d0_floor(2u) == 0);
+    /* Wave 4 (#63): TCS reclaim safety after 200 ms timeout. */
+    bool warn = false;
+    assert(nuwa_mem_bcm_reclaim_decide(true, 1000000ULL, 0u, 0ULL, 1000ULL, &warn) == NUWA_TCS_RECLAIM_FINISH_OK);
+    assert(nuwa_mem_bcm_reclaim_decide(false, 199999999ULL, 0u, 0ULL, 1000ULL, &warn) == NUWA_TCS_RECLAIM_WAIT);
+    assert(nuwa_mem_bcm_reclaim_decide(false, 200000000ULL, 0u, 0ULL, 1000000000ULL, &warn) == NUWA_TCS_RECLAIM_STILL_BUSY_KEEP_LOCK);
+    assert(warn == true);
+    /* Warning rate-limited within 1 s. */
+    assert(nuwa_mem_bcm_reclaim_decide(false, 250000000ULL, 0u, 1000000000ULL, 1500000000ULL, &warn) == NUWA_TCS_RECLAIM_STILL_BUSY_KEEP_LOCK);
+    assert(warn == false);
+    assert(nuwa_mem_bcm_reclaim_decide(false, 200000000ULL, 1u, 1000000000ULL, 2500000000ULL, &warn) == NUWA_TCS_RECLAIM_FINISH_TIMEOUT_IDLE);
+    assert(warn == true);
 
     /* Bug 5: CPU ramp 1.50x / 700 pm. */
     assert(nuwa_cpufreq_ramp_need_khz(2000000u, 700u) == 0xffffffffu);

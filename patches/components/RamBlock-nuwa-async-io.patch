@@ -171,7 +171,7 @@
    uint64_t logical=bytes;
    bool deltaApplied = false;
    if(packedInput){
-@@ -723,6 +781,217 @@
+@@ -723,6 +781,218 @@
    if (direct) {
      ++inflight;
      IOLockUnlock(gate);
@@ -296,8 +296,9 @@
 +              auto writePreCb = [](void *p, int err) {
 +                AsyncBioCtx *c = static_cast<AsyncBioCtx *>(p);
 +                NativeRamBlock *self = c->self;
++                const bool quarantined = (err == NUWA_UFS_ERR_QUARANTINED);
 +                if (c->stageIdx >= 0) {
-+                  self->giveStageIdx(c->stageIdx);
++                  if (!quarantined) self->giveStageIdx(c->stageIdx);
 +                  c->stageIdx = -1;
 +                }
 +                if (err == 0) {
@@ -389,7 +390,7 @@
      uint64_t done = 0, waited = gated - entered;
      const IOReturn result = directReadWrite(buffer, block * 512, bytes, &done, &waited);
      const uint64_t spent = mach_absolute_time() - entered;
-@@ -838,49 +1076,55 @@
+@@ -838,49 +1077,55 @@
    // Fast zero-copy direct DMA path for page-aligned requests (eliminates stagePool lock + memcpy).
    if ((offset & 4095) == 0 && (bytes & 4095) == 0 && bytes >= 4096) {
      const uint32_t pages = static_cast<uint32_t>(bytes / 4096);
@@ -454,7 +455,7 @@
    *waited += mach_absolute_time() - t0;
    StoreOps store; store.cached = writeBack;
    BitCommit commit = {this, store};
-@@ -912,7 +1152,8 @@
+@@ -912,7 +1153,8 @@
      // Write back: durable on the next synchronize, or on the idle timer.
      if (writeBack) { IOLockLock(bitLock); unflushed = true; armFlush(); IOLockUnlock(bitLock); }
    }
@@ -464,7 +465,7 @@
    giveStage(buf);
    return *actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
  }
-@@ -926,7 +1166,7 @@
+@@ -926,7 +1167,7 @@
      online = false;
      while (inflight) IOLockSleep(gate, &inflight, THREAD_UNINT);
      IOLockUnlock(gate);
@@ -473,7 +474,7 @@
    }
    IOBlockStorageDevice::stop(provider);
  }
-@@ -956,7 +1196,7 @@
+@@ -956,7 +1197,7 @@
    if (rangeLock) { IOLockFree(rangeLock); rangeLock = nullptr; }
    if (bitLock) { IOLockFree(bitLock); bitLock = nullptr; }
    if (flushMutex) { IOLockFree(flushMutex); flushMutex = nullptr; }

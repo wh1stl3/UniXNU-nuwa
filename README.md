@@ -51,6 +51,8 @@
 
 ## 长期参考文档
 
+- [docs/2026-12-31-16k-wave4-codex-hardening-touch-boost-observation.md](docs/2026-12-31-16k-wave4-codex-hardening-touch-boost-observation.md) — Wave 4 综合攻坚（`#63` Codex P0/P1 清零与 TCS 保护、`#62` 温和触摸 Boost + 50% 半帧 Rush + 静置 `d1=499 MHz`、`#60` D7 解耦与共享 Metal 缓存跨启 `41.62%`、`#34` DWC3 两级自愈、`4 轨 REPEAT` 总慢帧 **`84`** 新低）
+
 - [docs/2026-12-30-16k-ubwc-wifi-offload-opt-observation.md](docs/2026-12-30-16k-ubwc-wifi-offload-opt-observation.md) — 16K Wi-Fi 硬件校验和卸载、`spaceattributiond` 止损、SIGP 修复连续双启、`ubwc5` 凉态 4 轨（`HOME 114.25 / CC 114.46 / TODAY 95.54 / APP_LIBRARY 92.60 fps`）、`dpu-ubwc=2` `fsr=00000402` 与 `#58` `ubwc4` 复现实拍证据
 - [docs/2026-12-30-16k-dpu-ubwc-gpu-opt-observation.md](docs/2026-12-30-16k-dpu-ubwc-gpu-opt-observation.md) — 16K DPU 9.0 UBWC 4.0 就绪（`ready=1 hbb=16 uerr=0`）、GPU `memstat_purge_caches()` 零锁主动回收、`ubwc1` 凉态 4 轨（`HOME 115.33 / APP_LIBRARY 92.88 fps`）、`NativeMetal@7b8620c` 与 `presentNotDue()` 审计结论
 - [docs/2026-12-30-16k-opt-diag-observation.md](docs/2026-12-30-16k-opt-diag-observation.md) — 16K 通用性能优化与诊断落地（`#58` 根治连续双启、Shared Metal Cache 白名单含 `.idx.lock`/`.mtlb`、`opt2` 凉态 4 轨 `NUWABIN1`: `APP_LIBRARY 92.60 fps (+28.45%)` / `TODAY_VIEW 95.54 fps`、`COM5 stall`/`prof`、`WifiNet` `bg_throt=3`、`#44` 深审结论）

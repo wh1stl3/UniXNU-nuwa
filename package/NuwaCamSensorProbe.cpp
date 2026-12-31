@@ -842,12 +842,32 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     (void)branchOn(gLiveGcc.va, 0x2010u);
     (void)branchOn(gLiveCamcc.va, kGdscClk);
     wr32(gLiveCamcc.va, kTitanGdscr, rd32(gLiveCamcc.va, kTitanGdscr) & ~1u);
-    (void)waitBits(gLiveCamcc.va, kTitanGdscr + 4u, 1u << 16, 1u << 16, 100000u);
+    if (!waitBits(gLiveCamcc.va, kTitanGdscr + 4u, 1u << 16, 1u << 16, 100000u)) {
+        if (s.ois_vaf_gpio) pinOut(s.ois_vaf_gpio, false);
+        if (s.avdd2_gpio) pinOut(s.avdd2_gpio, false);
+        if (s.avdd_gpio) pinOut(s.avdd_gpio, false);
+        pinOut(s.reset_gpio, false);
+        (void)voteSensorRails(gCmdDbCache, s, 0);
+        unmapRegion(gLiveVfe); unmapRegion(gLiveCsid); unmapRegion(gLivePhy);
+        unmapRegion(gLiveCamcc); unmapRegion(gLiveTlmm); unmapRegion(gLiveGcc);
+        snprintf(native_cam_probe_text, sizeof(native_cam_probe_text), "CAM err=-8 gdsc s=%u", hwIdx);
+        return -8;
+    }
     wr32(gLiveCamcc.va, kTitanGdscr, rd32(gLiveCamcc.va, kTitanGdscr) | (1u << 11));
     const uint32_t cfg = rd32(gLiveCamcc.va, s.mclk_rcg + 4u);
     wr32(gLiveCamcc.va, s.mclk_rcg + 4u, (cfg & ~0x371fu) | 1u);
     wr32(gLiveCamcc.va, s.mclk_rcg, rd32(gLiveCamcc.va, s.mclk_rcg) | 1u);
-    (void)waitBits(gLiveCamcc.va, s.mclk_rcg, 1u, 0u, 10000u);
+    if (!waitBits(gLiveCamcc.va, s.mclk_rcg, 1u, 0u, 10000u)) {
+        if (s.ois_vaf_gpio) pinOut(s.ois_vaf_gpio, false);
+        if (s.avdd2_gpio) pinOut(s.avdd2_gpio, false);
+        if (s.avdd_gpio) pinOut(s.avdd_gpio, false);
+        pinOut(s.reset_gpio, false);
+        (void)voteSensorRails(gCmdDbCache, s, 0);
+        unmapRegion(gLiveVfe); unmapRegion(gLiveCsid); unmapRegion(gLivePhy);
+        unmapRegion(gLiveCamcc); unmapRegion(gLiveTlmm); unmapRegion(gLiveGcc);
+        snprintf(native_cam_probe_text, sizeof(native_cam_probe_text), "CAM err=-9 mclk s=%u", hwIdx);
+        return -9;
+    }
     wr32(gLiveCamcc.va, s.mclk_cbcr, rd32(gLiveCamcc.va, s.mclk_cbcr) | 1u);
     wr32(gTlmm, s.mclk_gpio * 0x1000u, pinCtl(ctlOf(s.mclk_gpio), 1u, hwIdx == 1u ? 4u : 6u, 0u, false));
     IOSleep(4);

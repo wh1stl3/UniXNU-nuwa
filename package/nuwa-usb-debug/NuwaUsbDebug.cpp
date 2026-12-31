@@ -93,6 +93,7 @@ extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 
 #include "../common/AppsSmmuLock.h"
 #include "NuwaLastHangCore.h"
+#include "NuwaDwc3RecoveryCore.h"
 extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason);
 extern "C" void nuwa_lasthang_dump_to_usb(bool withKlog);
 extern "C" void nuwa_pon_reasons_text(char *buf, size_t cap) __attribute__((weak_import));
@@ -479,6 +480,9 @@ static uint32_t gEp0InRsc = 0;
 static volatile uint32_t gTxBytes = 0;
 static volatile uint32_t gRxBytes = 0;
 static volatile uint32_t gEvtTotal = 0;
+static volatile uint32_t gBusResets = 0;
+static bool gUsbSuspended = false;
+static struct nuwa_dwc3_recovery_state gDwc3Rec = {};
 static volatile uint32_t gDispFpsX10 = 0;
 static volatile uint32_t gDirFpsX10 = 0;
 static volatile uint32_t gPeakFpsX10 = 0;
@@ -526,26 +530,29 @@ static inline void dmaInv(void *addr, size_t len) {
 }
 
 static volatile uint32_t gBinTxActive = 0;
+static volatile uint32_t gLogPushLock = 0;
 
+/* Write payload byte BEFORE release-publishing gLogWr so readers never observe
+ * an uninitialized slot (#63 P1-6). */
 static void logRingPush(const char *s, size_t n) {
 	if (__atomic_load_n(&gBinTxActive, __ATOMIC_ACQUIRE) != 0u) {
 		return;
 	}
-	for (size_t i = 0; i < n; ++i) {
-		uint32_t w = __atomic_load_n(&gLogWr, __ATOMIC_RELAXED);
-	for (;;) {
-			const uint32_t r = __atomic_load_n(&gLogRd, __ATOMIC_ACQUIRE);
-			if ((w - r) >= kLogRingSize - 1u) {
-				/* Drop newest when full so only logRingPop writes gLogRd. */
-				return;
-			}
-			if (__atomic_compare_exchange_n(&gLogWr, &w, w + 1u, true,
-			                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-				gLogRing[w & kLogRingMask] = s[i];
-				break;
-			}
-		}
+	while (__atomic_exchange_n(&gLogPushLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+		/* Brief spin: critical section writes <= n bytes with no blocking. */
 	}
+	uint32_t w = __atomic_load_n(&gLogWr, __ATOMIC_RELAXED);
+	const uint32_t r = __atomic_load_n(&gLogRd, __ATOMIC_ACQUIRE);
+	for (size_t i = 0; i < n; ++i) {
+		if ((w - r) >= kLogRingSize - 1u) {
+			/* Drop newest when full so only logRingPop writes gLogRd. */
+			break;
+		}
+		gLogRing[w & kLogRingMask] = s[i];
+		++w;
+	}
+	__atomic_store_n(&gLogWr, w, __ATOMIC_RELEASE);
+	__atomic_store_n(&gLogPushLock, 0u, __ATOMIC_RELEASE);
 }
 
 static size_t logRingPop(char *dst, size_t maxBytes) {
@@ -1690,6 +1697,15 @@ static void dumpStatusToUsb() {
 		logRingPush("CPU ", 4u);
 		logRingPush(native_cpufreq_row, strnlen(native_cpufreq_row, 119u));
 		logRingPush("\r\n", 2u);
+	}
+	{
+		char recRow[96];
+		snprintf(recRow, sizeof(recRow), "USB_REC l1=%u l2=%u ok=%u exh=%u rst=%u susp=%u\r\n",
+		         gDwc3Rec.l1_total, gDwc3Rec.l2_total, gDwc3Rec.recoveries_ok,
+		         gDwc3Rec.exhausted ? 1u : 0u,
+		         __atomic_load_n(&gBusResets, __ATOMIC_RELAXED),
+		         gUsbSuspended ? 1u : 0u);
+		logRingPush(recRow, strlen(recRow));
 	}
 	{
 		uint32_t blReq = 0, blWr = 0;
@@ -3502,6 +3518,8 @@ static void processEvents() {
 			/* Device-specific event. */
 			const uint32_t etype = (ev >> 8) & 0xfu;
 			if (etype == 1u) { /* USBRST */
+				__atomic_fetch_add(&gBusResets, 1u, __ATOMIC_RELAXED);
+				gUsbSuspended = false;
 				if (gBulkOutArmed && gBulkOutRsc) {
 					(void)depCmd(2u, kCmdEndTransfer | (1u << 11) | (gBulkOutRsc << 16), 0u, 0u, 0u);
 				}
@@ -3522,6 +3540,7 @@ static void processEvents() {
 				configureEp0(gEp0Configured);
 				queueEp0Setup();
 			} else if (etype == 0u) { /* DISCONNEVT */
+				gUsbSuspended = false;
 				if (gBulkOutArmed && gBulkOutRsc) {
 					(void)depCmd(2u, kCmdEndTransfer | (1u << 11) | (gBulkOutRsc << 16), 0u, 0u, 0u);
 				}
@@ -3535,6 +3554,9 @@ static void processEvents() {
 				gBulkInRsc = 0u;
 				gBulkOutRsc = 0u;
 				stopEp0();
+			} else if (etype == 3u) { /* U3/L2 LINK STATE CHANGE */
+				const uint32_t lst = (ev >> 16) & 0xfu;
+				gUsbSuspended = (lst == 3u || lst == 7u);
 			}
 		} else {
 			/* Endpoint-specific event. */
@@ -3716,6 +3738,7 @@ static volatile uint8_t *gLastHangVa = nullptr;
 static struct nuwa_lasthang_record gPrevHang = {};
 static bool gPrevHangValid = false;
 static struct nuwa_lasthang_record gCapHang = {};
+static volatile uint32_t gCapBusy = 0u;
 
 static void initLastHangRamoops(void) {
 	vm_offset_t va = ml_io_map(NUWA_LASTHANG_PHYS, NUWA_LASTHANG_SIZE);
@@ -3736,6 +3759,7 @@ static void initLastHangRamoops(void) {
 
 extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason) {
 	if (!gLastHangVa) return;
+	if (__atomic_exchange_n(&gCapBusy, 1u, __ATOMIC_ACQUIRE) != 0u) return;
 	struct nuwa_lasthang_record *r = &gCapHang;
 	memset(r, 0, sizeof(*r));
 	uint64_t ns = 0ULL;
@@ -3807,6 +3831,7 @@ extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason) {
 	const uint8_t *src = reinterpret_cast<const uint8_t *>(r);
 	for (size_t i = 0; i < sizeof(*r); ++i) gLastHangVa[i] = src[i];
 	nuwa_lasthang_flush_poc(gLastHangVa, sizeof(*r));
+	__atomic_store_n(&gCapBusy, 0u, __ATOMIC_RELEASE);
 }
 
 extern "C" void nuwa_lasthang_dump_to_usb(bool withKlog) {
@@ -4092,6 +4117,35 @@ static void smmuWr(void *ctx, unsigned off, uint32_t val) {
 	wr32(reinterpret_cast<volatile uint8_t *>(ctx), off, val);
 }
 
+static void dwc3ReinitController(void) {
+	if (!gDwc3) return;
+	setDwc3Pullup(false);
+	wr32(gDwc3, kDevten, 0u);
+	wr32(gDwc3, kDctl, (1u << 30)); /* CSftRst */
+	for (unsigned i = 0; i < 50u; ++i) {
+		if ((rd32(gDwc3, kDctl) & (1u << 30)) == 0u) break;
+		IOSleep(1);
+	}
+	uint32_t gctl = rd32(gDwc3, kGctl);
+	gctl = (gctl & ~(3u << 12)) | (2u << 12) | 1u;
+	wr32(gDwc3, kGctl, gctl);
+	uint32_t phy2 = rd32(gDwc3, kGusb2PhyCfg);
+	phy2 &= ~((1u << 6) | (1u << 8));
+	wr32(gDwc3, kGusb2PhyCfg, phy2);
+	uint32_t dcfg = rd32(gDwc3, kDcfg);
+	dcfg &= ~(0x7u | (0x7fu << 3) | (0x1fu << 17));
+	dcfg |= (4u << 17);
+	wr32(gDwc3, kDcfg, dcfg);
+	gEvtOff = 0u;
+	wr32(gDwc3, kGevntAdrLo, static_cast<uint32_t>((gDmaPa + kEvtRingOff) & 0xffffffffu));
+	wr32(gDwc3, kGevntAdrHi, static_cast<uint32_t>((gDmaPa + kEvtRingOff) >> 32));
+	wr32(gDwc3, kGevntSiz, kEvtRingBytes | (1u << 31));
+	wr32(gDwc3, kGevntCount, 0u);
+	gUsbSuspended = false;
+	IOSleep(450);
+	setDwc3Pullup(true);
+}
+
 static void usbDebugThread(void *, wait_result_t) {
 	uint32_t tick = 0;
 	uint64_t fpsWinStartNs = 0;
@@ -4105,6 +4159,7 @@ static void usbDebugThread(void *, wait_result_t) {
 	uint32_t reenumCount = 0;
 	uint64_t lastReenumNs = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &lastReenumNs);
+	nuwa_dwc3_recovery_init(&gDwc3Rec, lastReenumNs);
 	uint64_t lastHpNs = 0;
 	uint32_t seenFpsReset = 0, lastTracedFlips = 0;
 	for (;;) {
@@ -4134,23 +4189,36 @@ static void usbDebugThread(void *, wait_result_t) {
 		processEvents();
 		tickInject();
 		if (gConfigVal) {
+			uint64_t nowRecNs = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowRecNs);
+			(void)nuwa_dwc3_recovery_eval(
+				&gDwc3Rec, nowRecNs,
+				(!gHpEnabled || gHp.state == kNuwaHpHostData),
+				true, gUsbSuspended, static_cast<uint32_t>(gEp0State),
+				gEvtTotal, __atomic_load_n(&gBusResets, __ATOMIC_RELAXED));
 			runPendingOp();
 			reenumCount = 0;
 			armBulkOut();
 			kickBulkIn();
-		} else if (gDwc3 && (!gHpEnabled || gHp.state == kNuwaHpHostData) &&
-		           reenumCount < 6u) {
-			/* Wall-clock soft-reconnect every 4 s (up to 6x, 450 ms clean SE0) so BC 1.2 hub
-			 * + Windows xHCI always re-enumerate COM3 cleanly after fastboot reboot. */
-			uint64_t nowReNs = 0;
-			absolutetime_to_nanoseconds(mach_absolute_time(), &nowReNs);
-			if (nowReNs >= lastReenumNs + 4000000000ULL) {
-				lastReenumNs = nowReNs;
+		} else if (gDwc3) {
+			uint64_t nowRecNs = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowRecNs);
+			const bool vbusData = (!gHpEnabled || gHp.state == kNuwaHpHostData);
+			const enum nuwa_dwc3_rec_action recAct = nuwa_dwc3_recovery_eval(
+				&gDwc3Rec, nowRecNs, vbusData, false, gUsbSuspended,
+				static_cast<uint32_t>(gEp0State), gEvtTotal,
+				__atomic_load_n(&gBusResets, __ATOMIC_RELAXED));
+			if (recAct == NUWA_DWC3_REC_L1_SOFT_RECONN) {
 				++reenumCount;
 				setDwc3Pullup(false);
 				IOSleep(450);
 				setDwc3Pullup(true);
+			} else if (recAct == NUWA_DWC3_REC_L2_REINIT_CTRL) {
+				++reenumCount;
+				dwc3ReinitController();
 			}
+			(void)lastReenumNs;
+			(void)reenumCount;
 		}
 		{
 			const uint32_t rs = __atomic_load_n(&gFpsResetSeq, __ATOMIC_ACQUIRE);
