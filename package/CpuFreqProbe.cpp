@@ -64,6 +64,8 @@ extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_impo
 extern int armcpu_spi_park_to_boot(int park) __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t nuwa_sched_diag[6] __attribute__((weak_import));
+extern volatile uint64_t native_data_io_reads __attribute__((weak_import));
+extern volatile uint64_t native_data_io_read_bytes __attribute__((weak_import));
 
 /* Monotonic cumulative power-profile counters (read-only telemetry for COM5 `pwr`). */
 static uint64_t gPwrCpuTotalNs = 0ULL;
@@ -300,6 +302,7 @@ uint32_t gFloorKHz;
 uint32_t gEFloorKHz = 768000;
 unsigned gBoostMs, gFrameMs, gFramePct, gPrimeFramePct;
 bool gHidBoost = true;
+bool gD0HidBoost = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
 bool gCpuFreqLog = false;
@@ -606,8 +609,6 @@ bool applyMemBcmTier(uint32_t tier) {
     reclaimMemBcmInFlight();
     if (gMemBcm.inFlight) return false;
     static constexpr uint64_t kTierKBps[3] = {0ull, 34400000ull, 68800000ull};
-    static constexpr uint32_t kSm8550AcvPerfmode = 8u;
-    static constexpr uint64_t kSm8550AcvPerfmodeKBps = 16500000ull;
     const uint64_t kBps = tier < 3 ? kTierKBps[tier] : kTierKBps[2];
     uint32_t addrs[3] = {}, vals[3] = {}, voteX[3] = {}, voteY[3] = {};
     uint8_t vcds[3] = {};
@@ -631,7 +632,8 @@ bool applyMemBcmTier(uint32_t tier) {
         ++count;
     }
     if (gMemBcm.acv.found) {
-        acvVote = kBps >= kSm8550AcvPerfmodeKBps ? kSm8550AcvPerfmode : 0u;
+        /* #62 Bug 1: Tier 1 (34.4 GB/s) must NOT assert ACV=8 perfmode; only Tier 2 (68.8 GB/s). */
+        acvVote = nuwa_cpufreq_acv_vote(tier);
         addrs[count] = gMemBcm.acv.address;
         vcds[count] = gMemBcm.acv.vcd;
         voteY[count] = acvVote;
@@ -824,6 +826,9 @@ void governorThread(void *, wait_result_t) {
     uint64_t fullVote[3] = {}, fullState[3] = {};
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
+    uint64_t lastTouchEdgeNs = 0;
+    uint32_t idleBoostWindows = 0;
+    uint64_t prevUfsReads = 0, prevUfsReadBytes = 0, coldBoostUntilNs = 0;
     bool fastPoll = false, idlePoll = false, prevBoost = false;
     ShengThermalBoostSnapshot lastValidTsnap = {};
     bool haveLastValidTsnap = false;
@@ -869,6 +874,8 @@ void governorThread(void *, wait_result_t) {
             hidCount = nowHid;
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
             boostEnd = t + boostAbs;
+            absolutetime_to_nanoseconds(t, &lastTouchEdgeNs);
+            idleBoostWindows = 0u;
         }
         if (frameAbs) {
             const uint32_t now = gpuSubmitCount();
@@ -915,8 +922,20 @@ void governorThread(void *, wait_result_t) {
             displayOn ? 1 : 0,
             (sQexpBoostUntilNs != 0ULL && nowNsGov < sQexpBoostUntilNs) ? 1 : 0,
             (wiOvrUntil != 0ULL && nowNsGov < wiOvrUntil) ? 1 : 0) != 0;
+        const uint32_t curPressure = haveLastValidTsnap ? lastValidTsnap.pressure_level : 0u;
+        const uint64_t curUfsReads = (&native_data_io_reads)
+            ? __atomic_load_n(&native_data_io_reads, __ATOMIC_RELAXED) : 0ULL;
+        const uint64_t curUfsBytes = (&native_data_io_read_bytes)
+            ? __atomic_load_n(&native_data_io_read_bytes, __ATOMIC_RELAXED) : 0ULL;
+        const uint64_t ufsReadDelta = (curUfsReads >= prevUfsReads) ? (curUfsReads - prevUfsReads) : 0ULL;
+        const uint64_t ufsByteDelta = (curUfsBytes >= prevUfsReadBytes) ? (curUfsBytes - prevUfsReadBytes) : 0ULL;
+        prevUfsReads = curUfsReads;
+        prevUfsReadBytes = curUfsBytes;
+        const bool ufsColdBoost = nuwa_cpufreq_ufs_cold_boost_step(
+            &coldBoostUntilNs, nowNsGov, lastTouchEdgeNs, ufsReadDelta, ufsByteDelta,
+            displayOn ? 1 : 0, curPressure) != 0;
         const bool framing = displayOn && t < frameEnd;
-        const bool boost = displayOn && (t < boostEnd || wiBoost);
+        const bool boost = displayOn && (t < boostEnd || wiBoost || ufsColdBoost);
         const bool wasBoost = prevBoost;
         prevBoost = boost;
         static struct nuwa_video_tracker sVidTrk = {0u, 0u, 0ULL};
@@ -961,6 +980,21 @@ void governorThread(void *, wait_result_t) {
             const uint64_t actDispAgeNs = (sLastActiveDispNs && nowNsChk >= sLastActiveDispNs)
                 ? (nowNsChk - sLastActiveDispNs) : UINT64_MAX;
             const uint64_t subAgeNs = (haveSubmit && nowNsChk >= lastSubmitNs) ? (nowNsChk - lastSubmitNs) : UINT64_MAX;
+            const uint64_t minFlipAgeNs = actDispAgeNs < subAgeNs ? actDispAgeNs : subAgeNs;
+            const uint32_t peakBigPm = (uint32_t)(busy[1] > busy[2] ? busy[1] : busy[2]);
+            if (busy[1] < NUWA_PWR_STATIC_BUSY_PM && busy[2] < NUWA_PWR_STATIC_BUSY_PM) {
+                if (idleBoostWindows < 1000u) ++idleBoostWindows;
+            } else {
+                idleBoostWindows = 0u;
+            }
+            /* #62 Bug 2: wire dead nuwa_pwr_should_cut_boost() to release stalled touch boost tails early. */
+            if (t < boostEnd && lastTouchEdgeNs != 0ULL && nowNsChk >= lastTouchEdgeNs &&
+                nuwa_pwr_should_cut_boost(nowNsChk - lastTouchEdgeNs, minFlipAgeNs, peakBigPm, idleBoostWindows)) {
+                boostEnd = t;
+                const uint64_t curTb = __atomic_load_n(&nuwa_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
+                const uint64_t cutTb = nuwa_pwr_sched_boost_edge(curTb, nowNsChk, 0u, 1u);
+                if (cutTb != curTb) __atomic_store_n(&nuwa_sched_touch_boost_until_ns, cutTb, __ATOMIC_RELEASE);
+            }
             const bool activeSub = (t < frameEnd);
             frameIdle250ms = !boost && !activeSub && !stBusy &&
                              (actDispAgeNs >= NUWA_CPUFREQ_FRAME_IDLE_NS) &&
@@ -1040,14 +1074,18 @@ void governorThread(void *, wait_result_t) {
         else d1ActiveHoldNs = d1ActiveHoldNs > ns ? d1ActiveHoldNs - ns : 0;
         const uint32_t d1EffD2Busy = (heavyFraming && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
         unsigned d1HotCores = 0;
-        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;
+        uint32_t d1SumBusy = 0u;
+        for (unsigned c = 3; c <= 6; ++c) {
+            d1SumBusy += cpuBusy[c];
+            if (cpuBusy[c] >= 750u) ++d1HotCores;
+        }
         const bool armInitDone = __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0;
         const bool schedReady = displayOn && ready[0] && ready[1] && ready[2] && kCpus == 8 && armInitDone;
-        const uint32_t wantRecMask = sheng_gold_shed_update(
+        const uint32_t wantRecMask = sheng_gold_shed_update_ex(
             &goldShedSt, gThermalLegacy ? 0u : gGoldShedMode, schedReady ? 1 : 0,
             heavyFraming ? 1 : 0, (uint32_t)busy[2],
             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
-            capSnap ? capSnap->pressure_level : 0u, ns);
+            capSnap ? capSnap->pressure_level : 0u, ns, d1SumBusy);
         if (capSnap) {
             uint32_t minCpuCapPct = 100u;
             for (unsigned cd = 0; cd < 3; ++cd) {
@@ -1060,9 +1098,9 @@ void governorThread(void *, wait_result_t) {
             const int32_t gmc = capSnap->gpu_mc;
             uint32_t gpuLvl = 8u;
             if (gmc != kThermalNone) {
-                if (gmc >= 80000 || capSnap->pressure_level >= 4u) gpuLvl = 4u;
-                else if (gmc >= 76000 || capSnap->pressure_level >= 3u) gpuLvl = 6u;
-                else if (gmc >= 72000 || (pHotMc != kThermalNone && pHotMc >= 80000)) gpuLvl = 7u;
+                if (gmc >= 88000 || capSnap->pressure_level >= 4u) gpuLvl = 4u;
+                else if (gmc >= 84000 || capSnap->pressure_level >= 3u) gpuLvl = 6u;
+                else if (gmc >= 80000 || (pHotMc != kThermalNone && pHotMc >= 86000)) gpuLvl = 7u;
             }
             __atomic_store_n(&nuwa_therm_cpu_cap_pct, minCpuCapPct, __ATOMIC_RELAXED);
             __atomic_store_n(&nuwa_therm_gpu_max_lvl, gpuLvl, __ATOMIC_RELAXED);
@@ -1088,8 +1126,8 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = nonTurboMax;
-            if (busy[d] < 850) {
-                const uint64_t need = (uint64_t)curKHz * busy[d] * 125 / 100000;
+            const uint32_t need = nuwa_cpufreq_ramp_need_khz(curKHz, (uint32_t)busy[d]);
+            if (need < 0xffffffffu) {
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
                 if (d == 0 && !gThermalLegacy && heavyFraming && !d2Clipped && !d2SevereClip && !pLmhActive && busy[0] >= 500u) {
@@ -1124,8 +1162,16 @@ void governorThread(void *, wait_result_t) {
                     const uint32_t effFloor = boost ? (polFloor < NUWA_CPUFREQ_TOUCH_FLOOR_PCT ? NUWA_CPUFREQ_TOUCH_FLOOR_PCT : polFloor) : polFloor;
                     while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * effFloor) ++want;
                 }
-            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000 && (!quietIdle || busy[0] >= 200u)) {
-                while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
+            } else {
+                if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000 && (!quietIdle || busy[0] >= 200u)) {
+                    while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
+                }
+                const uint32_t d0HidPct = nuwa_cpufreq_d0_hid_floor_pct(
+                    gD0HidBoost ? 1 : 0, boost ? 1 : 0, displayOn ? 1 : 0,
+                    heavyFraming ? 1 : 0, capSnap ? capSnap->pressure_level : 0u);
+                if (d0HidPct > 0u) {
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[nonTurboMax] * d0HidPct) ++want;
+                }
             }
             if (!displayOn) {
                 const uint64_t offCap = (uint64_t)l.khz[nonTurboMax] / 2ull;
@@ -1299,7 +1345,8 @@ void governorThread(void *, wait_result_t) {
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
                 memDownNs += ns;
-                const uint64_t downHold = (!displayOn) ? 0ull : (videoActive ? NUWA_PWR_MEM_DOWN_ACTIVE_NS : 960000000ull);
+                /* #62 Bug 2: wire dead nuwa_pwr_mem_down_hold_ns() (160/240/320 ms) replacing hardcoded 960 ms. */
+                const uint64_t downHold = nuwa_pwr_mem_down_hold_ns(displayOn ? 1u : 0u, memTier, frameIdle250ms ? 1u : 0u);
                 if (memDownNs >= downHold) {
                     if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
                 }
@@ -1570,6 +1617,9 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-boost-ms", &boostMs, sizeof(boostMs));
     PE_parse_boot_argn("cpufreq-hid-boost", &hidBoost, sizeof(hidBoost));
     gHidBoost = (hidBoost != 0);
+    unsigned d0HidBoost = 1;
+    PE_parse_boot_argn("cpufreq-d0-hid-boost", &d0HidBoost, sizeof(d0HidBoost));
+    gD0HidBoost = (d0HidBoost != 0);
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));

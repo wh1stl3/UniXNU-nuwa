@@ -51,10 +51,58 @@ static void test_single_thread_busy(void) {
     assert(nuwa_cpufreq_down_hold_ns(1, 0, 0, 1) == NUWA_CPUFREQ_IDLE_DOWN_HOLD_NS);
 }
 
+static void test_bug_fixes_62(void) {
+    /* Bug 1: ACV=8 only at Tier >= 2 (Tier 1 stays 0). */
+    assert(nuwa_cpufreq_acv_vote(0u) == 0u);
+    assert(nuwa_cpufreq_acv_vote(1u) == 0u);
+    assert(nuwa_cpufreq_acv_vote(2u) == 8u);
+
+    /* Bug 2: tightened post-touch cooldown floor 50% / 250 ms. */
+    assert(NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT == 50u);
+    assert(NUWA_CPUFREQ_COOLDOWN_NS == 250000000ULL);
+    assert(nuwa_cpufreq_domain_floor_pct(2u, 0, 0, 1, 100000000ULL) == 50u);
+    assert(nuwa_cpufreq_domain_floor_pct(2u, 0, 0, 1, 250000000ULL) == 0u);
+
+    /* Bug 3: heavy_framing must NOT overwrite Prime (domain 2) to 100%. */
+    assert(nuwa_cpufreq_domain_floor_pct(2u, 1, 0, 1, 500000000ULL) == 50u);
+    assert(nuwa_cpufreq_domain_floor_pct(1u, 1, 0, 1, 500000000ULL) == 50u);
+    assert(nuwa_cpufreq_domain_floor_pct(2u, 1, 1, 1, 0ULL) == 75u);
+    assert(nuwa_cpufreq_domain_floor_pct(0u, 1, 1, 1, 0ULL) == 0u);
+
+    /* Bug 5: CPU ramp 1.50x / 700 pm. */
+    assert(nuwa_cpufreq_ramp_need_khz(2000000u, 700u) == 0xffffffffu);
+    assert(nuwa_cpufreq_ramp_need_khz(2000000u, 500u) == 1500000u);
+    assert(nuwa_cpufreq_ramp_need_khz(1000000u, 600u) == 900000u);
+
+    /* Bug 5: desktop HID d0 75% boost. */
+    assert(nuwa_cpufreq_d0_hid_floor_pct(1, 1, 1, 0, 0u) == 75u);
+    assert(nuwa_cpufreq_d0_hid_floor_pct(0, 1, 1, 0, 0u) == 0u);
+    assert(nuwa_cpufreq_d0_hid_floor_pct(1, 1, 1, 1, 0u) == 0u);
+    assert(nuwa_cpufreq_d0_hid_floor_pct(1, 1, 0, 0, 0u) == 0u);
+    assert(nuwa_cpufreq_d0_hid_floor_pct(1, 1, 1, 0, 1u) == 0u);
+
+    /* Bug 5: UFS cold-start boost (non-snowballing). */
+    uint64_t until = 0ULL;
+    const uint64_t t0 = 5000000000ULL;
+    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0, t0 - 1000000000ULL, 2u, 4096ULL, 1, 0u) == 0);
+    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0, t0 - 1000000000ULL, 4u, 4096ULL, 1, 0u) == 1);
+    const uint64_t armed = until;
+    assert(armed == t0 + NUWA_CPUFREQ_UFS_COLD_BOOST_NS);
+    /* Subsequent ticks inside window do NOT snowball deadline. */
+    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0 + 200000000ULL, t0 - 1000000000ULL, 10u, 1048576ULL, 1, 0u) == 1);
+    assert(until == armed);
+    /* Display off or pressure >= 2 cancels immediately. */
+    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0 + 300000000ULL, t0 - 1000000000ULL, 10u, 1048576ULL, 1, 2u) == 0);
+    assert(until == 0ULL);
+    /* Unconditional 2 MiB burst triggers even without recent touch. */
+    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0 + 9000000000ULL, t0, 1u, 2097152ULL, 1, 0u) == 1);
+}
+
 int main(void) {
     test_cluster_util_pm();
     test_qexp_window();
     test_single_thread_busy();
+    test_bug_fixes_62();
     printf("test_nuwa_cpufreq_policy_host: PASS\n");
     return 0;
 }

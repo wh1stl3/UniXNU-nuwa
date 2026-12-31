@@ -334,6 +334,34 @@ static inline uint32_t sheng_gold_shed_update(
     return SHENG_CPU_MASK_ALL;
 }
 
+static inline uint32_t sheng_gold_shed_update_ex(
+    struct sheng_gold_shed_state *st,
+    unsigned shed_mode,
+    int ready,
+    int framing,
+    uint32_t d2_busy_pm,
+    int d2_clipped,
+    int d2_stage2_clip,
+    unsigned d1_hot_cores,
+    uint32_t pressure_level,
+    uint64_t dt_ns,
+    uint32_t d1_sum_busy)
+{
+    /* Release parked Gold cores immediately on genuine multi-core Gold demand (#62). */
+    if (d1_sum_busy >= 2200u) {
+        if (st) {
+            st->active = 0u;
+            st->stage2_clip_armed = 0u;
+            st->hold_ns = 0ull;
+            st->stage2_clip_ns = 0ull;
+            st->stage2_hold_ns = 0ull;
+        }
+        return SHENG_CPU_MASK_ALL;
+    }
+    return sheng_gold_shed_update(st, shed_mode, ready, framing, d2_busy_pm,
+                                  d2_clipped, d2_stage2_clip, d1_hot_cores, pressure_level, dt_ns);
+}
+
 /* GPU DCVS thermal ceiling state with 2 C hysteresis (Adreno 740 OPP 1..8: 220..680 MHz). */
 struct sheng_gpu_thermal_state {
     uint8_t tier;
@@ -348,7 +376,7 @@ static inline unsigned sheng_gpu_thermal_cap_level(
 {
     unsigned cap = top_level < 1u ? 1u : top_level;
     if (thermal_enabled && st) {
-        static const int32_t kTrips[3] SHENG_THERMAL_RO_CONST = {72000, 76000, 80000};
+        static const int32_t kTrips[3] SHENG_THERMAL_RO_CONST = {80000, 84000, 88000};
         static const uint8_t kTierCap[4] SHENG_THERMAL_RO_CONST = {8u, 7u, 6u, 5u};
         static const int32_t kHyst = 2000;
         unsigned tier = st->tier;
@@ -406,14 +434,22 @@ static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
     int wake_boost)
 {
     struct sheng_gpu_dcvs_decision out = {cur, 0u, down, 0};
-    if (sum_ns && (sum_busy * 100ull > sum_ns * 85ull || run_ns >= 32000000ull || display_bound)) {
+    /* Demand-gated display wake (#62, aligned with fuxi/pubglite55):
+     * ignore 0-3% idle redraws while boosting immediately on genuine non-touch frames. */
+    const int demand_for_wake = touch_boost ||
+        (sum_ns > 0ull && sum_busy * 1000ull >= sum_ns * 80ull) ||
+        (sum_busy >= 4000000ull);
+    const int eff_display_bound = display_bound && demand_for_wake;
+    if (sum_ns && (sum_busy * 100ull >= sum_ns * 65ull || run_ns >= 32000000ull || eff_display_bound)) {
         out.want = top_level;
         out.reason = 1u;
         out.down = 0u;
     } else {
-        const unsigned need_lvl = sheng_gpu_level_for_mhz(mhz_table, top_level, (need * 115ull) / 100ull);
-        if (need_lvl > cur) {
-            out.want = need_lvl;
+        const unsigned need_lvl = sheng_gpu_level_for_mhz(mhz_table, top_level, (need * 125ull) / 100ull);
+        const unsigned mid_floor = (sum_ns && sum_busy * 100ull >= sum_ns * 45ull && top_level >= 6u) ? 6u : 0u;
+        const unsigned want_up = need_lvl > mid_floor ? need_lvl : mid_floor;
+        if (want_up > cur) {
+            out.want = want_up;
             out.reason = 2u;
             out.down = 0u;
         } else if (light_active || span_active) {
@@ -444,7 +480,7 @@ static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
         out.want = top_level;
         out.reason = 5u;
         out.down = 0u;
-    } else if (wake_boost) {
+    } else if (wake_boost && demand_for_wake) {
         const uint64_t wake_mhz = (uint64_t)mhz_table[cur] * 2ull > 578ull ? (uint64_t)mhz_table[cur] * 2ull : 578ull;
         const unsigned wake = sheng_gpu_level_for_mhz(mhz_table, top_level, wake_mhz);
         if (out.want < wake) {

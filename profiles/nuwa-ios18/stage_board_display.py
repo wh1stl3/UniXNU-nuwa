@@ -191,6 +191,72 @@ def patch_nuwa_ioa2_speaker_inputs(src: Path) -> None:
     src.write_text(text)
 
 
+def patch_nuwa_gop_m6_pacing(src: Path) -> None:
+    """Apply #60 M6 120 Hz VBlank latch pacing + gop-fence-missed-global to the private
+    GopFramebuffer/NativeLegacyDisplay.cpp copy (zero edits to read-only UniXNU-upstream)."""
+    text = src.read_text()
+    if 'gopFenceMissedGlobal' in text:
+        return
+    replacements = [
+        (
+            '    bool gopSurfaceFence=false,gopDirectPipeline=false,gopFenceIrq=false,gopTimedPresent=false,timedKickDeferred=false;',
+            '    bool gopSurfaceFence=false,gopDirectPipeline=false,gopFenceIrq=false,gopTimedPresent=false,timedKickDeferred=false;\n'
+            '    bool gopFenceMissedGlobal=false;',
+        ),
+        (
+            '        if(gopVsyncPll)vsyncPllAnchor=now;\n'
+            '        if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,4u,mdp?(mdp[kCtlFlush/4]&0x3u):0u,mach_absolute_time());\n'
+            '        if(latchRequest || bootFlushPending){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}',
+            '        if(gopVsyncPll)vsyncPllAnchor=now;\n'
+            '        /* #60 M6: HW VBlank is an exact latch reference; clear stale coarse-wake flag. */\n'
+            '        latchCoarseWake=false;\n'
+            '        if(&nuwa_trace_event_export)nuwa_trace_event_export(4u,4u,mdp?(mdp[kCtlFlush/4]&0x3u):0u,mach_absolute_time());\n'
+            '        if(latchRequest || bootFlushPending){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}',
+        ),
+        (
+            '        unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));\n'
+            '        gopSurfaceFence=(sfMode!=0);',
+            '        unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));\n'
+            '        gopSurfaceFence=(sfMode!=0);\n'
+            '        unsigned missedGlobal=0;PE_parse_boot_argn("gop-fence-missed-global",&missedGlobal,sizeof(missedGlobal));\n'
+            '        gopFenceMissedGlobal=(missedGlobal!=0);',
+        ),
+        (
+            '                const bool r0=(e1SurfTarget[0]==0) || (int32_t(sfi.ring_done[0]-e1SurfTarget[0])>=0);\n'
+            '                const bool r1=(e1SurfTarget[1]==0) || (int32_t(sfi.ring_done[1]-e1SurfTarget[1])>=0);\n'
+            '                surfDone=r0 && r1;',
+            '                const bool r0=(e1SurfTarget[0]==0) || (int32_t(sfi.ring_done[0]-e1SurfTarget[0])>=0);\n'
+            '                const bool r1=(e1SurfTarget[1]==0) || (int32_t(sfi.ring_done[1]-e1SurfTarget[1])>=0);\n'
+            '                surfDone=r0 && r1;\n'
+            '                if(gopFenceMissedGlobal && (e1Flags&7u)==0 && e1SurfTarget[0]==0 && e1SurfTarget[1]==0 &&\n'
+            '                   int32_t(sfi.global_submitted-sfi.global_retired)>0)\n'
+            '                    surfDone=globalDone;',
+        ),
+        (
+            '            fenceTimer->setTimeoutUS(12000);',
+            '            fenceTimer->setTimeoutUS(8000);',
+        ),
+        (
+            '        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n'
+            '        if(latchTimer)latchTimer->cancelTimeout();',
+            '        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n'
+            '        if(gopHwVblank && &sheng_dpu_vblank_register)sheng_dpu_vblank_register(nullptr,nullptr);\n'
+            '        if(vblankWakeSource){vblankWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vblankWakeSource);OSSafeReleaseNULL(vblankWakeSource);}\n'
+            '        gopHwVblank=false;\n'
+            '        if(latchTimer)latchTimer->cancelTimeout();',
+        ),
+        (
+            '            d->vsyncPllAnchor=0;d->latchCoarseWake=false;',
+            '            d->vsyncPllAnchor=0;d->latchCoarseWake=false;d->periodEst.reset();d->measuredPeriod=0;d->lastConfirmedLatchAbs=0;',
+        ),
+    ]
+    for old, new in replacements:
+        if old not in text:
+            raise RuntimeError(f'NativeLegacyDisplay M6 anchor not found: {old[:70]!r}')
+        text = text.replace(old, new, 1)
+    src.write_text(text)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu-headers', nargs='+', required=False)
@@ -211,6 +277,10 @@ def main() -> int:
     env['NUWA_STOCK_AUDIO_DIR'] = str(BOARD_ROOT / '.cache/nuwa-stock-audio')
     env['NUWA_STOCK_SENSORS_DIR'] = str(BOARD_ROOT / '.cache/nuwa-stock-sensors/odm_extracted/config')
     sync_private_copy(UPSTREAM_ROOT / 'drivers/GopFramebuffer', ctx.tree / 'drivers/GopFramebuffer')
+    run_cmd(['python3', ctx.tree / 'scripts/apply_nuwa_dpu_fp16.py',
+             ctx.tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'],
+            cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-board-display-fp16.log')
+    patch_nuwa_gop_m6_pacing(ctx.tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp')
     sync_private_copy(UPSTREAM_ROOT / 'drivers/NativeIOA2Audio', ctx.tree / 'drivers/NativeIOA2Audio')
     patch_nuwa_ioa2_speaker_inputs(ctx.tree / 'drivers/NativeIOA2Audio/src/NativeIOA2Audio.cpp')
     sync_private_copy(UPSTREAM_ROOT / 'drivers/SoftwareAES', ctx.tree / 'drivers/SoftwareAES')

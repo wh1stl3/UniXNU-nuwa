@@ -20,12 +20,14 @@ static void test_thermal_level_slew(void) {
 	assert(nuwa_thermal_level_slew_step(1u, 0u, &pend, &cnt, &last_drop, 2300ull) == 0u);
 	/* Recovery from L4 -> L3 must step down after 500 ms cooldown. */
 	assert(nuwa_thermal_level_slew_step(4u, 3u, &pend, &cnt, &last_drop, 2900ull) == 3u);
-	/* Missing GPU reading (THERMAL_NONE) preserves previously crossed thermal tier. */
+	/* Missing GPU reading (THERMAL_NONE) preserves previously crossed thermal tier (#62: 80/84/88 C). */
 	struct sheng_gpu_thermal_state gst = {};
-	assert(sheng_gpu_thermal_cap_level(&gst, 81000, 0u, 8u, 1) == 5u);
+	assert(sheng_gpu_thermal_cap_level(&gst, 79000, 0u, 8u, 1) == 8u);
+	assert(sheng_gpu_thermal_cap_level(&gst, 89000, 0u, 8u, 1) == 5u);
 	assert(gst.tier == 3u);
 	assert(sheng_gpu_thermal_cap_level(&gst, THERMAL_NONE, 0u, 8u, 1) == 5u);
 	assert(gst.tier == 3u);
+	assert(sheng_gpu_thermal_cap_level(&gst, 75000, 4u, 8u, 1) == 1u);
 }
 
 static void test_opp_cap_slew(void) {
@@ -71,10 +73,45 @@ static void test_fuzz_invariants(void) {
 	}
 }
 
+static void test_gpu_dcvs_and_gold_shed_62(void) {
+	static const uint32_t kMhz[9] = {0u, 220u, 295u, 348u, 401u, 475u, 550u, 615u, 680u};
+	/* Demand-gated display_bound: 2% idle redraw must NOT jump to top OPP. */
+	struct sheng_gpu_dcvs_decision d = sheng_gpu_dcvs_decide(
+		kMhz, 8u, 2u, 1u, 2u, 8u, 0u, 0u,
+		320000ull, 16000000ull, 0ull, 200u, 200u, 0ull,
+		0, 1, 1, 0, 0);
+	assert(d.want == 2u);
+	/* Genuine 10% load with display_bound jumps straight to top OPP. */
+	d = sheng_gpu_dcvs_decide(
+		kMhz, 8u, 2u, 1u, 2u, 8u, 0u, 0u,
+		1600000ull, 16000000ull, 0ull, 200u, 200u, 0ull,
+		1, 1, 1, 0, 0);
+	assert(d.want == 8u && d.reason == 1u);
+	/* 65% busy jumps to top OPP (was 85%). */
+	d = sheng_gpu_dcvs_decide(
+		kMhz, 8u, 4u, 1u, 2u, 8u, 0u, 0u,
+		10400000ull, 16000000ull, 0ull, 400u, 400u, 0ull,
+		1, 1, 0, 0, 0);
+	assert(d.want == 8u && d.reason == 1u);
+	/* 45% mid/high load lifts at least to L6. */
+	d = sheng_gpu_dcvs_decide(
+		kMhz, 8u, 2u, 1u, 2u, 8u, 0u, 0u,
+		7200000ull, 16000000ull, 0ull, 300u, 300u, 0ull,
+		1, 1, 0, 0, 0);
+	assert(d.want >= 6u);
+	/* gold_shed_update_ex auto-releases parked Gold cores when d1_sum_busy >= 2200. */
+	struct sheng_gold_shed_state gs = {};
+	uint32_t mask = sheng_gold_shed_update_ex(&gs, 1u, 1, 1, 800u, 1, 0, 1u, 0u, 16000000ull, 900u);
+	assert(mask == SHENG_CPU_MASK_SHED_A710_1 && gs.active == 1u);
+	mask = sheng_gold_shed_update_ex(&gs, 1u, 1, 1, 800u, 1, 0, 3u, 0u, 16000000ull, 2200u);
+	assert(mask == SHENG_CPU_MASK_ALL && gs.active == 0u);
+}
+
 int main(void) {
 	test_thermal_level_slew();
 	test_opp_cap_slew();
 	test_gpu_span_record();
+	test_gpu_dcvs_and_gold_shed_62();
 	test_fuzz_invariants();
 	printf("test_nuwa_perf_thermal_policy_host: PASS\n");
 	return 0;

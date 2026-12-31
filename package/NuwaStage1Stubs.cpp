@@ -100,7 +100,7 @@ void sheng_dpu_vblank_arm(bool) {}
 uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
 int sheng_dpu_vblank_register(void (*)(void *), void *) { return -1; }
 #endif
-void sheng_gpu_note_display_wait(void) {}
+/* sheng_gpu_note_display_wait() is implemented in GpuPowerProbe.cpp (#62). */
 void sheng_usb_probe(void) {}
 // ArmCpu 13a27d4 weak_import: nuwa has no external display output.
 volatile uint32_t native_external_display_active = 0;

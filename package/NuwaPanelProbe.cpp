@@ -590,7 +590,10 @@ static int syncEm16Locked(volatile uint32_t *dsi, uint32_t clamped) {
         }
         return rc;
     }
-    const int wantEm16 = (clamped <= 325u) ? 1 : 0;
+    /* #60 M6: hysteresis matching NuwaEmCycleDebounce.h (enter <= 325, exit >= 336). */
+    const int wantEm16 = (gEm16State < 0)
+        ? ((clamped <= 328u) ? 1 : 0)
+        : (gEm16State ? ((clamped < 336u) ? 1 : 0) : ((clamped <= 325u) ? 1 : 0));
     if (wantEm16 != gEm16State) {
         nuwa_panel::DcsCmd emCmds[12];
         nuwa_panel::buildEm16PulseCmds(wantEm16 == 1, clamped, emCmds);

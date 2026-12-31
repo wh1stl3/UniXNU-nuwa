@@ -125,7 +125,8 @@ static void test_work_interval_and_cpufreq(void)
     assert(!nuwa_wi_is_overrun(2000ULL, 2100ULL, 1000ULL));
 
     assert(NUWA_CPUFREQ_TOUCH_BOOST_MS == 500u);
-    assert(NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT == 65u);
+    assert(NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT == 50u);
+    assert(NUWA_CPUFREQ_COOLDOWN_NS == 250000000ULL);
     assert(NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS == 200000000ULL);
     assert(nuwa_cpufreq_wi_boost_active(0, 1, 1) == 0);
     assert(nuwa_cpufreq_wi_boost_active(1, 0, 0) == 0);

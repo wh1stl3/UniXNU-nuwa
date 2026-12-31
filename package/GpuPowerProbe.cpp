@@ -2339,6 +2339,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     if (activeMin < 1) activeMin = 1;
     if (activeMin > kGpuTop) activeMin = kGpuTop;
     const bool displayTop = bootArg("gpu-dcvs-display-top", 0) != 0;
+    const bool displayWake = bootArg("gpu-dcvs-display-wake", 1) != 0;
     const bool thermalCapEn = bootArg("gpu-dcvs-thermal", 1) != 0;
     const int hurrySpeedEn = bootArg("gpu-hurry-speed", 1) != 0 ? 1 : 0;
     NuwaGpuHurryState hurryState = {};
@@ -2512,7 +2513,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (lastFlipAbs && t >= lastFlipAbs) absolutetime_to_nanoseconds(t - lastFlipAbs, &flipAgeNs);
         const uint64_t bestDispAgeNs = dispAgeNs < flipAgeNs ? dispAgeNs : flipAgeNs;
         const bool lightActive = dispOn && (sumBusy * 100 >= sumNs * 5);
-        const bool displayBound = displayTop && lightActive && bestDispAgeNs <= 250000000ull;
+        const bool displayBound = (displayTop || (displayWake && dispOn && slewThermLevel < 2u)) &&
+                                  active && bestDispAgeNs <= NUWA_PWR_IFPC_LIGHT_DISP_NS;
         const unsigned activeFloor = floor > activeMin ? floor : activeMin;
         uint64_t quiet = 0;
         if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);
@@ -2611,12 +2613,12 @@ void gpuDcvsThread(void *, wait_result_t) {
             const uint32_t vSess = (&vt_host_sessions) ? __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED) : 0u;
             const uint32_t vFrames = (&vt_host_frames_out) ? __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED) : 0u;
             const uint32_t videoActive = dispOn ? nuwa_video_active_step(&sGpuVidTrk, vSess, vFrames, gNowNs) : 0u;
+            /* #62 Bug 4: use NuwaPowerOptPolicy.h 250 ms constant (drop hardcoded 1.2s IFPC blocker). */
             const bool interactiveGpu = nuwa_pwr_gpu_interactive(
                 active ? 1u : 0u, dispOn ? 1u : 0u,
                 (t < touchEnd || t < wakeEnd) ? 1u : 0u,
                 cur, busyPm, lightActive ? 1u : 0u, videoActive,
-                bestDispAgeNs) != 0u ||
-                (dispOn && !videoActive && bestDispAgeNs <= 1200000000ull);
+                bestDispAgeNs) != 0u;
             if (!interactiveGpu && cur <= SHENG_GPU_IFPC_LIGHT_MAX_LEVEL && busyPm < SHENG_GPU_IFPC_LIGHT_BUSY_PM) {
                 lightNs += ns;
             } else {
@@ -3049,6 +3051,10 @@ extern "C" void nuwa_gpu_dcvs_wake(void) {
         __atomic_fetch_add(&gGpuDcvsWakeSeq, 1u, __ATOMIC_RELEASE);
         thread_wakeup((event_t)&gGpuDcvsWakeSeq);
     }
+}
+
+extern "C" void sheng_gpu_note_display_wait(void) {
+    nuwa_gpu_dcvs_wake();
 }
 
 extern "C" void sheng_gpu_power_probe(void) {

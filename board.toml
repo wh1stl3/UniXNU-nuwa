@@ -116,42 +116,18 @@ trust_cache_sha256 = []
 # 其余 EfiConventionalMemory 由 nuwa-window-outside-memory-adoption.patch 2 MiB 批量动态采纳。
 dram_size = "0x100000000"
 kernel_args = [
+  # Mandatory command-line arguments (<= 220 B soft budget, < 608 B hard limit):
+  # - Early XNU / packaging guards: wdt=-1, -no_slto_panic, native-ufs-root=1, pmgr=2
+  # - Userspace sysctlbyname("kern.bootargs") readers (NativeAdrenoMetalV2.mm): vsync=121, ca-triple-buffer=1, ca-free-wakeup=1
+  # All other PE_parse_boot_argn() integer switches live in package/BootWatchdogPolicy.c PE_builtin_boot_args[]
+  # (see docs/boot-args-maintenance.md).
   "wdt=-1",
-  "kt_fixed_zones=120",
   "-no_slto_panic",
-  "use_contiguous_hint=0",
-  "native-source-storage=1",
   "native-ufs-root=1",
   "pmgr=2",
-  "offline-mobile-graphics-load=1",
-  "offline-legacy-register=1",
-  "offline-legacy-gop=1",
-  "offline-legacy-phase=4",
-  "offline-legacy-pm=1",
-  "offline-legacy-validate=1",
-  "offline-legacy-transfer=1",
-  "offline-legacy-cpu-present=1",
-  "aks=1",
-  "smp=1",
-  "armcpu-spi-ipi=1",
-  "armcpu-self-ipi=1",
-  "armcpu-idle-latency-us=12",
-  "data-persist=2",
-  "disable-watchdogd=1",
   "vsync=121",
-  "vsync-fixed=1",
-  "fb-logical-w=1284",
-  "fb-logical-h=2856",
-  "dpu-scanout=2",
-  # NativeAdrenoMetalV2.mm (userspace) reads these via sysctlbyname("kern.bootargs"),
-  # so they must stay on the command line. Total BOOT_ARGS = 524 B (<= 540 B target, < 608 B limit).
   "ca-triple-buffer=1",
   "ca-free-wakeup=1",
-  "camera=1",
-  "sensors=2",
-  "baseband=1",
-  "bb-glink=1",
-  "gpu-owned-coherent=1",
 ]
 # Boot-menu Tools entry (id = "tools", action = "tools") for reading the firmware's exported log.
 tools = true
@@ -207,6 +183,8 @@ persistent_data = true
 [adt.defaults.u32]
 # SM8550 无 Apple PMGR/SEP：声明虚拟平台（AMFI 走 AVP 分支，跳过等待 ApplePMGRNub 的 PMGRAON latch），
 # 关闭 CPU 空闲睡眠，并抬高 xsmall CONFIG_VNODES=1024 的 vnode 上限。与 sheng/fuxi/pubglite55-UniXNU-nuwa 一致。
+# 注意：ADT /defaults 仅被 PE_get_default()/IODTGetDefault() 读取；纯 PE_parse_boot_argn() 开关统一放
+# package/BootWatchdogPolicy.c 的 PE_builtin_boot_args[]（详见 docs/boot-args-maintenance.md）。
 "vmm-present" = 1
 "sleep-disabled" = 1
 "kern.maxvnodes" = 78848

@@ -10,6 +10,7 @@ from stage_common import (  # noqa: E402
     UPSTREAM_ROOT, assemble_tree, build_env, make_ctx, run_cmd, sha256_file, sync_private_copy,
 )
 from stage_hid_patch import prepare_sheng_hid_input  # noqa: E402
+from stage_board_display import patch_nuwa_gop_m6_pacing  # noqa: E402
 from net_log_objects import rebuild_net_log_objects  # noqa: E402
 
 
@@ -56,6 +57,7 @@ def main() -> int:
     run_cmd(['python3', ctx.tree / 'scripts/apply_nuwa_dpu_fp16.py',
              str(ctx.tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp')],
             cwd=ctx.tree, env=env, log_file=ctx.logs / 'bk-link-dpu-fp16-patch.log')
+    patch_nuwa_gop_m6_pacing(ctx.tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp')
 
     obj_dir = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     noctf = obj_dir / 'mach.development.bcm2837.unstripped.noctf'

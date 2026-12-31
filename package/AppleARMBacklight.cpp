@@ -31,6 +31,7 @@
 #include "LidClamshell.h"
 #include "NuwaWakeRampPolicy.h"
 #include "NuwaBacklightCurve.h"
+#include "NuwaEmCycleDebounce.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -111,6 +112,8 @@ void panelDsiWorker(void *, wait_result_t) {
     uint32_t sentLevel = 0xffffffffu;
     struct nuwa_wake_ramp ramp;
     nuwa_wake_ramp_init(&ramp);
+    int em16Shadow = -1;
+    uint64_t em16DwellUntilMs = 0ull;
     uint64_t preWakeAtMs = 0ull;
     for (;;) {
         const uint32_t curSeq = __atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE);
@@ -120,6 +123,8 @@ void panelDsiWorker(void *, wait_result_t) {
         if (sleepReq && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && &nuwa_panel_sleep) {
             (void)nuwa_panel_sleep(true);
             nuwa_wake_ramp_on_panel_sleep(&ramp);
+            em16Shadow = -1;
+            em16DwellUntilMs = 0ull;
             preWakeAtMs = 0ull;
             sentLevel = 0u;
             continue;
@@ -141,6 +146,8 @@ void panelDsiWorker(void *, wait_result_t) {
             (nowMs >= preWakeAtMs) && (nowMs - preWakeAtMs) >= 2000ull && &nuwa_panel_sleep) {
             (void)nuwa_panel_sleep(true);
             nuwa_wake_ramp_on_panel_sleep(&ramp);
+            em16Shadow = -1;
+            em16DwellUntilMs = 0ull;
             preWakeAtMs = 0ull;
             sentLevel = 0u;
             continue;
@@ -178,10 +185,17 @@ void panelDsiWorker(void *, wait_result_t) {
         nowMs = panelNowMs();
         uint32_t nextDelayMs = 0u;
         if (panelReady) {
-            const uint32_t stepLevel = nuwa_wake_ramp_step(&ramp, want, nowMs, &nextDelayMs);
+            uint32_t stepLevel = nuwa_wake_ramp_step(&ramp, want, nowMs, &nextDelayMs);
+            /* #60 M6: 2 s EM-cycle debounce around DBV 325..336 (~80 nits) to avoid DSI lock stalls. */
+            stepLevel = nuwa_em16_debounced_target(stepLevel, em16Shadow, nowMs, em16DwellUntilMs);
             if (stepLevel != sentLevel) {
                 if (nuwa_panel_level && nuwa_panel_level(stepLevel) == 0) {
                     sentLevel = stepLevel;
+                    const int nextShadow = nuwa_em16_shadow_after_send(em16Shadow, stepLevel);
+                    if (em16Shadow >= 0 && nextShadow != em16Shadow) {
+                        em16DwellUntilMs = nowMs + NUWA_EM16_MIN_DWELL_MS;
+                    }
+                    em16Shadow = nextShadow;
                     native_backlight_stats[2] = (int32_t)stepLevel;
                     native_backlight_stats[15] = native_backlight_stats[15] + 1;
                 } else {

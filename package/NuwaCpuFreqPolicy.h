@@ -9,12 +9,20 @@
 
 /* Active touch/scroll floor & cooldown windows (eliminates 64 ms transient frequency dips). */
 #define NUWA_CPUFREQ_TOUCH_FLOOR_PCT     75u
-#define NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT  65u
+#define NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT  50u
 #define NUWA_CPUFREQ_TOUCH_BOOST_MS      500u          /* 500 ms touch boost window (#43) */
-#define NUWA_CPUFREQ_COOLDOWN_NS         600000000ULL  /* >= 600 ms post-touch cooldown for scroll inertia */
+#define NUWA_CPUFREQ_COOLDOWN_NS         250000000ULL  /* tightened 250 ms post-touch cooldown (#62) */
 #define NUWA_CPUFREQ_FRAME_IDLE_NS       250000000ULL  /* >= 250 ms without display flips before quiet idle */
 #define NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS 200000000ULL  /* hold OPP >= 200 ms while display is actively flipping */
 #define NUWA_CPUFREQ_IDLE_DOWN_HOLD_NS   64000000ULL   /* fast step-down only once screen is genuinely static */
+#define NUWA_CPUFREQ_RAMP_TOP_PM         700u          /* >= 70% busy jumps straight to non-turbo max (#62) */
+#define NUWA_CPUFREQ_RAMP_SCALE_PCT      150u          /* 1.50x utilization headroom (#62) */
+#define NUWA_CPUFREQ_D0_HID_FLOOR_PCT    75u           /* desktop HID burst lifts A510 (d0) to 75% (#62) */
+#define NUWA_CPUFREQ_UFS_COLD_BOOST_NS   800000000ULL  /* 800 ms short cold-start boost on UFS reads (#62) */
+#define NUWA_CPUFREQ_UFS_TOUCH_WIN_NS    3000000000ULL /* 3 s post-touch window for UFS cold-start boost */
+#define NUWA_CPUFREQ_UFS_COLD_MIN_READS  4ULL
+#define NUWA_CPUFREQ_UFS_COLD_MIN_BYTES  262144ULL     /* 256 KiB with recent touch */
+#define NUWA_CPUFREQ_UFS_COLD_BURST_B    2097152ULL    /* 2 MiB unconditional burst */
 
 /* Distinguish genuine heavy rendering from light 10-60 Hz animations/spinners/cursors
  * so low-utilization static frames do not pin Gold/Prime/L3 clocks. */
@@ -48,8 +56,8 @@ static inline int nuwa_cpufreq_quiet_idle(
 
 /* Compute per-domain minimum frequency floor (% of domain non-turbo max):
  * - d0 (A510): 0% (purely utilization-driven, sheds power first under thermal pressure)
- * - d1/d2: >= 75% on touch boost, 50%/100% on heavy_framing (never cliff-cut at 75 C),
- *   >= 50% during >= 200 ms post-touch cooldown. */
+ * - d1/d2: >= 75% on touch boost, 50% on heavy_framing (never overwrites CpuFreqProbe's
+ *   90%/82% relaxed Prime floor to 100%, #62), >= 50% during 250 ms post-touch cooldown. */
 static inline uint32_t nuwa_cpufreq_domain_floor_pct(
     unsigned domain,
     int heavy_framing,
@@ -60,7 +68,7 @@ static inline uint32_t nuwa_cpufreq_domain_floor_pct(
     if (domain == 0u) return 0u;
     uint32_t pct = 0u;
     if (heavy_framing) {
-        pct = (domain == 2u) ? 100u : 50u;
+        pct = 50u;
     }
     if (boost) {
         if (pct < NUWA_CPUFREQ_TOUCH_FLOOR_PCT) pct = NUWA_CPUFREQ_TOUCH_FLOOR_PCT;
@@ -68,6 +76,61 @@ static inline uint32_t nuwa_cpufreq_domain_floor_pct(
         if (pct < NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT) pct = NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT;
     }
     return pct;
+}
+
+/* SM8550 ACV perfmode vote: only Tier 2 (68.8 GB/s) requests ACV=8; Tier 1 stays 0 (#62). */
+static inline uint32_t nuwa_cpufreq_acv_vote(uint32_t tier)
+{
+    return (tier >= 2u) ? 8u : 0u;
+}
+
+/* CPU ramp target frequency (kHz): >= 70% busy returns UINT32_MAX (non-turbo max);
+ * otherwise 1.50x proportional headroom (#62). */
+static inline uint32_t nuwa_cpufreq_ramp_need_khz(uint32_t cur_khz, uint32_t busy_pm)
+{
+    if (busy_pm >= NUWA_CPUFREQ_RAMP_TOP_PM) return 0xffffffffu;
+    const uint64_t need = ((uint64_t)cur_khz * (uint64_t)busy_pm * (uint64_t)NUWA_CPUFREQ_RAMP_SCALE_PCT) / 100000ULL;
+    return (need > 0xffffffffULL) ? 0xffffffffu : (uint32_t)need;
+}
+
+/* Desktop HID burst floor for d0 (A510, independent VDD_APC0 rail): 75% during
+ * non-heavy desktop touch so synchronous XPC daemons do not stall clicks (#62). */
+static inline uint32_t nuwa_cpufreq_d0_hid_floor_pct(
+    int enabled,
+    int boost,
+    int display_on,
+    int heavy_framing,
+    uint32_t pressure_level)
+{
+    if (!enabled || !boost || !display_on || heavy_framing || pressure_level != 0u) return 0u;
+    return NUWA_CPUFREQ_D0_HID_FLOOR_PCT;
+}
+
+/* Non-snowballing UFS read-triggered short cold-start boost (#62, adapted from enuma).
+ * Returns 1 while cold-start boost is active. */
+static inline int nuwa_cpufreq_ufs_cold_boost_step(
+    uint64_t *until_ns,
+    uint64_t now_ns,
+    uint64_t last_touch_ns,
+    uint64_t read_delta,
+    uint64_t byte_delta,
+    int display_on,
+    uint32_t pressure_level)
+{
+    if (!until_ns) return 0;
+    if (!display_on || pressure_level >= 2u) {
+        *until_ns = 0ULL;
+        return 0;
+    }
+    const int recent_touch = (last_touch_ns != 0ULL && now_ns >= last_touch_ns &&
+                              (now_ns - last_touch_ns) <= NUWA_CPUFREQ_UFS_TOUCH_WIN_NS);
+    const int trigger = (recent_touch && (read_delta >= NUWA_CPUFREQ_UFS_COLD_MIN_READS ||
+                                          byte_delta >= NUWA_CPUFREQ_UFS_COLD_MIN_BYTES)) ||
+                        (byte_delta >= NUWA_CPUFREQ_UFS_COLD_BURST_B);
+    if (trigger && now_ns >= *until_ns) {
+        *until_ns = now_ns + NUWA_CPUFREQ_UFS_COLD_BOOST_NS;
+    }
+    return (*until_ns != 0ULL && now_ns < *until_ns) ? 1 : 0;
 }
 
 /* Down-step hold window: hold OPPs >= 200 ms while display is actively flipping or boosted,

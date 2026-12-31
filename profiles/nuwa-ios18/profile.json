@@ -854,6 +854,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaEmCycleDebounce.h",
+          "kind": "source"
+        },
+        {
           "path": "package/power/NuwaPowerOptPolicy.h",
           "kind": "source"
         },
@@ -1381,6 +1385,10 @@
         },
         {
           "path": "profiles/nuwa-ios18/stage_kernel_link.py",
+          "kind": "source"
+        },
+        {
+          "path": "profiles/nuwa-ios18/stage_board_display.py",
           "kind": "source"
         },
         {

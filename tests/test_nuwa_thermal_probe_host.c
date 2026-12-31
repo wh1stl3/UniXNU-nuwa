@@ -60,6 +60,20 @@ int main(void) {
     (void)thermal_level_step_multi(&tls, &ext, cool_groups, 1, 3u, &in1);
     assert(ext.sleeping == 0u);
 
+    /* #62 Bug 7: pubglite55-aligned CPU (80/86/100 C), GPU (76/82/100 C), and BmThermalLevel exclusion */
+    assert(thermal_level_cpu_trips[0].mc == 80000 && thermal_level_cpu_trips[1].mc == 86000 && thermal_level_cpu_trips[2].mc == 100000);
+    assert(thermal_level_gpu_trips[0].mc == 76000 && thermal_level_gpu_trips[1].mc == 82000 && thermal_level_gpu_trips[2].mc == 100000);
+    thermal_level_init(&tls);
+    thermal_level_ext_init(&ext);
+    struct thermal_level_ext_input chg_hot = { 35000, 15, 2000000000ull };
+    assert(thermal_level_step_multi(&tls, &ext, cool_groups, 1, 4u, &chg_hot) == THERMAL_LEVEL_NOMINAL);
+    assert(ext.reading[THERMAL_LEVEL_EXT_CHG] == 15);
+    /* Battery 47 C critical redline still triggers SLEEPING after hold */
+    struct thermal_level_ext_input bat_crit = { 47500, 0, 3000000000ull };
+    (void)thermal_level_step_multi(&tls, &ext, cool_groups, 1, 5u, &bat_crit);
+    bat_crit.now_ns += THERMAL_LEVEL_CRIT_HOLD_NS + 1ull;
+    assert(thermal_level_step_multi(&tls, &ext, cool_groups, 1, 6u, &bat_crit) == THERMAL_LEVEL_SLEEPING);
+
     printf("PASS test_nuwa_thermal_probe_host\n");
     return 0;
 }
