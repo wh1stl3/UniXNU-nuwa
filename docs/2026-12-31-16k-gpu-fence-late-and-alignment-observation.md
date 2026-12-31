@@ -29,15 +29,16 @@
 - **`#60 D2`（保留）**：`air_cache.cpp`、`NativeMetalPsoCache.hpp`、`NativeAdrenoMetalV2.mm` 共享缓存目录/文件创建权限由 `0755`/`0644` 升为 `0777`/`0666`（支持跨 UID 守护进程回写）。
 - 最终 `16K` 重签产物：`NativeAdrenoMetal` `CDHash=e9c0fb171a126e9e9993489110fac82ecd4a09d6`（PAC rewrite `506 blr, 105 br, 0 x30 left`），`gpuaddon.bin` `23,733,688 B`（`air-cache.nmpack=26,234,765 B`，`entries=40`，`mach_o_cdhashes=13`），`vendor_boot_ios18_16k_d1_d8_align_d2.img` `100,663,296 B`（`SHA-256=1383834231413b44a4be7ebddd6c9b30669381c3cb885da16959453ebf6600d3`）。
 
-## 2. 五方凉态 4 轨 `NUWABIN1 REPEAT` A/B 对比（`M1`、`0039` 与 `A740 HW VSC` 隔离实证）
+## 2. 六方凉态 4 轨 `NUWABIN1 REPEAT` A/B 对比（`M1`、`0039` 与 `A740 HW VSC` 隔离实证）
 
-| 轨道 | `0008_gmem` (`M1=NO`) | `m1_d1_d8_align` (`+M1`, 无 `0039`) | `d1_d8_align_d2` (`M1=NO`) | `m1_0039` (`+M1+0039`) | **`a740_vsc` (`+M1+0039+VSC`)** |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `HOME_SWIPE10X` | `115.72 fps` / `slow=41` | `111.50 fps` / `slow=52` | `115.06 fps` / `slow=45` | `115.39 fps` / `slow=38` | **`116.27 fps` / `1x=96.1%` / `slow=39`** |
-| `CC_SWIPE` | `114.22 fps` / `slow=19` | `105.32 fps` / `slow=38` | **`117.57 fps` / `1x=97.6%` / `slow=19`** | `107.40 fps` / `slow=52` | `111.24 fps` / `1x=95.1%` / `slow=33` |
-| `TODAY_VIEW` | **`104.42 fps` / `slow=35`** | `84.65 fps` / `slow=119` | `101.59 fps` / `slow=49` | `99.80 fps` / `slow=54` | `99.32 fps` / `1x=87.7%` / `slow=60` |
-| `APP_LIBRARY` | **`104.32 fps` / `slow=47`** | `80.28 fps` / `slow=121` | `103.42 fps` / `slow=48` | `103.94 fps` / `slow=46` | `99.10 fps` / `1x=80.0%` / `slow=63` |
-| `PROF_GPU busy/tot` | `12.41s / 251.7s` | `16.27s / 168.4s` | **`11.38s / 185.89s`** | `16.00s / 243.22s` | `16.42s / 247.83s` |
+| 轨道 | `0008_gmem` (`M1=NO`) | `m1_d1_d8_align` (`+M1`, 无 `0039`) | `d1_d8_align_d2` (`M1=NO`) | `m1_0039` (`+M1+0039`) | `a740_vsc` (`+M1+0039+VSC`) | **`a740_vsc_nom1` (`M1=NO+0039+VSC`)** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `HOME_SWIPE10X` | `115.72 / slow=41` | `111.50 / slow=52` | `115.06 / slow=45` | `115.39 / slow=38` | **`116.27 / slow=39`** | `115.59 / 1x=96.4% / slow=37` |
+| `CC_SWIPE` | `114.22 / slow=19` | `105.32 / slow=38` | **`117.57 / slow=19`** | `107.40 / slow=52` | `111.24 / slow=33` | `113.61 / 1x=97.6% / slow=15` |
+| `TODAY_VIEW` | **`104.42 / slow=35`** | `84.65 / slow=119` | `101.59 / slow=49` | `99.80 / slow=54` | `99.32 / slow=60` | `101.42 / 1x=92.0% / slow=40` |
+| `APP_LIBRARY` | **`104.32 / slow=47`** | `80.28 / slow=121` | `103.42 / slow=48` | `103.94 / slow=46` | `99.10 / slow=63` | `102.27 / 1x=84.6% / slow=51` |
+| 四轨慢帧合计 | `142` | `330` | `161` | `190` | `195` | **`143`** |
+| `PROF_GPU busy/tot` | `12.41s / 251.7s` | `16.27s / 168.4s` | **`11.38s / 185.89s (6.12%)`** | `16.00s / 243.22s (6.58%)` | `16.42s / 247.83s (6.63%)` | `14.79s / 239.21s (6.18%)` |
 
 - **`0039` + `linear_fb_transient_extras`（`mac-mini` `emitter.cpp`，`CDHash=8b6e8bbe869ac4b87f62543941b3320596363eaa`，镜像 `.cache/vendor_boot_ios18_16k_m1_0039.img` `100,663,296 B`，`SHA-256=57703c283ab7b3cd1b8eeba7a16707d9846fd2cc8e56075a369d5f18e93d7ea0`）实证**：
   - 4 屏（主屏 / 负一屏小组件 / 控制中心 / App 资源库）目视清晰无花屏无伪影，`ADDN fail=0`、`CPUW idle latency us=12`、`IFPC reg=61`、`METAL_CACHE_DENY_KLOG_HITS=0`、`LAST_HANG none`、`crashes=0`。
@@ -48,13 +49,18 @@
   - **`HOME_SWIPE10X` 创新高 `116.27 fps`**（`p99=16.53ms`, `max=33.04ms`, `slow=39`；`seg 4/6/8/10 = 121.1 fps / 100% 1x`）；`CC_SWIPE` 较 `m1_0039` 恢复 **`+3.84 fps`**（`107.40 → 111.24 fps`, `slow: 52 → 33`）。
   - 对比 `d1_d8_align_d2`（`M1=NO`）：`a740_vsc` 在 `HOME_SWIPE10X` 领先 `+1.21 fps`，但 `CC_SWIPE`（`111.24 vs 117.57`）、`TODAY_VIEW`（`99.32 vs 101.59`）、`APP_LIBRARY`（`99.10 vs 103.42`）及 `PROF_GPU busy/tot`（`16.42s/247.83s` vs `11.38s/185.89s`）仍不如 `M1=NO` 方案。在 `color[0]` 仍为线性 `1284×2856` 的前提下，启用 `M1`（`supportsMemorylessRenderTargets = YES`）带来的额外 binning / `tile_load` / `tile_store` 开销抵消了省下的第二附件访存带宽。
 
+- **`a740_vsc_nom1` 纯对照（`M1=NO` + `0039` + `A740 HW VSC` + `FB-fetch VSC` + `pass_draw_count <= 64u` + `D2`，`CDHash=68dcdf233dcebe824c3b34ff4c291877a2a566d8`，镜像 `.cache/vendor_boot_ios18_16k_a740_vsc_nom1.img` `100,663,296 B`，`SHA-256=4b8ca99ef395633ebb173fbc22cd41f851aa4965c62d190cbc09afe1ed94ac0a`）实证**：
+  - 4 屏目视清晰无花屏无色偏，`GPU5 f0`，`ADDN files=40 wr=0 same=40 fail=0 err=0`，`METAL_CACHE_DENY_KLOG_HITS=0`，`IFPC fail=1 ito=0 reg=61`，`LAST_HANG none`。
+  - **直接实证 `M1`（`supportsMemorylessRenderTargets=YES`）是此前性能与功耗回退的主因**：保持 `0039+VSC` 完全不变仅关掉 `M1` 后，`CC_SWIPE` `slow: 33 → 15`（`111.24 → 113.61 fps`）、`TODAY_VIEW` `slow: 60 → 40`（`99.32 → 101.42 fps`）、`APP_LIBRARY` `slow: 63 → 51`（`99.10 → 102.27 fps`, `REPEAT max=24.84ms`）、`HOME_SWIPE10X` `slow: 39 → 37`（`115.59 fps`）、`PROF_GPU busy/tot` 由 `6.63%` 降至 `6.18%`。
+  - **对比 `d1_d8_align_d2`（同为 `M1=NO`）**：`a740_vsc_nom1` 将 4 轨总慢帧从 **`161` 压至 `143`**（其中 `HOME 37 vs 45`、`CC 15 vs 19`、`TODAY 40 vs 49` 三轨创或追平新低），`d1_d8_align_d2` 在平均帧率上略高（`CC 117.57 vs 113.61`、`APP_LIB 103.42 vs 102.27`）。两者 `vendor_boot` 均已暂存于 `.cache/`。
+
 ## 3. 最终实机安全与门禁状态
 
-- `slot b` 当前运行 `vendor_boot_ios18_16k_a740_vsc.img`（`21.4s` 上线 `COM5`；如需最高综合帧率与最低 GPU 占用可随时回刷已暂存的 `vendor_boot_ios18_16k_d1_d8_align_d2.img`）：
-  - `ADDN files=40 wr=1 same=39 fail=0 err=0`、`MEM max=10154MB out=0MB ref=0 pg=16384/16384/16384`
-  - `CPUW idle latency us=12`、`IFPC req=1 st=2 gx=0x0 off=1164 on=12830 fw=4 ret=53 fail=4 ito=0 reg=61`
-  - `DPU9 reg=1 hbb=16 uerr=0 mix=0x102`、`GPU5 S MapsP1 x23096 c23089 f0`
+- `slot b` 当前运行 `vendor_boot_ios18_16k_a740_vsc_nom1.img`（`21.2s` 上线 `COM5`；已暂存 `vendor_boot_ios18_16k_d1_d8_align_d2.img` 供随时切换）：
+  - `ADDN files=40 wr=0 same=40 fail=0 err=0`、`MEM max=10154MB out=0MB ref=0 pg=16384/16384/16384`
+  - `CPUW idle latency us=12`、`IFPC req=1 st=2 gx=0x0 off=934 on=13057 fw=6 ret=78 fail=1 ito=0 reg=61`
+  - `DPU9 reg=1 hbb=16 uerr=0 mix=0x102`、`GPU5 S MapsP1 x26971 c26962 f0`
   - `DATA st=2 er=0`、`WIFI st=17 err=0`、`BT st=2`、`AUDIO st=60`、`ACM st=1 kb=1/2 pw=0`
-  - `SLEEP st=1 phase=1 entries=1 asleep_ms=377`、`LAST_HANG none`、`crashes=0`
-  - 测后静置：`BAT 100% / 4468 mV / ma=0`、`THERM cpu=49.9C gpu=49.9C ddr=49.7C`。
+  - `LAST_HANG none`、`METAL_CACHE_DENY_KLOG_HITS=0`
+  - 测后静置：`BAT 100% / 4468 mV / ma=0`、`THERM cpu=49.5C gpu=49.1C ddr=49.7C`。
 - 临时媒体清理：`scratch/` 下全部 `.jpg`/`.mp4` 已清空（`REMAINING=0`）。
