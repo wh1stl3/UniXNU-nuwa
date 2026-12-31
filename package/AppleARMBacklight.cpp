@@ -135,6 +135,7 @@ void panelDsiWorker(void *, wait_result_t) {
                 sentLevel = 0u;
                 nuwa_wake_ramp_on_panel_wake(&ramp, panelNowMs());
                 preWakeAtMs = panelNowMs();
+                if (nuwa_sleep_watchdog_panel_awake) nuwa_sleep_watchdog_panel_awake();
             }
             continue;
         }
@@ -175,6 +176,7 @@ void panelDsiWorker(void *, wait_result_t) {
                 wakeRetryCount = 0u;
                 nuwa_wake_ramp_on_panel_wake(&ramp, panelNowMs());
                 preWakeAtMs = 0ull;
+                if (nuwa_sleep_watchdog_panel_awake) nuwa_sleep_watchdog_panel_awake();
             } else {
                 panelReady = false;
                 if (wakeRetryCount < 10u) ++wakeRetryCount;

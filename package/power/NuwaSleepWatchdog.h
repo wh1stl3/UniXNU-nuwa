@@ -58,4 +58,11 @@ static inline int nuwa_sleep_wdg_should_ping(const NuwaSleepWdgState *s, uint64_
     return 1;
 }
 
+/* Poll sleep interval for NuwaUsbDebug main loop (#28): never sleep 150 ms while an
+ * injected button/touch gesture (e.g. 100 ms key power) is still pending release. */
+static inline uint32_t nuwa_usb_poll_sleep_ms(uint32_t cfg_dtr, uint32_t inject_active, uint32_t panel_sleeping) {
+    if (cfg_dtr || inject_active) return 4u;
+    return panel_sleeping ? 150u : 20u;
+}
+
 #endif /* NUWA_SLEEP_WATCHDOG_H */

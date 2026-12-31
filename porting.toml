@@ -536,10 +536,10 @@ paths = ["package/baseband/**", "package/nuwa-usb-debug/NuwaUsbDebug.cpp", "test
 inputs = ["SM8550 SDX70 modem read-only FAT16 & reserved-memory map"]
 configuration = ["baseband=0 default off (opt-in baseband=1)", "RAM-only RMTFS write sink", "strict IMEI/ICCID/IMSI redaction"]
 procedure = ["Run host ASan+UBSan baseband phase 1 test; verify baseband=0 BB off on device"]
-findings = ["Phase 1 read-only transport, QMI DMS/UIM/NAS decoders, and PII redaction landed with baseband=0 default verified (BB off, crashes=0, zero regression). Opt-in baseband=1 triggered TZ reset at MP_ASSIGN SMC call and reverted safely to baseband=0."]
-completion = ["TEST_NUWA_BASEBAND_PHASE1 PASS; baseband=0 BB off verified on slot b."]
-limits = ["baseband=1 live bringup blocked at MP_ASSIGN x5 ext-arg / cx.lvl+mss.lvl proxy rail voting (#22)."]
-next_action = ["Fix MP_ASSIGN x5/rail-vote handshake and wire SMEM 478/479/480 GLINK IPCRTR before re-testing baseband=1 (#22)."]
+findings = ["Phase 1 read-only transport, QMI DMS/UIM/NAS decoders, and PII redaction landed with baseband=0 default verified (BB off, crashes=0, zero regression). 2026-12-31 Phase 2: added redacted DMS operating-mode history (dmsh), UIM card/app telemetry, and pure-C11 on-demand QMI LOC GNSS lease FSM (NuwaBasebandLoc.h) with COM5 gnss start/stop/status (ZERO coordinates printed). On device, BB reaches st=4 step=8 err=0 smp=6 glk=1 srv=47 seen=7 ok; GNSS start returns rc=-19 because SDX70 in m=5 (PERSISTENT_LPM) does not advertise QMI service 0x10 (LOC) on QRTR (l=0/0/0, dmsh=5,ff,ff,ff, uim=255/255/0)."]
+completion = ["TEST_NUWA_BASEBAND_PHASE1 PASS; TEST_NUWA_BASEBAND_PHASE2 PASS; TEST_NUWA_GNSS_LOC PASS; device BB st=4 step=8 err=0 srv=47 ok (redacted)."]
+limits = ["SDX70 remains in PERSISTENT_LPM (m=5) and does not advertise QMI LOC (0x10) until exiting LPM (#22)."]
+next_action = ["Trace SDX70 QMI_ERR 0x34 exit-from-LPM prerequisites (MCFG/EFS/UIM) before re-testing QMI LOC (#22)."]
 
 [[area.evidence]]
 kind = "host"
@@ -557,10 +557,10 @@ paths = ["board.toml", "profiles/nuwa-ios18/boot_args.json", "profiles/nuwa-ios1
 inputs = ["profiles/nuwa-ios18/profile.json", "board.toml"]
 configuration = ["BOOT_ARGS=92B (command line) + PE_builtin_boot_args[]", "dpu-ubwc=1", "1284x2856"]
 procedure = ["Build vendor_boot via buildkit, flash nuwa slot b, verify all peripherals and 4-track NUWABIN1 REPEAT A/B vs a740_vsc_nom1, run WSL gates"]
-findings = ["PE_parse_boot_argn() only checks CommandLine and PE_builtin_boot_args[], not ADT /defaults; moving 26 integer switches to PE_builtin_boot_args[] shrank BOOT_ARGS from 593B to 92B with zero peripheral regression.", "Fixing all 7 #62 frequency/thermal bugs and landing #60 M6 latch pacing + E6 2s EM-cycle debounce improved all 4 tracks (total slow frames 143 -> 105, -26.6%) and drove GPU IFPC gx-off to 72.5% (3.30% GPU busy)."]
-completion = ["HOST_C_TESTS_OK 48/48, Python unittest 11/11, bk check inputs pass, vendor_boot 100663296B verified on slot b, crashes=0, LAST_HANG none."]
-limits = ["Device returned to fastboot after final pwr showed -253mA net discharge (>100mA safety rule); standalone SLEEP re-check deferred."]
-next_action = ["Evaluate game_knee/anti_lmh only if sustained 3D gaming LMh contention appears (#52)."]
+findings = ["PE_parse_boot_argn() only checks CommandLine and PE_builtin_boot_args[], not ADT /defaults; moving 26 integer switches to PE_builtin_boot_args[] shrank BOOT_ARGS from 593B to 92B with zero peripheral regression.", "Fixing all 7 #62 frequency/thermal bugs and landing #60 M6 latch pacing + E6 2s EM-cycle debounce improved all 4 tracks (total slow frames 143 -> 105, -26.6%) and drove GPU IFPC gx-off to 72.5% (3.30% GPU busy).", "2026-12-31 sleep/M9/BB/GNSS/CAM run (vendor_boot sha256=8fd54bacc33c5b134e47fcba501be48ecfdd09a009b9f00f63346c27d9f59aea): #28 USB sleep poll fix (150ms->4ms) + early watchdog clear passed 2 consecutive standalone 125s SLEEP tests (asleep_ms=146523 and 297314 cumulative, spur=0, rc=0, LAST_HANG none), though a 4th auto-sleep wake still hit an unlogged hard reset (PREV_LOG none). Cool 4-track NUWABIN1 REPEAT reached 88 total slow frames (HOME 116.20/slow=35, CC 121.02/1x=100%/slow=0, TODAY 117.01/slow=16, APP_LIB 106.71/slow=37)."]
+completion = ["HOST_C_TESTS_OK 52/52, Python unittest 11/11, bk check inputs --deny-history 291/0 pass, vendor_boot 100663296B verified on slot b, 2x standalone 125s SLEEP pass, cool 4-track slow=88."]
+limits = ["Device returned to fastboot after CC_SWIPE end BAT showed -396mA net discharge (>100mA safety rule); occasional unlogged wake reset on repeated auto-sleep remains open (#28)."]
+next_action = ["Capture PMIC/PON reset reason for unlogged wake reset (#28); derive SDX70 LPM exit (#22); enable opt-in camera sensor probe (#16)."]
 
 [[area.evidence]]
 kind = "device"

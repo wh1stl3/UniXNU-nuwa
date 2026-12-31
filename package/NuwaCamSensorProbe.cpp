@@ -355,7 +355,7 @@ uint8_t gActiveSlave = 0x10u;
 bool gActiveIsS5k = false;
 NuwaCamAecState gAecState{};
 uint32_t gAecExp = 0x0520u, gAecGain = 0x0100u;
-uint32_t gAecAvg = 0, gAecMax = 0;
+uint32_t gAecAvg = 0, gAecMax = 0, gAecNz = 0;
 Region gLiveGcc{}, gLiveTlmm{}, gLiveCamcc{}, gLivePhy{}, gLiveCsid{}, gLiveVfe{};
 
 struct StreamGuard {
@@ -473,7 +473,7 @@ void aecStep(uint32_t slot) {
     if (!gCamDmaUncachedVa || !gLiveTlmm.va || gActiveSensor >= NUWA_CAM_SENSOR_COUNT) return;
     gTlmm = gLiveTlmm.va;
     const uint8_t *src = gCamDmaUncachedVa + static_cast<size_t>(slot & 1u) * kCamSlotStride;
-    uint32_t sum = 0, cnt = 0, mx = 0;
+    uint32_t sum = 0, cnt = 0, mx = 0, nz = 0;
     const uint32_t y0 = (gActiveH * 3u) / 8u, y1 = (gActiveH * 5u) / 8u;
     const uint32_t x0 = (gActiveW * 3u) / 8u, x1 = (gActiveW * 5u) / 8u;
     const uint32_t ys = (y1 - y0) / 8u ? (y1 - y0) / 8u : 1u;
@@ -484,12 +484,14 @@ void aecStep(uint32_t slot) {
             const uint32_t v = src[row + ((static_cast<size_t>(x >> 2)) * 5u) + (x & 3u)];
             sum += v;
             if (v > mx) mx = v;
+            if (v != 0u) ++nz;
             ++cnt;
         }
     }
     const uint32_t avg = cnt ? (sum / cnt) : 16u;
     gAecAvg = avg;
     gAecMax = mx;
+    gAecNz = nz;
     const NuwaCamSensorSpec &s = kNuwaCamSensors[gActiveSensor];
     Bus b = {s.sda_gpio, s.scl_gpio, 0};
     if (gActiveIsS5k) {
@@ -578,8 +580,8 @@ void liveStreamLoop(void *, wait_result_t) {
                 memcpy(&wmid, rva + midOff, 4u);
             }
             snprintf(native_cam_probe_text, sizeof(native_cam_probe_text),
-                     "CAM live s=%u done=%u w0=%x wmid=%x avg=%u max=%u exp=%x gain=%x",
-                     gActiveSensor, done, w0, wmid, gAecAvg, gAecMax, gAecExp, gAecGain);
+                     "CAM live s=%u done=%u w0=%x wmid=%x nz=%u avg=%u max=%u exp=%x gain=%x",
+                     gActiveSensor, done, w0, wmid, gAecNz, gAecAvg, gAecMax, gAecExp, gAecGain);
         }
         ++tick;
         IOSleep(3);
@@ -940,16 +942,27 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     if (isS5k) {
         wrOk += applyS5kRegs(b, slave, kS5kjn1InitRegs, sizeof(kS5kjn1InitRegs) / sizeof(kS5kjn1InitRegs[0]));
         wrOk += applyS5kRegs(b, slave, kS5kjn1Mode4080x2296Regs, sizeof(kS5kjn1Mode4080x2296Regs) / sizeof(kS5kjn1Mode4080x2296Regs[0]));
-        (void)write16_2(b, slave, 0x0100u, 0x0100u);
         nuwa_cam_aec_init_s5kjn1(&gAecState);
         gAecExp = gAecState.exposure_lines;
         gAecGain = gAecState.gain_reg;
+        /* #16: Write initial exposure/gain BEFORE stream-on so frame 1 is never dark/uninitialized. */
+        (void)write16_2(b, slave, 0x0202u, static_cast<uint16_t>(gAecExp));
+        (void)write16_2(b, slave, 0x0204u, static_cast<uint16_t>(gAecGain));
+        (void)write16_2(b, slave, 0x0100u, 0x0100u);
     } else {
         wrOk += applyRegs(b, slave, kOv32cInit, sizeof(kOv32cInit) / sizeof(CamReg16));
         wrOk += applyRegs(b, slave, kOv32cMode2, sizeof(kOv32cMode2) / sizeof(CamReg16));
-        (void)write16(b, slave, 0x0100u, 0x01u);
         gAecExp = 0x0520u;
-        gAecGain = 0x0100u;
+        gAecGain = 0x0200u; /* 2x initial analog gain for reliable indoor non-black first frames */
+        (void)write16(b, slave, 0x3208u, 0x00u);
+        (void)write16(b, slave, 0x3500u, 0x00u);
+        (void)write16(b, slave, 0x3501u, static_cast<uint8_t>((gAecExp >> 8) & 0xffu));
+        (void)write16(b, slave, 0x3502u, static_cast<uint8_t>(gAecExp & 0xffu));
+        (void)write16(b, slave, 0x3508u, static_cast<uint8_t>((gAecGain >> 8) & 0x1fu));
+        (void)write16(b, slave, 0x3509u, static_cast<uint8_t>(gAecGain & 0xffu));
+        (void)write16(b, slave, 0x3208u, 0x10u);
+        (void)write16(b, slave, 0x3208u, 0xa0u);
+        (void)write16(b, slave, 0x0100u, 0x01u);
     }
     __atomic_store_n(&gStreamActive, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gWorkerRunning, 1, __ATOMIC_RELEASE);
@@ -963,4 +976,14 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     IOLog("[nuwa-cam] live %s started hw=%u phy=%u slave=0x%x wr=%u rx=0x%x rdi0=0x%x pa=0x%llx\n",
           s.name, hwIdx, phyId, slave, wrOk, rd32(gLiveCsid.va, 0x9cu), rd32(gLiveCsid.va, 0xecu), gCamDmaPa);
     return 0;
+}
+
+extern "C" void nuwa_cam_imx989_probe_text(char *buf, size_t cap) {
+    if (!buf || cap == 0u) return;
+    const NuwaCamSensorSpec &w = kNuwaCamSensors[0];
+    snprintf(buf, cap,
+             "CAM_PROBE model=%s phy=%u sda=%u scl=%u mclk=%u rst=%u slave=0x%x idreg=0x%04x active=%u nz=%u avg=%u max=%u exp=%x gain=%x txt=[%s]",
+             w.sensor_model, w.csiphy_index, w.sda_gpio, w.scl_gpio, w.mclk_gpio, w.reset_gpio,
+             w.i2c_slave_7bit, w.id_reg, gActiveSensor, gAecNz, gAecAvg, gAecMax, gAecExp, gAecGain,
+             native_cam_probe_text);
 }

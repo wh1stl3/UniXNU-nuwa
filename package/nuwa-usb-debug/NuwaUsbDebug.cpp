@@ -33,6 +33,7 @@
 #include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
+#include "power/NuwaSleepWatchdog.h"
 
 #include "../nuwa-touch/BootResetCore.h"
 #include "../NuwaPasscodeEscapePolicy.h"
@@ -182,6 +183,9 @@ extern volatile int32_t native_qrtr_stats[16];
 extern char native_qrtr_text[96];
 void nuwa_ucsi_status_row(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_sleep_status_row(char *buf, size_t cap);
+extern "C" int nuwa_bb_gnss_ctl(int start) __attribute__((weak_import));
+extern "C" void nuwa_bb_gnss_status(char *buf, size_t cap) __attribute__((weak_import));
+extern "C" void nuwa_cam_imx989_probe_text(char *buf, size_t cap) __attribute__((weak_import));
 void nuwa_video_status_row(char *buf, size_t cap);
 void nuwa_video_diag_dump(char *buf, size_t cap);
 void nuwa_rtc_persist_stats(int64_t *outOff, uint32_t *outRestored, uint32_t *outSaves, uint32_t *outErrs);
@@ -2760,6 +2764,22 @@ static void handleBulkCmd(const char *cmd) {
 		if (1) nuwa_sleep_status_row(srow, sizeof(srow));
 		logRingPush(srow[0] ? srow : "SLEEP unavailable", srow[0] ? strlen(srow) : 17u);
 		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "gnss start") == 0 || strcmp(cmd, "gnss stop") == 0) {
+		const int st = (strcmp(cmd, "gnss start") == 0) ? 1 : 0;
+		const int grc = (&nuwa_bb_gnss_ctl != nullptr) ? nuwa_bb_gnss_ctl(st) : -19;
+		char grow[96];
+		snprintf(grow, sizeof(grow), "GNSS %s rc=%d\r\n", st ? "start" : "stop", grc);
+		logRingPush(grow, strlen(grow));
+	} else if (strcmp(cmd, "gnss status") == 0 || strcmp(cmd, "gnss") == 0) {
+		char grow[200] = {};
+		if (&nuwa_bb_gnss_status != nullptr) nuwa_bb_gnss_status(grow, sizeof(grow));
+		logRingPush(grow[0] ? grow : "GNSS unavailable", grow[0] ? strlen(grow) : 16u);
+		logRingPush("\r\n", 2);
+	} else if (strcmp(cmd, "cam probe") == 0) {
+		char crow[200] = {};
+		if (&nuwa_cam_imx989_probe_text != nullptr) nuwa_cam_imx989_probe_text(crow, sizeof(crow));
+		logRingPush(crow[0] ? crow : "CAM probe unavailable", crow[0] ? strlen(crow) : 21u);
+		logRingPush("\r\n", 2);
 	} else if (strcmp(cmd, "vpu") == 0) {
 		if (1) {
 			char vbuf[1536] = {};
@@ -4169,7 +4189,10 @@ static void usbDebugThread(void *, wait_result_t) {
 			         static_cast<unsigned>(gHp.lastApsdSts), static_cast<unsigned>(gHp.lastApsdRes),
 			         gHp.attachCnt, gHp.unplugCnt, gHp.dcpCnt);
 		}
-		IOSleep((gConfigVal && gDtr) ? 4 : ((&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()) ? 150 : 20));
+		IOSleep(nuwa_usb_poll_sleep_ms(
+			(gConfigVal && gDtr) ? 1u : 0u,
+			(gInject.mode != 0u) ? 1u : 0u,
+			(&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()) ? 1u : 0u));
 	}
 }
 

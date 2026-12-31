@@ -144,6 +144,10 @@ uint32_t gSrvCount = 0u;
 uint32_t gSrvIds[6] = {};
 uint32_t gLocReady = 0u;
 uint32_t gLocFixCount = 0u;
+uint32_t gLocNode = 0u, gLocPort = 0u;
+struct nuwa_gnss_fsm gGnssFsm = {0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+uint32_t gDmsModeHist[4] = {0xffu, 0xffu, 0xffu, 0xffu};
+uint32_t gDmsModeHistCnt = 0u;
 uint32_t gServRegReqs = 0u, gRmtfsReqs = 0u, gTftpReqs = 0u;
 uint32_t gSeenSvcMask = 0u; /* bit0=DMS bit1=UIM bit2=NAS bit3=LOC */
 uint32_t gDmsModeSeen = 0xffu, gNasRx = 0u, gNasErr = 0u, gLocRx = 0u;
@@ -698,6 +702,10 @@ static void handleQmiResponse(uint32_t dstPort, const uint8_t *data, uint32_t le
             if (mr == 0) {
                 gStatus.dms_ok |= 2u;
                 gDmsModeSeen = gStatus.dms.operating_mode;
+                if (gDmsModeHistCnt < 4u &&
+                    (gDmsModeHistCnt == 0u || gDmsModeHist[gDmsModeHistCnt - 1u] != gDmsModeSeen)) {
+                    gDmsModeHist[gDmsModeHistCnt++] = gDmsModeSeen;
+                }
                 if (gOnlineEnabled && gDmsSetModeTries < 3u &&
                     (gDmsModeSeen == 1u || gDmsModeSeen == 3u || gDmsModeSeen == 5u) && gDmsPort != 0u) {
                     uint8_t req[16];
@@ -774,13 +782,37 @@ static void onQrtrData(void *, uint32_t dstPort, uint32_t srcNode,
         ++gLocRx;
         /* Read-only QMI LOC status/ack; verify QMI result==0 and NEVER print raw lat/lon coordinates. */
         const uint16_t msgId = nuwa_loc_rd16(data + 3u);
-        if (data[0] == 0x02u && nuwa_qmi_resp_ok(data, len)) {
-            if (msgId == NUWA_QMI_LOC_REG_EVENTS_REQ) gLocReady |= 2u;
-            else if (msgId == NUWA_QMI_LOC_SET_OP_MODE_REQ) gLocReady |= 4u;
+        if (data[0] == 0x02u) {
+            uint16_t tlvLen = 0u, qErr = 0u;
+            const int rc = nuwa_qmi_check_rsp(data, len, msgId, &tlvLen, &qErr);
+            const uint16_t errVal = (rc == 0) ? 0u : (qErr ? qErr : 0xffffu);
+            if (rc == 0) {
+                if (msgId == NUWA_QMI_LOC_REG_EVENTS_REQ) gLocReady |= 2u;
+                else if (msgId == NUWA_QMI_LOC_SET_OP_MODE_REQ) gLocReady |= 4u;
+            }
+            const enum nuwa_gnss_action act = nuwa_gnss_fsm_on_resp(&gGnssFsm, msgId, errVal);
+            if (gLocPort != 0u && act != NUWA_GNSS_ACT_NONE) {
+                uint8_t req[40];
+                size_t n = 0u;
+                if (act == NUWA_GNSS_ACT_REG_BASIC) {
+                    n = nuwa_loc_build_reg_events_basic(req, sizeof(req), gQmiTxn++,
+                                                        NUWA_QMI_LOC_EVENT_POS_BIT | NUWA_QMI_LOC_EVENT_SV_BIT);
+                } else if (act == NUWA_GNSS_ACT_OP_MODE) {
+                    n = nuwa_loc_build_set_op_mode(req, sizeof(req), gQmiTxn++, NUWA_QMI_LOC_OP_STANDALONE);
+                } else if (act == NUWA_GNSS_ACT_START) {
+                    n = nuwa_loc_build_start(req, sizeof(req), gQmiTxn++, 1u, 1000u);
+                } else if (act == NUWA_GNSS_ACT_STOP) {
+                    n = nuwa_loc_build_stop(req, sizeof(req), gQmiTxn++, 1u);
+                }
+                if (n > 0u) (void)qrtr_send_data(&gQrtr, kQmiPortLoc, gLocNode, gLocPort, req, static_cast<uint32_t>(n));
+            }
         } else if (msgId == NUWA_QMI_LOC_POSITION_IND) {
             NuwaGnssFix fix = {};
             if (nuwa_loc_parse_pos_ind(data, len, &fix) == 0 && fix.valid) {
                 ++gLocFixCount;
+                gGnssFsm.fixes++;
+                gGnssFsm.fix_valid = 1u;
+                gGnssFsm.sv_used = fix.sv_used;
             }
         }
     }
@@ -816,6 +848,9 @@ static void onQrtrServer(void *, uint32_t service, uint32_t /*verInst*/,
     } else if (service == NUWA_QMI_SVC_LOC && !(gLocReady & 1u)) {
         gSeenSvcMask |= 8u;
         gLocReady |= 1u;
+        gLocNode = node;
+        gLocPort = port;
+        gGnssFsm.svc_ready = 1u;
         uint8_t req[32];
         size_t n = nuwa_loc_build_reg_events(req, sizeof(req), gQmiTxn++,
                                              NUWA_QMI_LOC_EVENT_POS_BIT | NUWA_QMI_LOC_EVENT_SV_BIT);
@@ -1345,6 +1380,52 @@ extern "C" void nuwa_baseband_start(void) {
     if (kernel_thread_start(mpssThread, nullptr, &thr) == KERN_SUCCESS) {
         thread_deallocate(thr);
     }
+}
+
+extern "C" int nuwa_bb_gnss_ctl(int start) {
+    if (!gStarted || !gQrtrReady || gLocPort == 0u) return -19;
+    const enum nuwa_gnss_action act = nuwa_gnss_fsm_set_lease(&gGnssFsm, start ? 1u : 0u);
+    uint8_t req[40];
+    size_t n = 0u;
+    if (act == NUWA_GNSS_ACT_REG_AFW) {
+        n = nuwa_loc_build_reg_events(req, sizeof(req), gQmiTxn++,
+                                      NUWA_QMI_LOC_EVENT_POS_BIT | NUWA_QMI_LOC_EVENT_SV_BIT);
+    } else if (act == NUWA_GNSS_ACT_REG_BASIC) {
+        n = nuwa_loc_build_reg_events_basic(req, sizeof(req), gQmiTxn++,
+                                            NUWA_QMI_LOC_EVENT_POS_BIT | NUWA_QMI_LOC_EVENT_SV_BIT);
+    } else if (act == NUWA_GNSS_ACT_START) {
+        n = nuwa_loc_build_start(req, sizeof(req), gQmiTxn++, 1u, 1000u);
+    } else if (act == NUWA_GNSS_ACT_STOP) {
+        n = nuwa_loc_build_stop(req, sizeof(req), gQmiTxn++, 1u);
+    } else {
+        return 0;
+    }
+    if (n == 0u) return -12;
+    const int rc = qrtr_send_data(&gQrtr, kQmiPortLoc, gLocNode, gLocPort, req, static_cast<uint32_t>(n));
+    flushQrtrTx();
+    return rc;
+}
+
+extern "C" void nuwa_bb_gnss_status(char *buf, size_t cap) {
+    if (!buf || cap == 0u) return;
+    /* Strictly redacted: NEVER prints latitude/longitude coordinates. */
+    snprintf(buf, cap,
+             "GNSS st=%u rdy=%u fb=%u rx=%u fix=%u/%u sv=%u err=%x/%x/%x/%x dmsh=%x,%x,%x,%x uim=%u/%u/%u",
+             static_cast<unsigned>(gGnssFsm.state),
+             static_cast<unsigned>(gGnssFsm.svc_ready),
+             static_cast<unsigned>(gGnssFsm.afw_fallback),
+             gLocRx,
+             static_cast<unsigned>(gGnssFsm.fix_valid),
+             gGnssFsm.fixes,
+             static_cast<unsigned>(gGnssFsm.sv_used),
+             static_cast<unsigned>(gGnssFsm.reg_err),
+             static_cast<unsigned>(gGnssFsm.op_err),
+             static_cast<unsigned>(gGnssFsm.start_err),
+             static_cast<unsigned>(gGnssFsm.stop_err),
+             gDmsModeHist[0], gDmsModeHist[1], gDmsModeHist[2], gDmsModeHist[3],
+             static_cast<unsigned>(gStatus.uim.num_cards),
+             static_cast<unsigned>(gStatus.uim.card_state),
+             static_cast<unsigned>(gStatus.uim.app_state));
 }
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) {

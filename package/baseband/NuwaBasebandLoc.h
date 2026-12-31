@@ -319,6 +319,136 @@ static inline int nuwa_bb_validate_mp_assign_args(uint64_t x0, uint64_t x1, uint
     return 0;
 }
 
+/* Pure C11 basic REG_EVENTS fallback (without AFW/clientType TLVs) if SM8550 rejects AFW. */
+static inline size_t nuwa_loc_build_reg_events_basic(uint8_t *out, size_t cap, uint16_t txn, uint64_t mask) {
+    if (!nuwa_loc_build_hdr(out, cap, txn, NUWA_QMI_LOC_REG_EVENTS_REQ, 11u)) return 0u;
+    size_t off = 7u;
+    out[off++] = 0x01u;
+    nuwa_loc_wr16(out + off, 8u); off += 2u;
+    nuwa_loc_wr64(out + off, mask); off += 8u;
+    return off;
+}
+
+/* On-demand GNSS lease FSM (aligned with enuma/Sdx55QmiLoc.h; ZERO coordinates printed). */
+enum nuwa_gnss_fsm_state {
+    NUWA_GNSS_OFF      = 0,
+    NUWA_GNSS_WAIT_REG = 1,
+    NUWA_GNSS_STARTING = 2,
+    NUWA_GNSS_RUNNING  = 3,
+    NUWA_GNSS_STOPPING = 4,
+};
+
+enum nuwa_gnss_action {
+    NUWA_GNSS_ACT_NONE      = 0,
+    NUWA_GNSS_ACT_REG_AFW   = 1,
+    NUWA_GNSS_ACT_REG_BASIC = 2,
+    NUWA_GNSS_ACT_OP_MODE   = 3,
+    NUWA_GNSS_ACT_START     = 4,
+    NUWA_GNSS_ACT_STOP      = 5,
+};
+
+struct nuwa_gnss_fsm {
+    uint8_t  state;
+    uint8_t  svc_ready;
+    uint8_t  display_on;
+    uint8_t  lease_active;
+    uint8_t  afw_fallback;
+    uint8_t  sv_visible;
+    uint8_t  sv_used;
+    uint8_t  fix_valid;
+    uint16_t reg_err;
+    uint16_t op_err;
+    uint16_t start_err;
+    uint16_t stop_err;
+    uint32_t starts;
+    uint32_t stops;
+    uint32_t fixes;
+};
+
+static inline void nuwa_gnss_fsm_init(struct nuwa_gnss_fsm *f) {
+    if (!f) return;
+    memset(f, 0, sizeof(*f));
+    f->display_on = 1u;
+}
+
+static inline enum nuwa_gnss_action nuwa_gnss_fsm_set_lease(struct nuwa_gnss_fsm *f, uint8_t active) {
+    if (!f) return NUWA_GNSS_ACT_NONE;
+    f->lease_active = active ? 1u : 0u;
+    if (!f->svc_ready) {
+        if (!active && f->state != NUWA_GNSS_OFF) f->state = NUWA_GNSS_OFF;
+        return NUWA_GNSS_ACT_NONE;
+    }
+    if (active && f->display_on) {
+        if (f->state == NUWA_GNSS_OFF || f->state == NUWA_GNSS_STOPPING) {
+            f->state = NUWA_GNSS_WAIT_REG;
+            return f->afw_fallback ? NUWA_GNSS_ACT_REG_BASIC : NUWA_GNSS_ACT_REG_AFW;
+        }
+        return NUWA_GNSS_ACT_NONE;
+    }
+    if (f->state == NUWA_GNSS_RUNNING || f->state == NUWA_GNSS_STARTING) {
+        f->state = NUWA_GNSS_STOPPING;
+        f->stops++;
+        return NUWA_GNSS_ACT_STOP;
+    }
+    f->state = NUWA_GNSS_OFF;
+    return NUWA_GNSS_ACT_NONE;
+}
+
+static inline enum nuwa_gnss_action nuwa_gnss_fsm_set_display(struct nuwa_gnss_fsm *f, uint8_t on) {
+    if (!f) return NUWA_GNSS_ACT_NONE;
+    f->display_on = on ? 1u : 0u;
+    if (!f->display_on && (f->state == NUWA_GNSS_RUNNING || f->state == NUWA_GNSS_STARTING)) {
+        f->lease_active = 0u;
+        f->state = NUWA_GNSS_STOPPING;
+        f->stops++;
+        return NUWA_GNSS_ACT_STOP;
+    }
+    return NUWA_GNSS_ACT_NONE;
+}
+
+static inline enum nuwa_gnss_action nuwa_gnss_fsm_on_resp(struct nuwa_gnss_fsm *f, uint16_t msg_id, uint16_t qmi_err) {
+    if (!f) return NUWA_GNSS_ACT_NONE;
+    if (msg_id == NUWA_QMI_LOC_REG_EVENTS_REQ) {
+        f->reg_err = qmi_err;
+        if (qmi_err == 0u) {
+            if (f->lease_active && f->display_on) {
+                f->state = NUWA_GNSS_STARTING;
+                return NUWA_GNSS_ACT_OP_MODE;
+            }
+            f->state = NUWA_GNSS_OFF;
+            return NUWA_GNSS_ACT_NONE;
+        }
+        if (!f->afw_fallback && f->state == NUWA_GNSS_WAIT_REG) {
+            f->afw_fallback = 1u;
+            return NUWA_GNSS_ACT_REG_BASIC;
+        }
+        f->state = NUWA_GNSS_OFF;
+        return NUWA_GNSS_ACT_NONE;
+    }
+    if (msg_id == NUWA_QMI_LOC_SET_OP_MODE_REQ) {
+        f->op_err = qmi_err;
+        if (f->lease_active && f->display_on) {
+            f->state = NUWA_GNSS_STARTING;
+            f->starts++;
+            return NUWA_GNSS_ACT_START;
+        }
+        f->state = NUWA_GNSS_OFF;
+        return NUWA_GNSS_ACT_NONE;
+    }
+    if (msg_id == NUWA_QMI_LOC_START_REQ) {
+        f->start_err = qmi_err;
+        f->state = (qmi_err == 0u && f->lease_active && f->display_on)
+            ? NUWA_GNSS_RUNNING : NUWA_GNSS_OFF;
+        return NUWA_GNSS_ACT_NONE;
+    }
+    if (msg_id == NUWA_QMI_LOC_STOP_REQ) {
+        f->stop_err = qmi_err;
+        f->state = NUWA_GNSS_OFF;
+        return NUWA_GNSS_ACT_NONE;
+    }
+    return NUWA_GNSS_ACT_NONE;
+}
+
 #ifdef __cplusplus
 }
 #endif
