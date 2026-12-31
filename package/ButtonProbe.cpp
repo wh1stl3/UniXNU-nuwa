@@ -52,6 +52,8 @@ struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gCore, gCnfg, gObs, gChn, gIntr, gPdc;
 br_arbiter gArb;
 int gPon = -1, gGpio = -1;
+static uint8_t gPonReasons[6] = {};
+static bool gPonReasonsValid = false;
 uint32_t gApids;
 volatile uint32_t gEvents;
 // Report bits of the buttons whose interrupt fired since the thread last looked (both edges), so a press released before the thread
@@ -210,6 +212,18 @@ bool setup() {
     gPon = findApid(kPonPpid); gGpio = findApid(kGpioPpid);
     native_buttons_stats[4] = gPon; native_buttons_stats[5] = gGpio;
     if (gPon < 0) {fail(4, -2); return false;}
+    {
+        static const uint16_t kOffsets[6] = {0x08u, 0x0au, 0x0cu, 0x0eu, 0x0fu, 0x10u};
+        bool anyOk = false;
+        for (unsigned i = 0; i < 6u; ++i) {
+            uint8_t v = 0;
+            if (!spmiRead8Locked(gPon, kOffsets[i], &v)) {
+                gPonReasons[i] = v;
+                anyOk = true;
+            }
+        }
+        gPonReasonsValid = anyOk;
+    }
     int rc = armPeripheral(gPon, kPowerBit | kResinBit);
     if (!rc && gGpio >= 0) rc = armPeripheral(gGpio, kGpioBit);
     if (rc) {fail(5, rc); return false;}   // stats[8]: (step << 2) | rc, the peripheral's first failing command
@@ -409,6 +423,17 @@ extern "C" IOReturn nuwa_hid_send_buttons(uint8_t mask) {
     sink(gSinkContext, static_cast<uint32_t>(mask & 0x0fu));
     native_buttons_stats[2] = native_buttons_stats[2] + 1;
     return kIOReturnSuccess;
+}
+
+extern "C" void nuwa_pon_reasons_text(char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    if (!gPonReasonsValid) {
+        snprintf(buf, cap, "PON n/a");
+        return;
+    }
+    snprintf(buf, cap, "PON r=%02x wr=%02x poff=%02x flt=%02x/%02x s3=%02x",
+             gPonReasons[0], gPonReasons[1], gPonReasons[2],
+             gPonReasons[3], gPonReasons[4], gPonReasons[5]);
 }
 
 extern "C" void sheng_buttons_probe(void) {

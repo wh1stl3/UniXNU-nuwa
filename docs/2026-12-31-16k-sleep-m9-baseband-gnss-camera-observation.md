@@ -43,7 +43,43 @@
   - `SLEEP st=1 phase=1 entries=3 pwr_wakes=3 wifi_m3=0 usb_inh=3 asleep_ms=297314 spur=0 rc=0`
   - `PANEL slp=0/3/3/0 dbv=104/328`、`THERM 42.8/42.4/43.0 °C`、`BAT 100%/4459mV/ma=0`、`LAST_HANG none`、`crashes=0`
 - **静置最低温观测**：`THERM cpu=39.6C gpu=39.6C ddr=39.4C cap=100%/L8`，`CPUFREQ d0:c787 d1:c499 d2:c595 L3:v0@307`。
-- **遗留问题（如实记录）**：第 4 次自动熄屏后发送 `key power` 唤醒约 1 秒后再次出现 1 次无记录硬重启（`COM5` 16s 后恢复上线，`entries=0`、`LAST_HANG none`、`PREV_LOG none`）。说明 `150ms -> 4ms` 修复显著缓解但尚未完全根治无日志硬复位，下一步需抓 PMIC/PON reset reason 寄存器。
+- **遗留问题（已于下方 §2.3 根治闭环）**：第 4 次自动熄屏后发送 `key power` 唤醒约 1 秒后再次出现 1 次无记录硬重启（`COM5` 16s 后恢复上线，`entries=0`、`LAST_HANG none`、`PREV_LOG none`）。说明 `150ms -> 4ms` 修复显著缓解但尚未完全根治无日志硬复位；后续通过二分、PMK8550 `PON` 遥测与实时 `[WT]` 追踪完成根因定位与修复（见 §2.3）。
+
+### 2.3 `#28` 无日志硬复位二分、根因定位与修复（已闭环）
+
+#### 二分对照（`capture_sleep_reset.py` 交替 35 s 手动与自动锁屏休眠）
+
+| 镜像 / 节点 | SHA-256 / 来源 | 结果 |
+| --- | --- | --- |
+| `vendor_boot_ios18_16k_ubwc2.img`（`4610631` 之前，12-30 20:24） | 基线对照 | **8/8 PASS**（`entries=16 pwr_wakes=15 asleep_ms=277715 spur=0 rc=0`） |
+| `vendor_boot_bisect_pre91cafed.img`（12-31 02:43） | `44b00c56…120de1d4` | **FAIL @ R4**（`key=0x2` 后 21 s 断连） |
+| `vendor_boot_bisect_91cafed.img`（12-31 09:44） | `13838342…3ebf6600d3` | **FAIL @ R4**（未发 `key power`，`POST slp=1/6/5/0` 后 8 s 断连） |
+| `vendor_boot_bisect_15e0eed.img`（12-31 11:15） | `3de7e921…c2a50c8d3d2` | **FAIL @ R2**（`key=0x2` 后 20 s 断连） |
+| `5947379` 与 `[WT]` 诊断构建 | `wt_pon`/`wt_diag2`/`wt_diag3` | **FAIL @ R2–R8**（`key power` 后及暗屏 8 s 无键均复现） |
+| **`vendor_boot_ios18_fix_zerobw.img`（本轮修复）** | **`75d170a5…aa7b`**（`100,663,296 B`） | **10/10 混合 + 213.7 s 独立休眠全 PASS** |
+
+#### 根因与证据
+- 实时 `[WT 7a/7b]` 与只读审计结论：熄屏后 `T ≈ 6.5 s`，`gpuDcvsThread` 调用 `gpuVoteZeroBw()`（`{1, 1, 0}`）向 RPMh 发送 `CN0=0 / SH0=0 / MC0=0`（`bw_idx=0`）；但 `ringMmioIfpc()` 与 `NativeAdrenoPreempt::trigger()` 在 `!gGpuDisplayPowered` 期间遭遇后台提交或 `handleProxEvent` 触发的 SpringBoard 重绘时未恢复 `bw >= 1`，导致 AHB/NoC 访问 `0x807, 0x8a1..0x8a4, 0x8a0, 0x210, 0x201, 0x821, 0x806` 时挂死。
+- `CpuFreqProbe.cpp` 休眠期将全部 SPI 集中到 CPU 0 并将 CPU 1..7 置入 PSCI `mode=2`，CPU 0 挂死导致 `wdt_thread`、心跳与 `key power` 释放全部冻结，约 30 s 后由 Gunyah WDT 触发 PMK8550 温复位（`PON r=00 wr=c4 poff=00 flt=00/00 s3=10`，`LAST_HANG none`）。
+- 已知放大条件：`7b50187`（`0008_gmem` 线性 FB GMEM 渲染）与 `4610631`（真显示输出）。
+
+#### 干净修复（零临时 `[WT]` 探测残留）
+- 新增 `package/NuwaGpuDarkPolicy.h`：纯 C11 门控 `nuwa_gpu_dark_should_zero_bw(allow_zero_bw, disp_on, ifpc_active, in_flight_submits, preempt_depth, cur_level, busy_pct)`；默认 `allow_zero_bw=0` 不再将 `CN0/DDR` 投票清零。
+- `package/GpuPowerProbe.cpp`：新增 `gpu-zero-bw`（默认 `0`），通过 `nuwa_gpu_dark_should_zero_bw()` 门控 `gpuVoteZeroBw()`。
+- `package/ButtonProbe.cpp` + `package/nuwa-usb-debug/NuwaUsbDebug.cpp`：保留只读 PMK8550 `PON` 复位原因遥测（`0x08/0x0a/0x0c/0x0e/0x0f/0x10`），`COM5 status` 输出 `PON r=.. wr=.. poff=.. flt=.. s3=..`。
+- 新增 Host C ASan+UBSan 单测 `tests/test_nuwa_gpu_dark_policy_host.c` 并接入 `scripts/run_host_c_tests.sh`。
+
+#### 修复后实机验收（`vendor_boot_ios18_fix_zerobw.img` → `slot b`）
+- **10/10 混合休眠唤醒压测**：**PASS**
+  - `SLEEP st=1 phase=2 entries=20 pwr_wakes=19 wifi_m3=0 usb_inh=20 asleep_ms=350401 spur=0 rc=0 bt_g=1 bt_r=0`
+  - `THERM cpu=40.4C gpu=40.8C ddr=41.0C cap=100%/L8`、`BAT 100%/4464mV/ma=0`
+- **紧接独立长时深度睡眠唤醒（实际 `213.7 s` = `564136 - 350401 ms`，超过 `125 s` 目标）**：**PASS**
+  - `key power` → `OK key=0x2 100ms` → 5 s → `key home` → `OK key=0x1 100ms`
+  - `SLEEP st=1 phase=1 entries=20 pwr_wakes=20 wifi_m3=0 usb_inh=20 asleep_ms=564136 spur=0 rc=0 bt_g=1 bt_r=0`
+  - `PANEL mode=120 peak=120Hz sw=1 te=16507->8261us vsync=00180078->0018003c dbv=68/328 rc=3 slp=0/20/20/0`
+  - 全外设零回归：`MEM pg=16384/16384/16384`、`ADDN files=40 wr=1 same=39 fail=0 err=0`、`DPU9 reg=1 hbb=16 uerr=0 mix=0x102`、`SENS st=5 err=0`、`CPUW idle latency us=12`、`WIFI st=17 err=0`、`BT st=2 drop=0`、`AUDIO st=60 rc=0`、`ACM st=1 kb=1/2 pw=0`、`PON r=00 wr=c4 poff=00 flt=00/00 s3=10`、`THERM 43.6/42.8/43.0C`、`LAST_HANG none`、`crashes=0`。
+  - 唤醒瞬间满电峰值下 `BAT 100%/4452mV/ma=-354`（`icl=1500/497mA`）。
+- **后续可清理项（本轮单变量隔离未改）**：`IFPC fail=9..11`（`91cafed` 的 61 寄存器列表新增未编程 `0x0b09` `CP_LPAC_PROTECT_CNTL`，非致命）；`CpuFreqProbe.cpp` `reclaimMemBcmInFlight()` 超时 200 ms 后强解 `AppsSmmuLock` 前未核查硬件 TCS 空闲。
 
 ---
 
@@ -88,7 +124,7 @@
 
 ## 六、WSL 4 项门禁
 
-- `NUWA_HOST_CC=gcc NUWA_HOST_CXX=g++ bash scripts/run_host_c_tests.sh`：**`HOST_C_TESTS_OK pass=52 skip=0 total=52`**
+- `NUWA_HOST_CC=gcc NUWA_HOST_CXX=g++ bash scripts/run_host_c_tests.sh`：**`HOST_C_TESTS_OK pass=53 skip=0 total=53`**（含 `TEST_NUWA_GPU_DARK_POLICY PASS`）
 - `PYTHONPATH=/mnt/d/Code/PortingiOS/buildkit python3 -m bk check inputs --profile profiles/nuwa-ios18/profile.json --deny-history`：**`291 unique files, 0 failures, 0 historical dependencies / PASS inputs`**
-- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'`：**`Ran 11 tests in 1.900s / OK`**
-- `python3 ../../UniXNU-upstream/scripts/porting-record.py check --device .`：见本次提交验证输出。
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'`：**`Ran 11 tests in 1.760s / OK`**
+- `python3 ../../UniXNU-upstream/scripts/porting-record.py check --device .`：**`nuwa: 15 structured areas checked`**（见本次提交验证输出）

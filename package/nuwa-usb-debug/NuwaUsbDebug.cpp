@@ -95,6 +95,7 @@ extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 #include "NuwaLastHangCore.h"
 extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason);
 extern "C" void nuwa_lasthang_dump_to_usb(bool withKlog);
+extern "C" void nuwa_pon_reasons_text(char *buf, size_t cap) __attribute__((weak_import));
 #include "../common/NuwaRamTier.h"
 #include "NuwaUsbHotplugCore.h"
 #include "NuwaAutotestCore.h"
@@ -2000,6 +2001,15 @@ static void dumpStatusToUsb() {
 				logRingPush("\r\n", 2);
 			}
 		}
+		if (&nuwa_pon_reasons_text != nullptr) {
+			char prow[128];
+			prow[0] = '\0';
+			nuwa_pon_reasons_text(prow, sizeof(prow));
+			if (prow[0]) {
+				logRingPush(prow, strlen(prow));
+				logRingPush("\r\n", 2);
+			}
+		}
 		if (1) {
 			char arow[180];
 			arow[0] = '\0';
@@ -2193,6 +2203,15 @@ static void dumpStatusToUsb() {
 			nuwa_sleep_status_row(srow, sizeof(srow));
 			if (srow[0]) {
 				logRingPush(srow, strlen(srow));
+				logRingPush("\r\n", 2);
+			}
+		}
+		if (&nuwa_pon_reasons_text != nullptr) {
+			char prow[128];
+			prow[0] = '\0';
+			nuwa_pon_reasons_text(prow, sizeof(prow));
+			if (prow[0]) {
+				logRingPush(prow, strlen(prow));
 				logRingPush("\r\n", 2);
 			}
 		}

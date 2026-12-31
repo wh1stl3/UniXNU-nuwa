@@ -3,6 +3,7 @@
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
 #include "GpuIfpc.h"
+#include "NuwaGpuDarkPolicy.h"
 #include "NuwaGpuHurryPolicy.h"
 #include "gpu/GpuLlcc.h"
 #include "power/NuwaPowerOptPolicy.h"
@@ -2341,6 +2342,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     if (activeMin > kGpuTop) activeMin = kGpuTop;
     const bool displayTop = bootArg("gpu-dcvs-display-top", 0) != 0;
     const bool displayWake = bootArg("gpu-dcvs-display-wake", 1) != 0;
+    const bool allowZeroBw = bootArg("gpu-zero-bw", 0) != 0;
     const bool thermalCapEn = bootArg("gpu-dcvs-thermal", 1) != 0;
     const int hurrySpeedEn = bootArg("gpu-hurry-speed", 1) != 0 ? 1 : 0;
     NuwaGpuHurryState hurryState = {};
@@ -2585,7 +2587,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         const bool rested = dec.rested != 0;
         if (!dispOn && sumBusy * 100 <= sumNs * 20) {
             want = 1u; reason = 4;
-            if (cur == 1u && native_gpu_perf_vote[1] != 0u) {
+            const uint32_t darkBusyPct = sumNs ? (uint32_t)((sumBusy * 100ull) / sumNs) : 0u;
+            const int ifpcAct = (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+            if (native_gpu_perf_vote[1] != 0u &&
+                nuwa_gpu_dark_should_zero_bw(allowZeroBw ? 1 : 0, 0, ifpcAct, 0u, 0u, cur, darkBusyPct)) {
                 (void)gpuVoteZeroBw();
             }
         } else if (dispOn && cur == 1u && native_gpu_perf_vote[1] == 0u) {
