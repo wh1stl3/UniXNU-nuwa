@@ -77,11 +77,11 @@
       "source": "bluetooth-lib/libNuwaAppleID.dylib",
       "target": "bluetooth-lib/libNuwaAppleID.dylib",
       "mode": 493,
-      "size": 332368,
-      "sha256": "60e62fdea6e71b3018cecb986e6234d26463030e15b9f93474dbbbba650a1603",
+      "size": 425520,
+      "sha256": "1ab7a83e4f0673202d48acac329a162a3e2c8f0c6eb1acb842919432c717a06f",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "3f3f8ca3b829ae4254dd385c82f5cbb718e9e9ae"
+      "cdhash": "31f66fd7889250274670fdf275daf5ab5da2aa16"
     },
     {
       "subsystem": "system",
