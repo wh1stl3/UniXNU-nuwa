@@ -135,6 +135,7 @@ kernel_args = [
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
+  "armcpu-idle-latency-us=12",
   "data-persist=2",
   "disable-watchdogd=1",
   "vsync=121",
@@ -150,8 +151,6 @@ kernel_args = [
   "sensors=2",
   "baseband=1",
   "bb-glink=1",
-  "nuwa-screen-sleep=1",
-  "nuwa-panel-sleep=1",
   "gpu-owned-coherent=1",
 ]
 # Boot-menu Tools entry (id = "tools", action = "tools") for reading the firmware's exported log.

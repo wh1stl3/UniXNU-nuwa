@@ -1,0 +1,34 @@
+Clear vnode CS validation bitmap after cs_text_fixup_page() or
+ml_timebase_user_fixup() modifies a validated page so evicted/reloaded pages
+re-validate original signed bytes and re-apply board.toml text-fixups (#60 D8).
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -8048,17 +8048,26 @@
+ #if __arm64__
++	bool nuwa_fixup_applied = false;
+ 	/* Boot-argument fixups of signed text land after validation, through the physical aperture, before any mapping. */
+ 	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+ 	    cs_text_fixup_page(vnode, mo_offset, (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
+ 		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++		nuwa_fixup_applied = true;
+ 	}
+ #if DEVELOPMENT || DEBUG
+ 	/* The scaled user timebase read (machine_routines.c ml_timebase_user_fixup), the same way. */
+ 	extern unsigned int ml_timebase_user_fixup(void *page);
+ 	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+ 	    ml_timebase_user_fixup((void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
+ 		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++		nuwa_fixup_applied = true;
+ 	}
+ #endif /* DEVELOPMENT || DEBUG */
++	if (nuwa_fixup_applied) {
++#if CHECK_CS_VALIDATION_BITMAP
++		vnode_pager_cs_check_validation_bitmap(object->pager, mo_offset, CS_BITMAP_CLEAR);
++#endif
++		return;
++	}
+ #endif
+ 
+ #if CHECK_CS_VALIDATION_BITMAP

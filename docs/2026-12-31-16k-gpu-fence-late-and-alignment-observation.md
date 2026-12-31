@@ -1,0 +1,53 @@
+# 2026-12-31 原生 16 KiB `#43`/`#52`/`#60` 跨仓对齐与 `M1` 三方 A/B 验收记录
+
+> 所有敏感标识统一使用 `<nuwa-serial>` / `<redacted>`，不含固件、二进制、真实序列号或实拍媒体。严格保持 **`1284×2856`** 逻辑分辨率与默认 **`dpu-ubwc=1`** 不变。
+
+## 1. 已落地并实机生效的改动（`UniXNU-nuwa` `main`）
+
+### 阶段一：内核与驱动第一梯队加固
+1. **`#60 D1` 16K Jetsam 核心守护进程保护 + 750 ms 沉降**
+   - `patches/xnu-11417/nuwa-jetsam-4k-guard.patch`：移除 `#if !__ARM_16K_PG__` 限制，16K 内核同样保护 `SpringBoard`/`backboardd`/`amfid`/Band 140+；增加 `jetsam-settle-max-ms=750`（每 `25 ms` 轮询 `nuwa_memorystatus_is_healthy()`，调用点均在释放 `proc_list_lock` 之后）。
+   - 纯 C11 策略与单测：`package/NuwaJetsamPolicy.h`、`tests/test_nuwa_jetsam_policy_host.c`。
+2. **`#60 D8` `cs_text_fixup_page` / `ml_timebase_user_fixup` 后清除 CS 验证位图**
+   - 新增 `patches/xnu-11417/nuwa-text-fixup-clear-bitmap.patch`（置于 `series` 末尾，避免破坏 `nuwa-virtual-timebase-24m.patch` 上下文）：任意页被修补后调用 `vnode_pager_cs_check_validation_bitmap(..., CS_BITMAP_CLEAR)` 并直接 `return`，防止换出/重入后 `board.toml` 补丁失效。
+3. **`#60 M2` 禁用 `DEVELOPMENT` 内核后台 `tailspind` `ktrace/kperf` 采样**
+   - 新增 `patches/xnu-11417/native-ktrace-bg-policy.patch`（挂入 `series`，保留 `ktrace-bg=1` opt-in 及前台 Instruments）。
+4. **`#60 M3` 校准 PE `powergate_latency = 12 µs`**
+   - `board.toml` 与 `profiles/nuwa-ios18/boot_args.json` 添加 `armcpu-idle-latency-us=12`；为保证 `BOOT_ARGS < 608 B`，将 `package/NuwaPanelProbe.cpp` 的 `nuwa-panel-sleep` 与 `package/ShengSleep.cpp` 的 `nuwa-screen-sleep` 改为默认开启并移出命令行（最终 `BOOT_ARGS = 593 B`）。
+   - 实机 `COM5 status` 验证：**`CPUW ... idle latency us=12`**（原为 `0`）。
+5. **`#60 D3` `package/GpuIfpc.h` 对齐**
+   - 恢复寄存器列表 `58 → 61`（追加 `UCHE_CMDQ_CONFIG` `0x0e3c`、`CP_AHB_CNTL` `0x098d`、`CP_LPAC_PROTECT_CNTL` `0x0b09`）；`sheng_gpu_ifpc_irq_poll_fence()` 轮询 `100 → 500 µs`；补齐轻载合成器恢复 `sheng_gpu_ifpc_should_pause_ex()` 并接入 `package/GpuPowerProbe.cpp`。
+   - 实机 `COM5 status` 验证：**`IFPC req=1 st=2 gx=0x0 ... fail=0 ito=0 reg=61`**。
+   - 单测：`tests/test_nuwa_gpu_ifpc_align_host.c`。
+6. **`#60 D4` `package/CpuFreqProbe.cpp` `MemBcm` 加固**
+   - 在 `initMemBcm()` 与 `applyMemBcmTier()` 清除 `RSC_DRV_IRQ_ENABLE` bit 2；`reclaimMemBcmInFlight()` 增加 `200 ms` 防死锁超时释放 `sm8550_apps_smmu_unlock()`；`applyMemBcmTier()` 在 `IOSleep(1)` 前增加 `50 × IODelay(10)` 快旋。
+7. **`#60 D5` + `M4` `package/GpuPowerProbe.cpp` 与 `package/NuwaGpuHurryPolicy.h`**
+   - `D5`：跨越 `50 ms` 窗口边界时清空陈旧空闲槽与 `spanActive`，并对 `wakeEnd` 加 `slewThermLevel < 2u` 门控。
+   - `M4`：新增 `package/NuwaGpuHurryPolicy.h` 与 `tests/test_nuwa_gpu_hurry_policy_host.c`（32 帧滑窗内 `>= 3` 次 120 Hz 错帧且 GPU fence 晚 `< 2 ms` 时触发 5 s `top` OPP 保持，`slewThermLevel < 2u` 且可用 `gpu-hurry-speed=0` 关闭）。
+
+### 阶段二：`mac-mini` `~/nuwa-nm-opt/` `D2`（保留）与 `M1`（隔离回退）
+- **`#60 D2`（保留）**：`air_cache.cpp`、`NativeMetalPsoCache.hpp`、`NativeAdrenoMetalV2.mm` 共享缓存目录/文件创建权限由 `0755`/`0644` 升为 `0777`/`0666`（支持跨 UID 守护进程回写）。
+- 最终 `16K` 重签产物：`NativeAdrenoMetal` `CDHash=e9c0fb171a126e9e9993489110fac82ecd4a09d6`（PAC rewrite `506 blr, 105 br, 0 x30 left`），`gpuaddon.bin` `23,733,688 B`（`air-cache.nmpack=26,234,765 B`，`entries=40`，`mach_o_cdhashes=13`），`vendor_boot_ios18_16k_d1_d8_align_d2.img` `100,663,296 B`（`SHA-256=1383834231413b44a4be7ebddd6c9b30669381c3cb885da16959453ebf6600d3`）。
+
+## 2. 三方凉态 4 轨 `NUWABIN1 REPEAT` A/B 对比（`M1` 隔离实证）
+
+| 轨道 | `0008_gmem` (`48.7°C`) | `m1_d1_d8_align` (`+M1`, `47.9°C`) | **`d1_d8_align_d2` (回退 `M1`, `47.9°C`)** |
+| --- | ---: | ---: | ---: |
+| `HOME_SWIPE10X` | `115.72 fps` / `1x=96.4%` / `slow=41` | `111.50 fps` / `1x=94.4%` / `slow=52` | **`115.06 fps` / `1x=95.7%` / `p99=16.54 ms` / `slow=45`** |
+| `CC_SWIPE` | `114.22 fps` / `1x=97.1%` / `slow=19` | `105.32 fps` / `1x=93.8%` / `slow=38` | **`117.57 fps` / `1x=97.6%` / `p99=16.55 ms` / `max=24.80 ms` / `slow=19`** |
+| `TODAY_VIEW` | `104.42 fps` / `1x=92.3%` / `slow=35` | `84.65 fps` / `1x=66.3%` / `slow=119` | **`101.59 fps` / `1x=90.7%` / `slow=49`** |
+| `APP_LIBRARY` | `104.32 fps` / `1x=86.4%` / `slow=47` | `80.28 fps` / `1x=54.8%` / `slow=121` | **`103.42 fps` / `1x=86.5%` / `p99=24.81 ms` / `slow=48`** |
+| `PROF_GPU busy/tot` | `12.41s / 251.7s` | `16.27s / 168.4s` | **`11.38s / 185.89s`** |
+
+- **`#60 M1` 结论**：`supportsMemorylessRenderTargets = YES` 虽然 4 屏（主屏 / 负一屏小组件 / 控制中心 / App 资源库）目视无花屏无伪影，但在当前 `nuwa` `NativeAdrenoMetalV2` 缺少 k90 配套补丁 **0039**（未用附件跳过 GMEM 分配）与 **0040**（按 pass 失效 `LoadActionDontCare`/`StoreActionDontCare` 掩码）的情况下，导致 `TODAY_VIEW` `-18.9%`、`APP_LIBRARY` `-23.0%`、GPU 忙占比骤升。仅回退 `M1` 后帧率与 GPU 忙占比立即恢复，`CC_SWIPE` 创下 **`117.57 fps`（`1x=97.6%`, `REPEAT max=24.80 ms`）** 新高。后续须先在 `NativeMetal` 补齐 0039/0040 再重新评估 `M1`。
+
+## 3. 最终实机安全与门禁状态
+
+- `slot b` 运行 `vendor_boot_ios18_16k_d1_d8_align_d2.img`（`21.3s` 上线 `COM5`）：
+  - `ADDN files=40 wr=1 same=39 fail=0 err=0`、`MEM max=10154MB out=0MB ref=0 pg=16384/16384/16384`
+  - `CPUW idle latency us=12`、`IFPC req=1 st=2 gx=0x0 fail=0 ito=0 reg=61`
+  - `DPU9 reg=1 hbb=16 uerr=0 mix=0x102`、`PROF_UBWC mode=1 ready=1 err=0`
+  - `DATA st=2 er=0`、`WIFI st=17 err=0`、`BT st=2`、`AUDIO st=60`、`SENS st=5 err=0`、`ACM st=1 kb=1/2 pw=0`
+  - `METAL_CACHE_DENY_KLOG_HITS=0`、`LAST_HANG none`、`crashes=0`
+  - 测后静置：`BAT 100% / 4465 mV / ma=0`、`THERM cpu=47.1C gpu=47.1C ddr=47.7C`。
+- 临时媒体清理：`scratch/` 下全部 `.jpg`/`.mp4` 已清空（`REMAINING=0`）。

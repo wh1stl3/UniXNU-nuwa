@@ -3,6 +3,7 @@
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
 #include "GpuIfpc.h"
+#include "NuwaGpuHurryPolicy.h"
 #include "gpu/GpuLlcc.h"
 #include "power/NuwaPowerOptPolicy.h"
 extern "C" volatile uint32_t vt_host_frames_out __attribute__((weak_import));
@@ -2339,6 +2340,10 @@ void gpuDcvsThread(void *, wait_result_t) {
     if (activeMin > kGpuTop) activeMin = kGpuTop;
     const bool displayTop = bootArg("gpu-dcvs-display-top", 0) != 0;
     const bool thermalCapEn = bootArg("gpu-dcvs-thermal", 1) != 0;
+    const int hurrySpeedEn = bootArg("gpu-hurry-speed", 1) != 0 ? 1 : 0;
+    NuwaGpuHurryState hurryState = {};
+    uint64_t lastFlipAbsForHurry = 0ull;
+    uint64_t lightNs = 0ull;
     sheng_gpu_thermal_state gpuThermal = {};
     unsigned lastThermalCap = kGpuTop;
     uint32_t slewThermLevel = 0u, slewThermPend = 0u, slewThermCount = 0u;
@@ -2445,6 +2450,22 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else if (active) {
             ++seenRing;
         }
+        /* D5: clear stale >= 50 ms idle poll slots when crossing the 50 ms window boundary
+         * so the first active frame after idle is not diluted across slow idle sleeps. */
+        bool clearPriorSpan = (ns >= 50000000ull);
+        if (!clearPriorSpan) {
+            for (unsigned i = 0; i < span; ++i) {
+                if (spanNs[i] >= 50000000ull) {
+                    clearPriorSpan = true;
+                    break;
+                }
+            }
+        }
+        if (clearPriorSpan) {
+            for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 0; spanWork[i] = 0; }
+            spanAt = 0;
+            spanActive = 0;
+        }
         /* Clamp idle poll window length so a 48 ms sleep does not dilute first-frame GPU busy %. */
         const uint64_t effNs = (ns > 16000000ull && active) ? (busyNs > 16000000ull ? busyNs : 16000000ull) : ns;
         spanBusy[spanAt] = busyNs; spanNs[spanAt] = effNs; spanWork[spanAt] = busyNs * kGpuMHz[cur];
@@ -2466,7 +2487,24 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (&native_legacy_swapstat) {
             const uint32_t curFlips = native_legacy_swapstat[9];
             if (curFlips != prevFlips) {
+                const uint32_t deltaFlips = curFlips - prevFlips;
                 prevFlips = curFlips;
+                if (lastFlipAbsForHurry != 0ull && deltaFlips == 1u && t > lastFlipAbsForHurry) {
+                    uint64_t flipDtNs = 0ull, nowNsH = 0ull;
+                    absolutetime_to_nanoseconds(t - lastFlipAbsForHurry, &flipDtNs);
+                    absolutetime_to_nanoseconds(t, &nowNsH);
+                    if (flipDtNs >= NUWA_GPU_HURRY_MIN_MISS_DT_NS &&
+                        flipDtNs <= NUWA_GPU_HURRY_MAX_MISS_DT_NS &&
+                        dispWait && t >= dispWait) {
+                        uint64_t fenceAgeNs = 0ull;
+                        absolutetime_to_nanoseconds(t - dispWait, &fenceAgeNs);
+                        const uint64_t lateNs = fenceAgeNs > 8333333ull ? (fenceAgeNs - 8333333ull) : fenceAgeNs;
+                        (void)nuwa_gpu_hurry_observe(&hurryState, flipDtNs, lateNs, nowNsH, hurrySpeedEn);
+                    } else {
+                        (void)nuwa_gpu_hurry_observe(&hurryState, flipDtNs, 0ull, nowNsH, hurrySpeedEn);
+                    }
+                }
+                lastFlipAbsForHurry = t;
                 lastFlipAbs = t;
             }
         }
@@ -2516,8 +2554,10 @@ void gpuDcvsThread(void *, wait_result_t) {
             }
         }
         const unsigned thermalCap = lastThermalCap;
-        if (active && idle) {
+        if (active && idle && slewThermLevel < 2u) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+        } else if (active && idle) {
+            idle = false;
         }
         if (!dispOn) {
             touchEnd = 0; wakeEnd = 0;
@@ -2526,7 +2566,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         absolutetime_to_nanoseconds(t, &nowNsDcvs);
         const uint64_t wiOvrUntil = (&nuwa_wi_overrun_until_ns)
             ? __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_ACQUIRE) : 0ULL;
-        const bool wiOverrunActive = dispOn && (wiOvrUntil != 0ULL) && (nowNsDcvs < wiOvrUntil);
+        const bool hurryActive = nuwa_gpu_hurry_is_active(&hurryState, nowNsDcvs, slewThermLevel, hurrySpeedEn) != 0;
+        const bool wiOverrunActive = dispOn && (((wiOvrUntil != 0ULL) && (nowNsDcvs < wiOvrUntil)) || hurryActive);
         const sheng_gpu_dcvs_decision dec = sheng_gpu_dcvs_decide(
             kGpuMHz, kGpuTop, cur, floor, activeFloor, thermalCap, down, hold,
             sumBusy, sumNs, runNs, need, peak, quiet,
@@ -2576,9 +2617,14 @@ void gpuDcvsThread(void *, wait_result_t) {
                 cur, busyPm, lightActive ? 1u : 0u, videoActive,
                 bestDispAgeNs) != 0u ||
                 (dispOn && !videoActive && bestDispAgeNs <= 1200000000ull);
-            const bool wantPause = sheng_gpu_ifpc_should_pause(
+            if (!interactiveGpu && cur <= SHENG_GPU_IFPC_LIGHT_MAX_LEVEL && busyPm < SHENG_GPU_IFPC_LIGHT_BUSY_PM) {
+                lightNs += ns;
+            } else {
+                lightNs = 0ull;
+            }
+            const bool wantPause = sheng_gpu_ifpc_should_pause_ex(
                 cur, floor, busyPm, interactiveGpu ? 1 : 0, dispOn ? 0 : 1,
-                quiet, pausedNow ? 1 : 0) != 0;
+                quiet, lightNs, pausedNow ? 1 : 0) != 0;
             if (wantPause && !pausedNow) {
                 ifpcPauseForLoad();
                 if (&nuwa_trace_event_export) nuwa_trace_event_export(3u, 2u, 1u, quiet / 1000ull);

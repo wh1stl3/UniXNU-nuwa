@@ -15,7 +15,7 @@
  *   - drivers/gpu/drm/msm/adreno/a6xx_gmu.c: a6xx_gmu_oob_bits[GMU_OOB_GPU_SET]
  *   - drivers/gpu/drm/msm/registers/adreno/{a6xx.xml,a6xx_gmu.xml} (A7XX) */
 
-#define SHENG_A740_IFPC_REG_COUNT 58u
+#define SHENG_A740_IFPC_REG_COUNT 61u
 #define SHENG_A740_PWRUP_REG_COUNT 16u
 #define SHENG_A740_DYN_REG_COUNT 2u
 #define SHENG_A740_PWRUP_HEADER_BYTES 16u
@@ -49,7 +49,8 @@
 #else
 #define SHENG_IFPC_RO_CONST
 #endif
-/* a750_ifpc_reglist_regs[] (58 dwords, assigned to 0x43050a01 in a6xx_catalog.c). */
+/* A740 IFPC restore register list (61 dwords: 58 from a750_ifpc_reglist_regs plus
+ * UCHE_CMDQ_CONFIG, CP_AHB_CNTL, CP_LPAC_PROTECT_CNTL programmed by gpuHwInit). */
 static const uint32_t ShengA740IfpcRegs[SHENG_A740_IFPC_REG_COUNT] SHENG_IFPC_RO_CONST = {
     0x0000b608u, 0x0000b609u, 0x0000b60au, 0x0000b60bu, 0x0000b60cu, /* TPL1_BICUBIC_WEIGHTS_TABLE(0..4) */
     0x00000500u, /* RBBM_PERFCTR_CNTL */
@@ -64,6 +65,9 @@ static const uint32_t ShengA740IfpcRegs[SHENG_A740_IFPC_REG_COUNT] SHENG_IFPC_RO
     0x00000868u, 0x00000869u, 0x0000086au, 0x0000086bu, 0x0000086cu, 0x0000086du, 0x0000086eu, 0x0000086fu,
     0x00000870u, 0x00000871u, 0x00000872u, 0x00000873u, 0x00000874u, 0x00000875u, 0x00000876u, 0x00000877u,
     0x00000878u, 0x00000879u, 0x0000087au, 0x0000087bu, 0x0000087cu, 0x0000087du, 0x0000087eu, 0x0000087fu,
+    0x00000e3cu, /* UCHE_CMDQ_CONFIG */
+    0x0000098du, /* CP_AHB_CNTL */
+    0x00000b09u, /* CP_LPAC_PROTECT_CNTL */
 };
 
 /* a7xx_pwrup_reglist_regs[] (16 dwords, matches Adreno740/NativeAdrenoPwrupRegs.h). */
@@ -200,13 +204,14 @@ static inline int sheng_gpu_ifpc_fenced_write(
 }
 
 /* Mainline Linux a6xx_gpu.c irq_poll_fence(): after asserting GMU_GMU_PWR_COL_KEEPALIVE=1,
- * wait up to 100 us (1 us steps) for GMU_AO_AHB_FENCE_CTRL to read 0 before touching GX MMIO. */
+ * wait up to 500 us (1 us steps) for GMU_AO_AHB_FENCE_CTRL to read 0 before touching GX MMIO
+ * (A740 GMU IFPC wake/unfence takes ~200-400 us; #60 D3). */
 static inline int sheng_gpu_ifpc_irq_poll_fence(
     const struct sheng_gpu_ifpc_ops *ops,
     void *cookie)
 {
     if (!ops || !ops->read_gmu || !ops->delay_us) return -1;
-    for (unsigned poll = 0; poll < 100u; ++poll) {
+    for (unsigned poll = 0; poll < 500u; ++poll) {
         uint32_t ctrl = 0;
         if (ops->read_gmu(cookie, SHENG_GMU_REG_AO_AHB_FENCE_CTRL, &ctrl) != 0) return -2;
         if (ctrl == 0u) return 0;
@@ -215,22 +220,27 @@ static inline int sheng_gpu_ifpc_irq_poll_fence(
     return -3;
 }
 
-/* Load-gated IFPC keepalive thresholds: pause IFPC (hold GMU_OOB_GPU_SET and bypass
- * fenced CP_RB_WPTR writes) during active 3D rendering so the 300 us GMU IFPC hysteresis
- * does not collapse/restore GX between back-to-back submits, and release OOB once idle
- * at floor for >= 600 ms or immediately on panel_off. */
+/* Load-gated IFPC keepalive thresholds: pause IFPC (hold GMU KEEPALIVE) during active
+ * 3D rendering so the 300 us GMU IFPC hysteresis does not collapse/restore GX between
+ * back-to-back submits, and resume IFPC once completely idle at floor for >= 200 ms,
+ * under sustained light compositor load (cur_level <= 2 && busy_pm < 80) for >= 500 ms,
+ * or immediately on panel_off. */
 #define SHENG_GPU_IFPC_PAUSE_LEVEL 5u
 #define SHENG_GPU_IFPC_PAUSE_BUSY_PM 250u
 #define SHENG_GPU_IFPC_RESUME_BUSY_PM 100u
 #define SHENG_GPU_IFPC_RESUME_QUIET_NS 200000000ull
+#define SHENG_GPU_IFPC_LIGHT_MAX_LEVEL 2u
+#define SHENG_GPU_IFPC_LIGHT_BUSY_PM 80u
+#define SHENG_GPU_IFPC_RESUME_LIGHT_NS 500000000ull
 
-static inline int sheng_gpu_ifpc_should_pause(
+static inline int sheng_gpu_ifpc_should_pause_ex(
     unsigned cur_level,
     unsigned floor_level,
     uint32_t busy_pm,
     int active_render,
     int panel_off,
     uint64_t quiet_ns,
+    uint64_t light_ns,
     int currently_paused)
 {
     if (panel_off) return 0;
@@ -243,7 +253,26 @@ static inline int sheng_gpu_ifpc_should_pause(
         quiet_ns >= SHENG_GPU_IFPC_RESUME_QUIET_NS) {
         return 0;
     }
+    if (!active_render && cur_level <= SHENG_GPU_IFPC_LIGHT_MAX_LEVEL &&
+        busy_pm < SHENG_GPU_IFPC_LIGHT_BUSY_PM &&
+        light_ns >= SHENG_GPU_IFPC_RESUME_LIGHT_NS) {
+        return 0;
+    }
     return 1;
+}
+
+static inline int sheng_gpu_ifpc_should_pause(
+    unsigned cur_level,
+    unsigned floor_level,
+    uint32_t busy_pm,
+    int active_render,
+    int panel_off,
+    uint64_t quiet_ns,
+    int currently_paused)
+{
+    return sheng_gpu_ifpc_should_pause_ex(
+        cur_level, floor_level, busy_pm, active_render, panel_off,
+        quiet_ns, 0ull, currently_paused);
 }
 
 /* Packed 32-bit IRQ-safe spinlock + refcount for SHENG_GMU_REG_KEEPALIVE (0x1f8c3).

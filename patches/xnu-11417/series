@@ -147,3 +147,5 @@ nuwa-32k-kernel-stack.patch
 arm64-bcm2837-16k-option.patch
 nuwa-proc-thread-dump.patch
 nuwa-gpu-memstat-purge.patch
+native-ktrace-bg-policy.patch
+nuwa-text-fixup-clear-bitmap.patch

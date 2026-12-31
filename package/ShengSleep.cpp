@@ -303,7 +303,7 @@ extern "C" void nuwa_sleep_on_display_power(bool on) {
 
 extern "C" void sheng_sleep_probe(void) {
     unsigned enabled = 0;
-    unsigned screenSleep = 0u;
+    unsigned screenSleep = 1u;
     PE_parse_boot_argn("nuwa-screen-sleep", &screenSleep, sizeof screenSleep);
     const bool hasPlatformSleep = PE_parse_boot_argn("platform-sleep", &enabled, sizeof enabled) && enabled == 1;
     if (sheng_sleep_stats[0]) return;

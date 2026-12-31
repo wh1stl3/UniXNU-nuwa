@@ -1,13 +1,17 @@
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -122,7 +122,41 @@
+@@ -122,7 +122,84 @@
  	"",                                             /* Future kMemorystatusKilledConclaveLimit      */
  	"long-idle-exit",                               /* kMemorystatusKilledLongIdleExit				*/
  };
  
-+#if !__ARM_16K_PG__
-+/* nuwa: protect critical core daemons (including amfid at Band 0) and Band 140+ on 4 KiB kernel (#32). */
++#if 1
++/* nuwa: protect critical core daemons (including amfid at Band 0) and Band 140+ on 4 KiB and 16 KiB kernels (#32, #60 D1). */
 +static TUNABLE(int, nuwa_jetsam_protect, "jetsam-protect", 1);
++static TUNABLE(int, jetsam_settle_enable, "jetsam-settle-enable", 1);
++static TUNABLE(int, jetsam_settle_max_pri, "jetsam-settle-max-pri", 140);
++static TUNABLE(int, jetsam_settle_max_ms, "jetsam-settle-max-ms", 750);
++static TUNABLE(int, jetsam_settle_step_ms, "jetsam-settle-step-ms", 25);
 +
 +static bool
 +nuwa_jetsam_is_protected_proc(proc_t p)
@@ -35,9 +39,48 @@
 +	    strcmp(name, "launchservicesd") == 0 ||
 +	    strcmp(name, "installd") == 0);
 +}
-+#else
-+static inline bool nuwa_jetsam_is_protected_proc(__unused proc_t p) { return false; }
-+#endif /* !__ARM_16K_PG__ */
++#if CONFIG_JETSAM
++extern bool nuwa_memorystatus_is_healthy(void);
++
++static void
++nuwa_jetsam_settle_after_fg_kill(int32_t priority)
++{
++	int max_ms;
++	int waited;
++
++	if (!jetsam_settle_enable || jetsam_settle_max_pri <= 0) {
++		return;
++	}
++	if (priority < JETSAM_PRIORITY_FOREGROUND ||
++	    priority >= jetsam_settle_max_pri) {
++		return;
++	}
++	max_ms = jetsam_settle_max_ms;
++	if (max_ms < 0) {
++		max_ms = 0;
++	}
++	if (max_ms > 2000) {
++		max_ms = 2000;
++	}
++	waited = 0;
++	while (!nuwa_memorystatus_is_healthy()) {
++		int step;
++		if (waited >= max_ms) {
++			break;
++		}
++		step = jetsam_settle_step_ms;
++		if (step <= 0 || step > 250) {
++			step = 25;
++		}
++		delay_for_interval((uint32_t)step, (uint32_t)NSEC_PER_MSEC);
++		waited += step;
++		if (waited < 0) {
++			break;
++		}
++	}
++}
++#endif /* CONFIG_JETSAM */
++#endif
 +
  static const char *
  memorystatus_priority_band_name(int32_t priority)
@@ -65,7 +108,7 @@
 -#endif /* DEVELOPMENT || DEBUG */
  	return;
  }
-@@ -6473,6 +6491,9 @@
+@@ -6473,6 +6536,9 @@
  		if (p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
  			continue;   /* with lock held */
  		}
@@ -75,7 +118,19 @@
  
  		if (cause == kMemorystatusKilledVnodes) {
  			/*
-@@ -6820,6 +6841,9 @@
+@@ -6570,7 +6636,11 @@
+ 				if (killed) {
+ 					if (priority) {
+ 						*priority = aPid_ep;
+ 					}
++#if CONFIG_JETSAM
++					/* proc_list_lock was dropped before the kill. */
++					nuwa_jetsam_settle_after_fg_kill((int32_t)aPid_ep);
++#endif /* CONFIG_JETSAM */
+ 				} else {
+ 					/* purged */
+ 					proc_list_lock();
+@@ -6820,6 +6890,9 @@
  		if (p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
  			continue;
  		}
@@ -85,7 +140,18 @@
  
  		/*
  		 * Capture a snapshot if none exists.
-@@ -7017,6 +7041,9 @@
+@@ -6902,6 +6975,10 @@
+ 				p = NULL;
+ 				killed = FALSE;
+ 
++#if CONFIG_JETSAM
++				/* proc_list_lock is not held; take it again after the settle. */
++				nuwa_jetsam_settle_after_fg_kill(aPid_ep);
++#endif /* CONFIG_JETSAM */
+ 				/*
+ 				 * Continue the killing spree.
+ 				 */
+@@ -7017,6 +7094,9 @@
  		if (p->p_memstat_state  & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
  			continue;
  		}
@@ -95,7 +161,18 @@
  
  		/* skip if no limit set */
  		if (p->p_memstat_memlimit <= 0) {
-@@ -7175,6 +7202,9 @@
+@@ -7077,6 +7157,10 @@
+ 					proc_list_unlock();
+ 				} else {
+ 					*memory_reclaimed = footprint_in_bytes;
++#if CONFIG_JETSAM
++					/* proc_list_lock was dropped before the hiwat kill. */
++					nuwa_jetsam_settle_after_fg_kill((int32_t)aPid_ep);
++#endif /* CONFIG_JETSAM */
+ 				}
+ 				proc_rele(p);
+ 				goto exit;
+@@ -7175,6 +7259,9 @@
  		if (p->p_memstat_state  & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
  			continue;
  		}
@@ -105,6 +182,27 @@
  
  #if CONFIG_FREEZE
  		if (consider_frozen_only && !_memstat_proc_is_frozen(p)) {
+--- a/bsd/kern/kern_memorystatus_policy.c
++++ b/bsd/kern/kern_memorystatus_policy.c
+@@ -129,6 +129,18 @@
+ #endif /* CONFIG_JETSAM */
+ }
+ 
++/*
++ * nuwa: one-shot health sample for the jetsam settle loop (#60 D1).
++ */
++bool nuwa_memorystatus_is_healthy(void);
++bool
++nuwa_memorystatus_is_healthy(void)
++{
++	memorystatus_system_health_t status;
++
++	memorystatus_health_check(&status);
++	return memorystatus_is_system_healthy(&status);
++}
+ 
+ #pragma mark Memorystatus Thread Actions
+ 
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
 @@ -7286,7 +7286,9 @@

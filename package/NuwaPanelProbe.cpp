@@ -454,7 +454,7 @@ extern "C" void nuwa_panel_touch_wake(void) {
  * Follows OEM DTBO qcom,mdss-dsi-off-command: 0x28 -> 20ms -> 0x10 -> 100/120ms settle,
  * stops INTF_TEAR_AUTOREFRESH while asleep, and replays 120Hz + VSYNC_COUNT on wake. */
 extern "C" int nuwa_panel_sleep(bool sleep) {
-    unsigned en = 0u;
+    unsigned en = 1u;
     PE_parse_boot_argn("nuwa-panel-sleep", &en, sizeof en);
     if (!en) return 0;
     const int err = ensureDsi();
