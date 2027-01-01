@@ -87,6 +87,11 @@ volatile uint32_t gPanelSeq = 0;
 volatile uint32_t gPanelSleepReq = 0;
 volatile uint32_t gPanelPreWakeReq = 0;
 volatile uint32_t gPanelVblankWakeReq = 0;
+volatile uint32_t gPanelWakeRampReq = 0;
+volatile uint32_t gPanelRampWake = 0;
+volatile uint32_t gPanelRampSleep = 0;
+volatile uint32_t gPanelRampSkip = 0;
+volatile uint32_t gPanelRampLastSteps = 0;
 volatile uint32_t gPanelWorkerStarted = 0;
 uint32_t gCurveMode = NUWA_BL_CURVE_DEFAULT;
 volatile uint64_t gLastPublishAbs = 0;
@@ -154,14 +159,16 @@ void panelDsiWorker(void *, wait_result_t) {
             sentLevel = 0u;
             continue;
         }
-        const bool needStep = (ramp.active != 0u) || (ramp.pending_wake != 0u && want > 0u);
+        const bool needStep = (ramp.active != NUWA_RAMP_MODE_IDLE) || (ramp.pending_wake != 0u && want > 0u) ||
+                              (__atomic_load_n(&gPanelWakeRampReq, __ATOMIC_ACQUIRE) != 0u && want > 0u);
         const bool needVblank = (want > 0u && __atomic_load_n(&gPanelVblankWakeReq, __ATOMIC_ACQUIRE) != 0u);
         if (curSeq == seenSeq && !needStep && !needVblank && preWakeAtMs == 0ull) {
             assert_wait((event_t)&gPanelSeq, THREAD_UNINT);
             if (__atomic_load_n(&gPanelSeq, __ATOMIC_ACQUIRE) == seenSeq &&
                 __atomic_load_n(&gPanelSleepReq, __ATOMIC_ACQUIRE) == 0u &&
                 __atomic_load_n(&gPanelPreWakeReq, __ATOMIC_ACQUIRE) == 0u &&
-                __atomic_load_n(&gPanelVblankWakeReq, __ATOMIC_ACQUIRE) == 0u) {
+                __atomic_load_n(&gPanelVblankWakeReq, __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&gPanelWakeRampReq, __ATOMIC_ACQUIRE) == 0u) {
                 thread_block(THREAD_CONTINUE_NULL);
             } else {
                 clear_wait(current_thread(), THREAD_AWAKENED);
@@ -171,6 +178,7 @@ void panelDsiWorker(void *, wait_result_t) {
         seenSeq = curSeq;
         bool panelReady = true;
         static uint32_t wakeRetryCount = 0u;
+        const bool explicitWakeRamp = (want > 0u && __atomic_exchange_n(&gPanelWakeRampReq, 0u, __ATOMIC_ACQ_REL) != 0u);
         if (want > 0u && &nuwa_panel_sleep && (&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping())) {
             if (panelWakeHardware() == 0) {
                 sentLevel = 0u;
@@ -182,6 +190,12 @@ void panelDsiWorker(void *, wait_result_t) {
                 panelReady = false;
                 if (wakeRetryCount < 10u) ++wakeRetryCount;
             }
+        } else if (want > 0u && explicitWakeRamp && ramp.active != NUWA_RAMP_MODE_WAKE) {
+            /* #47: shallow (<3 s) screen-off never enters SLPIN; still arm wake ramp on every 0->lit edge. */
+            if (ramp.active == NUWA_RAMP_MODE_IDLE && !ramp.pending_wake) {
+                nuwa_wake_ramp_on_panel_wake(&ramp, panelNowMs());
+                sentLevel = 0u;
+            }
         } else if (want == 0u) {
             wakeRetryCount = 0u;
         }
@@ -189,6 +203,10 @@ void panelDsiWorker(void *, wait_result_t) {
         uint32_t nextDelayMs = 0u;
         if (panelReady) {
             uint32_t stepLevel = nuwa_wake_ramp_step(&ramp, want, nowMs, &nextDelayMs);
+            __atomic_store_n(&gPanelRampWake, ramp.wake_ramps, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPanelRampSleep, ramp.sleep_ramps, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPanelRampSkip, ramp.bypass_skips, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPanelRampLastSteps, ramp.last_steps, __ATOMIC_RELEASE);
             /* #60 M6: 2 s EM-cycle debounce around DBV 325..336 (~80 nits) to avoid DSI lock stalls. */
             stepLevel = nuwa_em16_debounced_target(stepLevel, em16Shadow, nowMs, em16DwellUntilMs);
             if (stepLevel != sentLevel) {
@@ -856,6 +874,8 @@ public:
                     } else if (nuwa_vblank_set_suspended) {
                         nuwa_vblank_set_suspended(false);
                     }
+                    __atomic_store_n(&gPanelWakeRampReq, 1u, __ATOMIC_RELEASE);
+                    thread_wakeup((event_t)&gPanelSeq);
                 }
             }
         }
@@ -948,6 +968,13 @@ extern "C" void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, in
     if (lastReq) *lastReq = (uint32_t)native_backlight_request[0];
     if (lastWr) *lastWr = (uint32_t)native_backlight_stats[2];
     if (hz120Rc) *hz120Rc = 3;
+}
+
+extern "C" void nuwa_backlight_get_ramp_stats(uint32_t *wakeRamps, uint32_t *sleepRamps, uint32_t *skips, uint32_t *lastSteps) {
+    if (wakeRamps) *wakeRamps = __atomic_load_n(&gPanelRampWake, __ATOMIC_ACQUIRE);
+    if (sleepRamps) *sleepRamps = __atomic_load_n(&gPanelRampSleep, __ATOMIC_ACQUIRE);
+    if (skips) *skips = __atomic_load_n(&gPanelRampSkip, __ATOMIC_ACQUIRE);
+    if (lastSteps) *lastSteps = __atomic_load_n(&gPanelRampLastSteps, __ATOMIC_ACQUIRE);
 }
 
 extern "C" bool nuwa_backlight_display_powered(void) {

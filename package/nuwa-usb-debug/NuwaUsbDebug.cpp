@@ -205,6 +205,7 @@ extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
 extern volatile uint32_t native_cpuss_llcc[11] __attribute__((weak_import));
 extern void nuwa_backlight_get_stats(uint32_t *lastReq, uint32_t *lastWr, int32_t *hz120Rc);
+extern void nuwa_backlight_get_ramp_stats(uint32_t *wakeRamps, uint32_t *sleepRamps, uint32_t *skips, uint32_t *lastSteps) __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16];
 extern volatile int32_t native_battery_stats[16];
 extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
@@ -2536,6 +2537,13 @@ static void handleBulkCmd(const char *cmd) {
 			         "PANEL mode=%u peak=%uHz sw=%u te_live=%uus te_init=%u->%uus vsync=%08x->%08x vreg=%08x dbv=%u/328 rc=%d\r\n",
 			         pMode, pPeak, pSw, teLive, teB, teA, vBase, vCur, vReg, pDbv, pRc);
 			logRingPush(prow, strlen(prow));
+			if (&nuwa_backlight_get_ramp_stats) {
+				uint32_t rW = 0, rS = 0, rSk = 0, rLs = 0;
+				nuwa_backlight_get_ramp_stats(&rW, &rS, &rSk, &rLs);
+				char rmp[96];
+				snprintf(rmp, sizeof(rmp), "RAMP wake=%u sleep=%u skip=%u last=%u\r\n", rW, rS, rSk, rLs);
+				logRingPush(rmp, strlen(rmp));
+			}
 			uint32_t dr[7] = {}, tr[9] = {};
 			nuwa_panel_get_regs(dr, tr);
 			char rrow[224];
