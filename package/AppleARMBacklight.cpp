@@ -88,6 +88,7 @@ volatile uint32_t gPanelSleepReq = 0;
 volatile uint32_t gPanelPreWakeReq = 0;
 volatile uint32_t gPanelVblankWakeReq = 0;
 volatile uint32_t gPanelWakeRampReq = 0;
+volatile uint32_t gBootRampPending = 1u;
 volatile uint32_t gPanelRampWake = 0;
 volatile uint32_t gPanelRampSleep = 0;
 volatile uint32_t gPanelRampSkip = 0;
@@ -857,7 +858,9 @@ public:
                 }
             } else {
                 __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
-                if (!__atomic_exchange_n(&gDisplayPowered, true, __ATOMIC_ACQ_REL)) {
+                const bool bootEdge = (__atomic_exchange_n(&gBootRampPending, 0u, __ATOMIC_ACQ_REL) != 0u);
+                const bool wakeEdge = !__atomic_exchange_n(&gDisplayPowered, true, __ATOMIC_ACQ_REL);
+                if (wakeEdge) {
                     __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
                     nuwa_cpufreq_display_power(true);
                     nuwa_gpu_display_power(true);
@@ -874,6 +877,10 @@ public:
                     } else if (nuwa_vblank_set_suspended) {
                         nuwa_vblank_set_suspended(false);
                     }
+                    __atomic_store_n(&gPanelWakeRampReq, 1u, __ATOMIC_RELEASE);
+                    thread_wakeup((event_t)&gPanelSeq);
+                } else if (bootEdge) {
+                    /* First lit frame after boot: inject smooth fade-in ramp (#47). */
                     __atomic_store_n(&gPanelWakeRampReq, 1u, __ATOMIC_RELEASE);
                     thread_wakeup((event_t)&gPanelSeq);
                 }
