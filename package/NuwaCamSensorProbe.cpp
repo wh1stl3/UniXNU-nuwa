@@ -552,7 +552,7 @@ void liveStreamLoop(void *, wait_result_t) {
         if (buf & 2u) {
             const uint32_t completedSlot = gWriteSlot & 1u;
             ++done;
-            if (elapsed - lastAec >= 128000000ULL) {
+            if (elapsed - lastAec >= 200000000ULL) {
                 lastAec = elapsed;
                 aecStep(completedSlot);
             }
@@ -584,7 +584,7 @@ void liveStreamLoop(void *, wait_result_t) {
                      gActiveSensor, done, w0, wmid, gAecNz, gAecAvg, gAecMax, gAecExp, gAecGain);
         }
         ++tick;
-        IOSleep(3);
+        IOSleep(1);
     }
     __atomic_store_n(&gWorkerRunning, 0, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
@@ -923,9 +923,12 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
     wr32(gLivePhy.va, 0x1018u, 0x01u);
     wr32(gLivePhy.va, 0x101cu, 0x02u);
     wr32(gLivePhy.va, 0x1000u, 0x00u);
+    const uint8_t settleCnt = isS5k
+        ? (pllOk ? nuwa_cam_csiphy_settle_cnt(857600000ULL, 400000000ULL) : 0x03u)
+        : (pllOk ? 0x0eu : 0x03u);
     for (const PhyReg &r : kCsiphySm8550) {
         uint8_t v = r.val;
-        if (r.flag == 1) v = pllOk ? 0x0eu : 0x03u;
+        if (r.flag == 1) v = settleCnt;
         else if (r.flag == 2) v = 0x00u;
         wr32(gLivePhy.va, r.reg, v);
     }
@@ -960,6 +963,13 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
 
     unsigned wrOk = 0;
     if (isS5k) {
+        /* #16: S5KJN1 requires soft reset (0x6010=1) + OTP/clock release (0x6226=1)
+         * and 8-bit MODE_SELECT (0x0100=0x01), matching pubglite55 QcomCamSensor.c. */
+        (void)write16_2(b, slave, 0x6028u, 0x4000u);
+        (void)write16_2(b, slave, 0x6010u, 0x0001u);
+        IOSleep(6);
+        (void)write16_2(b, slave, 0x6226u, 0x0001u);
+        IOSleep(11);
         wrOk += applyS5kRegs(b, slave, kS5kjn1InitRegs, sizeof(kS5kjn1InitRegs) / sizeof(kS5kjn1InitRegs[0]));
         wrOk += applyS5kRegs(b, slave, kS5kjn1Mode4080x2296Regs, sizeof(kS5kjn1Mode4080x2296Regs) / sizeof(kS5kjn1Mode4080x2296Regs[0]));
         nuwa_cam_aec_init_s5kjn1(&gAecState);
@@ -968,7 +978,7 @@ extern "C" int nuwa_cam_stream_start(uint32_t sensorId, uint32_t modeId,
         /* #16: Write initial exposure/gain BEFORE stream-on so frame 1 is never dark/uninitialized. */
         (void)write16_2(b, slave, 0x0202u, static_cast<uint16_t>(gAecExp));
         (void)write16_2(b, slave, 0x0204u, static_cast<uint16_t>(gAecGain));
-        (void)write16_2(b, slave, 0x0100u, 0x0100u);
+        (void)write16(b, slave, 0x0100u, 0x01u);
     } else {
         wrOk += applyRegs(b, slave, kOv32cInit, sizeof(kOv32cInit) / sizeof(CamReg16));
         wrOk += applyRegs(b, slave, kOv32cMode2, sizeof(kOv32cMode2) / sizeof(CamReg16));

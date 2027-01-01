@@ -77,6 +77,16 @@ static inline int nuwa_cam_aec_step(NuwaCamAecState *s, uint32_t mean_luma, uint
     return (s->exposure_lines != prev_exp || s->gain_reg != prev_gain) ? 1 : 0;
 }
 
+static inline uint8_t nuwa_cam_csiphy_settle_cnt(uint64_t link_freq_hz, uint64_t timer_clk_hz) {
+    if (link_freq_hz == 0ULL || timer_clk_hz == 0ULL) return 0u;
+    const uint64_t ui_ps = (1000000000000ULL / link_freq_hz) / 2ULL;
+    const uint64_t t_hs_settle_ps = 85000ULL + 6ULL * ui_ps;
+    const uint64_t timer_period_ps = 1000000000000ULL / timer_clk_hz;
+    if (timer_period_ps == 0ULL) return 0u;
+    const uint64_t raw = t_hs_settle_ps / timer_period_ps;
+    return (raw > 6ULL) ? (uint8_t)(raw - 6ULL) : 0u;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -88,11 +88,19 @@ static void test_dcim_allowlist(void) {
     assert(nuwa_vfs_path_allowed("/private/var/mobile/Media/Other") == false);
 }
 
+static void test_csiphy_settle_cnt(void) {
+    assert(nuwa_cam_csiphy_settle_cnt(0ULL, 400000000ULL) == 0u);
+    assert(nuwa_cam_csiphy_settle_cnt(857600000ULL, 0ULL) == 0u);
+    /* S5KJN1 857.6 MHz link @ 400 MHz CSIPHY timer -> raw=35 -> settle=29 (0x1d). */
+    assert(nuwa_cam_csiphy_settle_cnt(857600000ULL, 400000000ULL) == 0x1du);
+}
+
 int main(void) {
     test_sensor_table_and_dma();
     test_camera_formats();
     test_aec_bounds();
     test_dcim_allowlist();
+    test_csiphy_settle_cnt();
     printf("test_nuwa_camera_wave2_host: PASS\n");
     return 0;
 }
