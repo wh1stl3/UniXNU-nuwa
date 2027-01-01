@@ -20,6 +20,7 @@
 #include "WcnPower.h"
 #include "BluetoothFirmware.h"
 #include "BluetoothHciTrace.h"
+#include "NuwaBtLifecyclePolicy.h"
 
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
 extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
@@ -67,9 +68,9 @@ struct Bluetooth {
     uint32_t pending,rx_wake,power_request,started;
     unsigned log,baud;
     uint8_t address[6];
-    bool resources,dma_attached,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback,sleep_quiesced,sleep_gated_by_us;
+    bool resources,dma_attached,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback,sleep_quiesced;
     uint32_t sleep_seq,sleep_acked,sleep_retries;
-    uint64_t sleep_next_retry_ns;
+    NuwaBtCloseState close_state;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -501,67 +502,42 @@ void worker(void *,wait_result_t) {
         }
     }
     e=powerOn();if(e)(void)powerOff();powerResult(true,e);
-    uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
+    bt.close_state.close_at_ns=0u;
+    bt.close_state.last_connect_count=__atomic_load_n(&qbt_transport_activity[2],__ATOMIC_RELAXED);
+    bt.close_state.service_active=0;
+    uint64_t health=nowNs(nullptr)+1000000000ULL;
     for(;;) {
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
         if(command) {
+            nuwa_bt_close_on_power_cmd(&bt.close_state,command,bt.powered?1:0);
             e=command==1?powerOn():powerOff();
             if(e && command==1)(void)powerOff();
-            if(!bt.powered)closeAt=0;
+            nuwa_bt_close_on_power_cmd(&bt.close_state,command,bt.powered?1:0);
+            if(!bt.powered){bt.close_state.service_active=0;bt.close_state.close_at_ns=0u;}
             powerResult(command==1,e);
         }
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
-            if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
+            if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;}
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
             if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
             qbt_step(bt.core);
+            const uint32_t conn_count=__atomic_load_n(&qbt_transport_activity[2],__ATOMIC_RELAXED);
+            const uint32_t pending_cmd=__atomic_load_n(&bt.power_request,__ATOMIC_ACQUIRE);
+            const int should_close=nuwa_bt_close_step(&bt.close_state,1,active?1:0,conn_count,pending_cmd,nowNs(nullptr));
             struct qbt_info info;qbt_get_info(bt.core,&info);
-            if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || (closeAt && nowNs(nullptr)>=closeAt)) {
+            if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || should_close) {
                 int error=info.state==3?info.error:bt.geni.error;
-                (void)powerOff();powerResult(false,error);closeAt=0;
+                (void)powerOff();powerResult(false,error);
+                bt.close_state.close_at_ns=0u;
+                bt.close_state.service_active=0;
             }
         }
         uint64_t t=nowNs(nullptr);
         const bool wantSleep = (__atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE) != 0u);
-        /* Screen-off A2DP wake-race fix (#14/#28): if incoming ACL/TX woke the UART while
-         * sleep_quiesced stayed true, clear sleep_quiesced so qbt_deadline & GENI timers run
-         * until transport drains again, then re-gate after NUWA_REST_BEAT_MS (250 ms). */
-        if (wantSleep && bt.sleep_quiesced && !bt.gated && bt.powered) {
-            bt.sleep_quiesced = false;
-            bt.sleep_next_retry_ns = t + 250000000ULL;
-        }
-        if (wantSleep && !bt.sleep_quiesced) {
-            if (!bt.powered || bt.gated) {
-                bt.sleep_quiesced = true;
-                bt.sleep_next_retry_ns = 0u;
-            } else if (bt.sleep_next_retry_ns == 0u || t >= bt.sleep_next_retry_ns) {
-                const int gateRc = clockVote(nullptr, false);
-                if (gateRc == 0) {
-                    bt.sleep_gated_by_us = true;
-                    bt.sleep_quiesced = true;
-                    bt.sleep_next_retry_ns = 0u;
-                } else {
-                    ++bt.sleep_retries;
-                    if (gateRc != -EBUSY && bt.sleep_retries >= 3u) {
-                        bt.sleep_quiesced = true;
-                        bt.sleep_next_retry_ns = 0u;
-                    } else {
-                        bt.sleep_next_retry_ns = t + 250000000ULL; /* NUWA_REST_BEAT_MS retry on -EBUSY */
-                    }
-                }
-            }
-        } else if (!wantSleep && (bt.sleep_quiesced || bt.sleep_next_retry_ns != 0u)) {
-            bt.sleep_quiesced = false;
-            bt.sleep_next_retry_ns = 0u;
-            if (bt.powered && bt.sleep_gated_by_us) {
-                if (!bt.gated || clockVote(nullptr, true) == 0) {
-                    bt.sleep_gated_by_us = false;
-                }
-            }
-        }
-        if(t>=health && !bt.sleep_quiesced) {
+        int quiesced = bt.sleep_quiesced ? 1 : 0;
+        if(t>=health && !(wantSleep && (!bt.powered || bt.gated))) {
             struct qbt_stats stats;qbt_get_stats(bt.core,&stats);
             native_bluetooth_stats[2]=bt.baud;native_bluetooth_stats[3]=stats.tx_bytes;native_bluetooth_stats[4]=stats.rx_bytes;
             native_bluetooth_stats[5]=bt.geni.stats.interrupts;native_bluetooth_stats[6]=stats.timeouts;native_bluetooth_stats[7]=stats.clock_sleeps;
@@ -586,12 +562,16 @@ void worker(void *,wait_result_t) {
             native_bluetooth_discovery[17]=stats.discovery.le_extended_reports;
             health=t+1000000000ULL;
         }
-        uint64_t deadline=(bt.sleep_quiesced && (!bt.powered || bt.gated))?UINT64_MAX:(bt.powered?qbt_deadline(bt.core):UINT64_MAX);
-        uint64_t geni=(!(bt.sleep_quiesced && (!bt.powered || bt.gated)) && bt.powered && !bt.gated)?qbt_geni_deadline(&bt.geni):UINT64_MAX;
-        if(geni<deadline)deadline=geni;
-        if(!(bt.sleep_quiesced && (!bt.powered || bt.gated)) && health<deadline)deadline=health;
-        if(!(bt.sleep_quiesced && (!bt.powered || bt.gated)) && closeAt && closeAt<deadline)deadline=closeAt;
-        if(wantSleep && !bt.sleep_quiesced && bt.sleep_next_retry_ns && bt.sleep_next_retry_ns<deadline)deadline=bt.sleep_next_retry_ns;
+        uint64_t deadline=nuwa_bt_sleep_deadline_step(
+            wantSleep?1:0,
+            bt.powered?1:0,
+            bt.gated?1:0,
+            &quiesced,
+            bt.powered?qbt_deadline(bt.core):UINT64_MAX,
+            (bt.powered && !bt.gated)?qbt_geni_deadline(&bt.geni):UINT64_MAX,
+            health,
+            bt.close_state.close_at_ns);
+        bt.sleep_quiesced=(quiesced!=0);
         if(!deadline){thread_yield_to_preemption();continue;}
         waitUntil(nullptr,deadline);
     }

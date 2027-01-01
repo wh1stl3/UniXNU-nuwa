@@ -38,4 +38,28 @@ static inline uint64_t nuwa_kmem_zone_va_size(bool is_large_memory) {
     return is_large_memory ? (128ULL << 30) : (16ULL << 30);
 }
 
+/*
+ * 16 KiB BCM2837/nuwa region_select == 2 low-global VA reservation size (#69).
+ * Extends the reservation from low_global_base up to (gvirt_base & vr_mask) so
+ * there is zero unreserved VA gap between LOW_GLOBAL_BASE_ADDRESS and gVirtBase.
+ */
+static inline uint64_t nuwa_low_global_vr_size_16k(uint64_t low_global_base,
+                                                   uint64_t gvirt_base,
+                                                   uint64_t vr_mask,
+                                                   uint64_t default_size) {
+    const uint64_t gvirt_aligned = gvirt_base & vr_mask;
+    return (gvirt_aligned > low_global_base)
+               ? (gvirt_aligned - low_global_base)
+               : default_size;
+}
+
+/*
+ * kmem_range_init() diagnostic invariant (#69): actual vm_map_find_space()
+ * placement must match the planned claim min_address.
+ */
+static inline bool nuwa_kmem_claim_aligned(uint64_t planned_min,
+                                           uint64_t actual_vme_start) {
+    return actual_vme_start == planned_min;
+}
+
 #endif /* NUWA_KMEM_META_POLICY_H */

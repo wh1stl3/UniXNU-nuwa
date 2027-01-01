@@ -758,7 +758,7 @@ if ENABLE_QCA_BT:
     hw_objects.append(OUT / 'BluetoothProbe.o')
     stub_flags = ('-DNUWA_QCA_BLUETOOTH=1', *stub_flags)
     bt_sources = [builder, qca / 'tools/source-lock.json', qca / 'tools/prepare-linux.py',
-                  KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.h', KITS / 'BluetoothHciTrace.h',
+                  KITS / 'BluetoothProbe.cpp', KITS / 'NuwaBtLifecyclePolicy.h', KITS / 'BluetoothFirmware.h', KITS / 'BluetoothHciTrace.h',
                   KITS / 'SmmuBypass.h',
                   soc / 'Sm8550GeniUart.h', soc / 'Sm8550QupDma.h']
     bt_sources += [Path(path) for path in report['source']]

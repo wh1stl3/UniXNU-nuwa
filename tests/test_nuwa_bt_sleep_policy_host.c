@@ -1,78 +1,74 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Host unit test (ASan+UBSan) for BT screen-off A2DP wake-race & #28 0 Hz sleep policy (#14/#28). */
+/* Host unit test (ASan+UBSan) for IBS-coherent BT sleep & closeAt race prevention (#68/#28). */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "NuwaBtLifecyclePolicy.h"
 
-typedef struct {
-    int powered;
-    int gated;
-    int sleep_quiesced;
-    int sleep_gated_by_us;
-    uint32_t sleep_retries;
-    uint64_t sleep_next_retry_ns;
-} BtSleepState;
+int main(void) {
+    /* Part 1: IBS-coherent sleep deadline policy (never gates UART behind qbt_core). */
+    int quiesced = 0;
 
-static uint64_t bt_sleep_step(BtSleepState *bt, int want_sleep, uint64_t t, int clock_off_rc, uint64_t qbt_dl, uint64_t health_dl)
-{
-    if (want_sleep && bt->sleep_quiesced && !bt->gated && bt->powered) {
-        bt->sleep_quiesced = 0;
-        bt->sleep_next_retry_ns = t + 250000000ULL;
-    }
-    if (want_sleep && !bt->sleep_quiesced) {
-        if (!bt->powered || bt->gated) {
-            bt->sleep_quiesced = 1;
-            bt->sleep_next_retry_ns = 0u;
-        } else if (bt->sleep_next_retry_ns == 0u || t >= bt->sleep_next_retry_ns) {
-            if (clock_off_rc == 0) {
-                bt->gated = 1;
-                bt->sleep_gated_by_us = 1;
-                bt->sleep_quiesced = 1;
-                bt->sleep_next_retry_ns = 0u;
-            } else {
-                bt->sleep_retries++;
-                bt->sleep_next_retry_ns = t + 250000000ULL;
-            }
-        }
-    } else if (!want_sleep && (bt->sleep_quiesced || bt->sleep_next_retry_ns != 0u)) {
-        bt->sleep_quiesced = 0;
-        bt->sleep_next_retry_ns = 0u;
-        if (bt->powered && bt->sleep_gated_by_us) {
-            bt->sleep_gated_by_us = 0;
-            if (bt->gated) bt->gated = 0;
-        }
-    }
-    int deep = bt->sleep_quiesced && (!bt->powered || bt->gated);
-    uint64_t dl = deep ? UINT64_MAX : (bt->powered ? qbt_dl : UINT64_MAX);
-    if (!deep && health_dl < dl) dl = health_dl;
-    if (want_sleep && !bt->sleep_quiesced && bt->sleep_next_retry_ns && bt->sleep_next_retry_ns < dl)
-        dl = bt->sleep_next_retry_ns;
-    return dl;
-}
+    /* Screen-off while powered & NOT yet gated by IBS: keep running qbt/geni deadlines. */
+    uint64_t dl = nuwa_bt_sleep_deadline_step(1, 1, 0, &quiesced,
+                                              1020000000ULL, 1050000000ULL,
+                                              2000000000ULL, 0u);
+    assert(quiesced == 0 && dl == 1020000000ULL);
 
-int main(void)
-{
-    BtSleepState bt = {1, 0, 0, 0, 0, 0};
-    /* Idle screen-off converges immediately to 0 Hz UINT64_MAX */
-    uint64_t dl = bt_sleep_step(&bt, 1, 1000000000ULL, 0, 1020000000ULL, 2000000000ULL);
-    assert(bt.sleep_quiesced && bt.gated && dl == UINT64_MAX);
+    /* Screen-off once IBS has gated UART: quiesce to 0 Hz UINT64_MAX. */
+    dl = nuwa_bt_sleep_deadline_step(1, 1, 1, &quiesced,
+                                     1020000000ULL, 1050000000ULL,
+                                     2000000000ULL, 0u);
+    assert(quiesced == 1 && dl == UINT64_MAX);
 
-    /* Incoming A2DP TX wakes UART (gated=0 while sleep_quiesced was 1) -> must clear quiesced & keep qbt_deadline */
-    bt.gated = 0;
-    dl = bt_sleep_step(&bt, 1, 1010000000ULL, -16, 1020000000ULL, 2000000000ULL);
-    assert(!bt.sleep_quiesced && dl == 1020000000ULL);
+    /* Screen-off while BT powered off: quiesce to 0 Hz UINT64_MAX. */
+    dl = nuwa_bt_sleep_deadline_step(1, 0, 0, &quiesced,
+                                     1020000000ULL, 1050000000ULL,
+                                     2000000000ULL, 0u);
+    assert(quiesced == 1 && dl == UINT64_MAX);
 
-    /* Busy retries every 250ms and includes retry deadline */
-    dl = bt_sleep_step(&bt, 1, 1300000000ULL, -16, 9000000000ULL, 9000000000ULL);
-    assert(!bt.sleep_quiesced && bt.sleep_retries == 1u && dl == 1550000000ULL);
+    /* Incoming wake/TX ungates UART while still in sleep: exit quiesce immediately. */
+    dl = nuwa_bt_sleep_deadline_step(1, 1, 0, &quiesced,
+                                     1020000000ULL, 1010000000ULL,
+                                     2000000000ULL, 0u);
+    assert(quiesced == 0 && dl == 1010000000ULL);
 
-    /* Once A2DP drains, re-converges to 0 Hz UINT64_MAX */
-    dl = bt_sleep_step(&bt, 1, 1600000000ULL, 0, 9000000000ULL, 9000000000ULL);
-    assert(bt.sleep_quiesced && bt.gated && dl == UINT64_MAX);
+    /* Screen-on resumes normal deadlines including close_at. */
+    dl = nuwa_bt_sleep_deadline_step(0, 1, 1, &quiesced,
+                                     2000000000ULL, 2050000000ULL,
+                                     3000000000ULL, 1500000000ULL);
+    assert(quiesced == 0 && dl == 1500000000ULL);
 
-    /* Screen-on resumes immediately */
-    dl = bt_sleep_step(&bt, 0, 2000000000ULL, 0, 2010000000ULL, 3000000000ULL);
-    assert(!bt.sleep_quiesced && !bt.gated && dl == 2010000000ULL);
+    /* Part 2: closeAt stale-timer race prevention (#68). */
+    NuwaBtCloseState st = {0u, 1u, 1};
+    const uint64_t t0 = 10000000000ULL;
+
+    /* Active -> inactive arms 1.5 s grace timer, does not close early. */
+    assert(nuwa_bt_close_step(&st, 1, 0, 1u, 0u, t0) == 0);
+    assert(st.close_at_ns == t0 + NUWA_BT_CLOSE_GRACE_NS);
+    assert(nuwa_bt_close_step(&st, 1, 0, 1u, 0u, t0 + 1000000000ULL) == 0);
+
+    /* powerOn command (cmd==1) while already powered MUST clear close_at_ns. */
+    nuwa_bt_close_on_power_cmd(&st, 1u, 1);
+    assert(st.close_at_ns == 0u);
+    assert(nuwa_bt_close_step(&st, 1, 0, 1u, 0u, t0 + 5000000000ULL) == 0);
+
+    /* Re-arm active -> inactive, then new connect() increments conn_count -> clears timer. */
+    assert(nuwa_bt_close_step(&st, 1, 1, 1u, 0u, t0 + 6000000000ULL) == 0);
+    assert(nuwa_bt_close_step(&st, 1, 0, 1u, 0u, t0 + 7000000000ULL) == 0);
+    assert(st.close_at_ns != 0u);
+    assert(nuwa_bt_close_step(&st, 1, 0, 2u, 0u, t0 + 9000000000ULL) == 0);
+    assert(st.close_at_ns == 0u);
+
+    /* Re-arm and verify pending_cmd blocks premature close past deadline. */
+    assert(nuwa_bt_close_step(&st, 1, 1, 2u, 0u, t0 + 10000000000ULL) == 0);
+    assert(nuwa_bt_close_step(&st, 1, 0, 2u, 0u, t0 + 11000000000ULL) == 0);
+    assert(nuwa_bt_close_step(&st, 1, 0, 2u, 1u, t0 + 13000000000ULL) == 0);
+    assert(nuwa_bt_close_step(&st, 1, 0, 2u, 0u, t0 + 13000000000ULL) == 1);
+
+    /* powered == 0 resets state cleanly. */
+    assert(nuwa_bt_close_step(&st, 0, 0, 3u, 0u, t0 + 14000000000ULL) == 0);
+    assert(st.close_at_ns == 0u && st.service_active == 0 && st.last_connect_count == 3u);
 
     printf("TEST_NUWA_BT_SLEEP_POLICY PASS\n");
     return 0;

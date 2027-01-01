@@ -806,6 +806,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaBtLifecyclePolicy.h",
+          "kind": "source"
+        },
+        {
           "path": "package/BluetoothFirmware.h",
           "kind": "source"
         },

@@ -150,3 +150,4 @@ nuwa-gpu-memstat-purge.patch
 native-ktrace-bg-policy.patch
 nuwa-text-fixup-clear-bitmap.patch
 nuwa-arm64-ssbs-el1.patch
+nuwa-16k-contiguous-kernel-va.patch
