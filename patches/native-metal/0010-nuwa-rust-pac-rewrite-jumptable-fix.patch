@@ -1,0 +1,35 @@
+--- /Users/wh1stl3/unixnu/scripts/rust-pac-rewrite.py	2026-11-06 09:45:32
++++ /Users/wh1stl3/nuwa-nm-opt/rust-pac-rewrite-nuwa.py	2027-01-02 05:56:30
+@@ -52,7 +52,7 @@
+     at += size
+ vmaddr, vmsize, fileoff = segment
+ lo, hi = text[0], text[0] + text[1]
+-counts = {'blr': 0, 'br': 0, 'x30': 0}
++counts = {'blr': 0, 'br': 0, 'br_jt_skipped': 0, 'x30': 0}
+ for address, size, index, name in symbols:
+     if index not in files or not lo <= address < hi:
+         continue
+@@ -66,11 +66,21 @@
+         if reg == 30:
+             counts['x30'] += 1
+             continue
++        if kind == 'br' and pc - 4 >= address:
++            prev = struct.unpack_from('<I', data, off - 4)[0]
++            # Skip compiler-generated intra-function jump-table branches:
++            #   ADD Xreg, Xbase, Xidx[, shift/ext]
++            # They are never PAC-signed, and LLVM may hold live values in x16/x17 across them.
++            is_add_64_shifted = (prev & 0xFF200000) == 0x8B000000
++            is_add_64_extended = (prev & 0xFFE00000) == 0x8B200000
++            if (is_add_64_shifted or is_add_64_extended) and (prev & 31) == reg:
++                counts['br_jt_skipped'] += 1
++                continue
+         delta = (tramp[reg] - pc) >> 2
+         if not -(1 << 25) <= delta < (1 << 25):
+             sys.exit('trampoline out of branch range at %#x' % pc)
+         struct.pack_into('<I', data, off, (0x94000000 if kind == 'blr' else 0x14000000) | (delta & 0x3FFFFFF))
+         counts[kind] += 1
+ image.write_bytes(data)
+-print('PASS: Rust indirect branches routed through the PAC trampolines: %d blr, %d br, %d x30 left (%d objects)'
+-      % (counts['blr'], counts['br'], counts['x30'], len(files)))
++print('PASS: Rust indirect branches routed through the PAC trampolines: %d blr, %d br, %d br_jt_skipped, %d x30 left (%d objects)'
++      % (counts['blr'], counts['br'], counts['br_jt_skipped'], counts['x30'], len(files)))
