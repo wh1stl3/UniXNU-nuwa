@@ -178,7 +178,53 @@ static void test_acm_protocol(void) {
     assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 26u, out, sizeof(out), &olen) == NUWA_ACM_OK);
     assert(nuwa_acm_rd32(out) == 1u);
 
-    /* Delete context clears data slot */
+    /* GET_DATA(type=13) returns 32-byte per-context encoding_seed; SET_DATA(type=13) is denied. */
+    put_hdr(in, NUWA_ACM_CMD_GET_DATA);
+    memcpy(in + 8u, handle, 16u);
+    nuwa_acm_wr32(in + 24u, NUWA_ACM_DATA_ENCODING_SEED);
+    in[28] = 0u;
+    assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 29u, out, sizeof(out), &olen) == NUWA_ACM_OK);
+    assert(olen == NUWA_ACM_ENCODING_SEED_SIZE);
+    uint8_t seed_nz = 0u;
+    for (size_t i = 0; i < NUWA_ACM_ENCODING_SEED_SIZE; ++i) seed_nz |= out[i];
+    assert(seed_nz != 0u);
+
+    put_hdr(in, NUWA_ACM_CMD_SET_DATA);
+    memcpy(in + 8u, handle, 16u);
+    nuwa_acm_wr32(in + 24u, NUWA_ACM_DATA_ENCODING_SEED);
+    nuwa_acm_wr32(in + 28u, 4u);
+    nuwa_acm_wr32(in + 32u, 0x12345678u);
+    assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 36u, out, sizeof(out), &olen) == NUWA_ACM_ACCESS_DENIED);
+
+    /* Lookup passphrase from data(type=7) before any cred is added. */
+    uint8_t resolved[64];
+    size_t rlen = 0u;
+    assert(nuwa_acm_lookup_passphrase_in_state(&acm, handle, 0, resolved, sizeof(resolved), &rlen) == 1);
+    assert(rlen == 6u && memcmp(resolved, "123456", 6u) == 0);
+    assert(nuwa_acm_lookup_passphrase_in_state(&acm, handle, 1, resolved, sizeof(resolved), &rlen) == 1);
+    assert(rlen == 6u && memcmp(resolved, "123456", 6u) == 0);
+
+    /* Zero / unknown handle misses cleanly. */
+    uint8_t zero_h[16];
+    memset(zero_h, 0, sizeof(zero_h));
+    assert(nuwa_acm_lookup_passphrase_in_state(&acm, zero_h, 0, resolved, sizeof(resolved), &rlen) == 0);
+    uint8_t bogus_h[16];
+    memset(bogus_h, 0xaa, sizeof(bogus_h));
+    assert(nuwa_acm_lookup_passphrase_in_state(&acm, bogus_h, 1, resolved, sizeof(resolved), &rlen) == 0);
+
+    /* Update data(type=7) to new passcode while cred(type=2) holds old passcode. */
+    put_hdr(in, NUWA_ACM_CMD_SET_DATA);
+    memcpy(in + 8u, handle, 16u);
+    nuwa_acm_wr32(in + 24u, NUWA_ACM_DATA_PASSPHRASE);
+    nuwa_acm_wr32(in + 28u, 6u);
+    memcpy(in + 32u, "654321", 6u);
+    assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 38u, out, sizeof(out), &olen) == NUWA_ACM_OK);
+    assert(nuwa_acm_lookup_passphrase_in_state(&acm, handle, 0, resolved, sizeof(resolved), &rlen) == 1);
+    assert(rlen == 6u && memcmp(resolved, "123456", 6u) == 0);
+    assert(nuwa_acm_lookup_passphrase_in_state(&acm, handle, 1, resolved, sizeof(resolved), &rlen) == 1);
+    assert(rlen == 6u && memcmp(resolved, "654321", 6u) == 0);
+
+    /* Delete context clears data slot and encoding_seed */
     put_hdr(in, NUWA_ACM_CMD_DELETE);
     memcpy(in + 8u, handle, 16u);
     assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 24u, out, sizeof(out), &olen) == NUWA_ACM_OK);
@@ -187,6 +233,9 @@ static void test_acm_protocol(void) {
     nuwa_acm_wr32(in + 24u, NUWA_ACM_DATA_PASSPHRASE);
     in[28] = 0u;
     assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 29u, out, sizeof(out), &olen) == NUWA_ACM_NOT_FOUND);
+    nuwa_acm_wr32(in + 24u, NUWA_ACM_DATA_ENCODING_SEED);
+    assert(nuwa_acm_dispatch(&acm, &cb, &aks, in, 29u, out, sizeof(out), &olen) == NUWA_ACM_NOT_FOUND);
+    assert(nuwa_acm_lookup_passphrase_in_state(&acm, handle, 0, resolved, sizeof(resolved), &rlen) == 0);
 }
 
 int main(void) {

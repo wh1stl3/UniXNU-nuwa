@@ -27,6 +27,8 @@
 extern "C" void read_random(void *buffer, unsigned int numBytes);
 extern "C" void nuwa_acm_probe(void);
 extern "C" void nuwa_acm_force_reset(void);
+extern "C" int nuwa_acm_lookup_passphrase(const uint8_t handle16[16], int prefer_new_data,
+                                          uint8_t *out, size_t out_cap, size_t *out_len);
 extern "C" void nuwa_acm_status_row(char *buf, size_t cap);
 extern "C" void native_aks_keybag_ensure_loaded(void) __attribute__((weak_import));
 extern "C" uint32_t native_aks_keybag_diag_state(int32_t *errOut) __attribute__((weak_import));
@@ -46,6 +48,7 @@ volatile uint32_t gAcmStarted = 0u;
 volatile uint32_t gAcmOpens = 0u;
 volatile uint32_t gAcmCalls = 0u;
 volatile int32_t gAcmLastRc = 0;
+volatile uint32_t gNoEffaceableAttached = 0u;
 volatile uint32_t gAcmLastCmd = 0u, gAcmLastVer = 0u, gAcmLastInLen = 0u, gAcmLastOutCap = 0u, gAcmDescMask = 0u;
 
 int acmHasPasscode(void *) {
@@ -78,13 +81,33 @@ const NuwaAcmCallbacks kAcmCallbacks = {
 
 void ensureNoEffaceableStorage(void) {
     IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
-    if (!defaults) return;
+    if (!defaults) {
+        IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+        if (!root) return;
+        defaults = new IORegistryEntry;
+        if (!defaults || !defaults->init(static_cast<OSDictionary *>(nullptr))) {
+            if (defaults) defaults->release();
+            root->release();
+            return;
+        }
+        defaults->setName("defaults", gIODTPlane);
+        bool ok = defaults->attachToParent(root, gIODTPlane);
+        root->release();
+        if (!ok) {
+            defaults->release();
+            return;
+        }
+    }
     if (!defaults->getProperty("no-effaceable-storage")) {
         OSData *val = OSData::withBytes(nullptr, 0);
         if (val) {
-            defaults->setProperty("no-effaceable-storage", val);
+            if (defaults->setProperty("no-effaceable-storage", val)) {
+                __atomic_store_n(&gNoEffaceableAttached, 1u, __ATOMIC_RELEASE);
+            }
             val->release();
         }
+    } else {
+        __atomic_store_n(&gNoEffaceableAttached, 1u, __ATOMIC_RELEASE);
     }
     defaults->release();
 }
@@ -216,11 +239,22 @@ extern "C" void nuwa_acm_force_reset(void) {
     }
 }
 
+extern "C" int nuwa_acm_lookup_passphrase(const uint8_t handle16[16], int prefer_new_data,
+                                          uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!gAcmLock || !gAcmState || !handle16 || !out || out_cap == 0u || !out_len) return 0;
+    IOLockLock(gAcmLock);
+    int hit = nuwa_acm_lookup_passphrase_in_state(gAcmState, handle16, prefer_new_data,
+                                                  out, out_cap, out_len);
+    IOLockUnlock(gAcmLock);
+    return hit;
+}
+
 extern "C" void nuwa_acm_status_row(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
     int32_t kbErr = -1;
     uint32_t kbSt = &native_aks_keybag_diag_state ? native_aks_keybag_diag_state(&kbErr) : 0u;
-    snprintf(buf, cap, "ACM  st=%u opens=%u calls=%u last=%d c=%u v=%u i=%u o=%u d=%u kb=%u/%d pw=%d",
+    snprintf(buf, cap, "ACM  st=%u opens=%u calls=%u last=%d c=%u v=%u i=%u o=%u d=%u kb=%u/%d pw=%d nes=%u",
              __atomic_load_n(&gAcmStarted, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmOpens, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmCalls, __ATOMIC_RELAXED),
@@ -230,5 +264,6 @@ extern "C" void nuwa_acm_status_row(char *buf, size_t cap) {
              __atomic_load_n(&gAcmLastInLen, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmLastOutCap, __ATOMIC_RELAXED),
              __atomic_load_n(&gAcmDescMask, __ATOMIC_RELAXED),
-             kbSt, kbErr, acmHasPasscode(nullptr));
+             kbSt, kbErr, acmHasPasscode(nullptr),
+             __atomic_load_n(&gNoEffaceableAttached, __ATOMIC_RELAXED));
 }

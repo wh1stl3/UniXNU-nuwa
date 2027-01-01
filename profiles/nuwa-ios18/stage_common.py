@@ -194,12 +194,12 @@ def apply_patch_in_private_dir(target: Path, patch_file: Path, marker_rel: str, 
 def assemble_tree(ctx):
     modules = feeds.resolve(ctx)
     ctx.modules = modules
-    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'drivers/Adreno740', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
+    for rel in ('drivers/AppleKeyStoreState', 'drivers/ShengUfs', 'drivers/RamBlock', 'drivers/Adreno740', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
         p = ctx.tree / rel
         if p.exists() and not p.is_symlink() and p.is_dir():
             shutil.rmtree(p)
     ux_tree.assemble(ctx, modules)
-    for rel in ('drivers/ShengUfs', 'drivers/RamBlock', 'drivers/Adreno740', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
+    for rel in ('drivers/AppleKeyStoreState', 'drivers/ShengUfs', 'drivers/RamBlock', 'drivers/Adreno740', 'drivers/GopFramebuffer', 'drivers/ShengHidInput', 'kits/XnuPrelink'):
         _isolate_private_copy(ctx.tree / rel)
     mirror = BK_UNIXNU_OUT.parent / 'offline-downloads'
     if mirror.is_dir():
@@ -300,3 +300,512 @@ def run_archive_entry(ctx, modules, env, kind, entry, label):
         parts = ['python3' if executable.suffix == '.py' else 'bash', str(script), *parts[1:]]
     run_cmd(parts, cwd=ctx.tree, env=env, log_file=ctx.logs / f'{label}.log')
     components.sync_outputs(ctx, modules)
+
+
+def patch_apple_key_store_state(ctx) -> None:
+    """Create a private copy of AppleKeyStoreState and apply nuwa #21 patches."""
+    aks_dir = ctx.tree / 'drivers/AppleKeyStoreState'
+    sync_private_copy(UPSTREAM_ROOT / 'drivers/AppleKeyStoreState', aks_dir)
+
+    # Heap-allocate the 4 KiB zero-fill buffer to prevent 4K kernel stack overflow (#21).
+    kb_file = aks_dir / 'NativeKeyStoreKeybagFile.h'
+    if kb_file.is_file():
+        kb_txt = kb_file.read_text(encoding='utf-8')
+        old_zeros = (
+            "        uint8_t zeros[unixnu::aks_keybag::kSlotSize];\n"
+            "        memset(zeros, 0, sizeof zeros);\n"
+            "        int resid = 0;\n"
+            "        for (uint32_t s = 0; s < 2u && !err; ++s) {\n"
+            "            err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),\n"
+            "                          static_cast<int>(sizeof zeros),\n"
+            "                          static_cast<off_t>(s) * static_cast<off_t>(sizeof zeros),\n"
+            "                          UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));\n"
+            "            if (!err && resid != 0) err = EIO;\n"
+            "        }"
+        )
+        new_zeros = (
+            "        constexpr size_t kZeroSz = unixnu::aks_keybag::kSlotSize;\n"
+            "        uint8_t *zeros = static_cast<uint8_t *>(IOMallocData(kZeroSz));\n"
+            "        if (!zeros) {\n"
+            "            err = ENOMEM;\n"
+            "        } else {\n"
+            "            memset(zeros, 0, kZeroSz);\n"
+            "            int resid = 0;\n"
+            "            for (uint32_t s = 0; s < 2u && !err; ++s) {\n"
+            "                err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),\n"
+            "                              static_cast<int>(kZeroSz),\n"
+            "                              static_cast<off_t>(s) * static_cast<off_t>(kZeroSz),\n"
+            "                              UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));\n"
+            "                if (!err && resid != 0) err = EIO;\n"
+            "            }\n"
+            "            IOFreeData(zeros, kZeroSz);\n"
+            "        }"
+        )
+        if old_zeros in kb_txt:
+            kb_file.write_text(kb_txt.replace(old_zeros, new_zeros, 1), encoding='utf-8')
+
+    # Heap-allocate large AKS stack buffers + apply #21 iOS 18 wire contract fixes.
+    aks_ev = aks_dir / 'NativeKeyStoreEvents.cpp'
+    if aks_ev.is_file():
+        ev_txt = aks_ev.read_text(encoding='utf-8')
+        old_out = (
+            "    uint8_t outRaw[3584];\n"
+            "    unixnu::aks_refkey::DerBuf outBuf{outRaw, sizeof outRaw};\n"
+            "    int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));\n"
+            "    int32_t rc = unixnu::aks_refkey::handleRefKeyMethod(\n"
+            "        crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);\n"
+            "    if (rc != unixnu::aks_refkey::kReturnSuccess) {\n"
+            "        unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);\n"
+            "        return static_cast<IOReturn>(rc);\n"
+            "    }\n"
+            "    IOReturn writeRc = kIOReturnSuccess;\n"
+            "    if (outBuf.len > 0) {\n"
+            "        writeRc = writeOutput(args, outBuf.data, outBuf.len);\n"
+            "    } else if (args->structureOutputDescriptor) {\n"
+            "        args->structureOutputDescriptorSize = 0;\n"
+            "    } else {\n"
+            "        args->structureOutputSize = 0;\n"
+            "    }\n"
+            "    unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);\n"
+            "    return writeRc;"
+        )
+        new_out = (
+            "    constexpr size_t kOutRawSz = 3584u;\n"
+            "    uint8_t *outRaw = static_cast<uint8_t *>(IOMallocData(kOutRawSz));\n"
+            "    if (!outRaw) return kIOReturnNoMemory;\n"
+            "    unixnu::aks_refkey::DerBuf outBuf{outRaw, kOutRawSz};\n"
+            "    int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));\n"
+            "    int32_t rc = unixnu::aks_refkey::handleRefKeyMethod(\n"
+            "        crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);\n"
+            "    if (rc != unixnu::aks_refkey::kReturnSuccess) {\n"
+            "        unixnu::aks_refkey::wipeBytes(outRaw, kOutRawSz);\n"
+            "        IOFreeData(outRaw, kOutRawSz);\n"
+            "        return static_cast<IOReturn>(rc);\n"
+            "    }\n"
+            "    IOReturn writeRc = kIOReturnSuccess;\n"
+            "    if (outBuf.len > 0) {\n"
+            "        writeRc = writeOutput(args, outBuf.data, outBuf.len);\n"
+            "    } else if (args->structureOutputDescriptor) {\n"
+            "        args->structureOutputDescriptorSize = 0;\n"
+            "    } else {\n"
+            "        args->structureOutputSize = 0;\n"
+            "    }\n"
+            "    unixnu::aks_refkey::wipeBytes(outRaw, kOutRawSz);\n"
+            "    IOFreeData(outRaw, kOutRawSz);\n"
+            "    return writeRc;"
+        )
+        if old_out in ev_txt:
+            ev_txt = ev_txt.replace(old_out, new_out, 1)
+
+        old_decl = 'extern "C" void native_aks_call(uint32_t selector, int32_t result);'
+        new_decl = (
+            'extern "C" int nuwa_acm_lookup_passphrase(const uint8_t handle16[16], int prefer_new_data,\n'
+            '                                          uint8_t *out, size_t out_cap, size_t *out_len)\n'
+            '    __attribute__((weak_import));\n'
+            'static inline int nuwaAksParsePackedVerifyBuf(const uint8_t *packed, size_t packedLen,\n'
+            '                                              size_t maxPwLen,\n'
+            '                                              const uint8_t **pwOut, size_t *pwLenOut) {\n'
+            '    if (!packed || packedLen < 4u || !pwOut || !pwLenOut) return 0;\n'
+            '    const uint32_t w0 = static_cast<uint32_t>(packed[0]) |\n'
+            '                        (static_cast<uint32_t>(packed[1]) << 8) |\n'
+            '                        (static_cast<uint32_t>(packed[2]) << 16) |\n'
+            '                        (static_cast<uint32_t>(packed[3]) << 24);\n'
+            '    if (packedLen >= 8u && w0 >= 1u && w0 <= 8u) {\n'
+            '        const uint32_t w1 = static_cast<uint32_t>(packed[4]) |\n'
+            '                            (static_cast<uint32_t>(packed[5]) << 8) |\n'
+            '                            (static_cast<uint32_t>(packed[6]) << 16) |\n'
+            '                            (static_cast<uint32_t>(packed[7]) << 24);\n'
+            '        if (w1 > 0u && 8u + static_cast<size_t>(w1) <= packedLen) {\n'
+            '            const size_t aligned1 = (static_cast<size_t>(w1) + 3u) & ~static_cast<size_t>(3u);\n'
+            '            if (w0 > 1u || 8u + aligned1 == packedLen) {\n'
+            '                if (static_cast<size_t>(w1) > maxPwLen) return 0;\n'
+            '                *pwOut = packed + 8u;\n'
+            '                *pwLenOut = static_cast<size_t>(w1);\n'
+            '                return 1;\n'
+            '            }\n'
+            '        }\n'
+            '    }\n'
+            '    if (w0 > 0u && static_cast<size_t>(w0) <= maxPwLen && 4u + static_cast<size_t>(w0) <= packedLen) {\n'
+            '        *pwOut = packed + 4u;\n'
+            '        *pwLenOut = static_cast<size_t>(w0);\n'
+            '        return 1;\n'
+            '    }\n'
+            '    return 0;\n'
+            '}\n'
+            'static inline void nuwaResolveAcmIfHandle(const uint8_t *in, size_t inLen, int preferNew,\n'
+            '                                          uint8_t *out, size_t outCap,\n'
+            '                                          const uint8_t **ptrOut, size_t *lenOut) {\n'
+            '    *ptrOut = in;\n'
+            '    *lenOut = inLen;\n'
+            '    if (in && inLen == 16u && &nuwa_acm_lookup_passphrase) {\n'
+            '        size_t resolvedLen = 0u;\n'
+            '        if (nuwa_acm_lookup_passphrase(in, preferNew, out, outCap, &resolvedLen) && resolvedLen > 0u) {\n'
+            '            *ptrOut = out;\n'
+            '            *lenOut = resolvedLen;\n'
+            '        }\n'
+            '    }\n'
+            '}\n'
+            'extern "C" void native_aks_call(uint32_t selector, int32_t result);'
+        )
+        assert old_decl in ev_txt, 'NativeKeyStoreEvents.cpp: old_decl not found'
+        ev_txt = ev_txt.replace(old_decl, new_decl, 1)
+
+        old_uc_hdr = '    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }'
+        new_uc_hdr = (
+            '    void notifyKeybagState(bool firstUnlock) {\n'
+            '        if (IOService *svc = getProvider()) {\n'
+            '            svc->messageClients(0xe3ffd00du);\n'
+            '            if (firstUnlock) svc->messageClients(0xe3ffd00fu);\n'
+            '        }\n'
+            '    }\n'
+            '    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }'
+        )
+        assert old_uc_hdr in ev_txt, 'NativeKeyStoreEvents.cpp: old_uc_hdr not found'
+        ev_txt = ev_txt.replace(old_uc_hdr, new_uc_hdr, 1)
+
+        old_lock = (
+            '            if (useKb) {\n'
+            '                KeybagLockGuard guard;\n'
+            '                rc = static_cast<IOReturn>(gKeybag.lock());\n'
+            '                if (rc == kIOReturnSuccess) __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);\n'
+            '                break;\n'
+            '            }'
+        )
+        new_lock = (
+            '            if (useKb) {\n'
+            '                {\n'
+            '                    KeybagLockGuard guard;\n'
+            '                    rc = static_cast<IOReturn>(gKeybag.lock());\n'
+            '                }\n'
+            '                if (rc == kIOReturnSuccess) {\n'
+            '                    __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);\n'
+            '                    notifyKeybagState(false);\n'
+            '                }\n'
+            '                break;\n'
+            '            }'
+        )
+        assert old_lock in ev_txt, 'NativeKeyStoreEvents.cpp: old_lock not found'
+        ev_txt = ev_txt.replace(old_lock, new_lock, 1)
+
+        old_unlock = (
+            '                if (snap.initialized && snap.hasPasscode) {\n'
+            '                    const uint8_t *pass = static_cast<const uint8_t *>(args->structureInput);\n'
+            '                    const size_t passLen = args->structureInputSize;\n'
+            '                    if (!pass || passLen == 0u) {\n'
+            '                        KeybagLockGuard guard;\n'
+            '                        rc = gKeybag.isLocked() ? kAksNotPermitted : kIOReturnSuccess;\n'
+            '                        break;\n'
+            '                    }\n'
+            '                    auto cb = makeKeybagCallbacks();\n'
+            '                    unixnu::aks_keybag::PreparedKey prep;\n'
+            '                    if (!unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(\n'
+            '                            cb, pass, passLen, snap.salt, snap.kdf, prep)) {\n'
+            '                        rc = kIOReturnBadArgument;\n'
+            '                        break;\n'
+            '                    }\n'
+            '                    KeybagLockGuard guard;\n'
+            '                    rc = static_cast<IOReturn>(gKeybag.unlockWithPrepared(prep, cb));\n'
+            '                    if (rc == kIOReturnSuccess) __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);\n'
+            '                    break;\n'
+            '                }'
+        )
+        new_unlock = (
+            '                if (snap.initialized && snap.hasPasscode) {\n'
+            '                    uint8_t rawBuf[kMaxPasscodeBytes];\n'
+            '                    uint8_t acmBuf[kMaxPasscodeBytes];\n'
+            '                    memset(rawBuf, 0, sizeof rawBuf);\n'
+            '                    memset(acmBuf, 0, sizeof acmBuf);\n'
+            '                    const uint8_t *raw = static_cast<const uint8_t *>(args->structureInput);\n'
+            '                    size_t rawLen = args->structureInputSize;\n'
+            '                    if ((!raw || rawLen == 0u) && args->scalarInputCount >= 3 && args->scalarInput &&\n'
+            '                        args->scalarInput[1] != 0 && args->scalarInput[2] > 0) {\n'
+            '                        const uint64_t ulen = args->scalarInput[2];\n'
+            '                        if (ulen > kMaxPasscodeBytes ||\n'
+            '                            native_aks_keybag_copyin(args->scalarInput[1], rawBuf, static_cast<size_t>(ulen)) != 0) {\n'
+            '                            unixnu::aks_crypto::wipeMemory(rawBuf, sizeof rawBuf);\n'
+            '                            rc = kIOReturnBadArgument;\n'
+            '                            break;\n'
+            '                        }\n'
+            '                        raw = rawBuf;\n'
+            '                        rawLen = static_cast<size_t>(ulen);\n'
+            '                    }\n'
+            '                    if (!raw || rawLen == 0u) {\n'
+            '                        unixnu::aks_crypto::wipeMemory(rawBuf, sizeof rawBuf);\n'
+            '                        KeybagLockGuard guard;\n'
+            '                        rc = gKeybag.isLocked() ? kAksNotPermitted : kIOReturnSuccess;\n'
+            '                        break;\n'
+            '                    }\n'
+            '                    const uint8_t *pass = nullptr;\n'
+            '                    size_t passLen = 0u;\n'
+            '                    nuwaResolveAcmIfHandle(raw, rawLen, 0, acmBuf, sizeof acmBuf, &pass, &passLen);\n'
+            '                    auto cb = makeKeybagCallbacks();\n'
+            '                    unixnu::aks_keybag::PreparedKey prep;\n'
+            '                    const bool derived = unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(\n'
+            '                        cb, pass, passLen, snap.salt, snap.kdf, prep);\n'
+            '                    unixnu::aks_crypto::wipeMemory(rawBuf, sizeof rawBuf);\n'
+            '                    unixnu::aks_crypto::wipeMemory(acmBuf, sizeof acmBuf);\n'
+            '                    if (!derived) {\n'
+            '                        rc = kIOReturnBadArgument;\n'
+            '                        break;\n'
+            '                    }\n'
+            '                    bool wasFirstUnlock = false;\n'
+            '                    {\n'
+            '                        KeybagLockGuard guard;\n'
+            '                        wasFirstUnlock = (gKeybag.stateFlags() & kUnlockedSinceBoot) == 0;\n'
+            '                        rc = static_cast<IOReturn>(gKeybag.unlockWithPrepared(prep, cb));\n'
+            '                    }\n'
+            '                    if (rc == kIOReturnSuccess) {\n'
+            '                        __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);\n'
+            '                        notifyKeybagState(wasFirstUnlock);\n'
+            '                    }\n'
+            '                    break;\n'
+            '                }'
+        )
+        assert old_unlock in ev_txt, 'NativeKeyStoreEvents.cpp: old_unlock not found'
+        ev_txt = ev_txt.replace(old_unlock, new_unlock, 1)
+
+        old_wrap = (
+            '    if (keybagModeEnabled()) {\n'
+            '        KeybagLockGuard guard;\n'
+            '        if (gKeybag.isInitialized() && gKeybag.hasPasscode()) {\n'
+            '            uint8_t kbBlob[unixnu::aks_keybag::kWrapMaxBlobBytes];\n'
+            '            size_t outLen = 0;\n'
+            '            uint32_t pclass = static_cast<uint32_t>(args->scalarInput[1]);\n'
+            '            int32_t krc = gKeybag.wrapKey(pclass, static_cast<const uint8_t *>(args->structureInput), n,\n'
+            '                                          kbBlob, sizeof kbBlob, outLen);\n'
+            '            if (krc != unixnu::aks_keybag::kStatusSuccess) {\n'
+            '                unixnu::aks_crypto::wipeMemory(kbBlob, sizeof kbBlob);\n'
+            '                return static_cast<IOReturn>(krc);\n'
+            '            }\n'
+            '            IOReturn rc = writeOutput(args, kbBlob, outLen);\n'
+            '            unixnu::aks_crypto::wipeMemory(kbBlob, sizeof kbBlob);\n'
+            '            if (rc == kIOReturnSuccess) args->scalarOutput[0] = args->scalarInput[1];\n'
+            '            return rc;\n'
+            '        }\n'
+            '    }'
+        )
+        new_wrap = (
+            '    if (keybagModeEnabled()) {\n'
+            '        KeybagLockGuard guard;\n'
+            '        if (gKeybag.isInitialized() && gKeybag.hasPasscode()) {\n'
+            '            uint8_t kbBlob[unixnu::aks_keybag::kWrapMaxBlobBytes];\n'
+            '            size_t outLen = 0;\n'
+            '            uint32_t pclass = static_cast<uint32_t>(args->scalarInput[1]);\n'
+            '            int32_t krc = gKeybag.wrapKey(pclass, static_cast<const uint8_t *>(args->structureInput), n,\n'
+            '                                          kbBlob, sizeof kbBlob, outLen);\n'
+            '            if (krc != unixnu::aks_keybag::kStatusSuccess) {\n'
+            '                unixnu::aks_crypto::wipeMemory(kbBlob, sizeof kbBlob);\n'
+            '                return static_cast<IOReturn>(krc);\n'
+            '            }\n'
+            '            const size_t outCap = args->structureOutputDescriptor\n'
+            '                ? static_cast<size_t>(args->structureOutputDescriptor->getLength())\n'
+            '                : static_cast<size_t>(args->structureOutputSize);\n'
+            '            if (outCap >= outLen) {\n'
+            '                IOReturn rc = writeOutput(args, kbBlob, outLen);\n'
+            '                unixnu::aks_crypto::wipeMemory(kbBlob, sizeof kbBlob);\n'
+            '                if (rc == kIOReturnSuccess) args->scalarOutput[0] = args->scalarInput[1];\n'
+            '                return rc;\n'
+            '            }\n'
+            '            unixnu::aks_crypto::wipeMemory(kbBlob, sizeof kbBlob);\n'
+            '        }\n'
+            '    }'
+        )
+        assert old_wrap in ev_txt, 'NativeKeyStoreEvents.cpp: old_wrap not found'
+        ev_txt = ev_txt.replace(old_wrap, new_wrap, 1)
+
+        old_chg = (
+            '            if (newLen == 0) {\n'
+            '                rc = static_cast<IOReturn>(native_aks_remove_passcode_kernel(oldBuf, oldLen));\n'
+            '            } else {\n'
+            '                rc = static_cast<IOReturn>(native_aks_set_passcode_kernel(\n'
+            '                    oldBuf, oldLen, newBuf, newLen, unixnu::aks_keybag::kKdfArgon2id));\n'
+            '            }\n'
+            '            unixnu::aks_crypto::wipeMemory(oldBuf, sizeof oldBuf);\n'
+            '            unixnu::aks_crypto::wipeMemory(newBuf, sizeof newBuf);\n'
+            '            if (rc == kIOReturnSuccess) {\n'
+            '                args->scalarOutput[0] = 0;\n'
+            '                args->scalarOutputCount = 1;\n'
+            '            } else {'
+        )
+        new_chg = (
+            '            uint8_t oldAcm[kMaxPasscodeBytes];\n'
+            '            uint8_t newAcm[kMaxPasscodeBytes];\n'
+            '            memset(oldAcm, 0, sizeof oldAcm);\n'
+            '            memset(newAcm, 0, sizeof newAcm);\n'
+            '            const uint8_t *oldPw = oldBuf;\n'
+            '            size_t oldPwLen = oldLen;\n'
+            '            const uint8_t *newPw = newBuf;\n'
+            '            size_t newPwLen = newLen;\n'
+            '            nuwaResolveAcmIfHandle(oldBuf, oldLen, 0, oldAcm, sizeof oldAcm, &oldPw, &oldPwLen);\n'
+            '            nuwaResolveAcmIfHandle(newBuf, newLen, 1, newAcm, sizeof newAcm, &newPw, &newPwLen);\n'
+            '            if (!snapshotKeybag().hasPasscode) { oldPwLen = 0u; }\n'
+            '            if (newPwLen == 0) {\n'
+            '                rc = static_cast<IOReturn>(native_aks_remove_passcode_kernel(oldPw, oldPwLen));\n'
+            '            } else {\n'
+            '                rc = static_cast<IOReturn>(native_aks_set_passcode_kernel(\n'
+            '                    oldPw, oldPwLen, newPw, newPwLen, unixnu::aks_keybag::kKdfArgon2id));\n'
+            '            }\n'
+            '            unixnu::aks_crypto::wipeMemory(oldBuf, sizeof oldBuf);\n'
+            '            unixnu::aks_crypto::wipeMemory(newBuf, sizeof newBuf);\n'
+            '            unixnu::aks_crypto::wipeMemory(oldAcm, sizeof oldAcm);\n'
+            '            unixnu::aks_crypto::wipeMemory(newAcm, sizeof newAcm);\n'
+            '            if (rc == kIOReturnSuccess) {\n'
+            '                notifyKeybagState(false);\n'
+            '                args->scalarOutput[0] = 1;\n'
+            '                args->scalarOutputCount = 1;\n'
+            '            } else {'
+        )
+        assert old_chg in ev_txt, 'NativeKeyStoreEvents.cpp: old_chg not found'
+        ev_txt = ev_txt.replace(old_chg, new_chg, 1)
+
+        old_verify = (
+            '            // Item 0 format: little-endian u32 length followed by payload bytes padded to 4 bytes.\n'
+            '            const uint32_t passLen = static_cast<uint32_t>(packed[0]) |\n'
+            '                                     (static_cast<uint32_t>(packed[1]) << 8) |\n'
+            '                                     (static_cast<uint32_t>(packed[2]) << 16) |\n'
+            '                                     (static_cast<uint32_t>(packed[3]) << 24);\n'
+            '            if (passLen == 0u || passLen > kMaxPasscodeBytes ||\n'
+            '                static_cast<uint64_t>(4u) + passLen > packedLen) {\n'
+            '                unixnu::aks_crypto::wipeMemory(packed, sizeof packed);\n'
+            '                rc = kIOReturnBadArgument;\n'
+            '                break;\n'
+            '            }\n'
+            '            auto cb = makeKeybagCallbacks();\n'
+            '            unixnu::aks_keybag::PreparedKey prep;\n'
+            '            const bool derived = unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(\n'
+            '                cb, packed + 4, passLen, snap.salt, snap.kdf, prep);\n'
+            '            unixnu::aks_crypto::wipeMemory(packed, sizeof packed);'
+        )
+        new_verify = (
+            '            const uint8_t *rawPw = nullptr;\n'
+            '            size_t rawPwLen = 0u;\n'
+            '            if (!nuwaAksParsePackedVerifyBuf(packed, static_cast<size_t>(packedLen),\n'
+            '                                             kMaxPasscodeBytes, &rawPw, &rawPwLen)) {\n'
+            '                unixnu::aks_crypto::wipeMemory(packed, sizeof packed);\n'
+            '                rc = kIOReturnBadArgument;\n'
+            '                break;\n'
+            '            }\n'
+            '            uint8_t acmBuf[kMaxPasscodeBytes];\n'
+            '            memset(acmBuf, 0, sizeof acmBuf);\n'
+            '            const uint8_t *pw = rawPw;\n'
+            '            size_t pwLen = rawPwLen;\n'
+            '            nuwaResolveAcmIfHandle(rawPw, rawPwLen, 0, acmBuf, sizeof acmBuf, &pw, &pwLen);\n'
+            '            auto cb = makeKeybagCallbacks();\n'
+            '            unixnu::aks_keybag::PreparedKey prep;\n'
+            '            const bool derived = unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(\n'
+            '                cb, pw, pwLen, snap.salt, snap.kdf, prep);\n'
+            '            unixnu::aks_crypto::wipeMemory(packed, sizeof packed);\n'
+            '            unixnu::aks_crypto::wipeMemory(acmBuf, sizeof acmBuf);'
+        )
+        assert old_verify in ev_txt, 'NativeKeyStoreEvents.cpp: old_verify not found'
+        ev_txt = ev_txt.replace(old_verify, new_verify, 1)
+
+        old_verify_cnt = '            if (args->scalarInputCount != 5 || !args->scalarInput) {'
+        new_verify_cnt = '            if (args->scalarInputCount < 4 || args->scalarInputCount > 5 || !args->scalarInput) {'
+        assert old_verify_cnt in ev_txt, 'NativeKeyStoreEvents.cpp: old_verify_cnt not found'
+        ev_txt = ev_txt.replace(old_verify_cnt, new_verify_cnt, 1)
+
+        old_epilogue = '        case kSelChangeSecretEpilogue:'
+        new_epilogue = (
+            '        case 30:\n'
+            '            args->scalarOutputCount = 0;\n'
+            '            rc = kIOReturnSuccess;\n'
+            '            break;\n'
+            '        case kSelChangeSecretEpilogue:\n'
+            '        case 105:'
+        )
+        assert old_epilogue in ev_txt, 'NativeKeyStoreEvents.cpp: old_epilogue not found'
+        ev_txt = ev_txt.replace(old_epilogue, new_epilogue, 1)
+        aks_ev.write_text(ev_txt, encoding='utf-8')
+
+    aks_rk = aks_dir / 'NativeKeyStoreRefKey.h'
+    if aks_rk.is_file():
+        rk_txt = aks_rk.read_text(encoding='utf-8')
+        old_scratch = (
+            "    uint8_t outerScratch[1024];\n"
+            "    DictEntrySpec outerSpecs[2];\n"
+            "    size_t outerCount = 0;\n"
+            "    outerSpecs[outerCount++] = {\"rk\", innerRk.view()};\n"
+            "    if (ed.data) outerSpecs[outerCount++] = {\"ed\", ed};\n"
+            "    blobOut.reset();\n"
+            "    if (!writeSortedDict(blobOut, outerSpecs, outerCount, outerScratch, sizeof outerScratch)) {\n"
+            "        return kReturnNoSpace;\n"
+            "    }\n"
+            "    return kReturnSuccess;"
+        )
+        new_scratch = (
+            "#ifdef KERNEL\n"
+            "    constexpr size_t kOuterScratchSz = 1024u;\n"
+            "    uint8_t *outerScratch = static_cast<uint8_t *>(IOMallocData(kOuterScratchSz));\n"
+            "    if (!outerScratch) return kReturnNoSpace;\n"
+            "#else\n"
+            "    constexpr size_t kOuterScratchSz = 1024u;\n"
+            "    uint8_t outerScratch[kOuterScratchSz];\n"
+            "#endif\n"
+            "    DictEntrySpec outerSpecs[2];\n"
+            "    size_t outerCount = 0;\n"
+            "    outerSpecs[outerCount++] = {\"rk\", innerRk.view()};\n"
+            "    if (ed.data) outerSpecs[outerCount++] = {\"ed\", ed};\n"
+            "    blobOut.reset();\n"
+            "    const bool outerOk = writeSortedDict(blobOut, outerSpecs, outerCount, outerScratch, kOuterScratchSz);\n"
+            "#ifdef KERNEL\n"
+            "    wipeBytes(outerScratch, kOuterScratchSz);\n"
+            "    IOFreeData(outerScratch, kOuterScratchSz);\n"
+            "#endif\n"
+            "    if (!outerOk) {\n"
+            "        return kReturnNoSpace;\n"
+            "    }\n"
+            "    return kReturnSuccess;"
+        )
+        old_blob = (
+            "        uint8_t blobRaw[1024];\n"
+            "        uint8_t cipherRaw[kMaxPlaintextSize + 64];\n"
+            "        DerBuf blobDer{blobRaw, sizeof blobRaw};\n"
+            "        DerBuf cipherDer{cipherRaw, sizeof cipherRaw};\n"
+            "        int32_t r = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, blobDer);\n"
+            "        if (!r) r = sealPayload(crypto, keyClass, keyId, plain, cipherDer);\n"
+            "        wipeBytes(keyId, sizeof keyId);\n"
+            "        if (r) return r;"
+        )
+        new_blob = (
+            "#ifdef KERNEL\n"
+            "        constexpr size_t kBlobRawSz = 1024u;\n"
+            "        uint8_t *blobRaw = static_cast<uint8_t *>(IOMallocData(kBlobRawSz));\n"
+            "        if (!blobRaw) return kReturnNoSpace;\n"
+            "#else\n"
+            "        constexpr size_t kBlobRawSz = 1024u;\n"
+            "        uint8_t blobRaw[kBlobRawSz];\n"
+            "#endif\n"
+            "        uint8_t cipherRaw[kMaxPlaintextSize + 64];\n"
+            "        DerBuf blobDer{blobRaw, kBlobRawSz};\n"
+            "        DerBuf cipherDer{cipherRaw, sizeof cipherRaw};\n"
+            "        int32_t r = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, blobDer);\n"
+            "        if (!r) r = sealPayload(crypto, keyClass, keyId, plain, cipherDer);\n"
+            "        wipeBytes(keyId, sizeof keyId);\n"
+            "        if (r) {\n"
+            "#ifdef KERNEL\n"
+            "            wipeBytes(blobRaw, kBlobRawSz);\n"
+            "            IOFreeData(blobRaw, kBlobRawSz);\n"
+            "#endif\n"
+            "            return r;\n"
+            "        }"
+        )
+        old_blob_ret = (
+            "        writeOctet(out, cipherDer.data, cipherDer.len);\n"
+            "        writeOctet(out, blobDer.data, blobDer.len);\n"
+            "        return out.ok ? kReturnSuccess : kReturnNoSpace;"
+        )
+        new_blob_ret = (
+            "        writeOctet(out, cipherDer.data, cipherDer.len);\n"
+            "        writeOctet(out, blobDer.data, blobDer.len);\n"
+            "#ifdef KERNEL\n"
+            "        wipeBytes(blobRaw, kBlobRawSz);\n"
+            "        IOFreeData(blobRaw, kBlobRawSz);\n"
+            "#endif\n"
+            "        return out.ok ? kReturnSuccess : kReturnNoSpace;"
+        )
+        if old_scratch in rk_txt:
+            rk_txt = rk_txt.replace(old_scratch, new_scratch, 1)
+        if old_blob in rk_txt and old_blob_ret in rk_txt:
+            rk_txt = rk_txt.replace(old_blob, new_blob, 1).replace(old_blob_ret, new_blob_ret, 1)
+        aks_rk.write_text(rk_txt, encoding='utf-8')

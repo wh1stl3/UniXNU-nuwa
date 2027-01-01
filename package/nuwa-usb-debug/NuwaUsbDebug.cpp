@@ -314,6 +314,7 @@ char nuwa_usb_debug_row[96] = "";
 
 extern "C" void nuwa_baseband_status_row(char *buf, size_t cap) __attribute__((weak_import));
 extern "C" void nuwa_acm_status_row(char *buf, size_t cap) __attribute__((weak_import));
+extern "C" void nuwa_aks_err_row(char *buf, size_t cap) __attribute__((weak_import));
 extern "C" void native_aks_keybag_force_reset(void) __attribute__((weak_import));
 #include "../nuwa-ufs/NuwaUfsVfsWriteBench.h"
 namespace {
@@ -2316,6 +2317,13 @@ static void dumpStatusToUsb() {
 			         ddrT / 10, (ddrT >= 0 ? ddrT : -ddrT) % 10,
 			         cCap, gCap);
 			logRingPush(trow, strlen(trow));
+		}
+	}
+	{
+		if (&nuwa_aks_err_row) {
+			char erow[320] = {};
+			nuwa_aks_err_row(erow, sizeof(erow));
+			if (erow[0]) logRingPush(erow, strlen(erow));
 		}
 	}
 	{

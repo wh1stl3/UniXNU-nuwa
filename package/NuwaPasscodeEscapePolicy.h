@@ -10,13 +10,14 @@
 #ifndef NUWA_PASSCODE_ESCAPE_POLICY_H
 #define NUWA_PASSCODE_ESCAPE_POLICY_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define NUWA_PASSCODE_ESCAPE_PATH_COUNT 4u
+#define NUWA_PASSCODE_ESCAPE_PATH_COUNT 5u
 
 static inline const char *nuwa_passcode_escape_path(unsigned idx) {
     switch (idx) {
@@ -24,6 +25,7 @@ static inline const char *nuwa_passcode_escape_path(unsigned idx) {
     case 1u: return "/private/var/keybags/systembag.kb";
     case 2u: return "/private/var/mobile/Library/Preferences/com.nuwa.passcode.plist";
     case 3u: return "/private/var/mobile/Library/Preferences/com.nuwa.faceunlock.plist";
+    case 4u: return "/private/var/mobile/Library/SpringBoard/LockoutStateJournal.plist";
     default: return (const char *)0;
     }
 }
@@ -56,6 +58,39 @@ static inline uint32_t nuwa_aks_resolve_sls(int has_passcode, int is_locked,
         return boot_arg_sls;
     }
     return 3u; /* MobileKeyBag "no passcode" default */
+}
+
+/* Parse aks_verify_password packed buffer: supports both iOS 18 format
+ * (u32 count + 4B-aligned {u32 len, bytes} items) and legacy {u32 len, bytes}. */
+static inline int nuwa_aks_parse_packed_verify_buf(const uint8_t *packed, size_t packed_len,
+                                                   size_t max_pw_len,
+                                                   const uint8_t **pw_out, size_t *pw_len_out) {
+    if (!packed || packed_len < 4u || !pw_out || !pw_len_out) return 0;
+    const uint32_t w0 = (uint32_t)packed[0] |
+                        ((uint32_t)packed[1] << 8) |
+                        ((uint32_t)packed[2] << 16) |
+                        ((uint32_t)packed[3] << 24);
+    if (packed_len >= 8u && w0 >= 1u && w0 <= 8u) {
+        const uint32_t w1 = (uint32_t)packed[4] |
+                            ((uint32_t)packed[5] << 8) |
+                            ((uint32_t)packed[6] << 16) |
+                            ((uint32_t)packed[7] << 24);
+        if (w1 > 0u && 8u + (size_t)w1 <= packed_len) {
+            const size_t aligned1 = ((size_t)w1 + 3u) & ~(size_t)3u;
+            if (w0 > 1u || 8u + aligned1 == packed_len) {
+                if ((size_t)w1 > max_pw_len) return 0;
+                *pw_out = packed + 8u;
+                *pw_len_out = (size_t)w1;
+                return 1;
+            }
+        }
+    }
+    if (w0 > 0u && (size_t)w0 <= max_pw_len && 4u + (size_t)w0 <= packed_len) {
+        *pw_out = packed + 4u;
+        *pw_len_out = (size_t)w0;
+        return 1;
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

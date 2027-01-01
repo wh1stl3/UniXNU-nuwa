@@ -8,7 +8,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stage_common import (  # noqa: E402
     BOARD_ROOT, UPSTREAM_ROOT, apply_patch_in_private_dir, assemble_tree,
-    build_env, make_ctx, run_archive_entry, sha256_file, sync_private_copy,
+    build_env, make_ctx, patch_apple_key_store_state, run_archive_entry, sha256_file,
+    sync_private_copy,
 )
 
 
@@ -26,6 +27,9 @@ def main() -> int:
     a740_dir = ctx.tree / 'drivers/Adreno740'
     if a740_dir.exists() and not a740_dir.is_symlink():
         shutil.rmtree(a740_dir)
+    aks_stale_dir = ctx.tree / 'drivers/AppleKeyStoreState'
+    if aks_stale_dir.exists() and not aks_stale_dir.is_symlink():
+        shutil.rmtree(aks_stale_dir)
     modules = assemble_tree(ctx)
     env = build_env(ctx, modules)
     env['UNIXNU_PATCH_LIST'] = str(ctx.work / 'xnu-patches.list')
@@ -148,188 +152,7 @@ def main() -> int:
         if atxt2 != atxt:
             accel_script.write_text(atxt2, encoding='utf-8')
 
-    # Heap-allocate the 4 KiB zero-fill buffer in AppleKeyStoreState's private copy to prevent 4K kernel stack overflow (#21).
-    sync_private_copy(UPSTREAM_ROOT / 'drivers/AppleKeyStoreState', ctx.tree / 'drivers/AppleKeyStoreState')
-    kb_file = ctx.tree / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybagFile.h'
-    if kb_file.is_file():
-        kb_txt = kb_file.read_text(encoding='utf-8')
-        old_zeros = (
-            "        uint8_t zeros[unixnu::aks_keybag::kSlotSize];\n"
-            "        memset(zeros, 0, sizeof zeros);\n"
-            "        int resid = 0;\n"
-            "        for (uint32_t s = 0; s < 2u && !err; ++s) {\n"
-            "            err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),\n"
-            "                          static_cast<int>(sizeof zeros),\n"
-            "                          static_cast<off_t>(s) * static_cast<off_t>(sizeof zeros),\n"
-            "                          UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));\n"
-            "            if (!err && resid != 0) err = EIO;\n"
-            "        }"
-        )
-        new_zeros = (
-            "        constexpr size_t kZeroSz = unixnu::aks_keybag::kSlotSize;\n"
-            "        uint8_t *zeros = static_cast<uint8_t *>(IOMallocData(kZeroSz));\n"
-            "        if (!zeros) {\n"
-            "            err = ENOMEM;\n"
-            "        } else {\n"
-            "            memset(zeros, 0, kZeroSz);\n"
-            "            int resid = 0;\n"
-            "            for (uint32_t s = 0; s < 2u && !err; ++s) {\n"
-            "                err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),\n"
-            "                              static_cast<int>(kZeroSz),\n"
-            "                              static_cast<off_t>(s) * static_cast<off_t>(kZeroSz),\n"
-            "                              UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));\n"
-            "                if (!err && resid != 0) err = EIO;\n"
-            "            }\n"
-            "            IOFreeData(zeros, kZeroSz);\n"
-            "        }"
-        )
-        if old_zeros in kb_txt:
-            kb_file.write_text(kb_txt.replace(old_zeros, new_zeros, 1), encoding='utf-8')
-
-    # Heap-allocate remaining large AKS stack buffers in private copy (#21).
-    aks_ev = ctx.tree / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
-    if aks_ev.is_file():
-        ev_txt = aks_ev.read_text(encoding='utf-8')
-        old_out = (
-            "    uint8_t outRaw[3584];\n"
-            "    unixnu::aks_refkey::DerBuf outBuf{outRaw, sizeof outRaw};\n"
-            "    int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));\n"
-            "    int32_t rc = unixnu::aks_refkey::handleRefKeyMethod(\n"
-            "        crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);\n"
-            "    if (rc != unixnu::aks_refkey::kReturnSuccess) {\n"
-            "        unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);\n"
-            "        return static_cast<IOReturn>(rc);\n"
-            "    }\n"
-            "    IOReturn writeRc = kIOReturnSuccess;\n"
-            "    if (outBuf.len > 0) {\n"
-            "        writeRc = writeOutput(args, outBuf.data, outBuf.len);\n"
-            "    } else if (args->structureOutputDescriptor) {\n"
-            "        args->structureOutputDescriptorSize = 0;\n"
-            "    } else {\n"
-            "        args->structureOutputSize = 0;\n"
-            "    }\n"
-            "    unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);\n"
-            "    return writeRc;"
-        )
-        new_out = (
-            "    constexpr size_t kOutRawSz = 3584u;\n"
-            "    uint8_t *outRaw = static_cast<uint8_t *>(IOMallocData(kOutRawSz));\n"
-            "    if (!outRaw) return kIOReturnNoMemory;\n"
-            "    unixnu::aks_refkey::DerBuf outBuf{outRaw, kOutRawSz};\n"
-            "    int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));\n"
-            "    int32_t rc = unixnu::aks_refkey::handleRefKeyMethod(\n"
-            "        crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);\n"
-            "    if (rc != unixnu::aks_refkey::kReturnSuccess) {\n"
-            "        unixnu::aks_refkey::wipeBytes(outRaw, kOutRawSz);\n"
-            "        IOFreeData(outRaw, kOutRawSz);\n"
-            "        return static_cast<IOReturn>(rc);\n"
-            "    }\n"
-            "    IOReturn writeRc = kIOReturnSuccess;\n"
-            "    if (outBuf.len > 0) {\n"
-            "        writeRc = writeOutput(args, outBuf.data, outBuf.len);\n"
-            "    } else if (args->structureOutputDescriptor) {\n"
-            "        args->structureOutputDescriptorSize = 0;\n"
-            "    } else {\n"
-            "        args->structureOutputSize = 0;\n"
-            "    }\n"
-            "    unixnu::aks_refkey::wipeBytes(outRaw, kOutRawSz);\n"
-            "    IOFreeData(outRaw, kOutRawSz);\n"
-            "    return writeRc;"
-        )
-        if old_out in ev_txt:
-            aks_ev.write_text(ev_txt.replace(old_out, new_out, 1), encoding='utf-8')
-
-    aks_rk = ctx.tree / 'drivers/AppleKeyStoreState/NativeKeyStoreRefKey.h'
-    if aks_rk.is_file():
-        rk_txt = aks_rk.read_text(encoding='utf-8')
-        old_scratch = (
-            "    uint8_t outerScratch[1024];\n"
-            "    DictEntrySpec outerSpecs[2];\n"
-            "    size_t outerCount = 0;\n"
-            "    outerSpecs[outerCount++] = {\"rk\", innerRk.view()};\n"
-            "    if (ed.data) outerSpecs[outerCount++] = {\"ed\", ed};\n"
-            "    blobOut.reset();\n"
-            "    if (!writeSortedDict(blobOut, outerSpecs, outerCount, outerScratch, sizeof outerScratch)) {\n"
-            "        return kReturnNoSpace;\n"
-            "    }\n"
-            "    return kReturnSuccess;"
-        )
-        new_scratch = (
-            "#ifdef KERNEL\n"
-            "    constexpr size_t kOuterScratchSz = 1024u;\n"
-            "    uint8_t *outerScratch = static_cast<uint8_t *>(IOMallocData(kOuterScratchSz));\n"
-            "    if (!outerScratch) return kReturnNoSpace;\n"
-            "#else\n"
-            "    constexpr size_t kOuterScratchSz = 1024u;\n"
-            "    uint8_t outerScratch[kOuterScratchSz];\n"
-            "#endif\n"
-            "    DictEntrySpec outerSpecs[2];\n"
-            "    size_t outerCount = 0;\n"
-            "    outerSpecs[outerCount++] = {\"rk\", innerRk.view()};\n"
-            "    if (ed.data) outerSpecs[outerCount++] = {\"ed\", ed};\n"
-            "    blobOut.reset();\n"
-            "    const bool outerOk = writeSortedDict(blobOut, outerSpecs, outerCount, outerScratch, kOuterScratchSz);\n"
-            "#ifdef KERNEL\n"
-            "    wipeBytes(outerScratch, kOuterScratchSz);\n"
-            "    IOFreeData(outerScratch, kOuterScratchSz);\n"
-            "#endif\n"
-            "    if (!outerOk) {\n"
-            "        return kReturnNoSpace;\n"
-            "    }\n"
-            "    return kReturnSuccess;"
-        )
-        old_blob = (
-            "        uint8_t blobRaw[1024];\n"
-            "        uint8_t cipherRaw[kMaxPlaintextSize + 64];\n"
-            "        DerBuf blobDer{blobRaw, sizeof blobRaw};\n"
-            "        DerBuf cipherDer{cipherRaw, sizeof cipherRaw};\n"
-            "        int32_t r = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, blobDer);\n"
-            "        if (!r) r = sealPayload(crypto, keyClass, keyId, plain, cipherDer);\n"
-            "        wipeBytes(keyId, sizeof keyId);\n"
-            "        if (r) return r;"
-        )
-        new_blob = (
-            "#ifdef KERNEL\n"
-            "        constexpr size_t kBlobRawSz = 1024u;\n"
-            "        uint8_t *blobRaw = static_cast<uint8_t *>(IOMallocData(kBlobRawSz));\n"
-            "        if (!blobRaw) return kReturnNoSpace;\n"
-            "#else\n"
-            "        constexpr size_t kBlobRawSz = 1024u;\n"
-            "        uint8_t blobRaw[kBlobRawSz];\n"
-            "#endif\n"
-            "        uint8_t cipherRaw[kMaxPlaintextSize + 64];\n"
-            "        DerBuf blobDer{blobRaw, kBlobRawSz};\n"
-            "        DerBuf cipherDer{cipherRaw, sizeof cipherRaw};\n"
-            "        int32_t r = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, blobDer);\n"
-            "        if (!r) r = sealPayload(crypto, keyClass, keyId, plain, cipherDer);\n"
-            "        wipeBytes(keyId, sizeof keyId);\n"
-            "        if (r) {\n"
-            "#ifdef KERNEL\n"
-            "            wipeBytes(blobRaw, kBlobRawSz);\n"
-            "            IOFreeData(blobRaw, kBlobRawSz);\n"
-            "#endif\n"
-            "            return r;\n"
-            "        }"
-        )
-        old_blob_ret = (
-            "        writeOctet(out, cipherDer.data, cipherDer.len);\n"
-            "        writeOctet(out, blobDer.data, blobDer.len);\n"
-            "        return out.ok ? kReturnSuccess : kReturnNoSpace;"
-        )
-        new_blob_ret = (
-            "        writeOctet(out, cipherDer.data, cipherDer.len);\n"
-            "        writeOctet(out, blobDer.data, blobDer.len);\n"
-            "#ifdef KERNEL\n"
-            "        wipeBytes(blobRaw, kBlobRawSz);\n"
-            "        IOFreeData(blobRaw, kBlobRawSz);\n"
-            "#endif\n"
-            "        return out.ok ? kReturnSuccess : kReturnNoSpace;"
-        )
-        if old_scratch in rk_txt:
-            rk_txt = rk_txt.replace(old_scratch, new_scratch, 1)
-        if old_blob in rk_txt and old_blob_ret in rk_txt:
-            rk_txt = rk_txt.replace(old_blob, new_blob, 1).replace(old_blob_ret, new_blob_ret, 1)
-        aks_rk.write_text(rk_txt, encoding='utf-8')
+    patch_apple_key_store_state(ctx)
 
     # Clean the full 16 KiB page around const_boot_args (covers _cpu_ttep and tcr_el1_boot),
     # ResetHandlerData, and bootstrap_pagetables to PoC before PSCI CPU_ON on 16K kernels.

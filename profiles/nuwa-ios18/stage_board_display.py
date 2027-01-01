@@ -6,7 +6,10 @@ import shutil
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from stage_common import BOARD_ROOT, UPSTREAM_ROOT, assemble_tree, build_env, make_ctx, run_cmd, sync_private_copy  # noqa: E402
+from stage_common import (  # noqa: E402
+    BOARD_ROOT, UPSTREAM_ROOT, assemble_tree, build_env, make_ctx,
+    patch_apple_key_store_state, run_cmd, sync_private_copy,
+)
 from stage_hid_patch import prepare_sheng_hid_input  # noqa: E402
 
 
@@ -273,6 +276,7 @@ def main() -> int:
         if drv_dir.exists() and not drv_dir.is_symlink() and drv_dir.is_dir():
             shutil.rmtree(drv_dir)
     modules = assemble_tree(ctx)
+    patch_apple_key_store_state(ctx)
     env = build_env(ctx, modules)
     env['NUWA_STOCK_AUDIO_DIR'] = str(BOARD_ROOT / '.cache/nuwa-stock-audio')
     env['NUWA_STOCK_SENSORS_DIR'] = str(BOARD_ROOT / '.cache/nuwa-stock-sensors/odm_extracted/config')

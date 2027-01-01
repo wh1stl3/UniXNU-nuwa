@@ -7,7 +7,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stage_common import (  # noqa: E402
-    UPSTREAM_ROOT, assemble_tree, build_env, make_ctx, run_cmd, sha256_file, sync_private_copy,
+    UPSTREAM_ROOT, assemble_tree, build_env, make_ctx, patch_apple_key_store_state,
+    run_cmd, sha256_file, sync_private_copy,
 )
 from stage_hid_patch import prepare_sheng_hid_input  # noqa: E402
 from stage_board_display import patch_nuwa_gop_m6_pacing  # noqa: E402
@@ -30,6 +31,8 @@ def main() -> int:
         if drv_dir.exists() and not drv_dir.is_symlink() and drv_dir.is_dir():
             shutil.rmtree(drv_dir)
     modules = assemble_tree(ctx)
+    patch_apple_key_store_state(ctx)
+    (ctx.tree / 'build/apple-key-store-state/NativeKeyStoreEvents.late.o').unlink(missing_ok=True)
     env = build_env(ctx, modules)
     env['UNIXNU_PATCH_LIST'] = str(ctx.work / 'xnu-patches.list')
     env['NUWA_SKIP_BOOTPROGRESS_BUILD'] = '1'

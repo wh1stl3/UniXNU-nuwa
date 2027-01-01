@@ -44,8 +44,17 @@ void native_keyevents_open_refused(void) {
 // page's extension rows (slots 0-1): opens/calls, then selector:count per selector seen ('e' = the last answer was an error).
 extern char boot_progress_ext[8][48];
 volatile uint32_t native_aks_opens, native_aks_calls;
-static volatile uint32_t aks_count[96];
-static volatile int32_t aks_rc[96];
+static volatile uint32_t aks_count[192];
+static volatile int32_t aks_rc[192];
+struct AksTraceEntry {
+    uint32_t sel;
+    uint32_t in_cnt;
+    int32_t rc;
+};
+static volatile uint32_t aks_err_wr;
+static AksTraceEntry aks_err_ring[8];
+static volatile uint32_t aks_pw_wr;
+static AksTraceEntry aks_pw_ring[8];
 bool native_aks_state_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -82,7 +91,7 @@ static void aks_publish(void) {
     char row[48];
     unsigned used = 0;
     row[0] = 0;
-    for (unsigned sel = 0; sel < 96; ++sel) {
+    for (unsigned sel = 0; sel < 192; ++sel) {
         if (!aks_count[sel]) continue;
         char token[16];
         int n = snprintf(token, sizeof token, "%u:%u%s ", sel, aks_count[sel], aks_rc[sel] ? "e" : "");
@@ -258,8 +267,58 @@ void native_aks_opened(void) {
 void native_aks_call(uint32_t selector, int32_t result) {
     native_aks_keybag_try_load();
     native_aks_calls = native_aks_calls + 1;
-    if (selector < 96) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
+    if (selector < 192) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
     aks_publish();
+}
+void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) {
+    (void)scalar_in0;
+    if (result != 0) {
+        uint32_t idx = __atomic_fetch_add(&aks_err_wr, 1u, __ATOMIC_RELAXED) & 7u;
+        __atomic_store_n(&aks_err_ring[idx].sel, selector, __ATOMIC_RELAXED);
+        __atomic_store_n(&aks_err_ring[idx].in_cnt, scalar_in_count, __ATOMIC_RELAXED);
+        __atomic_store_n(&aks_err_ring[idx].rc, result, __ATOMIC_RELAXED);
+    }
+    if (selector == 3u || selector == 6u || selector == 8u || selector == 9u ||
+        selector == 15u || selector == 30u || selector == 32u || selector == 42u ||
+        selector == 88u || selector == 105u) {
+        uint32_t idx = __atomic_fetch_add(&aks_pw_wr, 1u, __ATOMIC_RELAXED) & 7u;
+        __atomic_store_n(&aks_pw_ring[idx].sel, selector, __ATOMIC_RELAXED);
+        __atomic_store_n(&aks_pw_ring[idx].in_cnt, scalar_in_count, __ATOMIC_RELAXED);
+        __atomic_store_n(&aks_pw_ring[idx].rc, result, __ATOMIC_RELAXED);
+    }
+}
+void nuwa_aks_err_row(char *buf, size_t cap) {
+    if (!buf || cap == 0u) return;
+    size_t used = 0u;
+    int n = snprintf(buf, cap, "AKS_ERR");
+    if (n > 0) used = (size_t)n;
+    uint32_t ew = __atomic_load_n(&aks_err_wr, __ATOMIC_RELAXED);
+    uint32_t ecnt = ew < 8u ? ew : 8u;
+    for (uint32_t i = 0u; i < ecnt && used + 24u < cap; ++i) {
+        uint32_t idx = (ew - ecnt + i) & 7u;
+        n = snprintf(buf + used, cap - used, " %u:%x/%u",
+                     __atomic_load_n(&aks_err_ring[idx].sel, __ATOMIC_RELAXED),
+                     (unsigned)__atomic_load_n(&aks_err_ring[idx].rc, __ATOMIC_RELAXED),
+                     __atomic_load_n(&aks_err_ring[idx].in_cnt, __ATOMIC_RELAXED));
+        if (n > 0) used += (size_t)n;
+    }
+    n = snprintf(buf + used, cap - used, "\r\nAKS_PW ");
+    if (n > 0) used += (size_t)n;
+    uint32_t pw = __atomic_load_n(&aks_pw_wr, __ATOMIC_RELAXED);
+    uint32_t pcnt = pw < 8u ? pw : 8u;
+    for (uint32_t i = 0u; i < pcnt && used + 24u < cap; ++i) {
+        uint32_t idx = (pw - pcnt + i) & 7u;
+        n = snprintf(buf + used, cap - used, " %u:%x/%u",
+                     __atomic_load_n(&aks_pw_ring[idx].sel, __ATOMIC_RELAXED),
+                     (unsigned)__atomic_load_n(&aks_pw_ring[idx].rc, __ATOMIC_RELAXED),
+                     __atomic_load_n(&aks_pw_ring[idx].in_cnt, __ATOMIC_RELAXED));
+        if (n > 0) used += (size_t)n;
+    }
+    if (used + 2u < cap) {
+        buf[used++] = '\r';
+        buf[used++] = '\n';
+        buf[used] = '\0';
+    }
 }
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;

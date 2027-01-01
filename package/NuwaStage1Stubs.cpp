@@ -83,7 +83,6 @@ volatile uint32_t native_video_fw_lines = 0;
 #endif
 
 // Stage 1 strong definitions for deferred arm64e weak_import hooks.
-void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
 int native_aks_per_user_not_found(void) { return 0; }
 int native_aks_soft_screen_lock(void) { return 0; }
 #ifndef NUWA_DPU9

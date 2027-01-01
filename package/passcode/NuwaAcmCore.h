@@ -42,6 +42,8 @@ enum {
 #define NUWA_ACM_MAX_ENV_VARS       16u
 #define NUWA_ACM_MAX_ENV_BYTES      256u
 #define NUWA_ACM_DATA_PASSPHRASE    7u
+#define NUWA_ACM_DATA_ENCODING_SEED 13u
+#define NUWA_ACM_ENCODING_SEED_SIZE 32u
 #define NUWA_ACM_ENV_DTO_KEY7       0x2bu
 #define NUWA_ACM_RATCHET_RESP_SIZE  0x014Bu /* 331 bytes */
 
@@ -84,6 +86,7 @@ typedef struct {
     uint8_t     handle[NUWA_ACM_HANDLE_SIZE];
     uint32_t    cs_id;
     uint8_t     flags;
+    uint8_t     encoding_seed[NUWA_ACM_ENCODING_SEED_SIZE];
     NuwaAcmCred creds[NUWA_ACM_MAX_CREDS];
 } NuwaAcmCtx;
 
@@ -148,6 +151,52 @@ static inline NuwaAcmCtx *nuwa_acm_find_ctx(NuwaAcmState *st, const uint8_t h[NU
     return NULL;
 }
 
+static inline int nuwa_acm_lookup_passphrase_in_state(const NuwaAcmState *st,
+                                                      const uint8_t handle16[NUWA_ACM_HANDLE_SIZE],
+                                                      int prefer_new_data,
+                                                      uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!st || !handle16 || !out || out_cap == 0u || !out_len) return 0;
+    uint8_t nz = 0u;
+    for (size_t i = 0; i < NUWA_ACM_HANDLE_SIZE; ++i) nz |= handle16[i];
+    if (!nz) return 0;
+    const NuwaAcmCtx *c = NULL;
+    for (size_t i = 0; i < NUWA_ACM_MAX_CONTEXTS; ++i) {
+        if (st->ctxs[i].in_use && memcmp(st->ctxs[i].handle, handle16, NUWA_ACM_HANDLE_SIZE) == 0) {
+            c = &st->ctxs[i];
+            break;
+        }
+    }
+    if (!c) return 0;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const int search_data = prefer_new_data ? (pass == 0) : (pass == 1);
+        if (search_data) {
+            for (size_t i = 0; i < NUWA_ACM_MAX_DATA_SLOTS; ++i) {
+                const NuwaAcmDataSlot *s = &st->data[i];
+                if (s->in_use && s->cs_id == c->cs_id &&
+                    s->type == NUWA_ACM_DATA_PASSPHRASE &&
+                    s->len > 0u && s->len <= out_cap) {
+                    memcpy(out, s->data, s->len);
+                    *out_len = s->len;
+                    return 1;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < NUWA_ACM_MAX_CREDS; ++i) {
+                const NuwaAcmCred *cr = &c->creds[i];
+                if (cr->in_use && cr->type == 2u &&
+                    cr->len > 0u && cr->len <= out_cap) {
+                    memcpy(out, cr->data, cr->len);
+                    *out_len = cr->len;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static inline int32_t nuwa_acm_dispatch(NuwaAcmState *st,
                                         const NuwaAcmCallbacks *cb, void *cb_ctx,
                                         const uint8_t *in, size_t in_len,
@@ -182,9 +231,13 @@ static inline int32_t nuwa_acm_dispatch(NuwaAcmState *st,
         c->cs_id = st->next_cs_id++;
         if (cb && cb->fill_random) {
             cb->fill_random(cb_ctx, c->handle, NUWA_ACM_HANDLE_SIZE);
+            cb->fill_random(cb_ctx, c->encoding_seed, NUWA_ACM_ENCODING_SEED_SIZE);
         } else {
             nuwa_acm_wr32(c->handle, c->cs_id);
             nuwa_acm_wr32(c->handle + 4u, 0x4e555741u);
+            for (size_t i = 0; i < NUWA_ACM_ENCODING_SEED_SIZE; ++i) {
+                c->encoding_seed[i] = (uint8_t)(0x5au ^ (uint8_t)(c->cs_id + (uint32_t)i * 13u));
+            }
         }
         c->handle[0] |= 1u; /* ensure non-zero handle */
         memcpy(out, c->handle, NUWA_ACM_HANDLE_SIZE);
@@ -293,6 +346,7 @@ static inline int32_t nuwa_acm_dispatch(NuwaAcmState *st,
         if (!c) return NUWA_ACM_NOT_FOUND;
         const uint32_t dtype = nuwa_acm_rd32(p + 16u);
         const uint32_t dlen = nuwa_acm_rd32(p + 20u);
+        if (dtype == NUWA_ACM_DATA_ENCODING_SEED) return NUWA_ACM_ACCESS_DENIED;
         if (dlen > NUWA_ACM_MAX_DATA_BYTES || 24u + (size_t)dlen > plen) return NUWA_ACM_INVALID_PARAM;
         NuwaAcmDataSlot *s = NULL;
         for (size_t i = 0; i < NUWA_ACM_MAX_DATA_SLOTS; ++i) {
@@ -316,6 +370,12 @@ static inline int32_t nuwa_acm_dispatch(NuwaAcmState *st,
         NuwaAcmCtx *c = nuwa_acm_find_ctx(st, p);
         if (!c) return NUWA_ACM_NOT_FOUND;
         const uint32_t dtype = nuwa_acm_rd32(p + 16u);
+        if (dtype == NUWA_ACM_DATA_ENCODING_SEED) {
+            if (!out || out_cap < NUWA_ACM_ENCODING_SEED_SIZE) return NUWA_ACM_INVALID_PARAM;
+            memcpy(out, c->encoding_seed, NUWA_ACM_ENCODING_SEED_SIZE);
+            *out_len = NUWA_ACM_ENCODING_SEED_SIZE;
+            return NUWA_ACM_OK;
+        }
         for (size_t i = 0; i < NUWA_ACM_MAX_DATA_SLOTS; ++i) {
             if (st->data[i].in_use && st->data[i].cs_id == c->cs_id && st->data[i].type == dtype) {
                 if (!out || out_cap < st->data[i].len) return NUWA_ACM_INVALID_PARAM;
