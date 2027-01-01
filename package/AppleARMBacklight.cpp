@@ -208,8 +208,10 @@ void panelDsiWorker(void *, wait_result_t) {
             __atomic_store_n(&gPanelRampSleep, ramp.sleep_ramps, __ATOMIC_RELEASE);
             __atomic_store_n(&gPanelRampSkip, ramp.bypass_skips, __ATOMIC_RELEASE);
             __atomic_store_n(&gPanelRampLastSteps, ramp.last_steps, __ATOMIC_RELEASE);
-            /* #60 M6: 2 s EM-cycle debounce around DBV 325..336 (~80 nits) to avoid DSI lock stalls. */
-            stepLevel = nuwa_em16_debounced_target(stepLevel, em16Shadow, nowMs, em16DwellUntilMs);
+            /* #60 M6: 2 s EM-cycle debounce only in steady-state idle so ramps never clamp (#47). */
+            if (ramp.active == NUWA_RAMP_MODE_IDLE) {
+                stepLevel = nuwa_em16_debounced_target(stepLevel, em16Shadow, nowMs, em16DwellUntilMs);
+            }
             if (stepLevel != sentLevel) {
                 if (nuwa_panel_level && nuwa_panel_level(stepLevel) == 0) {
                     sentLevel = stepLevel;

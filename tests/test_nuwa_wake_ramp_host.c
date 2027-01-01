@@ -83,8 +83,8 @@ static void test_full_ease_out_curve_and_monotonicity(void) {
 	}
 	assert(out == 800u);
 	assert(r.active == NUWA_RAMP_MODE_IDLE);
-	assert(steps >= 15u && steps <= 20u);
-	assert(r.wake_ramps == 1u && r.last_steps >= 15u);
+	assert(steps >= 20u && steps <= 28u);
+	assert(r.wake_ramps == 1u && r.last_steps >= 20u);
 
 	/* Verify quadratic ease-out checkpoints: u=0.25 -> ~43.75%, u=0.5 -> 75%, u=0.75 -> ~93.75%. */
 	const uint32_t q25 = nuwa_wake_ramp_ease_out_q16(50u, 200u);
@@ -103,14 +103,32 @@ static void test_rising_target_and_interrupts(void) {
 	nuwa_wake_ramp_init(&r);
 	uint32_t delay = 0u;
 
-	/* Rising target updates smoothly without dropping. */
+	/* Rising target re-anchors smoothly from current output with ZERO jump (#47). */
 	nuwa_wake_ramp_on_panel_wake(&r, 1000u);
-	uint32_t v0 = nuwa_wake_ramp_step(&r, 300u, 1010u, &delay);
+	uint32_t v0 = nuwa_wake_ramp_step(&r, 30u, 1010u, &delay);
 	assert(v0 == NUWA_WAKE_RAMP_MIN_LEVEL && delay > 0u);
-	uint32_t v1 = nuwa_wake_ramp_step(&r, 900u, 1060u, &delay);
-	assert(v1 >= v0 && v1 < 900u && delay > 0u);
-	uint32_t v2 = nuwa_wake_ramp_step(&r, 900u, 1210u, &delay);
-	assert(v2 == 900u && delay == 0u && r.active == NUWA_RAMP_MODE_IDLE);
+	uint32_t vPre = nuwa_wake_ramp_step(&r, 30u, 1030u, &delay);
+	assert(vPre > v0 && vPre <= 30u);
+	uint32_t vRe = nuwa_wake_ramp_step(&r, 500u, 1040u, &delay);
+	assert(vRe == vPre && delay > 0u); /* exact continuity at re-anchor tick! */
+	uint32_t vMid = nuwa_wake_ramp_step(&r, 500u, 1140u, &delay);
+	assert(vMid > vRe && vMid < 500u && delay > 0u);
+	uint32_t vDone = nuwa_wake_ramp_step(&r, 500u, 1300u, &delay);
+	assert(vDone == 500u && delay == 0u && r.active == NUWA_RAMP_MODE_IDLE);
+
+	/* Lowering target while still above last_output continues ramping smoothly (no snap). */
+	nuwa_wake_ramp_on_panel_wake(&r, 1500u);
+	(void)nuwa_wake_ramp_step(&r, 800u, 1510u, &delay);
+	uint32_t lPre = nuwa_wake_ramp_step(&r, 800u, 1530u, &delay);
+	assert(lPre < 400u);
+	uint32_t lLow = nuwa_wake_ramp_step(&r, 500u, 1540u, &delay);
+	assert(lLow >= lPre && lLow < 500u && delay > 0u && r.active == NUWA_RAMP_MODE_WAKE);
+	assert(nuwa_wake_ramp_step(&r, 500u, 1800u, &delay) == 500u && delay == 0u);
+
+	/* Proportional sleep fade: low brightness finishes quickly without 180 ms tail (#47). */
+	assert(nuwa_wake_ramp_step(&r, 32u, 1900u, &delay) == 32u);
+	assert(nuwa_wake_ramp_step(&r, 0u, 1910u, &delay) == 32u && delay == NUWA_WAKE_RAMP_STEP_MS);
+	assert(nuwa_wake_ramp_step(&r, 0u, 1950u, &delay) == 0u && delay == 0u && r.active == NUWA_RAMP_MODE_IDLE);
 
 	/* Sleep request during wake ramp smoothly reverses into fade-out from last_output (#47). */
 	nuwa_wake_ramp_on_panel_wake(&r, 2000u);
@@ -124,11 +142,16 @@ static void test_rising_target_and_interrupts(void) {
 	assert(r0 > 0u && r0 <= mid && r.active == NUWA_RAMP_MODE_WAKE && delay > 0u);
 	assert(nuwa_wake_ramp_step(&r, 700u, 2400u, &delay) == 700u && delay == 0u);
 
-	/* Manual dim / decreasing target interrupt. */
+	/* Manual dim / decreasing target: above last_output ramps smoothly, <= last_output snaps immediately. */
 	nuwa_wake_ramp_on_panel_wake(&r, 3000u);
 	(void)nuwa_wake_ramp_step(&r, 800u, 3010u, &delay);
 	assert(r.active == NUWA_RAMP_MODE_WAKE);
-	assert(nuwa_wake_ramp_step(&r, 120u, 3040u, &delay) == 120u);
+	uint32_t d0 = nuwa_wake_ramp_step(&r, 120u, 3040u, &delay);
+	assert(d0 > NUWA_WAKE_RAMP_MIN_LEVEL && d0 <= 120u);
+	if (d0 < 120u) {
+		assert(r.active == NUWA_RAMP_MODE_WAKE && delay > 0u);
+		assert(nuwa_wake_ramp_step(&r, d0, 3050u, &delay) == d0);
+	}
 	assert(delay == 0u && r.active == NUWA_RAMP_MODE_IDLE);
 
 	/* Panel sleep cancels pending_wake. */

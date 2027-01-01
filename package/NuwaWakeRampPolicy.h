@@ -23,7 +23,7 @@ extern "C" {
 
 #define NUWA_WAKE_RAMP_DURATION_MS         200u
 #define NUWA_SLEEP_RAMP_DURATION_MS        180u
-#define NUWA_WAKE_RAMP_STEP_MS             12u
+#define NUWA_WAKE_RAMP_STEP_MS             8u
 #define NUWA_WAKE_RAMP_MIN_LEVEL           8u
 #define NUWA_WAKE_RAMP_MAX_LEVEL           2047u
 #define NUWA_WAKE_RAMP_START_THRESHOLD     NUWA_WAKE_RAMP_MIN_LEVEL
@@ -43,6 +43,7 @@ struct nuwa_wake_ramp {
 	uint64_t start_ms;
 	uint32_t duration_ms;
 	uint32_t sleep_duration_ms;
+	uint32_t active_duration_ms;
 	uint32_t step_ms;
 	uint32_t min_level;
 	uint32_t start_threshold;
@@ -65,6 +66,7 @@ static inline void nuwa_wake_ramp_init(struct nuwa_wake_ramp *r) {
 	r->start_ms = 0u;
 	r->duration_ms = NUWA_WAKE_RAMP_DURATION_MS;
 	r->sleep_duration_ms = NUWA_SLEEP_RAMP_DURATION_MS;
+	r->active_duration_ms = 0u;
 	r->step_ms = NUWA_WAKE_RAMP_STEP_MS;
 	r->min_level = NUWA_WAKE_RAMP_MIN_LEVEL;
 	r->start_threshold = NUWA_WAKE_RAMP_START_THRESHOLD;
@@ -83,6 +85,7 @@ static inline void nuwa_wake_ramp_on_panel_sleep(struct nuwa_wake_ramp *r) {
 	r->last_output = 0u;
 	r->wake_done_ms = 0u;
 	r->start_ms = 0u;
+	r->active_duration_ms = 0u;
 	r->cur_steps = 0u;
 }
 
@@ -103,6 +106,13 @@ static inline uint32_t nuwa_wake_ramp_ease_out_q16(uint32_t elapsed_ms, uint32_t
 	const uint64_t inv_sq_q16 = (inv_q16 * inv_q16 + 32768ull) >> 16;
 	if (inv_sq_q16 >= 65536ull) return 0u;
 	return (uint32_t)(65536ull - inv_sq_q16);
+}
+
+static inline uint32_t nuwa_wake_ramp_scaled_dur(uint32_t span, uint32_t base_dur, uint32_t min_dur) {
+	if (base_dur == 0u || span >= 256u) return base_dur;
+	const uint32_t dur = (uint32_t)(((uint64_t)span * (uint64_t)base_dur) / 256ull);
+	if (dur < min_dur) return (min_dur < base_dur) ? min_dur : base_dur;
+	return (dur > base_dur) ? base_dur : dur;
 }
 
 static inline uint32_t nuwa_wake_ramp_step(struct nuwa_wake_ramp *r,
@@ -126,6 +136,7 @@ static inline uint32_t nuwa_wake_ramp_step(struct nuwa_wake_ramp *r,
 				r->start_level = r->last_output;
 				r->target_level = 0u;
 				r->start_ms = now_ms;
+				r->active_duration_ms = nuwa_wake_ramp_scaled_dur(r->last_output, r->sleep_duration_ms, 24u);
 				r->sleep_ramps++;
 				r->cur_steps = 1u;
 				if (next_delay_ms_out) *next_delay_ms_out = r->step_ms;
@@ -134,25 +145,28 @@ static inline uint32_t nuwa_wake_ramp_step(struct nuwa_wake_ramp *r,
 			r->active = NUWA_RAMP_MODE_IDLE;
 			r->target_level = 0u;
 			r->last_output = 0u;
+			r->active_duration_ms = 0u;
 			return 0u;
 		}
 		/* active == NUWA_RAMP_MODE_SLEEP */
+		const uint32_t eff_sleep_dur = (r->active_duration_ms > 0u) ? r->active_duration_ms : r->sleep_duration_ms;
 		const uint64_t elapsed_u64 = (now_ms >= r->start_ms) ? (now_ms - r->start_ms) : 0ull;
-		if (elapsed_u64 >= (uint64_t)r->sleep_duration_ms) {
+		if (elapsed_u64 >= (uint64_t)eff_sleep_dur) {
 			r->active = NUWA_RAMP_MODE_IDLE;
 			r->last_output = 0u;
+			r->active_duration_ms = 0u;
 			r->last_steps = r->cur_steps + 1u;
 			r->cur_steps = 0u;
 			return 0u;
 		}
 		const uint32_t elapsed_ms = (uint32_t)elapsed_u64;
-		const uint32_t f_q16 = nuwa_wake_ramp_ease_out_q16(elapsed_ms, r->sleep_duration_ms);
+		const uint32_t f_q16 = nuwa_wake_ramp_ease_out_q16(elapsed_ms, eff_sleep_dur);
 		const uint32_t drop = (uint32_t)(((uint64_t)r->start_level * (uint64_t)f_q16 + 32768ull) >> 16);
 		uint32_t out = (drop >= r->start_level) ? 0u : (r->start_level - drop);
 		if (out > r->last_output) out = r->last_output;
 		r->last_output = out;
 		r->cur_steps++;
-		const uint32_t rem_ms = r->sleep_duration_ms - elapsed_ms;
+		const uint32_t rem_ms = eff_sleep_dur - elapsed_ms;
 		if (next_delay_ms_out) {
 			*next_delay_ms_out = (rem_ms < r->step_ms) ? rem_ms : r->step_ms;
 		}
@@ -175,6 +189,7 @@ static inline uint32_t nuwa_wake_ramp_step(struct nuwa_wake_ramp *r,
 		r->target_level = want_level;
 		r->last_output = start;
 		r->start_ms = now_ms;
+		r->active_duration_ms = nuwa_wake_ramp_scaled_dur(want_level - start, r->duration_ms, 32u);
 		r->wake_ramps++;
 		r->cur_steps = 1u;
 		if (next_delay_ms_out) *next_delay_ms_out = r->step_ms;
@@ -196,6 +211,7 @@ static inline uint32_t nuwa_wake_ramp_step(struct nuwa_wake_ramp *r,
 		r->target_level = want_level;
 		r->last_output = start;
 		r->start_ms = now_ms;
+		r->active_duration_ms = nuwa_wake_ramp_scaled_dur(want_level - start, r->duration_ms, 32u);
 		r->wake_ramps++;
 		r->cur_steps = 1u;
 		if (next_delay_ms_out) *next_delay_ms_out = r->step_ms;
@@ -210,29 +226,39 @@ static inline uint32_t nuwa_wake_ramp_step(struct nuwa_wake_ramp *r,
 
 	/* active == NUWA_RAMP_MODE_WAKE */
 	if (want_level < r->target_level) {
-		/* Immediate dim / manual slider pull-down interrupt. */
-		r->active = NUWA_RAMP_MODE_IDLE;
+		if (want_level <= r->last_output) {
+			/* Immediate dim / manual slider pull-down below current output. */
+			r->active = NUWA_RAMP_MODE_IDLE;
+			r->target_level = want_level;
+			r->last_output = want_level;
+			r->active_duration_ms = 0u;
+			r->last_steps = r->cur_steps;
+			r->cur_steps = 0u;
+			return want_level;
+		}
+		/* Lower target still above current output: keep ramping smoothly (no snap). */
 		r->target_level = want_level;
-		r->last_output = want_level;
-		r->last_steps = r->cur_steps;
-		r->cur_steps = 0u;
-		return want_level;
-	}
-	if (want_level > r->target_level) {
+	} else if (want_level > r->target_level) {
+		/* Re-anchor from current output to avoid instantaneous mid-wake jump (#47). */
+		r->start_level = r->last_output;
 		r->target_level = want_level;
+		r->start_ms = now_ms;
+		r->active_duration_ms = nuwa_wake_ramp_scaled_dur(want_level - r->last_output, r->duration_ms, 32u);
 	}
 
+	const uint32_t eff_wake_dur = (r->active_duration_ms > 0u) ? r->active_duration_ms : r->duration_ms;
 	const uint64_t elapsed_u64 = (now_ms >= r->start_ms) ? (now_ms - r->start_ms) : 0ull;
-	if (elapsed_u64 >= (uint64_t)r->duration_ms) {
+	if (elapsed_u64 >= (uint64_t)eff_wake_dur) {
 		r->active = NUWA_RAMP_MODE_IDLE;
 		r->last_output = r->target_level;
+		r->active_duration_ms = 0u;
 		r->last_steps = r->cur_steps + 1u;
 		r->cur_steps = 0u;
 		return r->target_level;
 	}
 
 	const uint32_t elapsed_ms = (uint32_t)elapsed_u64;
-	const uint32_t f_q16 = nuwa_wake_ramp_ease_out_q16(elapsed_ms, r->duration_ms);
+	const uint32_t f_q16 = nuwa_wake_ramp_ease_out_q16(elapsed_ms, eff_wake_dur);
 	const uint64_t span = (r->target_level > r->start_level) ? (uint64_t)(r->target_level - r->start_level) : 0ull;
 	uint32_t out = r->start_level + (uint32_t)((span * (uint64_t)f_q16 + 32768ull) >> 16);
 	if (out < r->last_output) out = r->last_output;
@@ -240,7 +266,7 @@ static inline uint32_t nuwa_wake_ramp_step(struct nuwa_wake_ramp *r,
 	r->last_output = out;
 	r->cur_steps++;
 
-	const uint32_t rem_ms = r->duration_ms - elapsed_ms;
+	const uint32_t rem_ms = eff_wake_dur - elapsed_ms;
 	if (next_delay_ms_out) {
 		*next_delay_ms_out = (rem_ms < r->step_ms) ? rem_ms : r->step_ms;
 	}
