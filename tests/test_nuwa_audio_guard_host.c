@@ -151,6 +151,62 @@ static void test_eint_fault_and_gain_prog(void)
     assert(st[0].reg == 0x6c04u && st[0].mask == 0x3e0u && st[0].value == (14u << 5));
 }
 
+static void test_cs35_power_up_pop_free_sequence(void)
+{
+    Cs35Step st[CS35_MAX_STEPS];
+    unsigned n = cs35_power_up_program(st);
+    assert(n > 6u && n <= CS35_MAX_STEPS);
+
+    int mute_idx = -1, pwr1_idx = -1, pwr2_idx = -1, dac_on_idx = -1, unmute_idx = -1;
+    uint32_t delay_between_pwr1_and_unmute = 0u;
+    for (unsigned i = 0; i < n; ++i) {
+        if (st[i].op == Cs35Update && st[i].reg == 0x6000u) {
+            if (st[i].value == ((0x4cfu << 3) | 4u) && mute_idx < 0) mute_idx = (int)i;
+            if (st[i].value == 4u) unmute_idx = (int)i;
+        }
+        if (st[i].op == Cs35Update && st[i].reg == 0x2014u && st[i].value == 1u) pwr1_idx = (int)i;
+        if (st[i].op == Cs35Update && st[i].reg == 0x2018u && st[i].value == 1u) pwr2_idx = (int)i;
+        if (st[i].op == Cs35Update && st[i].reg == 0x4c00u && st[i].value == 0x08u) dac_on_idx = (int)i;
+        if (pwr1_idx >= 0 && unmute_idx < 0 && st[i].op == Cs35DelayMs) {
+            delay_between_pwr1_and_unmute += st[i].value;
+        }
+    }
+    assert(mute_idx >= 0 && mute_idx < pwr1_idx);
+    assert(pwr1_idx < pwr2_idx && pwr2_idx < dac_on_idx && dac_on_idx < unmute_idx);
+    assert(delay_between_pwr1_and_unmute >= 20u);
+}
+
+static void test_rapid_restart_zero_step(void)
+{
+    NuwaAudioGuardState g;
+    nuwa_audio_guard_init(&g, 200u, 120u);
+    int16_t pcm[480 * 2];
+    /* Prime filters with a loud burst (simulates previous sound before stopIO). */
+    for (uint32_t i = 0; i < 480u; ++i) {
+        pcm[2u * i] = 28000;
+        pcm[2u * i + 1u] = -28000;
+    }
+    nuwa_audio_guard_process(&g, pcm, 480u, 32767u);
+    /* Rapid restart: reset filter history + start 10 ms fade-in with 1 kHz tone. */
+    nuwa_audio_guard_reset_filters(&g);
+    nuwa_audio_guard_start_fade_in(&g);
+    for (uint32_t i = 0; i < 480u; ++i) {
+        double t = (double)i / 48000.0;
+        int16_t s = (int16_t)(16000.0 * sin(2.0 * 3.14159265358979323846 * 1000.0 * t));
+        pcm[2u * i] = s;
+        pcm[2u * i + 1u] = s;
+    }
+    nuwa_audio_guard_process(&g, pcm, 480u, 32767u);
+    assert(pcm[0] == 0 && pcm[1] == 0);
+    assert(g.clipped_samples == 0u);
+    int16_t peak_tail = 0;
+    for (uint32_t i = 400u; i < 480u; ++i) {
+        int16_t a = pcm[2u * i] < 0 ? (int16_t)-pcm[2u * i] : pcm[2u * i];
+        if (a > peak_tail) peak_tail = a;
+    }
+    assert(peak_tail > 10000);
+}
+
 int main(void)
 {
     test_hpf();
@@ -158,6 +214,8 @@ int main(void)
     test_spin_and_depop();
     test_locksound_cursor();
     test_eint_fault_and_gain_prog();
+    test_cs35_power_up_pop_free_sequence();
+    test_rapid_restart_zero_step();
     printf("TEST_NUWA_AUDIO_GUARD PASS\n");
     return 0;
 }

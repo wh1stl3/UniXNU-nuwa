@@ -1112,6 +1112,7 @@ void startOutput() {
         for (unsigned amp = 0; amp < kAmpCount; ++amp) nuwa_amp_fault_init(&gAudio.ampFault[amp]);
         gAudio.guardInit = true;
     }
+    nuwa_audio_guard_reset_filters(&gAudio.guard);
     nuwa_audio_guard_start_fade_in(&gAudio.guard);
     if (!gAudio.haloLogged) {
         gAudio.haloLogged = true;

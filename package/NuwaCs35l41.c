@@ -125,17 +125,22 @@ unsigned cs35_gain_program(Cs35Step *out, unsigned gain_db)
 unsigned cs35_power_up_program(Cs35Step *out)
 {
     P p = {out, 0};
+    /* #1 de-pop: mute digital volume and disconnect DAC source BEFORE enabling PWR_CTRL1/boost,
+     * wait for rail/PLL settle, then reconnect DAC and unmute with a 16 ms soft ramp (ramp=4). */
+    u(&p, CS41_AMP_DIG_VOL_CTRL, (0x000007ffu << 3) | 0x7u, (0x4cfu << 3) | 4u);
+    u(&p, CS41_DAC_PCM1_SRC, 0x0000007fu, 0u);
     u(&p, CS41_SP_ENABLES, 0x00030001u, 0x00030001u);
-    u(&p, CS41_DAC_PCM1_SRC, 0x0000007fu, 0x08u);
     unlock(&p);
     w(&p, 0x00002084u, 0x002F1AA0u);
     lock(&p);
     u(&p, CS41_PWR_CTRL1, 1u, 1u);
-    d(&p, 5);
+    d(&p, 10);
     r(&p, CS41_IRQ1_STATUS1);
     w(&p, CS41_IRQ1_STATUS1, CS41_PUP_DONE);
-    u(&p, CS41_AMP_DIG_VOL_CTRL, (0x000007ffu << 3) | 0x7u, 1u);
     u(&p, CS41_PWR_CTRL2, 1u, 1u);
+    d(&p, 10);
+    u(&p, CS41_DAC_PCM1_SRC, 0x0000007fu, 0x08u);
+    u(&p, CS41_AMP_DIG_VOL_CTRL, (0x000007ffu << 3) | 0x7u, 4u);
     return p.n;
 }
 
