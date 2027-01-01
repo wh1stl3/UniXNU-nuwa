@@ -77,22 +77,22 @@
       "source": "bluetooth-lib/libNuwaAppleID.dylib",
       "target": "bluetooth-lib/libNuwaAppleID.dylib",
       "mode": 493,
-      "size": 425520,
-      "sha256": "1ab7a83e4f0673202d48acac329a162a3e2c8f0c6eb1acb842919432c717a06f",
+      "size": 463472,
+      "sha256": "7710ceb38b92170e42ba82fb66b25625685165bc4f540f233c81bae0f08e1d91",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "31f66fd7889250274670fdf275daf5ab5da2aa16"
+      "cdhash": "361a2bd7123eff16ac06536b1735368881b1f8b7"
     },
     {
       "subsystem": "system",
       "source": "wifi-bin/redwood_anisetted",
       "target": "wifi-bin/redwood_anisetted",
       "mode": 493,
-      "size": 1017280,
-      "sha256": "64c712c1b9baba2a0bffb25846f2dee61fee19722a8d778a852523ed2bb2570d",
+      "size": 1135728,
+      "sha256": "72cc5ba4facf74789efb7ece579fa9be72c7f25012964ce1cf6bf20019464625",
       "required": true,
       "sign_cdhash": true,
-      "cdhash": "52d8a298afbfcd77d51075e298ff0c0deef8ccdc"
+      "cdhash": "bc06e16fe824092da2fe9a5e03cdabc48d070361"
     },
     {
       "subsystem": "system",
@@ -121,8 +121,8 @@
       "source": "xpc/launchd.plist",
       "target": "xpc/launchd.plist",
       "mode": 420,
-      "size": 1080886,
-      "sha256": "f5d4fb1d4620065677ee21d56ee560bd48acc9f1fc246ba581e82ad3a106283a",
+      "size": 1081234,
+      "sha256": "e5a1511f7cd5234448293d9cd14d3247ca9475fadb77a97ccb763b50a3cf0afb",
       "required": true,
       "sign_cdhash": false
     },
@@ -131,8 +131,8 @@
       "source": "xpc/launchd.plist.sig",
       "target": "xpc/launchd.plist.sig",
       "mode": 420,
-      "size": 8682,
-      "sha256": "44379f4225cc6c6195c4c66958c8744e159f3b36dfe91a6f7f45e9e1d58c431f",
+      "size": 2346,
+      "sha256": "56ef0c2790d6f6f1ed5822c8cb2fed0ba7372ba6e90dca4792dce845d26f620f",
       "required": true,
       "sign_cdhash": false
     },
@@ -422,6 +422,37 @@
       "required": true,
       "sign_cdhash": true,
       "cdhash": "094c1c45fb3fd84e3790193d08491e1321558271"
+    },
+    {
+      "subsystem": "system",
+      "source": "wifi-bin/nuwa-sapd",
+      "target": "wifi-bin/nuwa-sapd",
+      "mode": 493,
+      "size": 2167968,
+      "sha256": "05377eb82ec18d594556098433c670bc18c78e4a581d3b7d07af806c315c1efe",
+      "required": true,
+      "sign_cdhash": true,
+      "cdhash": "a1b38daae1de8ecb04382a1acfb7eeb00dd3fe83"
+    },
+    {
+      "subsystem": "system",
+      "source": "fp-engines/libCoreFP.so",
+      "target": "fp-engines/libCoreFP.so",
+      "mode": 420,
+      "size": 8197696,
+      "sha256": "e35e1b5de1cc796032da6bde5430148b0f0abb38c066059a19bfe0ad1a677b17",
+      "required": true,
+      "sign_cdhash": false
+    },
+    {
+      "subsystem": "system",
+      "source": "fp-engines/libstoreapi.so",
+      "target": "fp-engines/libstoreapi.so",
+      "mode": 420,
+      "size": 2388480,
+      "sha256": "bd335e6963ba5ae2f5babca613435ad56d2660a9aee37df35f876c458d105ce4",
+      "required": true,
+      "sign_cdhash": false
     }
   ]
 }

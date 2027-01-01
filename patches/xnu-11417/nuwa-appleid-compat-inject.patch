@@ -6,7 +6,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index e5a9563..a1d2c90 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -1333,6 +1333,97 @@ grade:
+@@ -1333,6 +1333,100 @@ grade:
  	}
  #endif
  
@@ -34,6 +34,8 @@ index e5a9563..a1d2c90 100644
 +						"/System/Library/PrivateFrameworks/AppleAccount.framework/Support/appleaccountd",
 +						"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
 +						"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
++						"/usr/libexec/installd",
++						"/usr/libexec/installcoordinationd",
 +						"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
 +						"/System/Library/PrivateFrameworks/JetPack.framework/Support/jetpackassetd",
 +						"/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
@@ -84,6 +86,7 @@ index e5a9563..a1d2c90 100644
 +							"/storekitd",
 +							"/storebookkeeperd",
 +							"/jetpackassetd",
++							"/passd",
 +						};
 +						size_t nlen = strlen(fpath);
 +						for (size_t i = 0; i < sizeof(fuxi_appleid_suffixes) / sizeof(fuxi_appleid_suffixes[0]); ++i) {

@@ -2110,16 +2110,9 @@ struct AnisetteState {
 		uint64_t eff_dsid = is_store_amd ? UINT64_MAX : dsid;
 		int status = 500;
 		try {
-			std::unique_ptr<apple_auth::ProvisioningSession> ps;
-			if (is_store_amd) {
-				ps = std::make_unique<apple_auth::ProvisioningSession>(
-				    apple_auth::ByteView(spim_bytes.data(), spim_bytes.size()),
-				    hw, (uint32_t)now, apple_auth::ProfileKind::store);
-			} else {
-				ps = std::make_unique<apple_auth::ProvisioningSession>(
-				    apple_auth::ByteView(spim_bytes.data(), spim_bytes.size()),
-				    hw, (uint32_t)now, apple_auth::ProfilePlatform::mac);
-			}
+			auto ps = std::make_unique<apple_auth::ProvisioningSession>(
+			    apple_auth::ByteView(spim_bytes.data(), spim_bytes.size()),
+			    hw, (uint32_t)now, eff_dsid);
 			std::string cpim_b64 = apple_auth::base64(ps->request());
 			size_t slot = rw_prov_pick_slot(prov_meta, RW_ANI_MAX_PROV_SESSIONS, now);
 			uint32_t sid = rw_prov_next_sid(&next_prov_sid);

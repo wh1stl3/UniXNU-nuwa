@@ -51,7 +51,7 @@ diff --git a/security/mac_socket.c b/security/mac_socket.c
  #include <sys/sysctl.h>
  #include <sys/kpi_socket.h>
  
-@@ -156,6 +161,25 @@
+@@ -156,6 +161,27 @@
  		return 0;
  	}
  #endif
@@ -59,14 +59,16 @@ diff --git a/security/mac_socket.c b/security/mac_socket.c
 +	/*
 +	 * nuwa: allow platform binaries (Music, Weather, weatherkit.authservice,
 +	 * Books, Podcasts, TV, Stocks, store daemons, accountsd, ind, Preferences)
-+	 * to connect to local loopback redwood_anisetted (127.0.0.1:6969) and
-+	 * redwood_nacd (127.0.0.1:19836) without Sandbox.kext EPERM denial.
++	 * to connect to local loopback redwood_anisetted (127.0.0.1:6969),
++	 * nuwa-sapd (127.0.0.1:8099), and redwood_nacd (127.0.0.1:19836)
++	 * without Sandbox.kext EPERM denial.
 +	 */
 +	if (sockaddr != NULL && sockaddr->sa_family == AF_INET &&
 +	    sockaddr->sa_len >= sizeof(struct sockaddr_in)) {
 +		const struct sockaddr_in *sin = (const struct sockaddr_in *)sockaddr;
 +		if (sin->sin_addr.s_addr == htonl(0x7f000001u) &&
-+		    (sin->sin_port == htons(6969) || sin->sin_port == htons(19836))) {
++		    (sin->sin_port == htons(6969) || sin->sin_port == htons(8099) ||
++		     sin->sin_port == htons(19836))) {
 +			proc_t p = current_proc();
 +			if (p != NULL && csproc_get_platform_binary(p)) {
 +				return 0;
