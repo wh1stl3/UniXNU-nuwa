@@ -1,0 +1,62 @@
+--- /Users/wh1stl3/nuwa-nm-opt/native-metal-upstream/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm.bak_pre6566	2027-01-01 23:34:47
++++ /Users/wh1stl3/nuwa-nm-opt/native-metal-upstream/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2027-01-01 23:44:03
+@@ -2721,6 +2721,20 @@
+         }
+     });
+     return sIsPoster;
++}
++
++static inline BOOL nm_v2_is_mapkit_snapshot_proc(void) {
++    static BOOL sIsMk = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *prog = getprogname();
++        if (prog != nullptr) {
++            sIsMk = (strstr(prog, "MapKit") != nullptr ||
++                     strstr(prog, "MapsWidget") != nullptr ||
++                     strcmp(prog, "Weather") == 0);
++        }
++    });
++    return sIsMk;
+ }
+ 
+ static inline BOOL nm_v2_is_replayd_proc(void) {
+@@ -43307,7 +43321,7 @@
+ // isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget
+ // from allocating 50 MiB RGBA16F MRT1 targets per composite and shrinking GMEM tile area 3x).
+ // Explicit MTLStorageModeMemoryless textures remain fully supported if requested directly.
+-- (BOOL)supportsMemorylessRenderTargets { return NO; }
++- (BOOL)supportsMemorylessRenderTargets { return !nm_v2_is_window_server_proc(); }
+ - (BOOL)supportsPlacementHeaps { return YES; }
+ - (BOOL)isPlacementHeapSupported { return YES; }
+ - (BOOL)supportsResourceHeaps { return YES; }
+@@ -44406,8 +44420,9 @@
+          ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite |
+                          MTLTextureUsagePixelFormatView)) == 0));
+     NmA740Ubwc4Layout ubwc{};
++    const BOOL mkForceLinear = nm_v2_is_mapkit_snapshot_proc() && !isDepthStencil;
+     const BOOL ubwcEligible =
+-        !sDisableUbwc &&
++        !sDisableUbwc && !mkForceLinear &&
+         (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
+         mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
+         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+@@ -44771,7 +44786,8 @@
+         NmV2LinearMipLayout mipLayout{};
+         uint16_t chosenLayout = NM_LAYOUT_LINEAR;
+         int32_t mrc = NM_V2_ERR_UNSUPPORTED;
+-        if ((nm_v2_tiled63_mips_enabled(chipId) || nm_v2_is_bc_format(fmt) != 0u) &&
++        if (!mkForceLinear &&
++            (nm_v2_tiled63_mips_enabled(chipId) || nm_v2_is_bc_format(fmt) != 0u) &&
+             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
+             (desc.width >= 16 || desc.height >= 16 || nm_v2_is_bc_format(fmt) != 0u) &&
+             !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
+@@ -45877,7 +45893,7 @@
+             }
+ 
+             // 3. First-time in-place UBWC4 tagging when the caller's IOSurface already fits UBWC4 natively.
+-            if (!root && !wantUbwc4 && fitsInPlace && producerEligible && wsDpuConfirmed) {
++            if (!root && !wantUbwc4 && !nm_v2_is_mapkit_snapshot_proc() && fitsInPlace && producerEligible && wsDpuConfirmed) {
+                 if (IOSurfaceLock(iosurface, 0, nullptr) == kIOReturnSuccess) {
+                     void *initBase = IOSurfaceGetBaseAddress(iosurface);
+                     if (initBase && ubwcScanoutLayout.flag_total_bytes <= (uint64_t)allocSize) {
