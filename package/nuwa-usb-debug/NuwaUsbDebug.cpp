@@ -285,6 +285,8 @@ extern int nuwa_adsp_xm_scan(char *buf, size_t cap);
 extern void nuwa_spmi_lock(void);
 extern void nuwa_spmi_unlock(void);
 extern void nuwa_iokit_busy_row(char *buf, size_t cap);
+extern bool native_aks_state_enabled(void) __attribute__((weak_import));
+extern uint32_t native_aks_keybag_diag_state(int32_t *errOut) __attribute__((weak_import));
 extern volatile int32_t nuwa_aes_init_rc;
 extern volatile uint32_t native_aes_kat_status;
 extern volatile uint32_t native_aes_registered;
@@ -2317,6 +2319,9 @@ static void dumpStatusToUsb() {
 		}
 	}
 	{
+		int32_t kbErr = -1;
+		uint32_t aksDiag = (native_aks_keybag_diag_state ? native_aks_keybag_diag_state(&kbErr) :
+		                    (native_aks_state_enabled && native_aks_state_enabled() ? 1u : 0u));
 		char arow[112];
 		snprintf(arow, sizeof(arow), "AES  rc=%d kat=%u reg=%u done=%u cx=%d/%d aks=%u\r\n",
 		         (1 ? __atomic_load_n(&nuwa_aes_init_rc, __ATOMIC_RELAXED) : -99),
@@ -2325,7 +2330,7 @@ static void dumpStatusToUsb() {
 		         (1 ? __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED) : 0u),
 		         -1,
 		         -1,
-		         0u);
+		         aksDiag);
 		logRingPush(arow, strlen(arow));
 		{
 			char brow[256] = {};

@@ -45,6 +45,19 @@ static inline int nuwa_passcode_should_wipe(uint32_t failed_attempts) {
     return 0; /* Hard safety invariant: NEVER obliterate persistent Data volume. */
 }
 
+/* Resolve AKS reported lock state ("sls") without letting a legacy aks-sls=3
+ * ("no passcode") boot-arg override a persistent passcode keybag (pw=1). */
+static inline uint32_t nuwa_aks_resolve_sls(int has_passcode, int is_locked,
+                                            int has_boot_arg, uint32_t boot_arg_sls) {
+    if (has_passcode) {
+        return is_locked ? 2u : 0u; /* NUWA_AKS_SLS_LOCKED : NUWA_AKS_SLS_UNLOCKED */
+    }
+    if (has_boot_arg && boot_arg_sls <= 7u) {
+        return boot_arg_sls;
+    }
+    return 3u; /* MobileKeyBag "no passcode" default */
+}
+
 #ifdef __cplusplus
 }
 #endif

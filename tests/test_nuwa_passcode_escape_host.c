@@ -29,6 +29,15 @@ int main(void) {
     assert(nuwa_passcode_should_wipe(10u) == 0);
     assert(nuwa_passcode_should_wipe(0xffffffffu) == 0);
 
+    /* AKS sls resolution: pw=1 must NEVER be overridden by legacy aks-sls=3 (#21). */
+    assert(nuwa_aks_resolve_sls(1, 1, 1, 3u) == 2u); /* locked */
+    assert(nuwa_aks_resolve_sls(1, 0, 1, 3u) == 0u); /* unlocked */
+    assert(nuwa_aks_resolve_sls(1, 1, 0, 0u) == 2u);
+    assert(nuwa_aks_resolve_sls(1, 0, 0, 0u) == 0u);
+    assert(nuwa_aks_resolve_sls(0, 0, 1, 3u) == 3u); /* no passcode */
+    assert(nuwa_aks_resolve_sls(0, 0, 1, 0u) == 0u); /* explicit override when pw=0 */
+    assert(nuwa_aks_resolve_sls(0, 0, 0, 0u) == 3u); /* default no passcode */
+
     printf("test_nuwa_passcode_escape_host: PASS\n");
     return 0;
 }

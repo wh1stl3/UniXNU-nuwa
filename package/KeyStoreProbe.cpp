@@ -23,6 +23,11 @@ extern "C" IOService *native_keyevents_allocate(void);
 extern "C" void nuwa_acm_probe(void);
 extern "C" void nuwa_acm_force_reset(void) __attribute__((weak_import));
 extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
+extern "C" void native_aks_query_keybag_state(bool *hasPasscodeOut, bool *lockedOut,
+                                              uint32_t *failedOut, uint32_t *blockedSecOut)
+    __attribute__((weak_import));
+extern "C" void native_aks_keybag_ensure_loaded(void);
+extern "C" int native_aks_keybag_enabled(void);
 #ifdef NUWA_HAVE_AKS_KEYBAG_FILE
 extern "C" volatile dev_t native_owner_data_device;
 extern "C" volatile int native_owner_data_stage;
@@ -49,15 +54,28 @@ bool native_aks_state_enabled(void) {
     }
     return cached == 1;
 }
-// aks-sls=<n> overrides the reported lock state (default 0 = unlocked; 3 = MobileKeyBag's "no passcode").
+// aks-sls=<n> overrides the reported lock state only when no persistent passcode is set
+// (default 3 = MobileKeyBag's "no passcode"). When pw=1, always reflect real lock state.
 uint32_t native_aks_lock_state(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static int bootArgCached = -2;
+    if (bootArgCached == -2) {
         unsigned value = 0;
-        if (!PE_parse_boot_argn("aks-sls", &value, sizeof(value)) || value > 7) value = 0;
-        cached = (int)value;
+        if (PE_parse_boot_argn("aks-sls", &value, sizeof(value)) && value <= 7) {
+            bootArgCached = (int)value;
+        } else {
+            bootArgCached = -1;
+        }
     }
-    return (uint32_t)cached;
+    int hasPw = 0, isLocked = 0;
+    if (native_aks_keybag_enabled() > 0 && &native_aks_query_keybag_state) {
+        native_aks_keybag_ensure_loaded();
+        bool hp = false, lk = false;
+        native_aks_query_keybag_state(&hp, &lk, nullptr, nullptr);
+        hasPw = hp ? 1 : 0;
+        isLocked = lk ? 1 : 0;
+    }
+    return nuwa_aks_resolve_sls(hasPw, isLocked, bootArgCached >= 0 ? 1 : 0,
+                                bootArgCached >= 0 ? (uint32_t)bootArgCached : 0u);
 }
 static void aks_publish(void) {
     // Slot 0: counters; slot 1: selector:count tokens ('e' = the last answer was an error). Slots 2-3 belong to the Data store.
