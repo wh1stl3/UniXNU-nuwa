@@ -5,6 +5,10 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSString.h>
 #include <string.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -21,6 +25,8 @@ extern "C" bool native_source_root_policies_load(void);
 // NativeUfs records how far root start got and the last soft-failure reason.
 extern "C" volatile uint32_t native_ufs_root_step;
 extern "C" const char *volatile native_ufs_root_failure;
+extern "C" volatile int native_ufs_defer_register;
+extern "C" volatile int native_ufs_allow_register;
 extern "C" void boot_reset_install_platform(void);
 
 // NativeUfs polls the optional board diagnostic during window reads. The
@@ -266,8 +272,83 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     return storageParent;
 }
 
-// The Data seed the loader placed in /chosen/memory-map. Its disk starts after UFS, whose store window
-// keeps the changed pages of the seed when the board enables persistence.
+static bool mark_internal_storage(IOService *device)
+{
+    if (!device || device->getProperty("Protocol Characteristics")) {
+        return false;
+    }
+    OSDictionary *proto = OSDictionary::withCapacity(2);
+    OSString *bus = OSString::withCString("Apple Fabric");
+    OSString *loc = OSString::withCString("Internal");
+    bool ok = proto && bus && loc &&
+        proto->setObject("Physical Interconnect", bus) &&
+        proto->setObject("Physical Interconnect Location", loc) &&
+        device->setProperty("Protocol Characteristics", proto);
+    OSSafeReleaseNULL(loc);
+    OSSafeReleaseNULL(bus);
+    OSSafeReleaseNULL(proto);
+    return ok;
+}
+
+static bool wait_for_disk_media(IOService *disk, unsigned timeout_ms)
+{
+    for (unsigned waited = 0; waited < timeout_ms; waited += 10) {
+        OSDictionary *matching = IOService::serviceMatching("IOMedia");
+        OSIterator *iter = matching ? IOService::getMatchingServices(matching) : nullptr;
+        OSSafeReleaseNULL(matching);
+        bool found = false;
+        if (iter) {
+            while (OSObject *obj = iter->getNextObject()) {
+                IOService *media = OSDynamicCast(IOService, obj);
+                if (!media || media->getProperty("Whole") != kOSBooleanTrue) {
+                    continue;
+                }
+                unsigned depth = 0;
+                for (IOService *p = media; p && depth++ < 16; p = p->getProvider()) {
+                    if (p == disk) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    break;
+                }
+            }
+            iter->release();
+        }
+        if (found) {
+            return true;
+        }
+        IOSleep(10);
+    }
+    return false;
+}
+
+static void mark_all_internal_storage(void)
+{
+    OSDictionary *matching = IOService::serviceMatching("IOBlockStorageDevice");
+    OSIterator *iter = matching ? IOService::getMatchingServices(matching) : nullptr;
+    OSSafeReleaseNULL(matching);
+    if (!iter) return;
+    unsigned marked = 0, had = 0;
+    while (OSObject *obj = iter->getNextObject()) {
+        IOService *dev = OSDynamicCast(IOService, obj);
+        if (!dev) continue;
+        if (dev->getProperty("Protocol Characteristics")) {
+            had++;
+        } else if (mark_internal_storage(dev)) {
+            marked++;
+        }
+    }
+    iter->release();
+    if (marked) {
+        printf("SourceStorage: marked %u internal block devices (%u already set)\n", marked, had);
+    }
+}
+
+// The Data seed the loader placed in /chosen/memory-map. Its disk starts after UFS initializes
+// gStoreGeometry (so native_ufs_store_avail_blocks reports the real 210 GiB capacity), while
+// NativeUfsBlock::registerService() is deferred until NativeRamBlock claims disk0 (#64).
 static void start_data_disk(IOService *provider)
 {
     IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
@@ -276,9 +357,12 @@ static void start_data_disk(IOService *provider)
     if (!seed) return;
     IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
     if (!disk) panic("SourceStorage: cannot allocate the Data disk");
-    const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
+    if (!disk->init()) panic("SourceStorage: Data disk init failed");
+    mark_internal_storage(disk);
+    const char *step = !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
     if (step) panic("SourceStorage: Data disk %s failed", step);
-    printf("SourceStorage: Data disk started\n");
+    const bool ready = wait_for_disk_media(disk, 1000);
+    printf("SourceStorage: Data disk started (media=%d)\n", ready ? 1 : 0);
 }
 
 extern "C" void native_source_storage_start(void)
@@ -324,16 +408,24 @@ extern "C" void native_source_storage_start(void)
     IOService *provider = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
     if (!provider) panic("SourceStorage: platform root unavailable");
     startup_mark("ufs-start");
+    // Defer UFS block registration until NativeRamBlock (real 210 GiB Data disk) claims disk0
+    // so MobileGestalt reads TotalDiskCapacity from disk0 instead of the 5 GiB system window (#64).
+    __atomic_store_n(&native_ufs_defer_register, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_ufs_allow_register, 0, __ATOMIC_RELEASE);
     storageDriver = native_ufs_source_create();
     if (!storageDriver) panic("SourceStorage: cannot allocate UFS service");
     const char *step = !storageDriver->init() ? "init" : !storageDriver->attach(provider) ? "attach" :
                        !storageDriver->start(provider) ? "start" : nullptr;
-    if (step)
+    if (step) {
+        __atomic_store_n(&native_ufs_allow_register, 1, __ATOMIC_RELEASE);
         panic("SourceStorage: UFS %s failed (root step %u: %s)", step, native_ufs_root_step,
               native_ufs_root_failure ? native_ufs_root_failure : "no reason recorded");
+    }
     printf("SourceStorage: UFS started through public IOStorageFamily interface\n");
     startup_mark("data-start");
     start_data_disk(provider);
+    __atomic_store_n(&native_ufs_allow_register, 1, __ATOMIC_RELEASE);
+    mark_all_internal_storage();
     // The UFS log area exists from here on; the writer only runs with log=1.
     startup_mark("log-start");
     boot_log_tick(0);

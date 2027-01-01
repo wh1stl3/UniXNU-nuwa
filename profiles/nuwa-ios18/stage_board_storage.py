@@ -150,6 +150,13 @@ def main() -> int:
         'NativeUfs.cpp',
         'native_ufs_telemetry_text',
     )
+    run_cmd(
+        ['python3', str(BOARD_ROOT / 'scripts/apply_nuwa_ufs_defer_register.py'),
+         str(ctx.tree / 'drivers/ShengUfs/NativeUfs.cpp')],
+        cwd=ctx.tree,
+        env=env,
+        log_file=ctx.logs / 'bk-board-storage-defer-register.log',
+    )
     sync_private_copy(UPSTREAM_ROOT / 'drivers/RamBlock', ctx.tree / 'drivers/RamBlock')
     apply_patch_in_private_dir(
         ctx.tree / 'drivers/RamBlock',

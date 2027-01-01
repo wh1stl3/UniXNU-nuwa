@@ -423,6 +423,10 @@
           "kind": "patched-source"
         },
         {
+          "path": "scripts/apply_nuwa_ufs_defer_register.py",
+          "kind": "source"
+        },
+        {
           "path": "package/nuwa-ufs/NuwaUfsTelemetryCore.h",
           "kind": "source"
         },
