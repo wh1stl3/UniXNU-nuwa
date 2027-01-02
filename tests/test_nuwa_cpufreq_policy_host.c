@@ -105,8 +105,8 @@ static void test_bug_fixes_62(void) {
     /* Bug 5: UFS cold-start boost (non-snowballing). */
     uint64_t until = 0ULL;
     const uint64_t t0 = 5000000000ULL;
-    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0, t0 - 1000000000ULL, 2u, 4096ULL, 1, 0u) == 0);
-    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0, t0 - 1000000000ULL, 4u, 4096ULL, 1, 0u) == 1);
+    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0, t0 - 1000000000ULL, 4u, 4096ULL, 1, 0u) == 0);
+    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0, t0 - 1000000000ULL, 8u, 4096ULL, 1, 0u) == 1);
     const uint64_t armed = until;
     assert(armed == t0 + NUWA_CPUFREQ_UFS_COLD_BOOST_NS);
     /* Subsequent ticks inside window do NOT snowball deadline. */
@@ -115,8 +115,74 @@ static void test_bug_fixes_62(void) {
     /* Display off or pressure >= 2 cancels immediately. */
     assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0 + 300000000ULL, t0 - 1000000000ULL, 10u, 1048576ULL, 1, 2u) == 0);
     assert(until == 0ULL);
-    /* Unconditional 2 MiB burst triggers even without recent touch. */
-    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0 + 9000000000ULL, t0, 1u, 2097152ULL, 1, 0u) == 1);
+    /* Unconditional 4 MiB burst triggers even without recent touch. */
+    assert(nuwa_cpufreq_ufs_cold_boost_step(&until, t0 + 9000000000ULL, t0, 1u, 4194304ULL, 1, 0u) == 1);
+}
+
+static void test_hyperos_os4_alignment(void) {
+    /* 1. Tap vs Scroll gesture classification. */
+    struct nuwa_touch_gesture_tracker tr;
+    nuwa_touch_gesture_reset(&tr);
+    assert(nuwa_touch_gesture_step(&tr, 1u, 1000, 1000) == NUWA_TOUCH_TAP);
+    /* Tiny jitter remains TAP. */
+    assert(nuwa_touch_gesture_step(&tr, 1u, 1020, 1010) == NUWA_TOUCH_TAP);
+    /* Lift resets to NONE. */
+    assert(nuwa_touch_gesture_step(&tr, 0u, 1020, 1010) == NUWA_TOUCH_NONE);
+    /* Moderate drag upgrades to LIGHT scroll. */
+    assert(nuwa_touch_gesture_step(&tr, 1u, 1000, 1000) == NUWA_TOUCH_TAP);
+    assert(nuwa_touch_gesture_step(&tr, 1u, 1140, 1000) == NUWA_TOUCH_SCROLL_LIGHT);
+    /* Large fast swipe upgrades to HEAVY scroll. */
+    assert(nuwa_touch_gesture_step(&tr, 1u, 1900, 1000) == NUWA_TOUCH_SCROLL_HEAVY);
+    assert(nuwa_touch_gesture_step(&tr, 0u, 1900, 1000) == NUWA_TOUCH_NONE);
+
+    /* 2. Per-domain HyperOS floors. */
+    /* Tap: ONLY Little (d0) boosted to 1324.8 MHz; Big/Prime stay 0 (even with cooldown=0). */
+    assert(nuwa_cpufreq_hyperos_floor_khz(0u, NUWA_TOUCH_TAP, 0, 0, 0, 0, 1, 0, 2016000u, UINT64_MAX) == NUWA_HYPEROS_TAP_D0_KHZ);
+    assert(nuwa_cpufreq_hyperos_floor_khz(1u, NUWA_TOUCH_TAP, 0, 0, 0, 0, 1, 0, 2803200u, 0ULL) == 0u);
+    assert(nuwa_cpufreq_hyperos_floor_khz(2u, NUWA_TOUCH_TAP, 0, 0, 0, 0, 1, 0, 3187200u, 0ULL) == 0u);
+    /* Light scroll: 1000/1000/1000 MHz. */
+    assert(nuwa_cpufreq_hyperos_floor_khz(0u, NUWA_TOUCH_SCROLL_LIGHT, 0, 0, 0, 0, 1, 0, 2016000u, UINT64_MAX) == 1000000u);
+    assert(nuwa_cpufreq_hyperos_floor_khz(1u, NUWA_TOUCH_SCROLL_LIGHT, 0, 0, 0, 0, 1, 0, 2803200u, UINT64_MAX) == 1000000u);
+    assert(nuwa_cpufreq_hyperos_floor_khz(2u, NUWA_TOUCH_SCROLL_LIGHT, 0, 0, 0, 0, 1, 0, 3187200u, UINT64_MAX) == 1000000u);
+    /* Parked Prime stays 0 even during scroll. */
+    assert(nuwa_cpufreq_hyperos_floor_khz(2u, NUWA_TOUCH_SCROLL_LIGHT, 0, 0, 0, 0, 1, 1, 3187200u, UINT64_MAX) == 0u);
+    /* Heavy scroll: 1100/1300/1300 MHz. */
+    assert(nuwa_cpufreq_hyperos_floor_khz(0u, NUWA_TOUCH_SCROLL_HEAVY, 0, 0, 0, 0, 1, 0, 2016000u, UINT64_MAX) == 1100000u);
+    assert(nuwa_cpufreq_hyperos_floor_khz(1u, NUWA_TOUCH_SCROLL_HEAVY, 0, 0, 0, 0, 1, 0, 2803200u, UINT64_MAX) == NUWA_HYPEROS_SCROLL_HEAVY_D1_KHZ);
+    assert(nuwa_cpufreq_hyperos_floor_khz(2u, NUWA_TOUCH_SCROLL_HEAVY, 0, 0, 0, 0, 1, 0, 3187200u, UINT64_MAX) == 1300000u);
+    /* Half-frame rush / overrun closed-loop fallback: 75%. */
+    assert(nuwa_cpufreq_hyperos_floor_khz(1u, NUWA_TOUCH_SCROLL_HEAVY, 0, 0, 0, 1, 1, 0, 2803200u, UINT64_MAX) == 2102400u);
+    /* Powerkey 400 ms boost: 1785.6/2592/2476.8 MHz. */
+    assert(nuwa_cpufreq_hyperos_floor_khz(0u, NUWA_TOUCH_NONE, 1, 0, 0, 0, 1, 0, 2016000u, UINT64_MAX) == 1785600u);
+    assert(nuwa_cpufreq_hyperos_floor_khz(1u, NUWA_TOUCH_NONE, 1, 0, 0, 0, 1, 0, 2803200u, UINT64_MAX) == 2592000u);
+    assert(nuwa_cpufreq_hyperos_floor_khz(2u, NUWA_TOUCH_NONE, 1, 0, 0, 0, 1, 0, 3187200u, UINT64_MAX) == 2476800u);
+    /* Launch 2000 ms boost: full non-turbo max on all domains. */
+    assert(nuwa_cpufreq_hyperos_floor_khz(1u, NUWA_TOUCH_NONE, 0, 1, 0, 0, 1, 0, 2803200u, UINT64_MAX) == 2803200u);
+    assert(NUWA_CPUFREQ_UFS_COLD_BOOST_NS == 2000000000ULL);
+    assert(NUWA_HYPEROS_GPU_RAIL_SCROLL_NS == 475000000ULL);
+    assert(NUWA_HYPEROS_GPU_RAIL_LAUNCH_NS == 2000000000ULL);
+    /* Bright-screen static idle drops to 0 (307/499/595 MHz). */
+    assert(nuwa_cpufreq_hyperos_floor_khz(0u, NUWA_TOUCH_NONE, 0, 0, 0, 0, 1, 0, 2016000u, NUWA_CPUFREQ_COOLDOWN_NS) == 0u);
+    assert(nuwa_cpufreq_hyperos_floor_khz(1u, NUWA_TOUCH_NONE, 0, 0, 0, 0, 1, 0, 2803200u, NUWA_CPUFREQ_COOLDOWN_NS) == 0u);
+    assert(nuwa_cpufreq_hyperos_floor_khz(2u, NUWA_TOUCH_NONE, 0, 0, 0, 0, 1, 0, 3187200u, NUWA_CPUFREQ_COOLDOWN_NS) == 0u);
+
+    /* 3. ddrprime linkage + bus tier. */
+    assert(nuwa_cpufreq_ddrprime_min_tier(1400000u, 800u, 0, 1) == 0u);
+    assert(nuwa_cpufreq_ddrprime_min_tier(1800000u, 200u, 0, 1) == 0u);
+    assert(nuwa_cpufreq_ddrprime_min_tier(2500000u, 700u, 1, 1) == 0u);
+    assert(nuwa_cpufreq_ddrprime_min_tier(1600000u, 400u, 0, 1) == 1u);
+    assert(nuwa_cpufreq_ddrprime_min_tier(2600000u, 700u, 0, 1) == 2u);
+    assert(nuwa_cpufreq_hyperos_bus_min_tier(NUWA_TOUCH_TAP, 0, 0, 0u) == 0u);
+    assert(nuwa_cpufreq_hyperos_bus_min_tier(NUWA_TOUCH_SCROLL_LIGHT, 0, 0, 0u) == 1u);
+    assert(nuwa_cpufreq_hyperos_bus_min_tier(NUWA_TOUCH_SCROLL_HEAVY, 0, 0, 2u) == 2u);
+    assert(nuwa_cpufreq_hyperos_bus_min_tier(NUWA_TOUCH_NONE, 0, 1, 0u) == 2u);
+
+    /* 4. Asymmetric 3-cluster down-hold hysteresis: Prime (d2) < Big (d1) < Little (d0). */
+    assert(nuwa_cpufreq_domain_down_hold_ns(2u, 1, 0, 0, 1) == 5000000ULL);
+    assert(nuwa_cpufreq_domain_down_hold_ns(1u, 1, 0, 0, 1) == 10000000ULL);
+    assert(nuwa_cpufreq_domain_down_hold_ns(0u, 1, 0, 0, 1) == 20000000ULL);
+    assert(nuwa_cpufreq_domain_down_hold_ns(2u, 1, 1, 0, 0) < nuwa_cpufreq_domain_down_hold_ns(1u, 1, 1, 0, 0));
+    assert(nuwa_cpufreq_domain_down_hold_ns(1u, 1, 1, 0, 0) < nuwa_cpufreq_domain_down_hold_ns(0u, 1, 1, 0, 0));
 }
 
 int main(void) {
@@ -124,6 +190,7 @@ int main(void) {
     test_qexp_window();
     test_single_thread_busy();
     test_bug_fixes_62();
+    test_hyperos_os4_alignment();
     printf("test_nuwa_cpufreq_policy_host: PASS\n");
     return 0;
 }

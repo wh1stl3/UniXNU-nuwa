@@ -26,6 +26,7 @@ extern "C" {
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" void nuwa_cpufreq_display_power(bool on);
+extern "C" void nuwa_cpufreq_powerkey_boost(void) __attribute__((weak_import));
 extern "C" void nuwa_gpu_display_power(bool on);
 extern "C" void nuwa_thermal_display_power(bool on) __attribute__((weak_import));
 extern "C" void nuwa_bb_display_power(bool on) __attribute__((weak_import));
@@ -293,6 +294,7 @@ void buttonsThread(void *, wait_result_t) {
             __atomic_store_n(&nuwa_buttons_ext[3], db.missed_clicks, __ATOMIC_RELAXED);
             if (missed & kReportPower) {
                 if (&nuwa_backlight_prewake) nuwa_backlight_prewake();
+                if (&nuwa_cpufreq_powerkey_boost) nuwa_cpufreq_powerkey_boost();
                 nuwa_cpufreq_display_power(true);
                 nuwa_gpu_display_power(true);
                 if (&nuwa_thermal_display_power) nuwa_thermal_display_power(true);

@@ -2331,6 +2331,9 @@ volatile bool gGpuDisplayPowered = true;
 static volatile uint32_t gGpuDcvsWakeSeq;
 static volatile uint32_t gGpuDcvsWantInputWake;
 extern "C" volatile uint64_t nuwa_wi_overrun_until_ns __attribute__((weak_import));
+extern "C" volatile uint64_t nuwa_gpu_force_rail_until_ns __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_touch_scroll_seq __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_touch_scroll_heavy __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_gpu_busy_pct __attribute__((weak_import));
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
@@ -2374,7 +2377,15 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 500) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(150000000ull, &wakeAbs);
-    uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
+    auto readGpuInputSeq = []() -> uint32_t {
+        if (&nuwa_touch_scroll_seq) {
+            return __atomic_load_n(&nuwa_touch_scroll_seq, __ATOMIC_ACQUIRE);
+        }
+        return &native_hid_input_events
+            ? (native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6])
+            : 0u;
+    };
+    uint32_t touches = readGpuInputSeq();
     bool idle = false, idlePoll = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
@@ -2389,16 +2400,16 @@ void gpuDcvsThread(void *, wait_result_t) {
             } else {
                 thread_block(THREAD_CONTINUE_NULL);
             }
-        } else if (boostAbs && &native_hid_input_events) {
+        } else if (boostAbs && (&nuwa_touch_scroll_seq || &native_hid_input_events)) {
             const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&gGpuDcvsWantInputWake, 1u, __ATOMIC_SEQ_CST);
-            const uint32_t hidNow = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];
-            if (hidNow != touches) {
+            const uint32_t inputNow = readGpuInputSeq();
+            if (inputNow != touches) {
                 __atomic_store_n(&gGpuDcvsWantInputWake, 0u, __ATOMIC_RELEASE);
             } else {
                 assert_wait_timeout((event_t)&gGpuDcvsWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
                 if (__atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE) != seenWake ||
-                    (native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6]) != touches) {
+                    readGpuInputSeq() != touches) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
                 } else {
                     thread_block(THREAD_CONTINUE_NULL);
@@ -2522,12 +2533,25 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t quiet = 0;
         if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);
         if (active || lightActive) idleSince = t;
-        if (boostAbs && &native_hid_input_events) {
+        if (boostAbs && &nuwa_touch_scroll_seq) {
+            const uint32_t scrEv = __atomic_load_n(&nuwa_touch_scroll_seq, __ATOMIC_ACQUIRE);
+            if (scrEv != touches) {
+                touches = scrEv;
+                /* HyperOS OS4.0.2.0: short taps and light scroll NEVER boost GPU OPP;
+                 * heavy fast swipe keeps GPU active across iOS blur animations (Today View / App Library). */
+                if (t >= touchEnd && idle) {
+                    for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 16000000ull; spanWork[i] = 0; }
+                }
+                if (dispOn && &nuwa_touch_scroll_heavy &&
+                    __atomic_load_n(&nuwa_touch_scroll_heavy, __ATOMIC_ACQUIRE) != 0u) {
+                    if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                    touchEnd = t + boostAbs;
+                }
+            }
+        } else if (boostAbs && &native_hid_input_events) {
             const uint32_t hidEv = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];
             if (hidEv != touches) {
                 touches = hidEv;
-                /* Reset stale idle poll history ONLY on true idle -> touch-down edge;
-                 * continuous touch-move keeps accumulated spanBusy/spanWork intact (#43). */
                 if (t >= touchEnd && idle) {
                     for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 16000000ull; spanWork[i] = 0; }
                 }
@@ -2630,12 +2654,17 @@ void gpuDcvsThread(void *, wait_result_t) {
             const uint32_t vSess = (&vt_host_sessions) ? __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED) : 0u;
             const uint32_t vFrames = (&vt_host_frames_out) ? __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED) : 0u;
             const uint32_t videoActive = dispOn ? nuwa_video_active_step(&sGpuVidTrk, vSess, vFrames, gNowNs) : 0u;
-            /* #62 Bug 4: use NuwaPowerOptPolicy.h 250 ms constant (drop hardcoded 1.2s IFPC blocker). */
-            const bool interactiveGpu = nuwa_pwr_gpu_interactive(
+            /* HyperOS OS4.0.2.0: GPU_FORCE_RAIL_ON (475 ms heavy scroll) and GPU_DISABLE (2000 ms launch)
+             * prevent IFPC power collapse thrashing WITHOUT locking GPU to high OPP.
+             * Only assert forceRailOn while GPU is actively flipping/busy so quiet idle keeps IFPC gx-off. */
+            const bool forceRailOn = dispOn && (active || bestDispAgeNs <= 250000000ULL) &&
+                                     (&nuwa_gpu_force_rail_until_ns != nullptr) &&
+                                     (gNowNs < __atomic_load_n(&nuwa_gpu_force_rail_until_ns, __ATOMIC_ACQUIRE));
+            const bool interactiveGpu = forceRailOn || (nuwa_pwr_gpu_interactive(
                 active ? 1u : 0u, dispOn ? 1u : 0u,
                 (t < touchEnd || t < wakeEnd) ? 1u : 0u,
                 cur, busyPm, lightActive ? 1u : 0u, videoActive,
-                bestDispAgeNs) != 0u;
+                bestDispAgeNs) != 0u);
             if (!interactiveGpu && cur <= SHENG_GPU_IFPC_LIGHT_MAX_LEVEL && busyPm < SHENG_GPU_IFPC_LIGHT_BUSY_PM) {
                 lightNs += ns;
             } else {

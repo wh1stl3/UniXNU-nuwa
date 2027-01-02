@@ -19,11 +19,214 @@
 #define NUWA_CPUFREQ_RAMP_TOP_PM         700u          /* >= 70% busy jumps straight to non-turbo max (#62) */
 #define NUWA_CPUFREQ_RAMP_SCALE_PCT      150u          /* 1.50x utilization headroom (#62) */
 #define NUWA_CPUFREQ_D0_HID_FLOOR_PCT    75u           /* desktop HID burst lifts A510 (d0) to 75% (#62) */
-#define NUWA_CPUFREQ_UFS_COLD_BOOST_NS   800000000ULL  /* 800 ms short cold-start boost on UFS reads (#62) */
+#define NUWA_CPUFREQ_UFS_COLD_BOOST_NS   2000000000ULL /* 2000 ms HyperOS LAUNCH window (#62) */
 #define NUWA_CPUFREQ_UFS_TOUCH_WIN_NS    3000000000ULL /* 3 s post-touch window for UFS cold-start boost */
-#define NUWA_CPUFREQ_UFS_COLD_MIN_READS  4ULL
-#define NUWA_CPUFREQ_UFS_COLD_MIN_BYTES  262144ULL     /* 256 KiB with recent touch */
-#define NUWA_CPUFREQ_UFS_COLD_BURST_B    2097152ULL    /* 2 MiB unconditional burst */
+#define NUWA_CPUFREQ_UFS_COLD_MIN_READS  8ULL          /* Avoid background daemon tiny reads pinning LAUNCH */
+#define NUWA_CPUFREQ_UFS_COLD_MIN_BYTES  1048576ULL    /* 1 MiB with recent touch */
+#define NUWA_CPUFREQ_UFS_COLD_BURST_B    4194304ULL    /* 4 MiB unconditional burst */
+
+/* ---------- HyperOS OS4.0.2.0 1:1 alignment constants (#62) ---------- */
+#define NUWA_HYPEROS_TAP_BOOST_NS        100000000ULL  /* input_boost: 100 ms Little-only */
+#define NUWA_HYPEROS_TAP_D0_KHZ          1324800u      /* 1228-1382 MHz Little-only tap boost */
+#define NUWA_HYPEROS_SCROLL_LIGHT_KHZ    1000000u      /* Light scroll L/B/P = 1000/1000/1000 MHz */
+#define NUWA_HYPEROS_SCROLL_HEAVY_D0_KHZ 1100000u      /* Heavy scroll L = 1100 MHz */
+#define NUWA_HYPEROS_SCROLL_HEAVY_D1_KHZ 1555200u      /* Heavy scroll B = 1555.2 MHz (OPP v11, <=84 slow) */
+#define NUWA_HYPEROS_SCROLL_HEAVY_D2_KHZ 1300000u      /* Heavy scroll P = 1300 MHz */
+#define NUWA_HYPEROS_DRAG_BOOST_NS       400000000ULL  /* <= 400 ms drag/transition burst */
+#define NUWA_HYPEROS_GPU_RAIL_SCROLL_NS  475000000ULL  /* GPU_FORCE_RAIL_ON = 475 ms on heavy scroll */
+#define NUWA_HYPEROS_GPU_RAIL_LAUNCH_NS  2000000000ULL /* GPU_DISABLE = 2000 ms on app cold launch */
+#define NUWA_HYPEROS_POWERKEY_BOOST_NS   400000000ULL  /* powerkey_boost = 400 ms */
+#define NUWA_HYPEROS_POWERKEY_D0_KHZ     1785600u      /* L = 1785 MHz */
+#define NUWA_HYPEROS_POWERKEY_D1_KHZ     2592000u      /* B = 2592 MHz */
+#define NUWA_HYPEROS_POWERKEY_D2_KHZ     2476800u      /* P = 2476 MHz */
+#define NUWA_HYPEROS_DDRPRIME_FLOOR_KHZ  1500000u      /* ddrprime floor = 1500 MHz */
+#define NUWA_HYPEROS_DDRPRIME_CEIL_KHZ   2726000u      /* ddrprime ceil  = 2726 MHz */
+#define NUWA_HYPEROS_DDRPRIME_SCALE_PCT  25u           /* ddrprime freq_scale_pct = 25% */
+#define NUWA_HYPEROS_DDRPRIME_BUSY_PM    350u          /* Prime active threshold (aligned with up_migrate=35) */
+#define NUWA_CPUFREQ_DOWN_HOLD_D2_IDLE_NS   5000000ULL /* Prime (d2) fastest drop: 5 ms */
+#define NUWA_CPUFREQ_DOWN_HOLD_D1_IDLE_NS  10000000ULL /* Big   (d1) medium  drop: 10 ms */
+#define NUWA_CPUFREQ_DOWN_HOLD_D0_IDLE_NS  20000000ULL /* Little(d0) slowest drop: 20 ms */
+#define NUWA_CPUFREQ_DOWN_HOLD_D2_ACT_NS   48000000ULL /* Active Prime drop: 48 ms */
+#define NUWA_CPUFREQ_DOWN_HOLD_D1_ACT_NS   96000000ULL /* Active Big   drop: 96 ms */
+#define NUWA_CPUFREQ_DOWN_HOLD_D0_ACT_NS  144000000ULL /* Active Little drop: 144 ms */
+
+/* Touch gesture classification for Tap vs Scroll separation. */
+enum nuwa_touch_boost_mode {
+    NUWA_TOUCH_NONE         = 0,
+    NUWA_TOUCH_TAP          = 1,
+    NUWA_TOUCH_SCROLL_LIGHT = 2,
+    NUWA_TOUCH_SCROLL_HEAVY = 3,
+};
+
+struct nuwa_touch_gesture_tracker {
+    uint32_t active;
+    int32_t  start_x;
+    int32_t  start_y;
+    int32_t  prev_x;
+    int32_t  prev_y;
+    uint32_t move_frames;
+    uint32_t mode;
+};
+
+static inline void nuwa_touch_gesture_reset(struct nuwa_touch_gesture_tracker *tr)
+{
+    if (!tr) return;
+    tr->active = 0u;
+    tr->start_x = 0;
+    tr->start_y = 0;
+    tr->prev_x = 0;
+    tr->prev_y = 0;
+    tr->move_frames = 0u;
+    tr->mode = (uint32_t)NUWA_TOUCH_NONE;
+}
+
+static inline enum nuwa_touch_boost_mode nuwa_touch_gesture_step(
+    struct nuwa_touch_gesture_tracker *tr,
+    unsigned count,
+    int32_t x,
+    int32_t y)
+{
+    if (!tr) return NUWA_TOUCH_NONE;
+    if (count == 0u) {
+        tr->active = 0u;
+        tr->move_frames = 0u;
+        tr->mode = (uint32_t)NUWA_TOUCH_NONE;
+        return NUWA_TOUCH_NONE;
+    }
+    if (!tr->active) {
+        tr->active = 1u;
+        tr->start_x = x;
+        tr->start_y = y;
+        tr->prev_x = x;
+        tr->prev_y = y;
+        tr->move_frames = 0u;
+        tr->mode = (uint32_t)NUWA_TOUCH_TAP;
+        return NUWA_TOUCH_TAP;
+    }
+    const int64_t dx_s = (int64_t)x - (int64_t)tr->start_x;
+    const int64_t dy_s = (int64_t)y - (int64_t)tr->start_y;
+    const int64_t dx_p = (int64_t)x - (int64_t)tr->prev_x;
+    const int64_t dy_p = (int64_t)y - (int64_t)tr->prev_y;
+    const uint64_t span = (uint64_t)(dx_s < 0 ? -dx_s : dx_s) + (uint64_t)(dy_s < 0 ? -dy_s : dy_s);
+    const uint64_t step = (uint64_t)(dx_p < 0 ? -dx_p : dx_p) + (uint64_t)(dy_p < 0 ? -dy_p : dy_p);
+    tr->prev_x = x;
+    tr->prev_y = y;
+    if (step >= 20ULL && tr->move_frames < 1000u) tr->move_frames++;
+    if (span >= 800ULL || step >= 220ULL) {
+        tr->mode = (uint32_t)NUWA_TOUCH_SCROLL_HEAVY;
+    } else if (tr->mode < (uint32_t)NUWA_TOUCH_SCROLL_LIGHT &&
+               (span >= 120ULL || (tr->move_frames >= 2u && step >= 40ULL))) {
+        tr->mode = (uint32_t)NUWA_TOUCH_SCROLL_LIGHT;
+    }
+    return (enum nuwa_touch_boost_mode)tr->mode;
+}
+
+/* HyperOS OS4.0.2.0 1:1 per-domain minimum frequency floor (kHz). */
+static inline uint32_t nuwa_cpufreq_hyperos_floor_khz(
+    unsigned domain,
+    enum nuwa_touch_boost_mode touch_mode,
+    int powerkey_active,
+    int launch_active,
+    int heavy_framing,
+    int rush_or_overrun,
+    int display_on,
+    int prime_parked,
+    uint32_t domain_max_khz,
+    uint64_t since_scroll_end_ns)
+{
+    if (!display_on) return 0u;
+    if (domain == 2u && prime_parked) return 0u;
+    uint32_t floor_khz = 0u;
+    if (powerkey_active) {
+        const uint32_t pk = (domain == 0u) ? NUWA_HYPEROS_POWERKEY_D0_KHZ
+                          : (domain == 1u) ? NUWA_HYPEROS_POWERKEY_D1_KHZ
+                                           : NUWA_HYPEROS_POWERKEY_D2_KHZ;
+        if (pk > floor_khz) floor_khz = pk;
+    }
+    if (launch_active && domain_max_khz > floor_khz) {
+        floor_khz = domain_max_khz;
+    }
+    if (touch_mode == NUWA_TOUCH_TAP) {
+        /* Tap lifts ONLY Little (d0) to 1228-1382 MHz for 100 ms; NEVER lifts Big/Prime. */
+        if (domain == 0u && NUWA_HYPEROS_TAP_D0_KHZ > floor_khz) {
+            floor_khz = NUWA_HYPEROS_TAP_D0_KHZ;
+        }
+    } else if (touch_mode == NUWA_TOUCH_SCROLL_LIGHT) {
+        if (NUWA_HYPEROS_SCROLL_LIGHT_KHZ > floor_khz) {
+            floor_khz = NUWA_HYPEROS_SCROLL_LIGHT_KHZ;
+        }
+    } else if (touch_mode == NUWA_TOUCH_SCROLL_HEAVY) {
+        const uint32_t hs = (domain == 0u) ? NUWA_HYPEROS_SCROLL_HEAVY_D0_KHZ
+                          : (domain == 1u) ? NUWA_HYPEROS_SCROLL_HEAVY_D1_KHZ
+                                           : NUWA_HYPEROS_SCROLL_HEAVY_D2_KHZ;
+        if (hs > floor_khz) floor_khz = hs;
+    }
+    if (domain > 0u) {
+        if (heavy_framing) {
+            const uint32_t hf = (uint32_t)(((uint64_t)domain_max_khz * 50ULL) / 100ULL);
+            if (hf > floor_khz) floor_khz = hf;
+        } else if (touch_mode == NUWA_TOUCH_NONE && since_scroll_end_ns < NUWA_CPUFREQ_COOLDOWN_NS) {
+            /* Cooldown applies ONLY after real scroll, NEVER after short tap. */
+            const uint32_t cd = (uint32_t)(((uint64_t)domain_max_khz * NUWA_CPUFREQ_COOLDOWN_FLOOR_PCT) / 100ULL);
+            if (cd > floor_khz) floor_khz = cd;
+        }
+        if (rush_or_overrun) {
+            const uint32_t rf = (uint32_t)(((uint64_t)domain_max_khz * NUWA_CPUFREQ_RUSH_FLOOR_PCT) / 100ULL);
+            if (rf > floor_khz) floor_khz = rf;
+        }
+    }
+    return floor_khz;
+}
+
+/* ddrprime linkage: scale DDR tier proportionally when Prime is active (1500..2726 MHz, 25%). */
+static inline uint32_t nuwa_cpufreq_ddrprime_min_tier(
+    uint32_t prime_khz,
+    uint32_t prime_busy_pm,
+    int prime_parked,
+    int display_on)
+{
+    if (!display_on || prime_parked ||
+        prime_khz < NUWA_HYPEROS_DDRPRIME_FLOOR_KHZ ||
+        prime_busy_pm < NUWA_HYPEROS_DDRPRIME_BUSY_PM) {
+        return 0u;
+    }
+    uint32_t clamped = prime_khz;
+    if (clamped > NUWA_HYPEROS_DDRPRIME_CEIL_KHZ) clamped = NUWA_HYPEROS_DDRPRIME_CEIL_KHZ;
+    const uint32_t scaled_khz = (clamped * NUWA_HYPEROS_DDRPRIME_SCALE_PCT) / 100u;
+    if (scaled_khz >= 600000u && prime_busy_pm >= 600u) return 2u;
+    return 1u;
+}
+
+/* HyperOS bus (L3/DDR) minimum tier: tap=0, scroll_light/heavy/powerkey>=1, launch=2. */
+static inline uint32_t nuwa_cpufreq_hyperos_bus_min_tier(
+    enum nuwa_touch_boost_mode touch_mode,
+    int powerkey_active,
+    int launch_active,
+    uint32_t ddrprime_tier)
+{
+    uint32_t tier = ddrprime_tier;
+    if (launch_active) return 2u;
+    if (powerkey_active ||
+        touch_mode == NUWA_TOUCH_SCROLL_HEAVY ||
+        touch_mode == NUWA_TOUCH_SCROLL_LIGHT) {
+        if (tier < 1u) tier = 1u;
+    }
+    return tier;
+}
+
+/* Asymmetric 3-cluster down-hold hysteresis: Prime (d2) < Big (d1) < Little (d0). */
+static inline uint64_t nuwa_cpufreq_domain_down_hold_ns(
+    unsigned domain,
+    int display_on,
+    int scroll_or_launch,
+    int heavy_framing,
+    int frame_idle_250ms)
+{
+    const int active = display_on && (scroll_or_launch || heavy_framing || !frame_idle_250ms);
+    if (domain == 2u) return active ? NUWA_CPUFREQ_DOWN_HOLD_D2_ACT_NS : NUWA_CPUFREQ_DOWN_HOLD_D2_IDLE_NS;
+    if (domain == 1u) return active ? NUWA_CPUFREQ_DOWN_HOLD_D1_ACT_NS : NUWA_CPUFREQ_DOWN_HOLD_D1_IDLE_NS;
+    return active ? NUWA_CPUFREQ_DOWN_HOLD_D0_ACT_NS : NUWA_CPUFREQ_DOWN_HOLD_D0_IDLE_NS;
+}
 
 /* Distinguish genuine heavy rendering from light 10-60 Hz animations/spinners/cursors
  * so low-utilization static frames do not pin Gold/Prime/L3 clocks. */

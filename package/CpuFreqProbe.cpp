@@ -170,6 +170,33 @@ void voteDomain(unsigned d) {
 struct Levels;
 static volatile bool gDisplayPowered = true;
 static volatile uint32_t gGovWakeSeq;
+extern "C" volatile uint32_t nuwa_touch_tap_seq __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_touch_scroll_seq __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_touch_scroll_heavy __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_touch_scroll_active __attribute__((weak_import));
+extern "C" volatile uint64_t nuwa_gpu_force_rail_until_ns;
+volatile uint64_t nuwa_gpu_force_rail_until_ns = 0ULL;
+static volatile uint64_t gPowerkeyBoostUntilNs = 0ULL;
+static inline void extendGpuForceRail(uint64_t nowNs, uint64_t durNs) {
+    const uint64_t target = nowNs + durNs;
+    uint64_t cur = __atomic_load_n(&nuwa_gpu_force_rail_until_ns, __ATOMIC_RELAXED);
+    while (target > cur) {
+        if (__atomic_compare_exchange_n(&nuwa_gpu_force_rail_until_ns, &cur, target, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    }
+}
+extern "C" void nuwa_cpufreq_powerkey_boost(void) {
+    uint64_t nowNs = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t target = nowNs + NUWA_HYPEROS_POWERKEY_BOOST_NS;
+    uint64_t cur = __atomic_load_n(&gPowerkeyBoostUntilNs, __ATOMIC_RELAXED);
+    while (target > cur) {
+        if (__atomic_compare_exchange_n(&gPowerkeyBoostUntilNs, &cur, target, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    }
+    __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gGovWakeSeq);
+}
 static volatile uint32_t gGovWantInputWake;
 static struct nuwa_wi_frame_tracker gNuwaWiTracker = {};
 static volatile uint32_t gNuwaUiQuantumExpiries = 0u;
@@ -907,11 +934,43 @@ void governorThread(void *, wait_result_t) {
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
+        const bool hasGestureSyms = (&nuwa_touch_tap_seq != nullptr) && (&nuwa_touch_scroll_seq != nullptr);
+        static uint32_t sPrevTapSeq = 0u, sPrevScrollSeq = 0u;
+        static uint64_t sTapBoostUntilNs = 0ULL, sScrollBoostUntilNs = 0ULL, sScrollEndedAtNs = 0ULL;
+        static bool sWasScroll = false;
+        static uint32_t sScrollHeavyLatched = 0u;
         const uint32_t nowHid = hidActivity();
-        if (boostAbs && nowHid != hidCount) {
+        uint64_t nowNsEdge = 0ULL;
+        absolutetime_to_nanoseconds(t, &nowNsEdge);
+        if (hasGestureSyms) {
+            const uint32_t curTap = __atomic_load_n(&nuwa_touch_tap_seq, __ATOMIC_ACQUIRE);
+            const uint32_t curScr = __atomic_load_n(&nuwa_touch_scroll_seq, __ATOMIC_ACQUIRE);
+            if (curTap != sPrevTapSeq) {
+                sPrevTapSeq = curTap;
+                sTapBoostUntilNs = nowNsEdge + NUWA_HYPEROS_TAP_BOOST_NS;
+                lastTouchEdgeNs = nowNsEdge;
+                idleBoostWindows = 0u;
+            }
+            if (curScr != sPrevScrollSeq) {
+                sPrevScrollSeq = curScr;
+                if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
+                boostEnd = t + boostAbs;
+                sScrollBoostUntilNs = nowNsEdge + (uint64_t)gBoostMs * 1000000ULL;
+                sScrollHeavyLatched = (&nuwa_touch_scroll_heavy &&
+                                       __atomic_load_n(&nuwa_touch_scroll_heavy, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+                if (sScrollHeavyLatched && !sWasScroll) {
+                    extendGpuForceRail(nowNsEdge, NUWA_HYPEROS_GPU_RAIL_SCROLL_NS);
+                }
+                lastTouchEdgeNs = nowNsEdge;
+                idleBoostWindows = 0u;
+            }
+            hidCount = nowHid;
+        } else if (boostAbs && nowHid != hidCount) {
             hidCount = nowHid;
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
             boostEnd = t + boostAbs;
+            sScrollBoostUntilNs = nowNsEdge + (uint64_t)gBoostMs * 1000000ULL;
+            sScrollHeavyLatched = 1u;
             absolutetime_to_nanoseconds(t, &lastTouchEdgeNs);
             idleBoostWindows = 0u;
         }
@@ -969,11 +1028,35 @@ void governorThread(void *, wait_result_t) {
         const uint64_t ufsByteDelta = (curUfsBytes >= prevUfsReadBytes) ? (curUfsBytes - prevUfsReadBytes) : 0ULL;
         prevUfsReads = curUfsReads;
         prevUfsReadBytes = curUfsBytes;
+        static bool sPrevUfsColdBoost = false;
         const bool ufsColdBoost = nuwa_cpufreq_ufs_cold_boost_step(
             &coldBoostUntilNs, nowNsGov, lastTouchEdgeNs, ufsReadDelta, ufsByteDelta,
             displayOn ? 1 : 0, curPressure) != 0;
+        if (ufsColdBoost && !sPrevUfsColdBoost) {
+            extendGpuForceRail(nowNsGov, NUWA_HYPEROS_GPU_RAIL_LAUNCH_NS);
+        }
+        sPrevUfsColdBoost = ufsColdBoost;
+        const uint64_t pkUntil = __atomic_load_n(&gPowerkeyBoostUntilNs, __ATOMIC_ACQUIRE);
+        const bool powerkeyActive = displayOn && pkUntil != 0ULL && nowNsGov < pkUntil;
+        const bool tapActive = displayOn && sTapBoostUntilNs != 0ULL && nowNsGov < sTapBoostUntilNs;
+        const bool scrollActive = displayOn && (sScrollBoostUntilNs != 0ULL && nowNsGov < sScrollBoostUntilNs);
+        const enum nuwa_touch_boost_mode touchMode = scrollActive
+            ? (sScrollHeavyLatched ? NUWA_TOUCH_SCROLL_HEAVY : NUWA_TOUCH_SCROLL_LIGHT)
+            : (tapActive ? NUWA_TOUCH_TAP : NUWA_TOUCH_NONE);
+        if (!displayOn) {
+            sScrollEndedAtNs = 0ULL;
+            sWasScroll = false;
+            sScrollHeavyLatched = 0u;
+            __atomic_store_n(&nuwa_gpu_force_rail_until_ns, 0ULL, __ATOMIC_RELEASE);
+        } else if (sWasScroll && !scrollActive) {
+            sScrollEndedAtNs = nowNsGov;
+            sScrollHeavyLatched = 0u;
+        }
+        sWasScroll = scrollActive;
+        const uint64_t sinceScrollEndNs = (scrollActive || sScrollEndedAtNs == 0ULL || nowNsGov < sScrollEndedAtNs)
+            ? UINT64_MAX : (nowNsGov - sScrollEndedAtNs);
         const bool framing = displayOn && t < frameEnd;
-        const bool boost = displayOn && (t < boostEnd || wiBoost || ufsColdBoost);
+        const bool boost = displayOn && (scrollActive || powerkeyActive || wiBoost || ufsColdBoost);
         const bool wasBoost = prevBoost;
         prevBoost = boost;
         if (!displayOn) {
@@ -981,8 +1064,8 @@ void governorThread(void *, wait_result_t) {
         } else if (wasBoost && !boost) {
             boostEndedAtNs = nowNsGov;
         }
-        const uint64_t sinceTouchEndNs = (boost || boostEndedAtNs == 0ULL || nowNsGov < boostEndedAtNs)
-            ? UINT64_MAX : (nowNsGov - boostEndedAtNs);
+        const uint64_t sinceTouchEndNs = sinceScrollEndNs;
+        (void)boostEndedAtNs;
         const uint64_t wiRushUntil = __atomic_load_n(&gNuwaWiRushUntilNs, __ATOMIC_ACQUIRE);
         const bool wiRushActive = displayOn && wiRushUntil != 0ULL && nowNsGov < wiRushUntil;
         static struct nuwa_video_tracker sVidTrk = {0u, 0u, 0ULL};
@@ -1143,8 +1226,9 @@ void governorThread(void *, wait_result_t) {
         const bool wiOvrActive = wiOvrUntil != 0ULL && nowNsGov < wiOvrUntil;
         const bool primeParked = nuwa_prime_park_update(
             &primeParkSt, !gThermalLegacy, schedReady, displayOn,
-            ufsColdBoost, computeBurstActive, wiOvrActive,
-            boost, heavyFraming, (uint32_t)busy[2],
+            (ufsColdBoost || powerkeyActive || touchMode == NUWA_TOUCH_SCROLL_HEAVY),
+            computeBurstActive, wiOvrActive,
+            scrollActive, heavyFraming, (uint32_t)busy[2],
             d1MaxBusy, d1SumBusy, gpuBusyPct, ns);
         const uint32_t wantRecMask = nuwa_prime_park_combine_mask(wantGoldRecMask, primeParked);
         if (capSnap) {
@@ -1227,18 +1311,21 @@ void governorThread(void *, wait_result_t) {
                 if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000 && (!quietIdle || busy[0] >= 200u)) {
                     while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
                 }
-                const uint32_t d0HidPct = nuwa_cpufreq_d0_hid_floor_pct(
-                    gD0HidBoost ? 1 : 0, boost ? 1 : 0, displayOn ? 1 : 0,
-                    heavyFraming ? 1 : 0, capSnap ? capSnap->pressure_level : 0u);
-                if (d0HidPct > 0u) {
-                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[nonTurboMax] * d0HidPct) ++want;
+                const uint32_t hFloor = nuwa_cpufreq_hyperos_floor_khz(
+                    d, touchMode, powerkeyActive ? 1 : 0, ufsColdBoost ? 1 : 0,
+                    heavyFraming ? 1 : 0, rushOrOvr ? 1 : 0,
+                    displayOn ? 1 : 0, 0, l.khz[nonTurboMax], sinceTouchEndNs);
+                if (hFloor > 0u) {
+                    while (want + 1 < l.count && l.khz[want] < hFloor) ++want;
                 }
             } else if (!(d == 2u && primeParked)) {
-                const uint32_t polFloor = nuwa_cpufreq_domain_floor_pct_ex(
-                    d, heavyFraming ? 1 : 0, boost ? 1 : 0, rushOrOvr ? 1 : 0,
-                    displayOn ? 1 : 0, (d == 2u && primeParked) ? 1 : 0, sinceTouchEndNs);
-                if (polFloor > 0u) {
-                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * polFloor) ++want;
+                const uint32_t hFloor = nuwa_cpufreq_hyperos_floor_khz(
+                    d, touchMode, powerkeyActive ? 1 : 0, ufsColdBoost ? 1 : 0,
+                    heavyFraming ? 1 : 0, rushOrOvr ? 1 : 0,
+                    displayOn ? 1 : 0, (d == 2u && primeParked) ? 1 : 0,
+                    l.khz[nonTurboMax], sinceTouchEndNs);
+                if (hFloor > 0u) {
+                    while (want + 1 < l.count && l.khz[want] < hFloor) ++want;
                 }
             }
             (void)quietNs[d];
@@ -1317,7 +1404,9 @@ void governorThread(void *, wait_result_t) {
                 downNs[d] += ns;
                 const uint64_t downHoldNs = gThermalLegacy
                     ? 64000000ull
-                    : nuwa_cpufreq_down_hold_ns(displayOn ? 1 : 0, boost ? 1 : 0, heavyFraming ? 1 : 0, frameIdle250ms ? 1 : 0);
+                    : nuwa_cpufreq_domain_down_hold_ns(d, displayOn ? 1 : 0,
+                        (scrollActive || ufsColdBoost || powerkeyActive) ? 1 : 0,
+                        heavyFraming ? 1 : 0, frameIdle250ms ? 1 : 0);
                 if ((cur[d] == l.count && !boostAllowed) || thermalUrgent || downNs[d] >= downHoldNs) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d]; anyLevelChanged = true;
                 }
@@ -1344,6 +1433,12 @@ void governorThread(void *, wait_result_t) {
         uint32_t wantTier = sheng_cpufreq_mem_tier(
             displayOn ? 1 : 0, heavyFraming ? 1 : 0, boost ? 1 : 0,
             (uint32_t)busy[0], (uint32_t)busy[1], (uint32_t)busy[2], sumBusy);
+        const uint32_t primeKHzNow = (gLevels[2].count > 0) ? levelKHz(gLevels[2], cur[2]) : 0u;
+        const uint32_t ddrPrimeTier = nuwa_cpufreq_ddrprime_min_tier(
+            primeKHzNow, (uint32_t)busy[2], primeParked ? 1 : 0, displayOn ? 1 : 0);
+        const uint32_t busMinTier = nuwa_cpufreq_hyperos_bus_min_tier(
+            touchMode, powerkeyActive ? 1 : 0, (ufsColdBoost && !quietIdle) ? 1 : 0, ddrPrimeTier);
+        if (busMinTier > wantTier) wantTier = busMinTier;
         wantTier = nuwa_pwr_mem_tier_cap(wantTier, videoActive, boost ? 1u : 0u);
         if (pHotMc != kThermalNone) {
             if (pHotMc >= 86000) wantTier = 0u;
@@ -1584,12 +1679,17 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void nuwa_cpufreq_display_power(bool on) {
-    __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+    const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
     __atomic_store_n(&nuwa_sched_panel_dark, on ? 0u : 1u, __ATOMIC_RELEASE);
     if (!on) {
         __atomic_store_n(&nuwa_sched_touch_boost_until_ns, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&nuwa_sched_compute_burst_until_ns, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&nuwa_wi_overrun_until_ns, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPowerkeyBoostUntilNs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&nuwa_gpu_force_rail_until_ns, 0ULL, __ATOMIC_RELEASE);
+    } else if (!wasOn) {
+        nuwa_cpufreq_powerkey_boost();
+        return;
     }
     __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gGovWakeSeq);

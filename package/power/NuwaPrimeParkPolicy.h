@@ -23,7 +23,7 @@ extern "C" {
 #define NUWA_CPU_MASK_PARK_PRIME        0x7Fu      /* Clears bit 7 (CPU7 / X3 Prime) */
 #define NUWA_PRIME_PARK_IDLE_HOLD_NS    150000000ULL /* 150 ms static idle -> park Prime */
 #define NUWA_PRIME_PARK_SCROLL_HOLD_NS  250000000ULL /* 250 ms light scroll -> park Prime */
-#define NUWA_PRIME_PARK_SELF_BUSY_PM    450u       /* >= 45% Prime busy -> unpark immediately */
+#define NUWA_PRIME_PARK_SELF_BUSY_PM    350u       /* >= 35% Prime busy -> unpark immediately (HyperOS up_migrate_prime=35) */
 #define NUWA_PRIME_PARK_SCROLL_SELF_PM  250u       /* < 25% Prime busy required for scroll-park */
 #define NUWA_PRIME_PARK_GOLD_MAX_PM     650u       /* >= 65% single Gold busy -> unpark immediately */
 #define NUWA_PRIME_PARK_SCROLL_GOLD_PM  450u       /* < 45% max Gold busy required for scroll-park */
@@ -70,7 +70,7 @@ static inline bool nuwa_prime_park_update(struct nuwa_prime_park_state *st,
         return false;
     }
 
-    /* Immediate zero-latency unpark conditions. */
+    /* Immediate zero-latency unpark conditions (incl. HyperOS CORE_CTL_PRIME=1 on heavy scroll). */
     if (cold_launch_active ||
         compute_burst_active ||
         wi_overrun_active ||

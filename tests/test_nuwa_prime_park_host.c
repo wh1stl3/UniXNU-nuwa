@@ -40,7 +40,8 @@ static void test_prime_park_static_and_scroll(void)
     struct nuwa_prime_park_state st;
     nuwa_prime_park_reset(&st);
 
-    /* Static idle parks at 150 ms. */
+    /* Immediate zero-latency unpark on Prime busy >= 35% (HyperOS up_migrate_prime=35). */
+    assert(NUWA_PRIME_PARK_SELF_BUSY_PM == 350u);
     assert(!nuwa_prime_park_update(&st, true, true, true, false, false, false,
                                    false, false, 40u, 80u, 200u, 2u, 100000000ULL));
     assert(nuwa_prime_park_update(&st, true, true, true, false, false, false,

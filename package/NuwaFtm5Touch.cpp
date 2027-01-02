@@ -16,6 +16,7 @@
 #include <string.h>
 #include "BootTime.h"
 #include "NuwaFtm5Core.h"
+#include "NuwaCpuFreqPolicy.h"
 #include "nuwa-touch/NuwaEdgeFilter.h"
 #include "NuwaTapToWakeCore.h"
 #include "AppsSmmuLock.h"
@@ -42,7 +43,12 @@ volatile uint32_t nuwa_hid_rpt_err = 0u;
 volatile uint32_t nuwa_hid_rpt_offline = 0u;
 volatile int32_t nuwa_hid_rpt_last_err = 0;
 volatile uint32_t nuwa_hid_stage = 0u;
+volatile uint32_t nuwa_touch_tap_seq = 0u;
+volatile uint32_t nuwa_touch_scroll_seq = 0u;
+volatile uint32_t nuwa_touch_scroll_heavy = 0u;
+volatile uint32_t nuwa_touch_scroll_active = 0u;
 }
+static struct nuwa_touch_gesture_tracker gGestureTracker = {};
 
 extern "C" void nuwa_panel_touch_wake(void) __attribute__((weak_import));
 extern "C" void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1) __attribute__((weak_import));
@@ -623,6 +629,24 @@ void publishContacts(unsigned count, const int *ids, const int *xs, const int *y
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1u;
     gKeepalive.lastPublishAbs = mach_absolute_time();
+    {
+        const enum nuwa_touch_boost_mode prevMode = (enum nuwa_touch_boost_mode)gGestureTracker.mode;
+        const enum nuwa_touch_boost_mode curMode = nuwa_touch_gesture_step(
+            &gGestureTracker, count, count > 0u ? xs[0] : 0, count > 0u ? ys[0] : 0);
+        if (curMode == NUWA_TOUCH_TAP && prevMode == NUWA_TOUCH_NONE) {
+            __atomic_fetch_add(&nuwa_touch_tap_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&nuwa_touch_scroll_active, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&nuwa_touch_scroll_heavy, 0u, __ATOMIC_RELEASE);
+        } else if (curMode == NUWA_TOUCH_SCROLL_LIGHT || curMode == NUWA_TOUCH_SCROLL_HEAVY) {
+            __atomic_fetch_add(&nuwa_touch_scroll_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&nuwa_touch_scroll_active, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&nuwa_touch_scroll_heavy,
+                             (curMode == NUWA_TOUCH_SCROLL_HEAVY) ? 1u : 0u, __ATOMIC_RELEASE);
+        } else if (curMode == NUWA_TOUCH_NONE) {
+            __atomic_store_n(&nuwa_touch_scroll_active, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&nuwa_touch_scroll_heavy, 0u, __ATOMIC_RELEASE);
+        }
+    }
     if (lk) IOLockUnlock(lk);
     if (&nuwa_trace_event_export) {
         uint32_t mask = 0u;
