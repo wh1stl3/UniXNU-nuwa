@@ -313,6 +313,7 @@ def main() -> int:
     sync_private_copy(UPSTREAM_ROOT / 'drivers/NativeIOA2Audio', ctx.tree / 'drivers/NativeIOA2Audio')
     patch_nuwa_ioa2_speaker_inputs(ctx.tree / 'drivers/NativeIOA2Audio/src/NativeIOA2Audio.cpp')
     sync_private_copy(UPSTREAM_ROOT / 'drivers/SoftwareAES', ctx.tree / 'drivers/SoftwareAES')
+    sync_private_copy(UPSTREAM_ROOT / 'drivers/QcomGeniSpi', ctx.tree / 'drivers/QcomGeniSpi')
     sync_private_copy(BOARD_ROOT / 'drivers/QcaBluetooth', ctx.tree / 'drivers/QcaBluetooth')
     prepare_sheng_hid_input(ctx)
     run_cmd(['python3', ctx.tree / 'scripts/build-nuwa-legacy-display-27.py'],

@@ -512,7 +512,7 @@ dpu9_objects = []
 _batch_jobs = [
     (KITS / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', ()),
     (KITS / 'ButtonProbe.cpp', OUT / 'ButtonProbe.o', ('-I', str(KITS))),
-    (KITS / 'NuwaFtm5Touch.cpp', OUT / 'NuwaFtm5Touch.o', ('-I', str(KITS))),
+    (KITS / 'NuwaFtm5Touch.cpp', OUT / 'NuwaFtm5Touch.o', ('-I', str(KITS), '-I', str(ROOT / 'drivers/QcomGeniSpi'))),
     (KITS / 'CpuFreqProbe.cpp', OUT / 'CpuFreqProbe.o', ('-I', str(KITS))),
     (KITS / 'ThermalProbe.cpp', OUT / 'ThermalProbe.o', ('-I', str(KITS))),
     (KITS / 'NuwaPanelProbe.cpp', OUT / 'NuwaPanelProbe.o', ('-I', str(KITS))),
@@ -1217,6 +1217,12 @@ else:
     _late_transform_macho(USB_OUT / 'QcomDwc3.o', usb_late, '__GLOBAL__sub_I_QcomDwc3.cpp')
     usb_objects = [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o']
 
+geni_spi_objects = []
+if (ROOT / 'drivers/QcomGeniSpi/GeniSpi.c').is_file():
+    compile_c(ROOT / 'drivers/QcomGeniSpi/GeniSpi.c', OUT / 'GeniSpi.o',
+              extra=('-I', str(ROOT / 'drivers/QcomGeniSpi')))
+    geni_spi_objects = [OUT / 'GeniSpi.o']
+
 compile_cpp(KITS / 'nuwa-usb-debug/NuwaUsbDebug.cpp', OUT / 'NuwaUsbDebug.o',
             ('-I', str(KITS), '-I', str(KITS / 'nuwa-usb-debug'), '-I', str(KITS / 'nuwa-touch'), '-I', str(KITS / 'common')))
 compile_c(KITS / 'nuwa-usb-debug/NuwaAutotestCore.c', OUT / 'NuwaAutotestCore.o',
@@ -1232,7 +1238,7 @@ run([*_ar_cmd, archive, late, OUT / 'original-bindings.o', OUT / 'original-addre
      hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
      *sensor_hid_objects,
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaCamSensorProbe.o', OUT / 'NuwaCameraProbe.o', camera_late, OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *dpu9_objects, *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects])
+     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaCamSensorProbe.o', OUT / 'NuwaCameraProbe.o', camera_late, OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', OUT / 'Sm8550Gcc.o', OUT / 'NuwaUsbDebug.o', OUT / 'NuwaAutotestCore.o', *dpu9_objects, *adsp_objects, *hw_objects, *video_objects, *aes_objects, *usb_objects, *geni_spi_objects])
 
 if ENABLE_QCA_BT:
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()

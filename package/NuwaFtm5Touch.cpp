@@ -3,6 +3,7 @@
 // Uses RPMh (ldob12 1.8V + ldom6 3.2V) and narrow TLMM Mode-0 bit-bang SPI on GPIO 44..47 / 24..25
 // (matching hardware-verified B-track nuwa_input.c) and publishes to NativeHidInput via seqlock + sink.
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
@@ -16,10 +17,16 @@
 #include <string.h>
 #include "BootTime.h"
 #include "NuwaFtm5Core.h"
+#include "NuwaFtm5HwSpiPolicy.h"
 #include "NuwaCpuFreqPolicy.h"
 #include "nuwa-touch/NuwaEdgeFilter.h"
 #include "NuwaTapToWakeCore.h"
 #include "AppsSmmuLock.h"
+extern "C" {
+#include "GeniSpi.h"
+#include "TouchBoard.h"
+#include "SmmuBypass.h"
+}
 
 extern "C" {
 volatile uint32_t native_touch_stage_req, native_touch_stage_done, native_touch_step, native_touch_frames,
@@ -355,6 +362,214 @@ bool rpmhEnableRails() {
 struct TouchPins {
     MmioRegion touch; // GPIO 24..25
     MmioRegion spi;   // GPIO 44..47
+    MmioRegion gccLow, gccS4, gccHalt, gccVote;
+    MmioRegion wrapper, se, smmu;
+    IOBufferMemoryDescriptor *dmaMem = nullptr;
+    addr64_t dmaPhys = 0;
+    uint8_t *dmaVirt = nullptr;
+    uint64_t dfsLevelHz[TB_DFS_LEVELS] = {};
+    uint32_t hwActualHz = 0u;
+    int hwMode = NUWA_FTM5_SPI_SW;
+    mutable struct geni_spi geni = {};
+    mutable struct nuwa_ftm5_hwspi_guard hwGuard = {};
+    mutable bool hwActive = false;
+
+    static constexpr size_t kDmaBytes = 4096u;
+
+    static uint32_t geniRd(void *ctx, uint32_t reg) {
+        return rd32(reinterpret_cast<uintptr_t>(ctx), reg);
+    }
+    static void geniWr(void *ctx, uint32_t reg, uint32_t val) {
+        wr32(reinterpret_cast<uintptr_t>(ctx), reg, val);
+    }
+    static void geniDelayUs(void *, unsigned us) {
+        spinUs(us);
+    }
+    static uint32_t smmuRdCb(void *ctx, unsigned off) {
+        return rd32(reinterpret_cast<uintptr_t>(ctx), off);
+    }
+    static void smmuWrCb(void *ctx, unsigned off, uint32_t val) {
+        wr32(reinterpret_cast<uintptr_t>(ctx), off, val);
+    }
+    static void cacheRange(void *virt, size_t len, int op) {
+        const uintptr_t start = reinterpret_cast<uintptr_t>(virt) & ~63ULL;
+        const uintptr_t end = (reinterpret_cast<uintptr_t>(virt) + len + 63ULL) & ~63ULL;
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (uintptr_t p = start; p < end; p += 64ULL) {
+            if (op == 0) __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+            else if (op == 1) __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+            else __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    static void dmaClean(void *, void *virt, size_t len) { cacheRange(virt, len, 0); }
+    static void dmaCleanInval(void *, void *virt, size_t len) { cacheRange(virt, len, 1); }
+    static void dmaInval(void *, void *virt, size_t len) { cacheRange(virt, len, 2); }
+
+    const char *spiModeLabel() const {
+        if (hwActive) return (hwMode == NUWA_FTM5_SPI_HW_DMA) ? "hw-dma" : "hw-fifo";
+        return hwGuard.fell_back ? "sw-fb" : "sw";
+    }
+
+    void releaseHwSpiMaps() {
+        if (dmaMem) {
+            dmaMem->complete();
+            dmaMem->release();
+            dmaMem = nullptr;
+        }
+        dmaPhys = 0;
+        dmaVirt = nullptr;
+        unmapRegion(smmu);
+        unmapRegion(se);
+        unmapRegion(wrapper);
+        unmapRegion(gccVote);
+        unmapRegion(gccHalt);
+        unmapRegion(gccS4);
+        unmapRegion(gccLow);
+    }
+
+    void restoreSwSpi() const {
+        hwActive = false;
+        hwGuard.active = 0u;
+        cfg(kPinCs, 0u, 2u, true, true);
+        cfg(kPinSck, 0u, 2u, true, false);
+        cfg(kPinMosi, 0u, 2u, true, false);
+        cfg(kPinMiso, 0u, 2u, false, false);
+    }
+
+    bool prepareHwDma() {
+        dmaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+            2u * kDmaBytes, 0xfffffff000ULL);
+        if (!dmaMem || dmaMem->prepare() != kIOReturnSuccess) return false;
+        addr64_t segLen = 0;
+        dmaPhys = dmaMem->getPhysicalSegment(0, &segLen);
+        dmaVirt = static_cast<uint8_t *>(dmaMem->getBytesNoCopy());
+        if (!dmaVirt || !dmaPhys || segLen < 2u * kDmaBytes) return false;
+        memset(dmaVirt, 0, 2u * kDmaBytes);
+        cacheRange(dmaVirt, 2u * kDmaBytes, 1);
+        if (!mapRegion(TB_APPS_SMMU_BASE, TB_APPS_SMMU_SIZE, smmu)) return false;
+        AppsSmmuLock smmuGuard;
+        if (!smmuGuard.ready()) return false;
+        struct smmu_io io = {reinterpret_cast<void *>(smmu.va), smmuRdCb, smmuWrCb};
+        struct smmu_bypass_diag diag = {};
+        struct smmu_plan plan = smmu_plan_bypass_scan(&io, TB_QUP_SMMU_SID, dmaPhys, 2u * kDmaBytes, &diag);
+        if (plan.error) {
+            IOLog("NuwaFtm5Touch: hwspi smmu plan failed: %s\n", plan.error);
+            return false;
+        }
+        const char *err = smmu_configure_bypass(&io, &plan, TB_QUP_SMMU_SID);
+        if (err) {
+            IOLog("NuwaFtm5Touch: hwspi smmu cfg failed: %s\n", err);
+            return false;
+        }
+        geni.use_dma = 1;
+        geni.dma.ctx = this;
+        geni.dma.clean = dmaClean;
+        geni.dma.clean_inval = dmaCleanInval;
+        geni.dma.inval = dmaInval;
+        geni.dma.tx_virt = dmaVirt;
+        geni.dma.rx_virt = dmaVirt + kDmaBytes;
+        geni.dma.tx_phys = dmaPhys;
+        geni.dma.rx_phys = dmaPhys + kDmaBytes;
+        geni.dma.size = kDmaBytes;
+        return true;
+    }
+
+    bool initHwSpi(uint32_t reqHz) {
+        const uint32_t targetHz = nuwa_ftm5_hwspi_clamp_hz(reqHz);
+        if (!mapRegion(TB_GCC_BASE + 0x0000ULL, 0x1000ULL, gccLow) ||
+            !mapRegion(TB_GCC_BASE + 0x18000ULL, 0x1000ULL, gccS4) ||
+            !mapRegion(TB_GCC_BASE + 0x23000ULL, 0x1000ULL, gccHalt) ||
+            !mapRegion(TB_GCC_BASE + 0x52000ULL, 0x1000ULL, gccVote) ||
+            !mapRegion(TB_QUP_WRAPPER_BASE, 0x2000ULL, wrapper) ||
+            !mapRegion(TB_SE_BASE, TB_SE_SIZE, se)) {
+            IOLog("NuwaFtm5Touch: hwspi map failed, falling back to sw\n");
+            releaseHwSpiMaps();
+            return false;
+        }
+        /* Vote GPLL0 and QUP1_SE4 clocks and wait for branches to ungate. */
+        wr32(gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfffu, rd32(gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfffu) | 1u);
+        for (unsigned i = 0; i < 10000u && !(rd32(gccLow.va, TB_GCC_GPLL0_MODE) & (1u << 31)); ++i) spinUs(10);
+        wr32(gccVote.va, TB_GCC_VOTE_ENABLE & 0xfffu, rd32(gccVote.va, TB_GCC_VOTE_ENABLE & 0xfffu) | TB_VOTE_ALL);
+        auto running = [](uint32_t cbcr) { return !(cbcr & TB_CBCR_CLK_OFF) || (cbcr & 2u); };
+        bool clkOk = false;
+        for (unsigned i = 0; i < 2000u && !clkOk; ++i) {
+            clkOk = running(rd32(gccHalt.va, TB_HALT_M_AHB & 0xfffu)) &&
+                    running(rd32(gccHalt.va, TB_HALT_S_AHB & 0xfffu)) &&
+                    !(rd32(gccHalt.va, TB_HALT_CORE & 0xfffu) & TB_CBCR_CLK_OFF) &&
+                    !(rd32(gccHalt.va, TB_HALT_CORE_2X & 0xfffu) & TB_CBCR_CLK_OFF) &&
+                    !(rd32(gccS4.va, TB_HALT_S4 & 0xfffu) & TB_CBCR_CLK_OFF);
+            if (!clkOk) spinUs(10);
+        }
+        if (!clkOk) {
+            IOLog("NuwaFtm5Touch: hwspi clock wait failed, falling back to sw\n");
+            releaseHwSpiMaps();
+            return false;
+        }
+        for (unsigned l = 0; l < TB_DFS_LEVELS; ++l) {
+            const uint32_t c = rd32(gccS4.va, (TB_S4_RCG + TB_RCG_PERF_CFG(l)) & 0xfffu);
+            const uint32_t m = rd32(gccS4.va, (TB_S4_RCG + TB_RCG_PERF_M(l)) & 0xfffu);
+            const uint32_t n = rd32(gccS4.va, (TB_S4_RCG + TB_RCG_PERF_N(l)) & 0xfffu);
+            dfsLevelHz[l] = tb_dfs_level_hz(c, m, n);
+        }
+        memset(&geni, 0, sizeof(geni));
+        geni.se = {reinterpret_cast<void *>(se.va), geniRd, geniWr, geniDelayUs};
+        geni.wrapper = {reinterpret_cast<void *>(wrapper.va), geniRd, geniWr, geniDelayUs};
+        geni.poll_only = 1;
+        geni.poll_limit = 200000u;
+        int rc = geni_spi_read_info(&geni);
+        if (rc != 0 || geni.info.protocol != GENI_PROTO_SPI) {
+            IOLog("NuwaFtm5Touch: hwspi read_info rc=%d proto=%u, falling back to sw\n", rc, geni.info.protocol);
+            releaseHwSpiMaps();
+            return false;
+        }
+        int dmaReady = 0;
+        if (geni.info.fifo_disabled) {
+            dmaReady = prepareHwDma() ? 1 : 0;
+        }
+        hwMode = nuwa_ftm5_hwspi_select_mode(0, geni.info.fifo_disabled, dmaReady);
+        if (hwMode == NUWA_FTM5_SPI_SW) {
+            IOLog("NuwaFtm5Touch: hwspi fifo_dis=%u dma=%d, falling back to sw\n",
+                  geni.info.fifo_disabled, dmaReady);
+            releaseHwSpiMaps();
+            return false;
+        }
+        rc = geni_spi_init(&geni);
+        if (rc != 0) {
+            IOLog("NuwaFtm5Touch: hwspi init rc=%d, falling back to sw\n", rc);
+            releaseHwSpiMaps();
+            return false;
+        }
+        struct tb_clock_choice choice = {};
+        if (tb_choose_clock(dfsLevelHz, TB_DFS_LEVELS, geni.oversampling, targetHz, &choice) != 0) {
+            IOLog("NuwaFtm5Touch: hwspi choose_clock hz=%u failed, falling back to sw\n", targetHz);
+            releaseHwSpiMaps();
+            return false;
+        }
+        rc = geni_spi_set_clock(&geni, targetHz, static_cast<unsigned>(choice.sclk_hz), choice.level);
+        if (rc != 0) {
+            IOLog("NuwaFtm5Touch: hwspi set_clock rc=%d, falling back to sw\n", rc);
+            releaseHwSpiMaps();
+            return false;
+        }
+        rc = geni_spi_setup(&geni, TB_SPI_MODE, 0u);
+        if (rc != 0) {
+            IOLog("NuwaFtm5Touch: hwspi setup rc=%d, falling back to sw\n", rc);
+            releaseHwSpiMaps();
+            return false;
+        }
+        /* Switch GPIO 44..47 to QUP1_SE4 only after GENI SPI setup succeeds. */
+        const uint32_t pinCfg = tb_pin_cfg(TB_FUNC_QUP1_SE4, TB_DRIVE_6MA);
+        for (unsigned i = 0; i < 4u; ++i) wr32(spi.va, i * kGpioStride, pinCfg);
+        hwActualHz = static_cast<uint32_t>(choice.actual_hz);
+        hwActive = true;
+        nuwa_ftm5_hwspi_guard_init(&hwGuard, 1);
+        IOLog("NuwaFtm5Touch: hwspi=%s hz=%u fifo_dis=%u proto=%u\n",
+              spiModeLabel(), hwActualHz, geni.info.fifo_disabled, geni.info.protocol);
+        return true;
+    }
 
     uint32_t ctlOff(unsigned pin) const {
         if (pin >= kPinMiso) return (pin - kPinMiso) * kGpioStride;
@@ -396,7 +611,7 @@ struct TouchPins {
         return rx;
     }
 
-    void spiWrite(const uint8_t *tx, unsigned nt) const {
+    void swSpiWrite(const uint8_t *tx, unsigned nt) const {
         set(kPinSck, false);
         set(kPinCs, false);
         spinUs(2);
@@ -407,7 +622,7 @@ struct TouchPins {
         spinUs(10);
     }
 
-    void spiWriteRead(const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool hasDummy, uint8_t *dummyOut) const {
+    void swSpiWriteRead(const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool hasDummy, uint8_t *dummyOut) const {
         set(kPinSck, false);
         set(kPinCs, false);
         spinUs(2);
@@ -420,6 +635,53 @@ struct TouchPins {
         set(kPinCs, true);
         set(kPinMosi, false);
         spinUs(10);
+    }
+
+    void spiWrite(const uint8_t *tx, unsigned nt) const {
+        if (hwActive) {
+            size_t total = 0u;
+            if (nuwa_ftm5_hwspi_plan_xfer(nt, 0u, 0, &total, nullptr, nullptr) == 0) {
+                const int rc = geni_spi_transfer(&geni, tx, nullptr, total, 0);
+                if (rc == 0) {
+                    (void)nuwa_ftm5_hwspi_guard_record(&hwGuard, 0);
+                    return;
+                }
+                if (nuwa_ftm5_hwspi_guard_record(&hwGuard, rc)) {
+                    IOLog("NuwaFtm5Touch: hwspi write err=%d, falling back to sw\n", rc);
+                    restoreSwSpi();
+                } else {
+                    return;
+                }
+            }
+        }
+        swSpiWrite(tx, nt);
+    }
+
+    void spiWriteRead(const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool hasDummy, uint8_t *dummyOut) const {
+        if (hwActive) {
+            size_t total = 0u;
+            if (nuwa_ftm5_hwspi_plan_xfer(nt, nr, hasDummy ? 1 : 0, &total, nullptr, nullptr) == 0) {
+                uint8_t txBuf[NUWA_FTM5_HWSPI_MAX_XFER];
+                uint8_t rxBuf[NUWA_FTM5_HWSPI_MAX_XFER];
+                if (nuwa_ftm5_hwspi_pack_tx(txBuf, sizeof(txBuf), tx, nt, total) == 0) {
+                    const int rc = geni_spi_transfer(&geni, txBuf, rxBuf, total, 0);
+                    if (rc == 0) {
+                        (void)nuwa_ftm5_hwspi_unpack_rx(rxBuf, nt, hasDummy ? 1 : 0, dummyOut, rx, nr);
+                        (void)nuwa_ftm5_hwspi_guard_record(&hwGuard, 0);
+                        return;
+                    }
+                    if (nuwa_ftm5_hwspi_guard_record(&hwGuard, rc)) {
+                        IOLog("NuwaFtm5Touch: hwspi xfer err=%d, falling back to sw\n", rc);
+                        restoreSwSpi();
+                    } else {
+                        if (dummyOut) *dummyOut = 0u;
+                        if (nr) memset(rx, 0, nr);
+                        return;
+                    }
+                }
+            }
+        }
+        swSpiWriteRead(tx, nt, rx, nr, hasDummy, dummyOut);
     }
 };
 
@@ -783,8 +1045,11 @@ void touchThread(void *, wait_result_t) {
     (void)PE_parse_boot_argn("touch-irq", &useIrq, sizeof(useIrq));
     (void)PE_parse_boot_argn("tap-to-wake", &ttwBoot, sizeof(ttwBoot));
     (void)PE_parse_boot_argn("ttw-lp", &ttwLp, sizeof(ttwLp));
+    unsigned forceSwSpi = 0u, touchSpiHz = NUWA_FTM5_HWSPI_DEFAULT_HZ;
     (void)PE_parse_boot_argn("touch-edge-filter", &gEdgeFilterEnabled, sizeof(gEdgeFilterEnabled));
     (void)PE_parse_boot_argn("touch-palm-major", &gEdgePalmMajor, sizeof(gEdgePalmMajor));
+    (void)PE_parse_boot_argn("nuwa-touch-swspi", &forceSwSpi, sizeof(forceSwSpi));
+    (void)PE_parse_boot_argn("touch-spi-hz", &touchSpiHz, sizeof(touchSpiHz));
     if (gEdgePalmMajor < 4u || gEdgePalmMajor > 63u) gEdgePalmMajor = NUWA_EDGE_KBD_PALM_MAJOR;
     nuwa_edge_filter_init(&gEdgeFilter);
     if (ttwBoot > 2u) ttwBoot = 2u;
@@ -813,6 +1078,11 @@ void touchThread(void *, wait_result_t) {
     pins.cfg(kPinIrq, 3u, 3u, false, false);
     pins.cfg(kPinRst, 3u, 3u, true, false);
     if (useRpmh) (void)rpmhEnableRails();
+    if (!forceSwSpi) {
+        (void)pins.initHwSpi(touchSpiHz);
+    } else {
+        IOLog("NuwaFtm5Touch: hwspi disabled by nuwa-touch-swspi=1\n");
+    }
     native_touch_stage_done = 1u;
 
     pins.set(kPinRst, false);
@@ -834,6 +1104,15 @@ void touchThread(void *, wait_result_t) {
     hwregRead(pins, 0x20000000u, id, 2, &d1);
     hwregRead(pins, 0x20000004u, fw, 2, &d2);
     if (id[0] != 0x36u) {
+        spi4ModeSet(pins);
+        IOSleep(15);
+        hwregRead(pins, 0x20000000u, id, 2, &d1);
+        hwregRead(pins, 0x20000004u, fw, 2, &d2);
+    }
+    if (id[0] != 0x36u && pins.hwActive) {
+        IOLog("NuwaFtm5Touch: hwspi chip id=%02x:%02x failed, retrying on sw spi\n", id[0], id[1]);
+        pins.hwGuard.fell_back = 1u;
+        pins.restoreSwSpi();
         spi4ModeSet(pins);
         IOSleep(15);
         hwregRead(pins, 0x20000000u, id, 2, &d1);
@@ -886,11 +1165,12 @@ void touchThread(void *, wait_result_t) {
     }
     __atomic_store_n(&nuwa_touch_irq_ext[2], irqMode ? 1u : 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&nuwa_touch_irq_ext[3], static_cast<uint32_t>(attachRc), __ATOMIC_RELAXED);
-    IOLog("NuwaFtm5Touch: active id=%02x:%02x hwfw=%02x:%02x fw=%04x cfg=%04x super=%u thp-off=%u flip=%u/%u irq=%u rc=%d\n",
-          id[0], id[1], fw[0], fw[1], sysFw, sysCfg, superRes, thpOff, flipX, flipY, irqMode ? 1u : 0u, attachRc);
+    IOLog("NuwaFtm5Touch: active id=%02x:%02x hwfw=%02x:%02x fw=%04x cfg=%04x super=%u thp-off=%u flip=%u/%u irq=%u rc=%d spi=%s hz=%u\n",
+          id[0], id[1], fw[0], fw[1], sysFw, sysCfg, superRes, thpOff, flipX, flipY, irqMode ? 1u : 0u, attachRc,
+          pins.spiModeLabel(), pins.hwActualHz);
     snprintf(nuwa_fts_row, sizeof(nuwa_fts_row),
-             "FTS active id=%02x:%02x hwfw=%02x:%02x fw=%04x cfg=%04x irq=%u",
-             id[0], id[1], fw[0], fw[1], sysFw, sysCfg, irqMode ? 1u : 0u);
+             "FTS active id=%02x:%02x hwfw=%02x:%02x fw=%04x cfg=%04x irq=%u spi=%s",
+             id[0], id[1], fw[0], fw[1], sysFw, sysCfg, irqMode ? 1u : 0u, pins.spiModeLabel());
     native_touch_stage_done = 4u;
     native_touch_step = 5u;
 

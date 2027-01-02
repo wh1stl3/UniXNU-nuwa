@@ -1026,6 +1026,10 @@
           "kind": "source"
         },
         {
+          "path": "package/NuwaFtm5HwSpiPolicy.h",
+          "kind": "source"
+        },
+        {
           "path": "package/NuwaButtonCore.h",
           "kind": "source"
         },
