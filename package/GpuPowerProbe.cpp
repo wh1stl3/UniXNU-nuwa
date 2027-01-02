@@ -69,6 +69,7 @@ extern "C" int nprocs;
 extern "C" {
 #include "GpuPowerBoard.h"
 #include "NuwaCpuGpuWaitPolicy.h"
+#include "NuwaWave9Policy.h"
 }
 
 #include "NativeAdrenoGmuContext.h"
@@ -2233,7 +2234,6 @@ void gpuStart() {
 constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};
 constexpr unsigned kGpuTop = 8;
 constexpr unsigned kGpuSpanMax = 8;   // `gpu-dcvs-span` at most
-constexpr unsigned kGpuKeep = 16;     // windows whose busiest span decides a step down
 extern "C" {
 // [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..12] % of those 10 s at levels 1..8,
 // [13] touch boosts, [14] wake boosts
@@ -2382,10 +2382,9 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned span = bootArg("gpu-dcvs-span", 3);
     if (span < 1) span = 1;
     if (span > kGpuSpanMax) span = kGpuSpanMax;
-    const unsigned keep = span > 1 ? kGpuKeep : 1;
     native_gpu_dcvs_windows[7] = span;
-    uint64_t spanBusy[kGpuSpanMax] = {}, spanNs[kGpuSpanMax] = {}, spanWork[kGpuSpanMax] = {}, kept[kGpuKeep] = {};
-    unsigned spanAt = 0, keptAt = 0, spanActive = 0;
+    struct nuwa_gpu_time_window gpuWin = {};
+    unsigned spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 500) * 1000000, &boostAbs);
@@ -2478,34 +2477,14 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else if (active) {
             ++seenRing;
         }
-        /* D5: clear stale >= 50 ms idle poll slots when crossing the 50 ms window boundary
-         * so the first active frame after idle is not diluted across slow idle sleeps. */
-        bool clearPriorSpan = (ns >= 50000000ull);
-        if (!clearPriorSpan) {
-            for (unsigned i = 0; i < span; ++i) {
-                if (spanNs[i] >= 50000000ull) {
-                    clearPriorSpan = true;
-                    break;
-                }
-            }
-        }
-        if (clearPriorSpan) {
-            for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 0; spanWork[i] = 0; }
-            spanAt = 0;
-            spanActive = 0;
-        }
-        /* Clamp idle poll window length so a 48 ms sleep does not dilute first-frame GPU busy %. */
-        const uint64_t effNs = (ns > 16000000ull && active) ? (busyNs > 16000000ull ? busyNs : 16000000ull) : ns;
-        spanBusy[spanAt] = busyNs; spanNs[spanAt] = effNs; spanWork[spanAt] = busyNs * kGpuMHz[cur];
-        spanAt = (spanAt + 1) % span;
-        spanActive = (spanActive << 1 | (active ? 1u : 0u)) & ((1u << span) - 1);
-        uint64_t sumBusy = 0, sumNs = 0, sumWork = 0;
-        for (unsigned i = 0; i < span; ++i) {sumBusy += spanBusy[i]; sumNs += spanNs[i]; sumWork += spanWork[i];}
-        const uint64_t need = sumWork * 2 / sumNs;
-        kept[keptAt] = need;
-        keptAt = (keptAt + 1) % keep;
-        uint64_t peak = 0;
-        for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
+        /* #3: timestamped 48 ms integration window + 256 ms peak hold (immune to 4/8/16 ms wake cadence). */
+        uint64_t nowNsDcvs = 0ULL;
+        absolutetime_to_nanoseconds(t, &nowNsDcvs);
+        uint64_t sumBusy = 0, sumNs = 0, need = 0, peak = 0;
+        int winAnyActive = 0;
+        nuwa_gpu_win_push(&gpuWin, nowNsDcvs, ns, busyNs, kGpuMHz[cur], active ? 1 : 0,
+                          &sumBusy, &sumNs, &need, &peak, &winAnyActive);
+        spanActive = winAnyActive ? 1u : 0u;
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
         const uint64_t dispWait = __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED);
         uint64_t dispAgeNs = UINT64_MAX;
@@ -2553,7 +2532,7 @@ void gpuDcvsThread(void *, wait_result_t) {
                 /* HyperOS OS4.0.2.0: short taps and light scroll NEVER boost GPU OPP;
                  * heavy fast swipe keeps GPU active across iOS blur animations (Today View / App Library). */
                 if (t >= touchEnd && idle) {
-                    for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 16000000ull; spanWork[i] = 0; }
+                    nuwa_gpu_win_reset(&gpuWin);
                 }
                 if (dispOn && &nuwa_touch_scroll_heavy &&
                     __atomic_load_n(&nuwa_touch_scroll_heavy, __ATOMIC_ACQUIRE) != 0u) {
@@ -2566,7 +2545,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (hidEv != touches) {
                 touches = hidEv;
                 if (t >= touchEnd && idle) {
-                    for (unsigned i = 0; i < span; ++i) { spanBusy[i] = 0; spanNs[i] = 16000000ull; spanWork[i] = 0; }
+                    nuwa_gpu_win_reset(&gpuWin);
                 }
                 if (dispOn) {
                     if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
@@ -2610,9 +2589,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         if (!dispOn) {
             touchEnd = 0; wakeEnd = 0;
+            nuwa_gpu_win_reset(&gpuWin);
         }
-        uint64_t nowNsDcvs = 0ULL;
-        absolutetime_to_nanoseconds(t, &nowNsDcvs);
         if (sumNs && &nuwa_gpu_busy_pct) {
             const uint64_t pct = (sumBusy * 100ull) / sumNs;
             __atomic_store_n(&nuwa_gpu_busy_pct, pct > 100ull ? 100u : (uint32_t)pct, __ATOMIC_RELAXED);

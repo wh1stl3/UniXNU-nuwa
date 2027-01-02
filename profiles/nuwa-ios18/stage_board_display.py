@@ -131,7 +131,32 @@ def patch_nuwa_ioa2_speaker_inputs(src: Path) -> None:
         ),
         (
             'static void armTickCall();',
+            'extern "C" void nuwa_audio_ioa2_wake(void) __attribute__((weak_import));\n'
             'static void armTickCall();\nstatic IOBufferMemoryDescriptor *gNuwaSpeakerInRings[2] = {};',
+        ),
+        (
+            '        incServiceCounter(1u);\n'
+            '        armTickCall();\n'
+            '        return kIOReturnSuccess;',
+            '        if (nuwa_audio_ioa2_wake) nuwa_audio_ioa2_wake();\n'
+            '        incServiceCounter(1u);\n'
+            '        armTickCall();\n'
+            '        return kIOReturnSuccess;',
+        ),
+        (
+            '            printf("NativeIOA2: stopIO Speaker\\n");',
+            '            if (nuwa_audio_ioa2_wake) nuwa_audio_ioa2_wake();\n'
+            '            printf("NativeIOA2: stopIO Speaker\\n");',
+        ),
+        (
+            '            printf("NativeIOA2: stopIO Receiver\\n");',
+            '            if (nuwa_audio_ioa2_wake) nuwa_audio_ioa2_wake();\n'
+            '            printf("NativeIOA2: stopIO Receiver\\n");',
+        ),
+        (
+            '            printf("NativeIOA2: stopIO HPMic\\n");',
+            '            if (nuwa_audio_ioa2_wake) nuwa_audio_ioa2_wake();\n'
+            '            printf("NativeIOA2: stopIO HPMic\\n");',
         ),
         (
             '    IOReturn getIOBufferForStream(uint32_t streamID, IOOptionBits *options,\n'

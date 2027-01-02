@@ -1372,6 +1372,10 @@
         {
           "path": "package/NuwaCpuGpuWaitPolicy.h",
           "kind": "source"
+        },
+        {
+          "path": "package/NuwaWave9Policy.h",
+          "kind": "source"
         }
       ],
       "outputs": [

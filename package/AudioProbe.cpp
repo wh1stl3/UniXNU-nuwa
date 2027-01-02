@@ -53,6 +53,7 @@ extern "C" {
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
 #include "NuwaAudioRetry.h"
+#include "NuwaWave9Policy.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
@@ -1301,16 +1302,23 @@ void serve(uint32_t ms) {
         const uint32_t seenReq = __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE);
         uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+        int ioa2AnyActive = 0;
         if (gAudio.ioa2) {
-            native_ioa2_audio_tick();
-            if (__atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&gAudio.ioa2->output_epoch, __ATOMIC_ACQUIRE) != gAudio.ioa2OutEpoch)
-                want |= ShengAudioOutputRunning;
-            if (__atomic_load_n(&gAudio.ioa2->mic_running, __ATOMIC_ACQUIRE)) want |= ShengAudioInputRunning;
+            const int spkRun = __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) != 0;
+            const int rcvRun = __atomic_load_n(&gAudio.ioa2->receiver_running, __ATOMIC_ACQUIRE) != 0;
+            const int micRun = __atomic_load_n(&gAudio.ioa2->mic_running, __ATOMIC_ACQUIRE) != 0;
+            const int actRun = __atomic_load_n(&gAudio.ioa2->actuator_running, __ATOMIC_ACQUIRE) != 0;
+            const int epDiff = __atomic_load_n(&gAudio.ioa2->output_epoch, __ATOMIC_ACQUIRE) != gAudio.ioa2OutEpoch;
+            ioa2AnyActive = (spkRun || rcvRun || micRun || actRun || epDiff) ? 1 : 0;
+            if (ioa2AnyActive || gAudio.running || gAudio.capturing) {
+                native_ioa2_audio_tick();
+            }
+            if (spkRun || epDiff) want |= ShengAudioOutputRunning;
+            if (micRun) want |= ShengAudioInputRunning;
         }
 #endif
+        uint64_t pendingFrames = 0;
         if (!ms) {
-            uint64_t pendingFrames = 0;
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
             if (gAudio.ioa2 && gAudio.ioa2->speaker_ring) {
                 const uint64_t cpos = native_ioa2_client_output_pos(NATIVE_IOA2_ROUTE_SPEAKER);
@@ -1338,9 +1346,15 @@ void serve(uint32_t ms) {
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }
         ArAnswer a;
-        uint32_t waitMs = (gAudio.running || gAudio.capturing) ? 100 : 1000;
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
-        if (gAudio.ioa2 && waitMs > 5) waitMs = 5;
+        const uint32_t waitMs = nuwa_audio_serve_wait_ms(
+            gAudio.running ? 1 : 0, gAudio.capturing ? 1 : 0,
+            gAudio.ioa2 ? 1 : 0, ioa2AnyActive, pendingFrames,
+            gAudio.stopAsked != 0 ? 1 : 0);
+#else
+        const uint32_t waitMs = nuwa_audio_serve_wait_ms(
+            gAudio.running ? 1 : 0, gAudio.capturing ? 1 : 0,
+            0, 0, 0ULL, 0);
 #endif
         if (nextAnswer(a, waitMs, &seenReq)) handle(a);
         if (end && nowMs() >= end) return;
@@ -2036,6 +2050,11 @@ static void audioDirectionLocked(uint32_t selector, uint32_t &active) {
     }
     const uint64_t slot = __atomic_fetch_add(&native_audio_requests[16], 1, __ATOMIC_RELAXED) % 16;
     native_audio_requests[slot] = nowMs() << 4 | selector;
+    __atomic_fetch_add(&gAudio.reqSeq, 1u, __ATOMIC_ACQ_REL);
+    IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+}
+extern "C" void nuwa_audio_ioa2_wake(void) {
+    if (!gAudio.lock) return;
     __atomic_fetch_add(&gAudio.reqSeq, 1u, __ATOMIC_ACQ_REL);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
 }

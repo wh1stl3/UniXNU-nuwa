@@ -22,6 +22,7 @@ extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void nuwa_cpufreq_wake(void);
 extern "C" void nuwa_gpu_dcvs_wake(void);
+extern "C" volatile uint32_t nuwa_touch_scroll_seq __attribute__((weak_import));
 volatile uint32_t native_hid_stage,native_hid_resource_found;
 volatile int native_hid_load_status=-1;
 volatile int native_hid_matching_load_status=-1;
@@ -192,7 +193,7 @@ void native_hid_input_observed(unsigned event,int result) {
         }
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         nuwa_cpufreq_wake();
-        nuwa_gpu_dcvs_wake();
+        if (!&nuwa_touch_scroll_seq) nuwa_gpu_dcvs_wake();
     } else if(event==4 || event==5) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         nuwa_cpufreq_wake();

@@ -205,4 +205,5 @@ else
 fi
 
 run_c_test test_nuwa_cpu_gpu_wait_host tests/test_nuwa_cpu_gpu_wait_host.c
+run_c_test test_nuwa_wave9_batch_a_host tests/test_nuwa_wave9_batch_a_host.c
 echo "HOST_C_TESTS_OK pass=${PASS_COUNT} skip=${SKIP_COUNT} total=$((PASS_COUNT + SKIP_COUNT))"

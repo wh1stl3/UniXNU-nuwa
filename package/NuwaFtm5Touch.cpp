@@ -634,14 +634,23 @@ void publishContacts(unsigned count, const int *ids, const int *xs, const int *y
         const enum nuwa_touch_boost_mode curMode = nuwa_touch_gesture_step(
             &gGestureTracker, count, count > 0u ? xs[0] : 0, count > 0u ? ys[0] : 0);
         if (curMode == NUWA_TOUCH_TAP && prevMode == NUWA_TOUCH_NONE) {
-            __atomic_fetch_add(&nuwa_touch_tap_seq, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&nuwa_touch_scroll_active, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&nuwa_touch_scroll_heavy, 0u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&nuwa_touch_tap_seq, 1u, __ATOMIC_RELEASE);
         } else if (curMode == NUWA_TOUCH_SCROLL_LIGHT || curMode == NUWA_TOUCH_SCROLL_HEAVY) {
-            __atomic_fetch_add(&nuwa_touch_scroll_seq, 1u, __ATOMIC_RELEASE);
+            static uint64_t sLastGpuScrollWakeNs = 0ULL;
+            const uint32_t isHeavy = (curMode == NUWA_TOUCH_SCROLL_HEAVY) ? 1u : 0u;
+            /* #5: publish scroll/heavy state BEFORE releasing scroll_seq so consumers never see stale heavy=0. */
             __atomic_store_n(&nuwa_touch_scroll_active, 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&nuwa_touch_scroll_heavy,
-                             (curMode == NUWA_TOUCH_SCROLL_HEAVY) ? 1u : 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&nuwa_touch_scroll_heavy, isHeavy, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&nuwa_touch_scroll_seq, 1u, __ATOMIC_RELEASE);
+            const uint64_t wkNowNs = touchNowNs();
+            const bool wakeGpu = (prevMode != curMode) ||
+                                 (isHeavy && (wkNowNs >= sLastGpuScrollWakeNs + 150000000ULL));
+            if (wakeGpu && &nuwa_gpu_dcvs_wake) {
+                sLastGpuScrollWakeNs = wkNowNs;
+                nuwa_gpu_dcvs_wake();
+            }
         } else if (curMode == NUWA_TOUCH_NONE) {
             __atomic_store_n(&nuwa_touch_scroll_active, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&nuwa_touch_scroll_heavy, 0u, __ATOMIC_RELEASE);
