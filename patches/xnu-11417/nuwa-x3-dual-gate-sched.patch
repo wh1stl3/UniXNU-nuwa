@@ -7,7 +7,7 @@
 
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -280,4 +280,103 @@
+@@ -280,4 +280,132 @@
  TUNABLE(int, sheng_edge_prime_cpu, "edge-prime-cpu", 7);
  TUNABLE(int, sheng_edge_gpu_render_boost, "edge-gpu-render-boost", 1);
 +TUNABLE_WRITEABLE(int, nuwa_prime_policy_en, "nuwa-prime-policy", 1);
@@ -20,6 +20,35 @@
 +
 +/* [0]=to_prime [1]=hint_ovr [2]=upmig [3]=bg_blk [4]=dark_blk [5]=gpu_lease_hits */
 +volatile uint32_t nuwa_sched_diag[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
++struct nuwa_sched_diag_cpu {
++	uint32_t c[6];
++	uint32_t pad[10];
++} __attribute__((aligned(64)));
++static struct nuwa_sched_diag_cpu nuwa_sched_diag_pcpu[8];
++
++static inline void
++nuwa_sched_diag_inc(unsigned slot)
++{
++	if (slot < 6u) {
++		int cpu = cpu_number();
++		if (cpu >= 0 && cpu < 8) {
++			nuwa_sched_diag_pcpu[cpu].c[slot] += 1u;
++		}
++	}
++}
++
++uint32_t
++nuwa_sched_diag_sum(unsigned slot)
++{
++	if (slot >= 6u) {
++		return 0u;
++	}
++	uint32_t sum = 0u;
++	for (unsigned i = 0u; i < 8u; ++i) {
++		sum += nuwa_sched_diag_pcpu[i].c[slot];
++	}
++	return sum;
++}
 +
 +static inline uint64_t
 +nuwa_sched_now_ns(void)
@@ -111,7 +140,7 @@
 +}
  
  extern volatile uint32_t sheng_sched_low_power;
-@@ -432,3 +529,68 @@
+@@ -432,3 +560,68 @@
  {
  #if __AMP__
 +	if (nuwa_prime_policy_en != 0 && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
@@ -127,13 +156,13 @@
 +			const bool low_power = os_atomic_load(&sheng_sched_low_power, relaxed) != 0 &&
 +			    eff_pri <= (uint32_t)BASEPRI_DEFAULT;
 +			if (gpu_l) {
-+				os_atomic_inc(&nuwa_sched_diag[5], relaxed);
++				nuwa_sched_diag_inc(5u);
 +			}
 +			const bool prime_reserved = (role < 3u) &&
 +			    ((pset->recommended_bitmask & ~prime_bit) != 0ULL) && gpu_l;
 +			if ((map & prime_bit) != 0ULL && !prime_reserved &&
 +			    nuwa_prime_dual_gate_admit_k(eff_pri, role, dark, touch, gpu_l, cburst)) {
-+				os_atomic_inc(&nuwa_sched_diag[0], relaxed);
++				nuwa_sched_diag_inc(0u);
 +				return sheng_edge_prime_cpu;
 +			}
 +			const uint64_t gold_map = map & ~prime_bit;
@@ -149,11 +178,11 @@
 +				    pset->cpu_state_map[PROCESSOR_IDLE]) & pset->recommended_bitmask & ~prime_bit;
 +				if (other_online != 0ULL) {
 +					if (dark) {
-+						os_atomic_inc(&nuwa_sched_diag[4], relaxed);
++						nuwa_sched_diag_inc(4u);
 +						return -1;
 +					}
 +					if (prime_reserved || nuwa_prime_bg_blocked_k(eff_pri, touch || gpu_l || cburst)) {
-+						os_atomic_inc(&nuwa_sched_diag[3], relaxed);
++						nuwa_sched_diag_inc(3u);
 +						return -1;
 +					}
 +				}
@@ -180,7 +209,7 @@
 +		}
 +	}
  	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
-@@ -2989,3 +3137,23 @@
+@@ -2989,3 +3182,23 @@
  		bool avoid_processor     = !is_yielding && SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, *reason);
 +#if __AMP__
 +		if (!avoid_processor && !is_yielding && nuwa_prime_policy_en != 0 &&
@@ -197,14 +226,14 @@
 +				    nuwa_sched_is_compute_burst(now_ns) ||
 +				    (nuwa_sched_is_touch_boost(now_ns) && eff_pri >= 46u))) {
 +					avoid_processor = true;
-+					os_atomic_inc(&nuwa_sched_diag[2], relaxed);
++					nuwa_sched_diag_inc(2u);
 +				}
 +			}
 +		}
 +#endif
  
  		bool ok_to_run_realtime_thread = sched_ok_to_run_realtime_thread(pset, processor, true);
-@@ -6006,3 +6175,34 @@
+@@ -6006,3 +6219,34 @@
  					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
 +#if __AMP__
 +						if (nuwa_prime_policy_en != 0 && pset->pset_type == PSET_AMP_P &&
@@ -225,21 +254,21 @@
 +								if ((avail_idle & ~prime_bit) != 0ULL &&
 +								    (dark || nuwa_prime_bg_blocked_k(eff_pri, burst) ||
 +								     (!burst && eff_pri < 37u && role < 2u) || prime_res)) {
-+									os_atomic_inc(&nuwa_sched_diag[1], relaxed);
++									nuwa_sched_diag_inc(1u);
 +									processor = PROCESSOR_NULL;
 +									break;
 +								}
 +							} else if ((avail_idle & prime_bit) != 0ULL && !dark &&
 +							    nuwa_prime_dual_gate_admit_k(eff_pri, role, false, touch, gpu_l, cburst) &&
 +							    (role >= 3u || ((touch || gpu_l) && eff_pri >= 46u) || cburst)) {
-+								os_atomic_inc(&nuwa_sched_diag[0], relaxed);
++								nuwa_sched_diag_inc(0u);
 +								return processor_array[sheng_edge_prime_cpu];
 +							}
 +						}
 +#endif
  						return processor;
  					}
-@@ -6197,8 +6406,9 @@
+@@ -6197,8 +6441,9 @@
  		/*
  		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
  		 */
@@ -250,7 +279,7 @@
 +			pset->cpu_preferred_last_chosen = cpuid;
  			return processor;
  		}
-@@ -6753,5 +6963,22 @@
+@@ -6753,5 +6998,22 @@
  	if (SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, check_reason)) {
  		return check_reason | AST_PREEMPT;
  	}

@@ -1376,6 +1376,10 @@
         {
           "path": "package/NuwaWave9Policy.h",
           "kind": "source"
+        },
+        {
+          "path": "package/NuwaWave10Policy.h",
+          "kind": "source"
         }
       ],
       "outputs": [

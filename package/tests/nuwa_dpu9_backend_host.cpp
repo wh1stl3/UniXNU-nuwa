@@ -357,6 +357,35 @@ int main() {
         assert(mock.mdp[ctl + kCtlLayerExt4] == 1u);
     }
 
-    std::printf("PASS: NuwaDpu9Backend host test (2-LM boot 1320x2934->1440x3200 preserve + NV12 split + UBWC 4.0 2-LM + 1-LM fallback + bk36 guard + linear PE_OVERRIDE + UBWC pre-mapped panel rect + EXT4 fix)\n");
+    // Regression check (#7): dpu9Present() reuses validated Plan from dpu9CanScanout(),
+    // invalidates on geometry change or blank.
+    {
+        MockRegs mock;
+        resetCounters();
+        mock.mdss[kMdssUbwcDecHwVer] = 0x40030001u;
+        mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcFormat] = 0x237ffu;
+        mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcUnpackPat] = 0x03020001u;
+        gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mNow, mHbb, mBar};
+        assert(ops->start(ops->context, 720u, 1600u, 120u));
+        native_dpu::LayerDesc lay{};
+        lay.active = true;
+        lay.mrEligible = true;
+        lay.format = native_dpu::kFmtBgra8;
+        lay.stride = 720u * 4u;
+        lay.iova = 0x12000000u;
+        lay.geom = {0, 0, 720, 1600, 0, 0, 720, 1600};
+        lay.surface = {0x940000000ull, 0ull, 0ull, 0x12000000u, 1200u, 1u};
+        const uint64_t hits0 = gDpu9.planCacheHits;
+        assert(ops->canScanout(ops->context, &lay, 1u));
+        lay.iova = 0x13000000u; // address change still reuses validated Plan
+        uint64_t hint = 0u;
+        assert(ops->present(ops->context, &lay, 1u, false, &hint));
+        assert(gDpu9.planCacheHits == hits0 + 1u);
+        assert(ops->blank(ops->context, true));
+        assert(!gDpu9.canScanoutCache.valid);
+        ops->stop(ops->context);
+    }
+
+    std::printf("PASS: NuwaDpu9Backend host test (2-LM boot 1320x2934->1440x3200 preserve + NV12 split + UBWC 4.0 2-LM + 1-LM fallback + bk36 guard + linear PE_OVERRIDE + UBWC pre-mapped panel rect + EXT4 fix + Plan cache)\n");
     return 0;
 }

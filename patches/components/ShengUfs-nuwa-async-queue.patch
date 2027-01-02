@@ -19,7 +19,7 @@
  #include "SmmuTakeover.h"
  #include "WriteBooster.h"
  
-@@ -1203,6 +1204,89 @@
+@@ -1203,6 +1204,91 @@
    __atomic_fetch_add (&gWaitRange[ufsWaitRange (ns / 1000)], 1, __ATOMIC_RELAXED);
  }
  
@@ -37,6 +37,7 @@
 +static struct nuwa_ufs_pool gAsyncPool = {};
 +static volatile uint32_t gAsyncStarted = 0;
 +static volatile uint32_t gAsyncPendingEv = 0;
++static volatile uint32_t gAsyncWatchdogEv = 0;
 +static volatile uint32_t gAsyncCbEv = 0;
 +static IOLock *gAsyncCbLock = nullptr;
 +static struct nuwa_ufs_cb_ring gAsyncCbRing = {};
@@ -70,6 +71,7 @@
 +  uint64_t descOff;
 +  unsigned prds;
 +  unsigned retries;
++  uint8_t ocsRetries;
 +  uint64_t deadline;
 +};
 +
@@ -109,7 +111,7 @@
  static void hostInterrupt (void *)
  {
    if (read32 (gHost.hc, 0x20) & 1) {
-@@ -1211,7 +1293,14 @@
+@@ -1211,7 +1297,14 @@
    }
    __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
    __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
@@ -125,7 +127,7 @@
    const uint64_t now = done ? mach_absolute_time () : 0;
    while (done) {
      const unsigned entry = static_cast<unsigned> (__builtin_ctz (done));
-@@ -1884,7 +1970,11 @@
+@@ -1884,7 +1977,11 @@
          gHost.ready = false;
          return false;
        }
@@ -137,7 +139,7 @@
        hostConfigureAutoHibern8 ();
        hostConfigureWriteBooster ();
        return true;
-@@ -2175,11 +2265,12 @@
+@@ -2175,11 +2272,12 @@
  }
  
  static IOReturn hostDescIssue (const UfsSlot &slot, uint64_t lba, uint32_t blocks, IOMemoryDescriptor *desc,
@@ -152,7 +154,7 @@
    uint8_t *ucd = slot.ucd;
    const uint8_t tag = static_cast<uint8_t> (slot.entry);
    ucd[0] = 0x01;
-@@ -2200,9 +2291,14 @@
+@@ -2200,9 +2298,14 @@
    uint32_t *table = reinterpret_cast<uint32_t *> (ucd + kPrdtOffset);
    if (hostBuildPrdsFromDesc (desc, descOff, bytes, table) != prds) return kIOReturnBadArgument;
    const uint32_t dir = isWrite ? 1U : 2U;
@@ -168,7 +170,7 @@
    words[2] = 0x0fU;
    words[4] = static_cast<uint32_t> (slot.ucdPhys);
    words[5] = static_cast<uint32_t> (slot.ucdPhys >> 32);
-@@ -2210,13 +2302,15 @@
+@@ -2210,13 +2313,15 @@
    words[7] = prds | ((kPrdtOffset >> 2) << 16);
    if (!gListUncached && !gUfsCoherent) cacheCivac (slot.utrd, 32);
    cacheCivac (slot.ucd, kPrdtOffset + 16U * prds);
@@ -188,7 +190,7 @@
    *scsi = 0;
    return kIOReturnSuccess;
  }
-@@ -2258,7 +2352,7 @@
+@@ -2258,7 +2363,7 @@
      off += ch;
    }
    static constexpr unsigned kPipe = 16;
@@ -197,7 +199,7 @@
    uint32_t done = 0;
    int ok = 1;
    while (done < blocks && ok) {
-@@ -2312,6 +2406,421 @@
+@@ -2312,6 +2417,457 @@
    const int ok = storeDescIO (rel, blocks, desc, descOff, true, !cached);
    if (ok) __atomic_fetch_add (&gZcWrOps, 1, __ATOMIC_RELAXED);
    return ok;
@@ -223,7 +225,11 @@
 +static void asyncArmAfterDoorbellMask (uint32_t batchBits)
 +{
 +  if (!batchBits) return;
++  const uint32_t prevActive = __atomic_load_n (&gAsyncPool.active_async_mask, __ATOMIC_ACQUIRE);
 +  nuwa_ufs_pool_mark_async_active_mask (&gAsyncPool, batchBits);
++  if (prevActive == 0U) {
++    thread_wakeup ((event_t) (uintptr_t) &gAsyncWatchdogEv);
++  }
 +  const uint32_t elig = __atomic_load_n (&gAsyncPool.active_async_mask, __ATOMIC_ACQUIRE);
 +  __asm__ volatile ("dsb sy" ::: "memory");
 +  const uint32_t dbrAfter = read32 (gHost.hc, 0x58);
@@ -298,8 +304,9 @@
 +  }
 +}
 +
-+static void asyncProcessSlot (unsigned idx)
++static void asyncProcessSlot (unsigned idx, bool *outDeferred)
 +{
++  if (outDeferred) *outDeferred = false;
 +  if (idx >= kSlots || !__atomic_load_n (&gAsyncSlotActive[idx], __ATOMIC_ACQUIRE)) return;
 +  UfsAsyncSlot &as = gAsyncSlots[idx];
 +  if ((read32 (gHost.hc, 0x58) & as.hw.bit) != 0U) {
@@ -319,7 +326,7 @@
 +    ufsCoherentAcquire ();
 +  }
 +  uint32_t ocs = utrd[2] & 0xffU;
-+  for (unsigned spin = 0; ocs == 0x0fU && spin < 500U; ++spin) {
++  for (unsigned spin = 0; ocs == 0x0fU && spin < 16U; ++spin) {
 +    IODelay (1);
 +    if (gUfsCoherent) {
 +      ufsCoherentAcquire ();
@@ -336,10 +343,16 @@
 +      }
 +      return;
 +    }
-+    /* Doorbell cleared yet OCS is still 0x0f (invalid/in-flight); quarantine instead of freeing. */
++    if (as.ocsRetries < 32U) {
++      as.ocsRetries++;
++      if (outDeferred) *outDeferred = true;
++      return;
++    }
++    /* Doorbell cleared yet OCS is still 0x0f after ~500 us; quarantine instead of freeing. */
 +    asyncFinishSlot (idx, -ETIMEDOUT, false);
 +    return;
 +  }
++  as.ocsRetries = 0U;
 +  const uint8_t upiuType = rsp[0];
 +  const uint8_t upiuFlags = rsp[1];
 +  const uint8_t upiuLun = rsp[2];
@@ -385,8 +398,10 @@
 +static void asyncWorkerThread (void *, wait_result_t)
 +{
 +  thread_set_thread_name (current_thread (), "ufs-completion");
++  uint32_t deferred = 0U;
 +  for (;;) {
-+    uint32_t pending = nuwa_ufs_take_pending_async (&gAsyncPool);
++    uint32_t pending = nuwa_ufs_take_pending_async (&gAsyncPool) | deferred;
++    deferred = 0U;
 +    if (!pending) {
 +      assert_wait ((event_t) (uintptr_t) &gAsyncPendingEv, THREAD_UNINT);
 +      pending = nuwa_ufs_take_pending_async (&gAsyncPool);
@@ -399,7 +414,12 @@
 +    while (pending) {
 +      const unsigned idx = static_cast<unsigned> (__builtin_ctz (pending));
 +      pending &= pending - 1U;
-+      asyncProcessSlot (idx);
++      bool slotDeferred = false;
++      asyncProcessSlot (idx, &slotDeferred);
++      if (slotDeferred) deferred |= (1U << idx);
++    }
++    if (deferred) {
++      IODelay (10);
 +    }
 +  }
 +}
@@ -431,7 +451,25 @@
 +{
 +  thread_set_thread_name (current_thread (), "ufs-watchdog");
 +  for (;;) {
-+    IOSleep (500);
++    if (!gHost.ready || gHostPanic) {
++      IOSleep (500);
++      continue;
++    }
++    if (__atomic_load_n (&gAsyncPool.active_async_mask, __ATOMIC_ACQUIRE) == 0U) {
++      assert_wait ((event_t) (uintptr_t) &gAsyncWatchdogEv, THREAD_UNINT);
++      if (__atomic_load_n (&gAsyncPool.active_async_mask, __ATOMIC_ACQUIRE) == 0U) {
++        thread_block (THREAD_CONTINUE_NULL);
++      } else {
++        clear_wait (current_thread (), THREAD_AWAKENED);
++      }
++      continue;
++    }
++    assert_wait_timeout ((event_t) (uintptr_t) &gAsyncWatchdogEv, THREAD_UNINT, 500U, kMillisecondScale);
++    if (__atomic_load_n (&gAsyncPool.active_async_mask, __ATOMIC_ACQUIRE) == 0U) {
++      clear_wait (current_thread (), THREAD_AWAKENED);
++      continue;
++    }
++    thread_block (THREAD_CONTINUE_NULL);
 +    if (!gHost.ready || gHostPanic) continue;
 +    const uint32_t asyncElig = __atomic_load_n (&gAsyncPool.active_async_mask, __ATOMIC_ACQUIRE);
 +    __asm__ volatile ("dsb sy" ::: "memory");
@@ -619,7 +657,7 @@
  }
  
  extern "C" int native_ufs_store_sync (void)
-@@ -3380,7 +3845,7 @@
+@@ -3380,7 +3936,7 @@
    }
    snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
              "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
@@ -628,7 +666,7 @@
              count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
              __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
              static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
-@@ -3395,7 +3860,10 @@
+@@ -3395,7 +3951,10 @@
              __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
              __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
              __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED),

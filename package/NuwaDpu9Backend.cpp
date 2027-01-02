@@ -259,6 +259,17 @@ struct Dpu9State {
     uint32_t fullPrograms = 0u;
     uint32_t latches = 0u;
     uint32_t ubwcFlips = 0u;
+    uint32_t topoGen = 1u;
+    uint64_t planCacheHits = 0u;
+    struct CanScanoutCache {
+        bool valid = false;
+        uint32_t topoGen = 0u;
+        uint32_t layerCount = 0u;
+        native_dpu::FetchLayout layout{};
+        bool mrEligible[native_dpu::kMaxLayers]{};
+        native_dpu::LayerDesc mapped[native_dpu::kMaxLayers]{};
+        sm8550_dpu9::rm::Plan plan{};
+    } canScanoutCache{};
 };
 
 Dpu9State gDpu9;
@@ -728,6 +739,8 @@ static void dpu9Stop(void *ctx) {
     st->pendingFlushMask = 0u;
     st->liveSplit2Lm = false;
     st->preservedBoot2Lm = false;
+    st->canScanoutCache.valid = false;
+    ++st->topoGen;
     for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
     st->liveKeyCount = 0u;
     st->stagedKeyCount = 0u;
@@ -740,14 +753,31 @@ static void dpu9Stop(void *ctx) {
 }
 
 static bool dpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
-    auto *st = static_cast<const Dpu9State *>(ctx);
+    auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
-    if (st->liveSplit2Lm && isFullscreenLinearBgra(*st, layers, layerCount)) return true;
+    if (st->liveSplit2Lm && isFullscreenLinearBgra(*st, layers, layerCount)) {
+        st->canScanoutCache.valid = false;
+        return true;
+    }
     native_dpu::LayerDesc mapped[native_dpu::kMaxLayers]{};
     const uint32_t n = layerCount < native_dpu::kMaxLayers ? layerCount : native_dpu::kMaxLayers;
     mapLayersToPanel(*st, layers, n, mapped);
     sm8550_dpu9::rm::Plan plan{};
-    return validateAndPlan(*st, mapped, n, plan);
+    const bool ok = validateAndPlan(*st, mapped, n, plan);
+    if (ok) {
+        st->canScanoutCache.valid = true;
+        st->canScanoutCache.topoGen = st->topoGen;
+        st->canScanoutCache.layerCount = n;
+        st->canScanoutCache.layout = native_dpu::FetchLayout::fromLayers(layers, n);
+        for (uint32_t i = 0; i < native_dpu::kMaxLayers; ++i) {
+            st->canScanoutCache.mrEligible[i] = (i < n) ? layers[i].mrEligible : false;
+            st->canScanoutCache.mapped[i] = mapped[i];
+        }
+        st->canScanoutCache.plan = plan;
+    } else {
+        st->canScanoutCache.valid = false;
+    }
+    return ok;
 }
 
 static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
@@ -790,9 +820,32 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
     } else {
         native_dpu::LayerDesc mapped[native_dpu::kMaxLayers]{};
         const uint32_t n = layerCount < native_dpu::kMaxLayers ? layerCount : native_dpu::kMaxLayers;
-        mapLayersToPanel(*st, layers, n, mapped);
         sm8550_dpu9::rm::Plan plan{};
-        if (!validateAndPlan(*st, mapped, n, plan)) return false;
+        bool cacheHit = !st->blanked && st->canScanoutCache.valid &&
+                        st->canScanoutCache.topoGen == st->topoGen &&
+                        st->canScanoutCache.layerCount == n &&
+                        st->canScanoutCache.layout.matches(nextLayout);
+        if (cacheHit) {
+            for (uint32_t i = 0; i < n; ++i) {
+                if (st->canScanoutCache.mrEligible[i] != layers[i].mrEligible) {
+                    cacheHit = false;
+                    break;
+                }
+            }
+        }
+        if (cacheHit) {
+            for (uint32_t i = 0; i < n; ++i) {
+                mapped[i] = st->canScanoutCache.mapped[i];
+                mapped[i].iova = layers[i].iova;
+                mapped[i].stride = layers[i].stride;
+                mapped[i].surface = layers[i].surface;
+            }
+            plan = st->canScanoutCache.plan;
+            ++st->planCacheHits;
+        } else {
+            mapLayersToPanel(*st, layers, n, mapped);
+            if (!validateAndPlan(*st, mapped, n, plan)) return false;
+        }
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             programPipeFull(*st, a, mapped[a.layer]);
@@ -854,12 +907,16 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
         st->preservedBoot2Lm = false;
+        st->canScanoutCache.valid = false;
+        ++st->topoGen;
         for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
         st->liveKeyCount = 0u;
         st->stagedKeyCount = 0u;
     } else {
         st->blanked = false;
         st->hasLayout = false; // force full re-program on next present
+        st->canScanoutCache.valid = false;
+        ++st->topoGen;
     }
     return true;
 }

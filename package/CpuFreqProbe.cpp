@@ -69,6 +69,7 @@ extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_impo
 extern int armcpu_spi_park_to_boot(int park) __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t nuwa_sched_diag[6] __attribute__((weak_import));
+extern "C" uint32_t nuwa_sched_diag_sum(unsigned idx) __attribute__((weak_import));
 extern volatile uint64_t native_data_io_reads __attribute__((weak_import));
 extern volatile uint64_t native_data_io_read_bytes __attribute__((weak_import));
 
@@ -1624,7 +1625,9 @@ extern "C" void nuwa_cpufreq_pwr_snapshot(
     if (l3Mhz) *l3Mhz = __atomic_load_n(&gPwrL3CurMhz, __ATOMIC_RELAXED);
     if (schedDiag) {
         for (unsigned i = 0; i < 6; ++i)
-            schedDiag[i] = (&nuwa_sched_diag) ? __atomic_load_n(&nuwa_sched_diag[i], __ATOMIC_RELAXED) : 0u;
+            schedDiag[i] = (&nuwa_sched_diag_sum)
+                ? nuwa_sched_diag_sum(i)
+                : ((&nuwa_sched_diag) ? __atomic_load_n(&nuwa_sched_diag[i], __ATOMIC_RELAXED) : 0u);
     }
 }
 
