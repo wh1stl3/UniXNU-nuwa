@@ -2273,14 +2273,45 @@ extern volatile uint64_t native_legacy_last_display_wait;
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 void nuwa_trace_event_export(uint16_t cat, uint16_t op, uint32_t arg0, uint64_t arg1) __attribute__((weak_import));
 }
-uint64_t gpuBusyTicks() {
+static struct nuwa_gpu_hurry_ring gHurryRing = {};
+extern "C" void nuwa_gpu_hurry_publish_frame(uint64_t frame_id, uint64_t target_vblank_ns,
+                                             uint64_t fence_done_ns, uint64_t retire_ts_ns) {
+    const uint32_t wr = __atomic_load_n(&gHurryRing.wr, __ATOMIC_RELAXED);
+    const uint32_t rd = __atomic_load_n(&gHurryRing.rd, __ATOMIC_ACQUIRE);
+    if ((wr - rd) >= NUWA_GPU_HURRY_RING_CAP) {
+        return; /* Ring full; consumer will see frame_id gap and reset stale mask. */
+    }
+    struct nuwa_gpu_hurry_frame *slot = &gHurryRing.slots[wr & (NUWA_GPU_HURRY_RING_CAP - 1u)];
+    slot->frame_id = frame_id;
+    slot->target_vblank_ns = target_vblank_ns;
+    slot->fence_done_ns = fence_done_ns;
+    slot->retire_ts_ns = retire_ts_ns;
+    __atomic_store_n(&gHurryRing.wr, wr + 1u, __ATOMIC_RELEASE);
+}
+
+bool gpuBusyTicksChecked(uint64_t *out) {
     ShengGmuIo &io = gColdDevice.io;
     uint32_t hi = 0, lo = 0, hi2 = 0;
-    io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f845), &hi);
-    io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f844), &lo);
-    io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f845), &hi2);
-    if (hi2 != hi) io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f844), &lo);
-    return (uint64_t)hi2 << 32 | lo;
+    if (io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f845), &hi) != 0 ||
+        io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f844), &lo) != 0 ||
+        io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f845), &hi2) != 0) {
+        if (out) *out = 0ull;
+        return false;
+    }
+    if (hi2 != hi) {
+        if (io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f844), &lo) != 0) {
+            if (out) *out = 0ull;
+            return false;
+        }
+    }
+    if (out) *out = ((uint64_t)hi2 << 32) | lo;
+    return true;
+}
+
+uint64_t gpuBusyTicks() {
+    uint64_t v = 0ull;
+    (void)gpuBusyTicksChecked(&v);
+    return v;
 }
 bool gpuVote(unsigned level) {
     unsigned bw = 1;
@@ -2362,7 +2393,6 @@ void gpuDcvsThread(void *, wait_result_t) {
     const bool thermalCapEn = bootArg("gpu-dcvs-thermal", 1) != 0;
     const int hurrySpeedEn = bootArg("gpu-hurry-speed", 1) != 0 ? 1 : 0;
     NuwaGpuHurryState hurryState = {};
-    uint64_t lastFlipAbsForHurry = 0ull;
     uint64_t lightNs = 0ull;
     sheng_gpu_thermal_state gpuThermal = {};
     unsigned lastThermalCap = kGpuTop;
@@ -2431,14 +2461,49 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else {
             IOSleep(sleepMs);
         }
-        const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
-        if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
+        uint64_t busy = 0ull;
+        const bool busyOk = gpuBusyTicksChecked(&busy);
+        const uint64_t t = mach_absolute_time();
+        if (busyOk && tracePerf && !(++perfTick & 1)) gpuPerfTick(busy);
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(t - lastT, &ns);
-        uint64_t busyNs = (busy - lastBusy) * 625 / 12;   // 52.083 ns per XO tick
-        if (busyNs > ns) busyNs = ns;
-        lastBusy = busy; lastT = t;
+        uint64_t busyNs = 0ull;
+        const int busyReset = nuwa_gpu_busy_delta_ns(lastBusy, busy, busyOk ? 1 : 0, ns, &busyNs);
+        if (busyReset) {
+            if (busyOk) lastBusy = busy;
+            nuwa_gpu_win_reset(&gpuWin);
+        } else {
+            lastBusy = busy;
+        }
+        lastT = t;
         if (!ns) continue;
+        /* P0-1: handle idle->scroll transition & reset BEFORE inserting the new active sample. */
+        if (boostAbs && &nuwa_touch_scroll_seq) {
+            const uint32_t scrEv = __atomic_load_n(&nuwa_touch_scroll_seq, __ATOMIC_ACQUIRE);
+            if (scrEv != touches) {
+                touches = scrEv;
+                if (t >= touchEnd && idle) {
+                    nuwa_gpu_win_reset(&gpuWin);
+                }
+                if (dispOn && &nuwa_touch_scroll_heavy &&
+                    __atomic_load_n(&nuwa_touch_scroll_heavy, __ATOMIC_ACQUIRE) != 0u) {
+                    if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                    touchEnd = t + boostAbs;
+                }
+            }
+        } else if (boostAbs && &native_hid_input_events) {
+            const uint32_t hidEv = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];
+            if (hidEv != touches) {
+                touches = hidEv;
+                if (t >= touchEnd && idle) {
+                    nuwa_gpu_win_reset(&gpuWin);
+                }
+                if (dispOn) {
+                    if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                    touchEnd = t + boostAbs;
+                }
+            }
+        }
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
         __atomic_fetch_add(&gPwrGpuTotalNs, ns, __ATOMIC_RELAXED);
         __atomic_fetch_add(&gPwrGpuBusyNs, busyNs, __ATOMIC_RELAXED);
@@ -2494,26 +2559,24 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (&native_legacy_swapstat) {
             const uint32_t curFlips = native_legacy_swapstat[9];
             if (curFlips != prevFlips) {
-                const uint32_t deltaFlips = curFlips - prevFlips;
                 prevFlips = curFlips;
-                if (lastFlipAbsForHurry != 0ull && deltaFlips == 1u && t > lastFlipAbsForHurry) {
-                    uint64_t flipDtNs = 0ull, nowNsH = 0ull;
-                    absolutetime_to_nanoseconds(t - lastFlipAbsForHurry, &flipDtNs);
-                    absolutetime_to_nanoseconds(t, &nowNsH);
-                    if (flipDtNs >= NUWA_GPU_HURRY_MIN_MISS_DT_NS &&
-                        flipDtNs <= NUWA_GPU_HURRY_MAX_MISS_DT_NS &&
-                        dispWait && t >= dispWait) {
-                        uint64_t fenceAgeNs = 0ull;
-                        absolutetime_to_nanoseconds(t - dispWait, &fenceAgeNs);
-                        const uint64_t lateNs = fenceAgeNs > 8333333ull ? (fenceAgeNs - 8333333ull) : fenceAgeNs;
-                        (void)nuwa_gpu_hurry_observe(&hurryState, flipDtNs, lateNs, nowNsH, hurrySpeedEn);
-                    } else {
-                        (void)nuwa_gpu_hurry_observe(&hurryState, flipDtNs, 0ull, nowNsH, hurrySpeedEn);
-                    }
-                }
-                lastFlipAbsForHurry = t;
                 lastFlipAbs = t;
             }
+        }
+        /* P0-2: drain lockless per-frame retire/fence completion ring with strict same-frame attribution. */
+        if (!dispOn) {
+            nuwa_gpu_hurry_reset(&hurryState);
+            const uint32_t wrDrop = __atomic_load_n(&gHurryRing.wr, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gHurryRing.rd, wrDrop, __ATOMIC_RELEASE);
+        } else {
+            uint32_t rd = __atomic_load_n(&gHurryRing.rd, __ATOMIC_RELAXED);
+            const uint32_t wr = __atomic_load_n(&gHurryRing.wr, __ATOMIC_ACQUIRE);
+            while (rd != wr) {
+                const struct nuwa_gpu_hurry_frame f = gHurryRing.slots[rd & (NUWA_GPU_HURRY_RING_CAP - 1u)];
+                (void)nuwa_gpu_hurry_observe_frame(&hurryState, &f, hurrySpeedEn);
+                rd++;
+            }
+            __atomic_store_n(&gHurryRing.rd, rd, __ATOMIC_RELEASE);
         }
         uint64_t flipAgeNs = UINT64_MAX;
         if (lastFlipAbs && t >= lastFlipAbs) absolutetime_to_nanoseconds(t - lastFlipAbs, &flipAgeNs);
@@ -2525,34 +2588,6 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t quiet = 0;
         if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);
         if (active || lightActive) idleSince = t;
-        if (boostAbs && &nuwa_touch_scroll_seq) {
-            const uint32_t scrEv = __atomic_load_n(&nuwa_touch_scroll_seq, __ATOMIC_ACQUIRE);
-            if (scrEv != touches) {
-                touches = scrEv;
-                /* HyperOS OS4.0.2.0: short taps and light scroll NEVER boost GPU OPP;
-                 * heavy fast swipe keeps GPU active across iOS blur animations (Today View / App Library). */
-                if (t >= touchEnd && idle) {
-                    nuwa_gpu_win_reset(&gpuWin);
-                }
-                if (dispOn && &nuwa_touch_scroll_heavy &&
-                    __atomic_load_n(&nuwa_touch_scroll_heavy, __ATOMIC_ACQUIRE) != 0u) {
-                    if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-                    touchEnd = t + boostAbs;
-                }
-            }
-        } else if (boostAbs && &native_hid_input_events) {
-            const uint32_t hidEv = native_hid_input_events[4] + native_hid_input_events[5] + native_hid_input_events[6];
-            if (hidEv != touches) {
-                touches = hidEv;
-                if (t >= touchEnd && idle) {
-                    nuwa_gpu_win_reset(&gpuWin);
-                }
-                if (dispOn) {
-                    if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-                    touchEnd = t + boostAbs;
-                }
-            }
-        }
         {
             static uint32_t lastThermSampleCount = 0u;
             ShengThermalBoostSnapshot tsnap = {};
@@ -2597,7 +2632,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         const uint64_t wiOvrUntil = (&nuwa_wi_overrun_until_ns)
             ? __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_ACQUIRE) : 0ULL;
-        const bool hurryActive = nuwa_gpu_hurry_is_active(&hurryState, nowNsDcvs, slewThermLevel, hurrySpeedEn) != 0;
+        const bool hurryInteractive = dispOn && (t < touchEnd || bestDispAgeNs <= 500000000ULL);
+        const bool hurryActive = nuwa_gpu_hurry_is_active_ex(&hurryState, nowNsDcvs, slewThermLevel,
+                                                             hurrySpeedEn, hurryInteractive ? 1 : 0) != 0;
         const bool wiOverrunActive = dispOn && (((wiOvrUntil != 0ULL) && (nowNsDcvs < wiOvrUntil)) || hurryActive);
         const sheng_gpu_dcvs_decision dec = sheng_gpu_dcvs_decide(
             kGpuMHz, kGpuTop, cur, floor, activeFloor, thermalCap, down, hold,

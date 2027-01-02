@@ -208,4 +208,5 @@ run_c_test test_nuwa_cpu_gpu_wait_host tests/test_nuwa_cpu_gpu_wait_host.c
 run_c_test test_nuwa_wave9_batch_a_host tests/test_nuwa_wave9_batch_a_host.c
 run_c_test test_nuwa_wave10_batch_b_host tests/test_nuwa_wave10_batch_b_host.c
 run_c_test test_nuwa_wave11_batch_c_host tests/test_nuwa_wave11_batch_c_host.c
+run_c_test test_nuwa_wave12_batch_a_host tests/test_nuwa_wave12_batch_a_host.c
 echo "HOST_C_TESTS_OK pass=${PASS_COUNT} skip=${SKIP_COUNT} total=$((PASS_COUNT + SKIP_COUNT))"

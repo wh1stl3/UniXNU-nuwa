@@ -229,7 +229,34 @@ def patch_nuwa_gop_m6_pacing(src: Path) -> None:
         (
             '    bool gopSurfaceFence=false,gopDirectPipeline=false,gopFenceIrq=false,gopTimedPresent=false,timedKickDeferred=false;',
             '    bool gopSurfaceFence=false,gopDirectPipeline=false,gopFenceIrq=false,gopTimedPresent=false,timedKickDeferred=false;\n'
-            '    bool gopFenceMissedGlobal=false;',
+            '    bool gopFenceMissedGlobal=false;\n'
+            '    const void *hurryFenceReq=nullptr;\n'
+            '    uint64_t hurryFenceDoneAbs=0,hurryLastRetireAbs=0,hurryFrameSeq=0;',
+        ),
+        (
+            '            fenceFor=nullptr;return true;',
+            '            if(lastFenceWaitUs>0){hurryFenceReq=request;hurryFenceDoneAbs=mach_absolute_time();}\n'
+            '            else{hurryFenceReq=nullptr;hurryFenceDoneAbs=0;}\n'
+            '            fenceFor=nullptr;return true;',
+        ),
+        (
+            '        native_legacy_retirement_observed(this);',
+            '        if(&nuwa_gpu_hurry_publish_frame){\n'
+            '            const uint64_t rAbs=confirmedTime?confirmedTime:mach_absolute_time();\n'
+            '            uint64_t rNs=0,pNs=0,fNs=0;\n'
+            '            absolutetime_to_nanoseconds(rAbs,&rNs);\n'
+            '            if(hurryLastRetireAbs)absolutetime_to_nanoseconds(hurryLastRetireAbs,&pNs);\n'
+            '            const uint64_t tVbNs=pNs?(pNs+8264462ull):rNs;\n'
+            '            if(hurryFenceReq==request && hurryFenceDoneAbs)absolutetime_to_nanoseconds(hurryFenceDoneAbs,&fNs);\n'
+            '            nuwa_gpu_hurry_publish_frame(++hurryFrameSeq,tVbNs,fNs,rNs);\n'
+            '            hurryFenceReq=nullptr;hurryFenceDoneAbs=0;hurryLastRetireAbs=rAbs;\n'
+            '        }\n'
+            '        native_legacy_retirement_observed(this);',
+        ),
+        (
+            'extern "C" void nuwa_trace_event_export(uint16_t,uint16_t,uint32_t,uint64_t) __attribute__((weak_import));',
+            'extern "C" void nuwa_trace_event_export(uint16_t,uint16_t,uint32_t,uint64_t) __attribute__((weak_import));\n'
+            'extern "C" void nuwa_gpu_hurry_publish_frame(uint64_t,uint64_t,uint64_t,uint64_t) __attribute__((weak_import));',
         ),
         (
             '        if(gopVsyncPll)vsyncPllAnchor=now;\n'

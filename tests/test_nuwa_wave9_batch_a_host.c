@@ -54,8 +54,8 @@ static void test_gpu_time_window(void) {
     assert(peak == spike_peak);
     assert(any == 0); /* > 48 ms since active sample */
 
-    /* Push past 256 ms hold -> spike expires. */
-    for (int i = 0; i < 50; ++i) {
+    /* Push past 48 ms integration tail + 256 ms peak hold (90 x 4 ms = 360 ms > 304 ms) -> peak expires. */
+    for (int i = 0; i < 70; ++i) {
         t += 4000000ULL;
         nuwa_gpu_win_push(&w, t, 4000000ULL, 0ULL, 220u, 0, &sb, &sn, &need, &peak, &any);
     }

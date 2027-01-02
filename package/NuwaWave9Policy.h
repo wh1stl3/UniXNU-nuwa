@@ -55,16 +55,18 @@ static inline int nuwa_cpufreq_gov_should_wake_boost(
 }
 
 /* ---------------- #3 GPU DCVS real-time window ---------------- */
-#define NUWA_GPU_WIN_CAP          32u
+#define NUWA_GPU_WIN_CAP         128u   /* 128 x 2 ms = 256 ms true coverage even at 2 ms cadence */
+#define NUWA_GPU_PEAK_CAP        128u   /* Time-evicted monotonic decreasing peak deque */
 #define NUWA_GPU_INT_WINDOW_NS    48000000ULL   /* 48 ms integration window */
 #define NUWA_GPU_PEAK_HOLD_NS    256000000ULL   /* 256 ms peak hold */
 #define NUWA_GPU_SLEEP_RESET_NS  100000000ULL   /* >= 100 ms gap resets stale history */
 
 struct nuwa_gpu_win_sample {
-    uint64_t ts_ns;
+    uint64_t start_ns;
+    uint64_t end_ns;
     uint64_t dt_ns;
     uint64_t busy_ns;
-    uint64_t work;
+    uint32_t mhz;
     uint8_t  active;
 };
 
@@ -75,10 +77,10 @@ struct nuwa_gpu_peak_sample {
 
 struct nuwa_gpu_time_window {
     struct nuwa_gpu_win_sample  samples[NUWA_GPU_WIN_CAP];
-    struct nuwa_gpu_peak_sample peaks[NUWA_GPU_WIN_CAP];
+    struct nuwa_gpu_peak_sample peaks[NUWA_GPU_PEAK_CAP];
     uint32_t sample_head;
     uint32_t sample_count;
-    uint32_t peak_head;
+    uint32_t peak_head;  /* deque front (oldest / maximum) */
     uint32_t peak_count;
     uint64_t last_ns;
 };
@@ -90,6 +92,32 @@ static inline void nuwa_gpu_win_reset(struct nuwa_gpu_time_window *w) {
     w->peak_head = 0u;
     w->peak_count = 0u;
     w->last_ns = 0ULL;
+}
+
+/* Validates GPU busy counter delta (52.083 ns per XO tick = *625/12).
+ * Returns 1 if baseline must be reset (read failure, counter wrap/regression, or anomalous span). */
+static inline int nuwa_gpu_busy_delta_ns(
+    uint64_t prev_ticks,
+    uint64_t cur_ticks,
+    int read_ok,
+    uint64_t dt_ns,
+    uint64_t *out_busy_ns)
+{
+    if (!read_ok || cur_ticks < prev_ticks || dt_ns == 0ULL || dt_ns >= NUWA_GPU_SLEEP_RESET_NS) {
+        if (out_busy_ns) *out_busy_ns = 0ULL;
+        return 1;
+    }
+    const uint64_t d_ticks = cur_ticks - prev_ticks;
+    const __uint128_t raw_ns = ((__uint128_t)d_ticks * 625u) / 12u;
+    /* Any raw delta > 2x elapsed wall time indicates counter glitch/reset; re-baseline cleanly. */
+    if (raw_ns > ((__uint128_t)dt_ns * 2u)) {
+        if (out_busy_ns) *out_busy_ns = 0ULL;
+        return 1;
+    }
+    uint64_t busy_ns = (uint64_t)raw_ns;
+    if (busy_ns > dt_ns) busy_ns = dt_ns;
+    if (out_busy_ns) *out_busy_ns = busy_ns;
+    return 0;
 }
 
 static inline void nuwa_gpu_win_push(
@@ -111,54 +139,73 @@ static inline void nuwa_gpu_win_push(
     }
     w->last_ns = now_ns;
 
-    /* Clamp idle->active poll interval so a 48 ms sleep does not dilute first-frame busy %. */
-    uint64_t eff_ns = dt_ns;
-    if (eff_ns > 16000000ULL && active) {
-        eff_ns = (busy_ns > 16000000ULL) ? busy_ns : 16000000ULL;
-    }
-    if (eff_ns == 0ULL) eff_ns = 1ULL;
+    if (dt_ns == 0ULL) dt_ns = 1ULL;
+    if (busy_ns > dt_ns) busy_ns = dt_ns;
+    const uint64_t start_ns = (now_ns > dt_ns) ? (now_ns - dt_ns) : 0ULL;
 
     struct nuwa_gpu_win_sample *s = &w->samples[w->sample_head];
-    s->ts_ns = now_ns;
-    s->dt_ns = eff_ns;
+    s->start_ns = start_ns;
+    s->end_ns = now_ns;
+    s->dt_ns = dt_ns;
     s->busy_ns = busy_ns;
-    s->work = busy_ns * (uint64_t)mhz;
+    s->mhz = mhz;
     s->active = active ? 1u : 0u;
     w->sample_head = (w->sample_head + 1u) % NUWA_GPU_WIN_CAP;
     if (w->sample_count < NUWA_GPU_WIN_CAP) w->sample_count++;
 
+    /* Boundary-clipped 48 ms integration window using 128-bit proportional overlap. */
+    const uint64_t win_start = (now_ns > NUWA_GPU_INT_WINDOW_NS) ? (now_ns - NUWA_GPU_INT_WINDOW_NS) : 0ULL;
     uint64_t sum_busy = 0ULL, sum_ns = 0ULL, sum_work = 0ULL;
     int any_active = 0;
     for (uint32_t i = 0u; i < w->sample_count; ++i) {
         const struct nuwa_gpu_win_sample *e = &w->samples[i];
-        if (now_ns >= e->ts_ns && (now_ns - e->ts_ns) <= NUWA_GPU_INT_WINDOW_NS) {
-            sum_busy += e->busy_ns;
-            sum_ns += e->dt_ns;
-            sum_work += e->work;
-            if (e->active) any_active = 1;
-        }
+        if (e->end_ns <= win_start || e->start_ns >= now_ns) continue;
+        const uint64_t ov_start = (e->start_ns > win_start) ? e->start_ns : win_start;
+        const uint64_t ov_end = (e->end_ns < now_ns) ? e->end_ns : now_ns;
+        if (ov_end <= ov_start) continue;
+        const uint64_t ov_ns = ov_end - ov_start;
+        const uint64_t ov_busy = (ov_ns >= e->dt_ns)
+            ? e->busy_ns
+            : (uint64_t)(((__uint128_t)e->busy_ns * ov_ns) / e->dt_ns);
+        sum_busy += ov_busy;
+        sum_ns += ov_ns;
+        sum_work += ov_busy * (uint64_t)e->mhz;
+        if (e->active) any_active = 1;
     }
     if (sum_ns == 0ULL) {
-        sum_ns = eff_ns;
+        sum_ns = dt_ns;
         sum_busy = busy_ns;
         sum_work = busy_ns * (uint64_t)mhz;
         any_active = active ? 1 : 0;
     }
     const uint64_t need = (sum_work * 2ULL) / sum_ns;
 
-    struct nuwa_gpu_peak_sample *p = &w->peaks[w->peak_head];
-    p->ts_ns = now_ns;
-    p->need = need;
-    w->peak_head = (w->peak_head + 1u) % NUWA_GPU_WIN_CAP;
-    if (w->peak_count < NUWA_GPU_WIN_CAP) w->peak_count++;
-
-    uint64_t peak = 0ULL;
-    for (uint32_t i = 0u; i < w->peak_count; ++i) {
-        const struct nuwa_gpu_peak_sample *e = &w->peaks[i];
-        if (now_ns >= e->ts_ns && (now_ns - e->ts_ns) <= NUWA_GPU_PEAK_HOLD_NS) {
-            if (e->need > peak) peak = e->need;
+    /* Evict expired peaks from front of monotonic deque. */
+    while (w->peak_count > 0u) {
+        const struct nuwa_gpu_peak_sample *front = &w->peaks[w->peak_head];
+        if (now_ns >= front->ts_ns && (now_ns - front->ts_ns) <= NUWA_GPU_PEAK_HOLD_NS) {
+            break;
+        }
+        w->peak_head = (w->peak_head + 1u) % NUWA_GPU_PEAK_CAP;
+        w->peak_count--;
+    }
+    /* Pop smaller/equal older entries from back to keep deque strictly decreasing. */
+    while (w->peak_count > 0u) {
+        const uint32_t tail = (w->peak_head + w->peak_count - 1u) % NUWA_GPU_PEAK_CAP;
+        if (w->peaks[tail].need <= need) {
+            w->peak_count--;
+        } else {
+            break;
         }
     }
+    if (w->peak_count < NUWA_GPU_PEAK_CAP) {
+        const uint32_t ins = (w->peak_head + w->peak_count) % NUWA_GPU_PEAK_CAP;
+        w->peaks[ins].ts_ns = now_ns;
+        w->peaks[ins].need = need;
+        w->peak_count++;
+    }
+
+    uint64_t peak = (w->peak_count > 0u) ? w->peaks[w->peak_head].need : need;
     if (peak < need) peak = need;
 
     if (out_sum_busy)   *out_sum_busy = sum_busy;

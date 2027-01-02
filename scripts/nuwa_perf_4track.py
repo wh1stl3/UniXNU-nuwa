@@ -13,6 +13,7 @@ Improvements over legacy capture_4track_trace.py:
 """
 import argparse
 import json
+import math
 import sys
 import time
 from collections import Counter
@@ -133,9 +134,10 @@ def dump_trace(sp, out_path: Path | None) -> dict:
     return doc
 
 
-def summarize_deltas(dts_ms: list[float]) -> dict:
+def summarize_deltas(dts_ms: list[float], long_stalls_ms: list[float] | None = None) -> dict:
+    stalls = [x for x in (long_stalls_ms or []) if x > 150.0]
     if not dts_ms:
-        return {"n": 0}
+        return {"n": 0, "long_stalls": len(stalls), "long_stall_max_ms": round(max(stalls), 2) if stalls else 0.0}
     s = sorted(dts_ms)
     n = len(s)
     avg_ms = sum(s) / n
@@ -144,7 +146,10 @@ def summarize_deltas(dts_ms: list[float]) -> dict:
     p95 = s[min(n - 1, int(n * 0.95))]
     p99 = s[min(n - 1, int(n * 0.99))]
     mx = s[-1]
-    low1_fps = 1000.0 / p99 if p99 > 0 else 0.0
+    p99_fps = 1000.0 / p99 if p99 > 0 else 0.0
+    k = max(1, math.ceil(n * 0.01))
+    low1_ms = sum(s[-k:]) / k
+    low1_fps = 1000.0 * k / sum(s[-k:]) if sum(s[-k:]) > 0 else 0.0
     b1x = sum(1 for x in s if x <= 9.5)
     b2x = sum(1 for x in s if 9.5 < x <= 18.0)
     b3x = sum(1 for x in s if x > 18.0)
@@ -155,6 +160,8 @@ def summarize_deltas(dts_ms: list[float]) -> dict:
         "p50_ms": round(p50, 2),
         "p95_ms": round(p95, 2),
         "p99_ms": round(p99, 2),
+        "p99_fps": round(p99_fps, 2),
+        "low1_ms": round(low1_ms, 2),
         "low1_fps": round(low1_fps, 2),
         "max_ms": round(mx, 2),
         "b1x": b1x,
@@ -163,16 +170,19 @@ def summarize_deltas(dts_ms: list[float]) -> dict:
         "pct_1x": round(b1x * 100.0 / n, 1),
         "pct_2x": round(b2x * 100.0 / n, 1),
         "pct_3x": round(b3x * 100.0 / n, 1),
+        "long_stalls": len(stalls),
+        "long_stall_max_ms": round(max(stalls), 2) if stalls else 0.0,
     }
 
 
 def fmt_stats(label: str, st: dict) -> str:
     if st.get("n", 0) == 0:
-        return f"  {label}: NO FRAMES"
+        return f"  {label}: NO FRAMES (stalls>150ms={st.get('long_stalls', 0)})"
     return (
         f"  {label}: n={st['n']} avg={st['avg_fps']:.2f}fps ({st['avg_ms']:.2f}ms) "
-        f"p50={st['p50_ms']:.2f}ms p95={st['p95_ms']:.2f}ms p99={st['p99_ms']:.2f}ms "
-        f"1%low={st['low1_fps']:.2f}fps max={st['max_ms']:.2f}ms | "
+        f"p50={st['p50_ms']:.2f}ms p95={st['p95_ms']:.2f}ms p99={st['p99_ms']:.2f}ms ({st['p99_fps']:.2f}fps) "
+        f"1%low={st['low1_fps']:.2f}fps ({st['low1_ms']:.2f}ms) max={st['max_ms']:.2f}ms "
+        f"stalls>150ms={st.get('long_stalls', 0)} | "
         f"1x={st['b1x']}({st['pct_1x']}%) 2x={st['b2x']}({st['pct_2x']}%) >=3x={st['b3x']}({st['pct_3x']}%)"
     )
 
@@ -181,50 +191,74 @@ def segment_gestures(evs: list[dict], gap_ms: float = 200.0, tail_ms: float = 55
     touches = sorted(e["ts"] for e in evs if e["cat"] == "touch")
     if not touches:
         return []
-    segs = []
+    raw = []
     start = prev = touches[0]
     for t in touches[1:]:
         if (t - prev) / 1000.0 > gap_ms:
-            segs.append((start, prev + tail_ms * 1000.0))
+            raw.append((start, prev + tail_ms * 1000.0))
             start = t
         prev = t
-    segs.append((start, prev + tail_ms * 1000.0))
+    raw.append((start, prev + tail_ms * 1000.0))
+    # Prevent adjacent gesture tail windows from overlapping and double-counting frames.
+    segs = []
+    for idx, (s, e) in enumerate(raw):
+        if idx + 1 < len(raw):
+            next_s = raw[idx + 1][0]
+            if e >= next_s:
+                e = max(s, next_s - 1.0)
+        segs.append((s, e))
     return segs
+
+
+def _split_deltas(ts_list: list[float]) -> tuple[list[float], list[float]]:
+    dts = []
+    stalls = []
+    for i in range(1, len(ts_list)):
+        dt = (ts_list[i] - ts_list[i - 1]) / 1000.0
+        if dt <= 150.0:
+            dts.append(dt)
+        else:
+            stalls.append(dt)
+    return dts, stalls
 
 
 def analyze_trace(label: str, doc: dict, seg_gap_ms: float = 200.0, tail_ms: float = 550.0) -> dict:
     evs = doc["traceEvents"]
     cats = Counter(e["cat"] for e in evs)
-    # Only dpu_op1 (retireSwap) marks completed frames; dpu_op3/op4 are auxiliary markers.
-    dpu = sorted(
-        e["ts"] for e in evs
-        if e["cat"] == "dpu" and e.get("name", "dpu_op1") in ("dpu_op1", "dpu")
-    )
-    if not dpu:
-        dpu = sorted(e["ts"] for e in evs if e["cat"] == "dpu")
-    all_dts = [(dpu[i] - dpu[i - 1]) / 1000.0 for i in range(1, len(dpu)) if (dpu[i] - dpu[i - 1]) / 1000.0 <= 150.0]
+    # Strictly use confirmed retireSwap events (dpu_op1 / legacy dpu); exclude auxiliary op2/op3/op4 markers.
+    dpu_aux = sorted((e["ts"], e.get("name", "dpu_op1"), e.get("args", {})) for e in evs if e["cat"] == "dpu")
+    dpu_val = [x for x in dpu_aux if "op2" in x[1]]
+    dpu_flip = [x for x in dpu_aux if "op3" in x[1]]
+    dpu_vb = [x for x in dpu_aux if "op4" in x[1]]
+    dpu_ret = [x for x in dpu_aux if ("op1" in x[1]) or (x[1] == "dpu")]
+    dpu = [x[0] for x in dpu_ret]
+    all_dts, all_stalls = _split_deltas(dpu)
 
     segs = segment_gestures(evs, gap_ms=seg_gap_ms, tail_ms=tail_ms)
     first_dts: list[float] = []
+    first_stalls: list[float] = []
     repeat_dts: list[float] = []
+    repeat_stalls: list[float] = []
     per_seg = []
     for idx, (s, e) in enumerate(segs):
         sd = [t for t in dpu if s <= t <= e]
-        deltas = [(sd[i] - sd[i - 1]) / 1000.0 for i in range(1, len(sd)) if (sd[i] - sd[i - 1]) / 1000.0 <= 150.0]
-        per_seg.append((idx + 1, summarize_deltas(deltas)))
+        deltas, stalls = _split_deltas(sd)
+        per_seg.append((idx + 1, summarize_deltas(deltas, stalls)))
         if idx == 0:
             first_dts.extend(deltas)
+            first_stalls.extend(stalls)
         else:
             repeat_dts.extend(deltas)
+            repeat_stalls.extend(stalls)
 
     res = {
         "label": label,
         "events": len(evs),
         "cats": dict(cats),
         "segments": len(segs),
-        "all": summarize_deltas(all_dts),
-        "first": summarize_deltas(first_dts),
-        "repeat": summarize_deltas(repeat_dts),
+        "all": summarize_deltas(all_dts, all_stalls),
+        "first": summarize_deltas(first_dts, first_stalls),
+        "repeat": summarize_deltas(repeat_dts, repeat_stalls),
     }
     print(f"=== {label} (events={len(evs)}, cats={dict(cats)}, segments={len(segs)}) ===")
     print(fmt_stats("ALL   ", res["all"]))
@@ -232,32 +266,10 @@ def analyze_trace(label: str, doc: dict, seg_gap_ms: float = 200.0, tail_ms: flo
     print(fmt_stats("REPEAT", res["repeat"]))
     for idx, st in per_seg:
         if st["n"] > 0:
-            print(f"    seg#{idx}: n={st['n']} avg={st['avg_fps']:.1f}fps p50={st['p50_ms']:.2f}ms max={st['max_ms']:.2f}ms 1x={st['pct_1x']}% 2x={st['pct_2x']}% >=3x={st['pct_3x']}%")
+            print(f"    seg#{idx}: n={st['n']} avg={st['avg_fps']:.1f}fps p50={st['p50_ms']:.2f}ms p99={st['p99_ms']:.2f}ms 1%low={st['low1_fps']:.1f}fps max={st['max_ms']:.2f}ms stalls={st['long_stalls']} 1x={st['pct_1x']}% 2x={st['pct_2x']}% >=3x={st['pct_3x']}%")
     # Correlate 2x/3x long frames with gesture phase, cadence spacing, DPU ops, and cpu_dvfs/gpu
     gpu_evs = sorted((e["ts"], e.get("name", ""), e.get("args", {})) for e in evs if e["cat"] == "gpu")
     dvfs_evs = sorted((e["ts"], e.get("name", ""), e.get("args", {})) for e in evs if e["cat"] == "cpu_dvfs")
-    dpu_aux = sorted((e["ts"], e.get("name", ""), e.get("args", {})) for e in evs if e["cat"] == "dpu")
-    dpu_val = [x for x in dpu_aux if "op2" in x[1]]
-    dpu_flip = [x for x in dpu_aux if "op3" in x[1]]
-    dpu_vb = [x for x in dpu_aux if "op4" in x[1]]
-    dpu_ret = [x for x in dpu_aux if ("op1" in x[1]) or (not ("op2" in x[1] or "op3" in x[1] or "op4" in x[1]))]
-    if dpu_val or dpu_flip or dpu_vb:
-        dpu = [x[0] for x in dpu_ret]
-        all_dts = [(dpu[i] - dpu[i - 1]) / 1000.0 for i in range(1, len(dpu)) if (dpu[i] - dpu[i - 1]) / 1000.0 <= 150.0]
-        res["all"] = summarize_deltas(all_dts)
-        first_dts = []
-        repeat_dts = []
-        per_seg = []
-        for idx, (s, e) in enumerate(segs):
-            sd = [t for t in dpu if s <= t <= e]
-            deltas = [(sd[i] - sd[i - 1]) / 1000.0 for i in range(1, len(sd)) if (sd[i] - sd[i - 1]) / 1000.0 <= 150.0]
-            per_seg.append((idx + 1, summarize_deltas(deltas)))
-            if idx == 0:
-                first_dts.extend(deltas)
-            else:
-                repeat_dts.extend(deltas)
-        res["first"] = summarize_deltas(first_dts)
-        res["repeat"] = summarize_deltas(repeat_dts)
 
     # Touch segment bounds (first_touch, last_touch) for phase classification
     touch_ts = sorted(e["ts"] for e in evs if e["cat"] == "touch")
