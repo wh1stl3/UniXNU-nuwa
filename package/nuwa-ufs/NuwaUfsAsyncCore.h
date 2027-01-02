@@ -311,14 +311,21 @@ static inline void nuwa_ufs_pool_quarantine_slot(struct nuwa_ufs_pool *p, int sl
 	}
 }
 
-static inline void nuwa_ufs_pool_mark_async_active(struct nuwa_ufs_pool *p, int slot) {
-	if (!p || slot < 0 || (uint32_t)slot >= 32u) return;
-	__atomic_fetch_or(&p->active_async_mask, 1u << (uint32_t)slot, __ATOMIC_RELEASE);
+#define NUWA_UFS_OCS_BUDGET_US 500ULL
+
+static inline uint32_t nuwa_ufs_pool_mark_async_active(struct nuwa_ufs_pool *p, int slot) {
+	if (!p || slot < 0 || (uint32_t)slot >= 32u) return 0u;
+	return __atomic_fetch_or(&p->active_async_mask, 1u << (uint32_t)slot, __ATOMIC_ACQ_REL);
 }
 
-static inline void nuwa_ufs_pool_mark_async_active_mask(struct nuwa_ufs_pool *p, uint32_t mask) {
-	if (!p || mask == 0u) return;
-	__atomic_fetch_or(&p->active_async_mask, mask, __ATOMIC_RELEASE);
+static inline uint32_t nuwa_ufs_pool_mark_async_active_mask(struct nuwa_ufs_pool *p, uint32_t mask) {
+	if (!p || mask == 0u) return 0u;
+	return __atomic_fetch_or(&p->active_async_mask, mask, __ATOMIC_ACQ_REL);
+}
+
+static inline int nuwa_ufs_ocs_elapsed_expired(uint64_t start_us, uint64_t now_us, uint64_t budget_us) {
+	if (start_us == 0ULL || now_us < start_us) return 0;
+	return ((now_us - start_us) >= budget_us) ? 1 : 0;
 }
 
 // ISR/watchdog helper: only considers bits present in `eligible_mask` (snapshotted BEFORE reading

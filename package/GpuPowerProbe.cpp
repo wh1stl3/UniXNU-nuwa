@@ -422,6 +422,7 @@ bool gmuSetOobGpuSet() {
     gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, SHENG_GMU_OOB_GPU_SET_REQ);
     ifpcBarrier(nullptr);
     bool acked = false;
+    struct nuwa_hfi_backoff_ctx bctx = {0u};
     for (unsigned i = 0; i < 150u; ++i) {
         uint32_t info = 0;
         if (!gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info) &&
@@ -429,7 +430,7 @@ bool gmuSetOobGpuSet() {
             acked = true;
             break;
         }
-        IODelay(nuwa_hfi_backoff_us(i));
+        IODelay(nuwa_hfi_backoff_next_us(&bctx));
     }
     gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kG2hClr, SHENG_GMU_OOB_GPU_SET_ACK);
     ifpcBarrier(nullptr);
@@ -445,6 +446,7 @@ bool ifpcCanSleep() {
 }
 uint32_t ifpcIrqDisable(void *) { return ml_set_interrupts_enabled(FALSE) ? 1u : 0u; }
 void ifpcIrqRestore(void *, uint32_t state) { (void)ml_set_interrupts_enabled(state != 0u ? TRUE : FALSE); }
+static struct nuwa_ifpc_oob_owner gIfpcOobOwner = {};
 int ifpcOobAcquire(void *, int *didSetOob) {
     if (didSetOob) *didSetOob = 0;
     if (!ifpcCanSleep() || !gIfpc.lock) return -1;
@@ -453,10 +455,17 @@ int ifpcOobAcquire(void *, int *didSetOob) {
         __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) == 0u) {
         return 0;
     }
+    if (!nuwa_ifpc_oob_acquire_need_hw(&gIfpcOobOwner)) {
+        if (didSetOob) *didSetOob = 1;
+        return 0;
+    }
     if (!gmuSetOobGpuSet()) {
+        gIfpcOobOwner.refs = 0u;
+        gIfpcOobOwner.hw_held = 0u;
         IOLockUnlock(gIfpc.lock);
         return -2;
     }
+    gIfpcOobOwner.hw_held = 1u;
     (void)sheng_gpu_ifpc_irq_poll_fence(&kIfpcOps, nullptr);
     gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
     ifpcBarrier(nullptr);
@@ -464,7 +473,9 @@ int ifpcOobAcquire(void *, int *didSetOob) {
     return 0;
 }
 void ifpcOobRelease(void *, int didSetOob) {
-    if (didSetOob) gmuClearOobGpuSet();
+    if (didSetOob && nuwa_ifpc_oob_release_need_hw(&gIfpcOobOwner)) {
+        gmuClearOobGpuSet();
+    }
     if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
 }
 __attribute__((noinline)) int ifpcKeepaliveAcquire() {

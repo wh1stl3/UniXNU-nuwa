@@ -2055,8 +2055,10 @@ static void audioDirectionLocked(uint32_t selector, uint32_t &active) {
 }
 extern "C" void nuwa_audio_ioa2_wake(void) {
     if (!gAudio.lock) return;
+    IOLockLock(gAudio.lock);
     __atomic_fetch_add(&gAudio.reqSeq, 1u, __ATOMIC_ACQ_REL);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    IOLockUnlock(gAudio.lock);
 }
 extern "C" int sheng_audio_request(uint32_t selector, uint32_t *active) {
     if (selector > ShengAudioStopInput || !__atomic_load_n(&gAudio.sharedReady, __ATOMIC_ACQUIRE)) return -1;

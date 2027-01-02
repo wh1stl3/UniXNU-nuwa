@@ -25,6 +25,44 @@ static inline uint32_t nuwa_hfi_backoff_us(uint32_t attempt) {
     return NUWA_HFI_BACKOFF_TAIL_US;
 }
 
+/* Per-transaction HFI/OOB backoff context (P1-6: eliminates shared cross-tx attempt state). */
+struct nuwa_hfi_backoff_ctx {
+    uint32_t attempt;
+};
+
+static inline uint32_t nuwa_hfi_backoff_next_us(struct nuwa_hfi_backoff_ctx *ctx) {
+    if (!ctx) return NUWA_HFI_BACKOFF_FAST_US;
+    return nuwa_hfi_backoff_us(ctx->attempt++);
+}
+
+/* Single-owner IFPC OOB refcount (P1-6: avoids serial 11.1 ms ACK polls across nested callers). */
+struct nuwa_ifpc_oob_owner {
+    uint32_t refs;
+    uint32_t reused;
+    uint8_t  hw_held;
+};
+
+static inline int nuwa_ifpc_oob_acquire_need_hw(struct nuwa_ifpc_oob_owner *o) {
+    if (!o) return 1;
+    if (o->refs == 0u) {
+        o->refs = 1u;
+        return 1;
+    }
+    o->refs++;
+    o->reused++;
+    return 0;
+}
+
+static inline int nuwa_ifpc_oob_release_need_hw(struct nuwa_ifpc_oob_owner *o) {
+    if (!o || o->refs == 0u) return 0;
+    o->refs--;
+    if (o->refs == 0u && o->hw_held) {
+        o->hw_held = 0u;
+        return 1;
+    }
+    return 0;
+}
+
 /* Lost-wakeup guard for GPU ringIdle(): only block if no GPU IRQ arrived since seen_irq. */
 static inline int nuwa_ring_idle_should_block(uint32_t seen_irq, uint32_t now_irq) {
     return (now_irq == seen_irq) ? 1 : 0;
@@ -46,7 +84,7 @@ static inline int nuwa_gpu_disp_should_reset_dark(int post_disp_on, uint32_t see
 /* Async-first fast-probe budget for CPU memBcm RPMh TCS vote (30 us max under gLock). */
 #define NUWA_MEM_BCM_FAST_PROBE_SPINS    6u
 #define NUWA_MEM_BCM_FAST_PROBE_STEP_US  5u
-#define NUWA_MEM_BCM_INFLIGHT_SLEEP_MS   4u
+#define NUWA_MEM_BCM_INFLIGHT_SLEEP_MS   2u
 
 /* Cap govThread sleep while a memBcm TCS request is in flight so AppsSmmuLock is reclaimed promptly. */
 static inline uint32_t nuwa_mem_bcm_gov_sleep_cap_ms(int bcm_in_flight, uint32_t requested_sleep_ms) {

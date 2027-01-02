@@ -276,9 +276,11 @@ static inline void nuwa_gpu_win_push(
     if (out_any_active) *out_any_active = any_active;
 }
 
-/* ---------------- #4 Foreground-attributed 2-stage LAUNCH boost ---------------- */
-#define NUWA_LAUNCH_IO_BUCKET_NS     48000000ULL    /* Fixed 48 ms accumulation bucket */
-#define NUWA_LAUNCH_TOUCH_WIN_NS   3000000000ULL    /* 3 s recent-touch attribution window */
+/* ---------------- #4 Foreground-attributed 2-stage rolling 48 ms LAUNCH boost (P1-8) ---------------- */
+#define NUWA_LAUNCH_IO_BUCKET_NS     48000000ULL    /* Rolling 48 ms accumulation window */
+#define NUWA_LAUNCH_RING_CAP               16u      /* Time-indexed rolling I/O ring */
+#define NUWA_LAUNCH_TOUCH_DIRECT_NS 400000000ULL    /* 400 ms direct tap-to-launch edge */
+#define NUWA_LAUNCH_TOUCH_WIN_NS   1500000000ULL    /* 1.5 s touch + UI commit combination */
 #define NUWA_LAUNCH_STAGE1_NS       400000000ULL    /* Stage 1 quick start: 400 ms */
 #define NUWA_LAUNCH_STAGE2_NS      2000000000ULL    /* Stage 2 confirmed launch: 2000 ms total */
 #define NUWA_LAUNCH_BG_DDR_NS       400000000ULL    /* Background bulk I/O DDR-only: 400 ms */
@@ -296,9 +298,11 @@ enum nuwa_launch_boost_level {
 };
 
 struct nuwa_launch_boost_state {
-    uint64_t bucket_start_ns;
-    uint64_t bucket_reads;
-    uint64_t bucket_bytes;
+    uint64_t ring_ts_ns[NUWA_LAUNCH_RING_CAP];
+    uint64_t ring_reads[NUWA_LAUNCH_RING_CAP];
+    uint64_t ring_bytes[NUWA_LAUNCH_RING_CAP];
+    uint32_t ring_idx;
+    uint64_t last_ns;
     uint64_t launch_start_ns;
     uint64_t launch_until_ns;
     uint64_t launch_reads;
@@ -309,9 +313,13 @@ struct nuwa_launch_boost_state {
 
 static inline void nuwa_launch_boost_reset(struct nuwa_launch_boost_state *st) {
     if (!st) return;
-    st->bucket_start_ns = 0ULL;
-    st->bucket_reads = 0ULL;
-    st->bucket_bytes = 0ULL;
+    for (unsigned i = 0u; i < NUWA_LAUNCH_RING_CAP; ++i) {
+        st->ring_ts_ns[i] = 0ULL;
+        st->ring_reads[i] = 0ULL;
+        st->ring_bytes[i] = 0ULL;
+    }
+    st->ring_idx = 0u;
+    st->last_ns = 0ULL;
     st->launch_start_ns = 0ULL;
     st->launch_until_ns = 0ULL;
     st->launch_reads = 0ULL;
@@ -335,20 +343,32 @@ static inline enum nuwa_launch_boost_level nuwa_cpufreq_launch_boost_step(
         nuwa_launch_boost_reset(st);
         return NUWA_LAUNCH_NONE;
     }
+    if (st->last_ns != 0ULL && now_ns < st->last_ns) {
+        nuwa_launch_boost_reset(st);
+    }
+    st->last_ns = now_ns;
 
-    if (st->bucket_start_ns == 0ULL || now_ns < st->bucket_start_ns ||
-        (now_ns - st->bucket_start_ns) >= NUWA_LAUNCH_IO_BUCKET_NS) {
-        st->bucket_start_ns = now_ns;
-        st->bucket_reads = read_delta;
-        st->bucket_bytes = byte_delta;
-    } else {
-        st->bucket_reads += read_delta;
-        st->bucket_bytes += byte_delta;
+    if (read_delta > 0ULL || byte_delta > 0ULL) {
+        const uint32_t slot = st->ring_idx & (NUWA_LAUNCH_RING_CAP - 1u);
+        st->ring_ts_ns[slot] = now_ns;
+        st->ring_reads[slot] = read_delta;
+        st->ring_bytes[slot] = byte_delta;
+        st->ring_idx++;
+    }
+    uint64_t win_reads = 0ULL, win_bytes = 0ULL;
+    for (unsigned i = 0u; i < NUWA_LAUNCH_RING_CAP; ++i) {
+        if (st->ring_ts_ns[i] != 0ULL && now_ns >= st->ring_ts_ns[i] &&
+            (now_ns - st->ring_ts_ns[i]) <= NUWA_LAUNCH_IO_BUCKET_NS) {
+            win_reads += st->ring_reads[i];
+            win_bytes += st->ring_bytes[i];
+        }
     }
 
-    const int recent_touch = (last_touch_ns != 0ULL && now_ns >= last_touch_ns &&
-                              (now_ns - last_touch_ns) <= NUWA_LAUNCH_TOUCH_WIN_NS);
-    const int is_fg = recent_touch || (ui_active != 0);
+    const uint64_t touch_age = (last_touch_ns != 0ULL && now_ns >= last_touch_ns)
+        ? (now_ns - last_touch_ns) : UINT64_MAX;
+    const int direct_touch = (touch_age <= NUWA_LAUNCH_TOUCH_DIRECT_NS);
+    const int recent_touch = (touch_age <= NUWA_LAUNCH_TOUCH_WIN_NS);
+    const int is_fg = direct_touch || (recent_touch && (ui_active != 0));
 
     if (st->stage != 0u && now_ns >= st->launch_until_ns) {
         st->stage = 0u;
@@ -359,14 +379,14 @@ static inline enum nuwa_launch_boost_level nuwa_cpufreq_launch_boost_step(
     }
 
     if (st->stage == 0u) {
-        if (is_fg && (st->bucket_reads >= NUWA_LAUNCH_FG_MIN_READS ||
-                      st->bucket_bytes >= NUWA_LAUNCH_FG_MIN_BYTES)) {
+        if (is_fg && (win_reads >= NUWA_LAUNCH_FG_MIN_READS ||
+                      win_bytes >= NUWA_LAUNCH_FG_MIN_BYTES)) {
             st->stage = 1u;
             st->launch_start_ns = now_ns;
             st->launch_until_ns = now_ns + NUWA_LAUNCH_STAGE1_NS;
-            st->launch_reads = st->bucket_reads;
-            st->launch_bytes = st->bucket_bytes;
-        } else if (!is_fg && st->bucket_bytes >= NUWA_LAUNCH_BG_BURST_BYTES) {
+            st->launch_reads = win_reads;
+            st->launch_bytes = win_bytes;
+        } else if (!is_fg && win_bytes >= NUWA_LAUNCH_BG_BURST_BYTES) {
             st->bg_ddr_until_ns = now_ns + NUWA_LAUNCH_BG_DDR_NS;
         }
     } else {

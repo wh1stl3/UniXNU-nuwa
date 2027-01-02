@@ -199,7 +199,7 @@
    uint32_t done = 0;
    int ok = 1;
    while (done < blocks && ok) {
-@@ -2312,6 +2417,457 @@
+@@ -2312,6 +2417,458 @@
    const int ok = storeDescIO (rel, blocks, desc, descOff, true, !cached);
    if (ok) __atomic_fetch_add (&gZcWrOps, 1, __ATOMIC_RELAXED);
    return ok;
@@ -225,8 +225,7 @@
 +static void asyncArmAfterDoorbellMask (uint32_t batchBits)
 +{
 +  if (!batchBits) return;
-+  const uint32_t prevActive = __atomic_load_n (&gAsyncPool.active_async_mask, __ATOMIC_ACQUIRE);
-+  nuwa_ufs_pool_mark_async_active_mask (&gAsyncPool, batchBits);
++  const uint32_t prevActive = nuwa_ufs_pool_mark_async_active_mask (&gAsyncPool, batchBits);
 +  if (prevActive == 0U) {
 +    thread_wakeup ((event_t) (uintptr_t) &gAsyncWatchdogEv);
 +  }
@@ -339,7 +338,9 @@
 +  if (ocs == 0x0fU) {
 +    if ((read32 (gHost.hc, 0x58) & as.hw.bit) != 0U) {
 +      if ((__atomic_load_n (&gAsyncPool.poisoned_mask, __ATOMIC_ACQUIRE) & as.hw.bit) == 0U) {
-+        nuwa_ufs_pool_mark_async_active (&gAsyncPool, static_cast<int> (idx));
++        if (nuwa_ufs_pool_mark_async_active (&gAsyncPool, static_cast<int> (idx)) == 0U) {
++          thread_wakeup ((event_t) (uintptr_t) &gAsyncWatchdogEv);
++        }
 +      }
 +      return;
 +    }
@@ -657,7 +658,7 @@
  }
  
  extern "C" int native_ufs_store_sync (void)
-@@ -3380,7 +3936,7 @@
+@@ -3380,7 +3937,7 @@
    }
    snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
              "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
@@ -666,7 +667,7 @@
              count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
              __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
              static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
-@@ -3395,7 +3951,10 @@
+@@ -3395,7 +3952,10 @@
              __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
              __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
              __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED),
