@@ -53,6 +53,7 @@ extern volatile uint32_t nuwa_wifi_scan_stats[7];
 extern volatile uint32_t nuwa_wifi_bg_scan_throttled __attribute__((weak_import));
 extern volatile uint32_t nuwa_wifi_scan_stale_ignored __attribute__((weak_import));
 extern int nuwa_dump_proc_threads(const char *match, char *out, size_t cap) __attribute__((weak_import));
+extern int armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context) __attribute__((weak_import));
 extern volatile uint32_t native_aks_opens __attribute__((weak_import));
 extern volatile uint32_t native_aks_calls __attribute__((weak_import));
 unsigned armcpu_stats_row(unsigned index, char *row, unsigned size);
@@ -94,6 +95,7 @@ extern char boot_progress_panic_text[2048] __attribute__((weak_import));
 #include "../common/AppsSmmuLock.h"
 #include "NuwaLastHangCore.h"
 #include "NuwaDwc3RecoveryCore.h"
+#include "NuwaDwc3IrqCore.h"
 extern "C" void nuwa_lasthang_capture_lockless(uint32_t reason);
 extern "C" void nuwa_lasthang_dump_to_usb(bool withKlog);
 extern "C" void nuwa_pon_reasons_text(char *buf, size_t cap) __attribute__((weak_import));
@@ -487,6 +489,32 @@ static volatile uint32_t gEvtTotal = 0;
 static volatile uint32_t gBusResets = 0;
 static bool gUsbSuspended = false;
 static struct nuwa_dwc3_recovery_state gDwc3Rec = {};
+static struct nuwa_dwc3_irq_state gDwc3Irq = {};
+static volatile uint32_t gUsbWakeSeq = 0u;
+static bool gDwc3IrqEnabled = false;
+constexpr uint32_t kDwc3SpiIntid = 32u + 0x85u; /* SM8550 DWC3 primary GIC SPI 0x85 (INTID 165) */
+
+static inline void usbDebugWake(void) {
+	__atomic_fetch_add(&gUsbWakeSeq, 1u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&gUsbWakeSeq);
+}
+
+static inline uint32_t rd32(volatile uint8_t *base, uint32_t off);
+static inline void wr32(volatile uint8_t *base, uint32_t off, uint32_t val);
+
+static void dwc3EventIrq(void *) {
+	if (!gDwc3) return;
+	/* Mask Event Buffer 0 interrupt while worker thread drains ring. */
+	wr32(gDwc3, kGevntSiz, kEvtRingBytes | (1u << 31));
+	const bool hasEvents = (rd32(gDwc3, kGevntCount) & 0xfffcu) != 0u;
+	uint64_t nowNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+	if (nuwa_dwc3_irq_on_fire(&gDwc3Irq, hasEvents, nowNs)) {
+		usbDebugWake();
+	} else if (nuwa_dwc3_irq_should_rearm(&gDwc3Irq)) {
+		wr32(gDwc3, kGevntSiz, kEvtRingBytes);
+	}
+}
 static volatile uint32_t gDispFpsX10 = 0;
 static volatile uint32_t gDirFpsX10 = 0;
 static volatile uint32_t gPeakFpsX10 = 0;
@@ -557,6 +585,9 @@ static void logRingPush(const char *s, size_t n) {
 	}
 	__atomic_store_n(&gLogWr, w, __ATOMIC_RELEASE);
 	__atomic_store_n(&gLogPushLock, 0u, __ATOMIC_RELEASE);
+	if (gDwc3IrqEnabled && gConfigVal && gDtr) {
+		usbDebugWake();
+	}
 }
 
 static size_t logRingPop(char *dst, size_t maxBytes) {
@@ -1703,12 +1734,17 @@ static void dumpStatusToUsb() {
 		logRingPush("\r\n", 2u);
 	}
 	{
-		char recRow[96];
-		snprintf(recRow, sizeof(recRow), "USB_REC l1=%u l2=%u ok=%u exh=%u rst=%u susp=%u\r\n",
+		char recRow[128];
+		snprintf(recRow, sizeof(recRow),
+		         "USB_REC l1=%u l2=%u ok=%u exh=%u rst=%u susp=%u irq=%u/%u/%u/%u\r\n",
 		         gDwc3Rec.l1_total, gDwc3Rec.l2_total, gDwc3Rec.recoveries_ok,
 		         gDwc3Rec.exhausted ? 1u : 0u,
 		         __atomic_load_n(&gBusResets, __ATOMIC_RELAXED),
-		         gUsbSuspended ? 1u : 0u);
+		         gUsbSuspended ? 1u : 0u,
+		         gDwc3Irq.armed ? 1u : 0u,
+		         gDwc3Irq.total_irqs,
+		         gDwc3Irq.empty_irqs,
+		         gDwc3Irq.storm_trips);
 		logRingPush(recRow, strlen(recRow));
 	}
 	{
@@ -4160,7 +4196,9 @@ static void dwc3ReinitController(void) {
 	gEvtOff = 0u;
 	wr32(gDwc3, kGevntAdrLo, static_cast<uint32_t>((gDmaPa + kEvtRingOff) & 0xffffffffu));
 	wr32(gDwc3, kGevntAdrHi, static_cast<uint32_t>((gDmaPa + kEvtRingOff) >> 32));
-	wr32(gDwc3, kGevntSiz, kEvtRingBytes | (1u << 31));
+	const uint32_t gevntSiz = (gDwc3IrqEnabled && nuwa_dwc3_irq_should_rearm(&gDwc3Irq))
+		? kEvtRingBytes : (kEvtRingBytes | (1u << 31));
+	wr32(gDwc3, kGevntSiz, gevntSiz);
 	wr32(gDwc3, kGevntCount, 0u);
 	gUsbSuspended = false;
 	IOSleep(450);
@@ -4297,10 +4335,38 @@ static void usbDebugThread(void *, wait_result_t) {
 			         static_cast<unsigned>(gHp.lastApsdSts), static_cast<unsigned>(gHp.lastApsdRes),
 			         gHp.attachCnt, gHp.unplugCnt, gHp.dcpCnt);
 		}
-		IOSleep(nuwa_usb_poll_sleep_ms(
+		const bool irqArmed = gDwc3IrqEnabled && nuwa_dwc3_irq_should_rearm(&gDwc3Irq);
+		if (irqArmed && gDwc3) {
+			wr32(gDwc3, kGevntSiz, kEvtRingBytes);
+		}
+		const bool hasPend = (__atomic_load_n(&gPendOp, __ATOMIC_ACQUIRE) != kPendNone) ||
+		                     (__atomic_load_n(&gRebootAction, __ATOMIC_ACQUIRE) != 0u) ||
+		                     (gConfigVal && !gBulkInBusy &&
+		                      __atomic_load_n(&gLogWr, __ATOMIC_ACQUIRE) != __atomic_load_n(&gLogRd, __ATOMIC_ACQUIRE));
+		const uint32_t pollMs = nuwa_usb_poll_sleep_ms(
 			(gConfigVal && gDtr) ? 1u : 0u,
 			(gInject.mode != 0u) ? 1u : 0u,
-			(&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()) ? 1u : 0u));
+			(&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()) ? 1u : 0u);
+		const uint32_t waitMs = nuwa_dwc3_wait_timeout_ms(
+			irqArmed, (gConfigVal && gDtr), (gInject.mode != 0u),
+			(&nuwa_panel_is_sleeping && nuwa_panel_is_sleeping()),
+			hasPend, pollMs);
+		if (waitMs > 0u) {
+			if (irqArmed) {
+				const uint32_t seenSeq = __atomic_load_n(&gUsbWakeSeq, __ATOMIC_ACQUIRE);
+				assert_wait_timeout((event_t)&gUsbWakeSeq, THREAD_UNINT, waitMs, 1000000u);
+				const bool workNow = (__atomic_load_n(&gPendOp, __ATOMIC_ACQUIRE) != kPendNone) ||
+				                     (__atomic_load_n(&gRebootAction, __ATOMIC_ACQUIRE) != 0u) ||
+				                     (gDwc3 && (rd32(gDwc3, kGevntCount) & 0xfffcu) != 0u);
+				if (nuwa_dwc3_should_skip_block(seenSeq, __atomic_load_n(&gUsbWakeSeq, __ATOMIC_ACQUIRE), workNow)) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+				} else {
+					thread_block(THREAD_CONTINUE_NULL);
+				}
+			} else {
+				IOSleep(waitMs);
+			}
+		}
 	}
 }
 
@@ -4524,12 +4590,25 @@ extern "C" void nuwa_usb_debug_install(void) {
 	dcfg |= (4u << 17);
 	wr32(gDwc3, kDcfg, dcfg);
 
-	/* Program Event Buffer 0 with INTMASK (bit 31) set so polled mode never fires unhandled GIC SPI 0x85. */
+	/* Program Event Buffer 0 masked first; unmask only after GIC SPI 0x85 attaches. */
 	gEvtOff = 0u;
 	wr32(gDwc3, kGevntAdrLo, static_cast<uint32_t>((gDmaPa + kEvtRingOff) & 0xffffffffu));
 	wr32(gDwc3, kGevntAdrHi, static_cast<uint32_t>((gDmaPa + kEvtRingOff) >> 32));
 	wr32(gDwc3, kGevntSiz, kEvtRingBytes | (1u << 31));
 	wr32(gDwc3, kGevntCount, 0u);
+	unsigned useIrqArg = 1u;
+	(void)PE_parse_boot_argn("nuwa-usb-irq", &useIrqArg, sizeof(useIrqArg));
+	nuwa_dwc3_irq_init(&gDwc3Irq, useIrqArg != 0u);
+	if (useIrqArg != 0u && &armcpu_spi_share != nullptr) {
+		if (armcpu_spi_share(kDwc3SpiIntid, dwc3EventIrq, nullptr) == 0) {
+			gDwc3IrqEnabled = true;
+			wr32(gDwc3, kGevntSiz, kEvtRingBytes);
+		} else {
+			nuwa_dwc3_irq_init(&gDwc3Irq, false);
+		}
+	} else {
+		nuwa_dwc3_irq_init(&gDwc3Irq, false);
+	}
 
 	/* Wait for PM8550B APSD_DONE (max 800 ms) before pulling D+ up on SDP/CDP; skip pull-up on DCP/unplugged. */
 	bool startConnect = true;

@@ -11,7 +11,7 @@
  	}
  }
 +
-+#define NATIVE_MAX_ISOLATED_TGS 32
++#define NATIVE_MAX_ISOLATED_TGS 64
 +
 +TUNABLE_WRITEABLE(int, nuwa_conn_tg_en, "nuwa-conn-tg", 1);
 +TUNABLE_WRITEABLE(int, nuwa_conn_tg_e_only, "nuwa-conn-tg-e-only", 1);
@@ -215,7 +215,7 @@
  
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -472,5 +472,27 @@
+@@ -472,5 +472,34 @@
   * in the same fashion as the stack_guard and malloc_entropy keys.
   */
  #define EXECUTABLE_KEY "executable_path="
@@ -229,6 +229,13 @@
 +	static const char *const kNames[] = {
 +		"airportd", "wifid", "bluetoothd", "sharingd",
 +		"wifip2pd", "mDNSResponder", "configd", "coreaudiod",
++		"trustd", "cloudd", "accountsd", "amsaccountsd",
++		"amsengagementd", "analyticsd", "biomed", "contextstored",
++		"dasd", "suggestd", "logd_helper", "CacheDelete",
++		"PerfPowerService", "routined", "symptomsd", "fileproviderd",
++		"accessoryupdater", "networkservicepr", "chronod", "homed",
++		"mapssyncd", "destinationd", "calaccessd", "linkd",
++		"remindd", "dataaccessd", "nsurlsessiond", "securityd",
 +	};
 +	if (comm == NULL || comm[0] == '\0') {
 +		return NULL;

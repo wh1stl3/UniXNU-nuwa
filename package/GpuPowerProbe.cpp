@@ -2678,14 +2678,14 @@ void startHeartbeatThread() {
 void heartbeat() {
     // Row 4 from now on: seconds since the run ended, GX state, and (only with GX on) the GPU status words, so a photo
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
+    unsigned diagMode = 0, bannerMode = 0;
+    PE_parse_boot_argn("gpu-diag", &diagMode, sizeof(diagMode));
+    PE_parse_boot_argn("banner", &bannerMode, sizeof(bannerMode));
+    const bool diagOrBanner = (diagMode != 0u || bannerMode != 0u);
     char row[64];
-    for (unsigned t = 0;; t += 2) {
-        unsigned diagMode = 0, bannerMode = 0;
-        PE_parse_boot_argn("gpu-diag", &diagMode, sizeof(diagMode));
-        PE_parse_boot_argn("banner", &bannerMode, sizeof(bannerMode));
-        if (!__atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE) && !diagMode && !bannerMode) {
+    for (unsigned t = 0;; t += (diagOrBanner ? 2u : 10u)) {
+        if (!__atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE) && !diagOrBanner) {
             IOSleep(10000);
-            t += 8;
             continue;
         }
         uint32_t info = 0;
@@ -2698,7 +2698,7 @@ void heartbeat() {
         char hbRow3[64] = "";
         bool hasRow2 = false;
         bool hasRow3 = false;
-        if (!hbIfpcOn || ifpcKeepaliveAcquire() == 0) {
+        if (!hbIfpcOn || (gxOn() && ifpcKeepaliveAcquire() == 0)) {
             hbKaHeld = hbIfpcOn;
             hbGxReady = hbIfpcOn ? (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0) : gxOn();
         }
@@ -2750,12 +2750,14 @@ void heartbeat() {
         if (hasRow2) setRow(2, hbRow2);
         setRow(4, row);
         metalRows();
-        if (diagMode || bannerMode) {
+        if (diagOrBanner) {
             registerExecObserver();
             if (!hbStalled) gicRow();
             if (t == 4 || t == 40 || t == 120) ipiSelfTest();
+            IOSleep(2000);
+        } else {
+            IOSleep(10000);
         }
-        IOSleep(2000);
     }
 }
 

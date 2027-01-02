@@ -146,18 +146,39 @@ static void test_work_interval_and_cpufreq(void)
 static void test_conn_tg_matching(void)
 {
     assert(nuwa_conn_tg_match_name("airportd") && nuwa_conn_tg_should_steer_e("airportd"));
-    assert(nuwa_conn_tg_match_name("wifid") && nuwa_conn_tg_should_steer_e("wifid"));
-    assert(nuwa_conn_tg_match_name("/usr/sbin/bluetoothd") && nuwa_conn_tg_should_steer_e("bluetoothd"));
+    assert(nuwa_conn_tg_match_name("wifid") && !nuwa_conn_tg_should_steer_e("wifid"));
+    assert(nuwa_conn_tg_match_name("/usr/sbin/bluetoothd") && !nuwa_conn_tg_should_steer_e("bluetoothd"));
     assert(nuwa_conn_tg_match_name("sharingd") && nuwa_conn_tg_should_steer_e("sharingd"));
     assert(nuwa_conn_tg_match_name("wifip2pd") && nuwa_conn_tg_should_steer_e("wifip2pd"));
     assert(nuwa_conn_tg_match_name("mDNSResponder") && nuwa_conn_tg_should_steer_e("mDNSResponder"));
     assert(nuwa_conn_tg_match_name("configd") && nuwa_conn_tg_should_steer_e("configd"));
+    /* Wave 8 Direction C: noisy background daemons steered to E cluster. */
+    assert(nuwa_conn_tg_match_name("trustd") && nuwa_conn_tg_should_steer_e("trustd"));
+    assert(nuwa_conn_tg_match_name("cloudd") && nuwa_conn_tg_should_steer_e("cloudd"));
+    assert(nuwa_conn_tg_match_name("accountsd") && nuwa_conn_tg_should_steer_e("accountsd"));
+    assert(nuwa_conn_tg_match_name("amsaccountsd") && nuwa_conn_tg_should_steer_e("amsaccountsd"));
+    assert(nuwa_conn_tg_match_name("amsengagementd") && nuwa_conn_tg_should_steer_e("amsengagementd"));
+    assert(nuwa_conn_tg_match_name("biomed") && nuwa_conn_tg_should_steer_e("biomed"));
+    assert(nuwa_conn_tg_match_name("contextstored") && nuwa_conn_tg_should_steer_e("contextstored"));
+    assert(nuwa_conn_tg_match_name("routined") && nuwa_conn_tg_should_steer_e("routined"));
+    assert(nuwa_conn_tg_match_name("fileproviderd") && nuwa_conn_tg_should_steer_e("fileproviderd"));
+    assert(nuwa_conn_tg_match_name("PerfPowerService") && nuwa_conn_tg_should_steer_e("PerfPowerService"));
+    assert(nuwa_conn_tg_match_name("symptomsd") && nuwa_conn_tg_should_steer_e("symptomsd"));
+    assert(nuwa_conn_tg_match_name("linkd") && nuwa_conn_tg_should_steer_e("linkd"));
+    assert(nuwa_conn_tg_match_name("remindd") && nuwa_conn_tg_should_steer_e("remindd"));
+    assert(nuwa_conn_tg_match_name("dataaccessd") && nuwa_conn_tg_should_steer_e("dataaccessd"));
+    assert(nuwa_conn_tg_match_name("chronod") && nuwa_conn_tg_should_steer_e("chronod"));
+    assert(nuwa_conn_tg_match_name("homed") && nuwa_conn_tg_should_steer_e("homed"));
+    assert(nuwa_conn_tg_match_name("nsurlsessiond") && nuwa_conn_tg_should_steer_e("nsurlsessiond"));
+    assert(nuwa_conn_tg_match_name("securityd") && nuwa_conn_tg_should_steer_e("securityd"));
     /* coreaudiod is isolated for STRICT_TIMERS, NEVER steered to E cluster. */
     assert(nuwa_conn_tg_match_name("coreaudiod"));
     assert(!nuwa_conn_tg_should_steer_e("coreaudiod"));
     assert(!nuwa_conn_tg_match_name(NULL));
     assert(!nuwa_conn_tg_match_name(""));
     assert(!nuwa_conn_tg_match_name("SpringBoard"));
+    assert(!nuwa_conn_tg_match_name("backboardd"));
+    assert(!nuwa_conn_tg_match_name("audiomxd"));
 }
 
 static void test_fuzz_invariants(void)

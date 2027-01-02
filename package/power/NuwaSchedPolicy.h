@@ -406,6 +406,35 @@ static inline bool nuwa_conn_tg_match_name(const char *comm)
         "mDNSResponder",
         "configd",
         "coreaudiod",
+        /* Wave 8 Direction C: high-noise background daemons from live top-cpu */
+        "trustd",
+        "cloudd",
+        "accountsd",
+        "amsaccountsd",
+        "amsengagementd",
+        "analyticsd",
+        "biomed",
+        "contextstored",
+        "dasd",
+        "suggestd",
+        "logd_helper",
+        "CacheDelete",
+        "PerfPowerService",
+        "routined",
+        "symptomsd",
+        "fileproviderd",
+        "accessoryupdater",
+        "networkservicepr",
+        "chronod",
+        "homed",
+        "mapssyncd",
+        "destinationd",
+        "calaccessd",
+        "linkd",
+        "remindd",
+        "dataaccessd",
+        "nsurlsessiond",
+        "securityd",
     };
     for (size_t i = 0u; i < sizeof(kNames) / sizeof(kNames[0]); ++i) {
         if (strcmp(name, kNames[i]) == 0) {
@@ -415,14 +444,16 @@ static inline bool nuwa_conn_tg_match_name(const char *comm)
     return false;
 }
 
-/* coreaudiod gets STRICT_TIMERS TG isolation but MUST NOT be steered to E cluster. */
+/* coreaudiod/wifid/bluetoothd get STRICT_TIMERS TG isolation but MUST NOT be steered E-only. */
 static inline bool nuwa_conn_tg_should_steer_e(const char *comm)
 {
     const char *name = nuwa_conn_tg_basename(comm);
     if (!nuwa_conn_tg_match_name(name)) {
         return false;
     }
-    return strcmp(name, "coreaudiod") != 0;
+    return strcmp(name, "coreaudiod") != 0 &&
+           strcmp(name, "wifid") != 0 &&
+           strcmp(name, "bluetoothd") != 0;
 }
 
 #ifdef __cplusplus
