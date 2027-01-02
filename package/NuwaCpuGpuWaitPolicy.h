@@ -30,6 +30,19 @@ static inline int nuwa_ring_idle_should_block(uint32_t seen_irq, uint32_t now_ir
     return (now_irq == seen_irq) ? 1 : 0;
 }
 
+/* Extended guard (P0-4): also skip blocking when target ring is already idle (rptr == wptr). */
+static inline int nuwa_ring_idle_should_block_ex(uint32_t seen_irq, uint32_t now_irq, int ring_already_idle) {
+    if (ring_already_idle) return 0;
+    return (now_irq == seen_irq) ? 1 : 0;
+}
+
+/* Post-wake display epoch guard (P0-4): reset dark-screen state ONLY if fresh post-wake dispOn == 0. */
+static inline int nuwa_gpu_disp_should_reset_dark(int post_disp_on, uint32_t seen_gen, uint32_t post_gen) {
+    (void)seen_gen;
+    (void)post_gen;
+    return post_disp_on ? 0 : 1;
+}
+
 /* Async-first fast-probe budget for CPU memBcm RPMh TCS vote (30 us max under gLock). */
 #define NUWA_MEM_BCM_FAST_PROBE_SPINS    6u
 #define NUWA_MEM_BCM_FAST_PROBE_STEP_US  5u

@@ -263,10 +263,12 @@ static inline int nuwa_sched_pick_p_idle_cpu(uint64_t idle_map,
 
 /* ---------- Work Interval interactive classification & frame tracking ---------- */
 
+#define NUWA_WI_LOCK_MAX_SPINS 64u
 struct nuwa_wi_frame_tracker {
     uint64_t last_ns[4];
     uint32_t run_len[4];
     volatile uint32_t lock[4]; /* Lightweight per-slot spinlock for SMP wi_notify (#63 P1-4) */
+    uint32_t contention_drops[4]; /* P0-3: bounded spin drop telemetry */
 };
 
 /* Returns slot 0..3 for interactive WI types, or -1 if non-interactive. */
@@ -293,8 +295,13 @@ static inline bool nuwa_wi_frame_run_update(struct nuwa_wi_frame_tracker *tr,
     if (!tr || slot < 0 || slot >= 4 || now_ns == 0ULL) {
         return false;
     }
+    uint32_t spins = 0u;
     while (__atomic_exchange_n(&tr->lock[slot], 1u, __ATOMIC_ACQUIRE) != 0u) {
-        /* Scheduler callback context: brief spin only, never sleep. */
+        /* Scheduler callback context: bounded spin only, never sleep or hang. */
+        if (++spins >= NUWA_WI_LOCK_MAX_SPINS) {
+            __atomic_fetch_add(&tr->contention_drops[slot], 1u, __ATOMIC_RELAXED);
+            return false;
+        }
     }
     bool cont = false;
     const uint64_t prev = tr->last_ns[slot];

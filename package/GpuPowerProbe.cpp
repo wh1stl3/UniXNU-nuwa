@@ -630,16 +630,31 @@ uint64_t ringNow(void *) {uint64_t us = 0; coldNow(nullptr, &us); return us;}
 volatile bool gIrqAttached;
 volatile uint32_t gIrqCount;
 unsigned gPauseUs = 1000;
-extern "C" {volatile uint64_t native_gpu_idle_sleeps, native_gpu_idle_spins, native_gpu_idle_timeouts;}
+extern "C" {volatile uint64_t native_gpu_idle_sleeps, native_gpu_idle_spins, native_gpu_idle_timeouts, native_gpu_idle_timeout_done;}
 extern "C" int get_preemption_level(void);
+static bool ringsAllIdleNow(void) {
+    uint32_t r0 = 0, w0 = 0;
+    if (ringRead(nullptr, A740_CP_RB_RPTR, &r0) != 0 ||
+        ringRead(nullptr, A740_CP_RB_WPTR, &w0) != 0) {
+        return false;
+    }
+    return r0 == w0;
+}
 int ringIdle(void *) {
     if (gIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
         const uint32_t seenIrq = __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE);
+        if (ringsAllIdleNow()) {
+            return 0;
+        }
         assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, gPauseUs, NSEC_PER_USEC);
-        if (!nuwa_ring_idle_should_block(seenIrq, __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE))) {
+        const uint32_t nowIrq = __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE);
+        if (!nuwa_ring_idle_should_block_ex(seenIrq, nowIrq, ringsAllIdleNow() ? 1 : 0)) {
             clear_wait(current_thread(), THREAD_AWAKENED);
         } else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
             native_gpu_idle_timeouts = native_gpu_idle_timeouts + 1;
+            if (ringsAllIdleNow()) {
+                native_gpu_idle_timeout_done = native_gpu_idle_timeout_done + 1;
+            }
         }
         native_gpu_idle_sleeps = native_gpu_idle_sleeps + 1;
     } else {
@@ -2372,12 +2387,15 @@ void gpuPerfTick(uint64_t busyTicks) {
  lastBusy=busyTicks;
 }
 volatile bool gGpuDisplayPowered = true;
+static volatile uint32_t gGpuDisplayGen = 0u;
 static volatile uint32_t gGpuDcvsWakeSeq;
 static volatile uint32_t gGpuDcvsWantInputWake;
 extern "C" volatile uint64_t nuwa_wi_overrun_until_ns __attribute__((weak_import));
 extern "C" volatile uint64_t nuwa_gpu_force_rail_until_ns __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_touch_scroll_seq __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_touch_scroll_heavy __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_touch_heavy_enter_seq __attribute__((weak_import));
+extern "C" volatile uint64_t nuwa_touch_heavy_enter_ns __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_gpu_busy_pct __attribute__((weak_import));
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
@@ -2428,12 +2446,15 @@ void gpuDcvsThread(void *, wait_result_t) {
             : 0u;
     };
     uint32_t touches = readGpuInputSeq();
+    uint32_t prevHeavyEnterSeq = (&nuwa_touch_heavy_enter_seq)
+        ? __atomic_load_n(&nuwa_touch_heavy_enter_seq, __ATOMIC_ACQUIRE) : 0u;
     bool idle = false, idlePoll = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
-        const bool dispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
-        const uint32_t sleepMs = dispOn ? (idlePoll ? 48u : 16u) : 5000u;
-        if (!dispOn) {
+        const bool preDispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
+        const uint32_t preDispGen = __atomic_load_n(&gGpuDisplayGen, __ATOMIC_ACQUIRE);
+        const uint32_t sleepMs = preDispOn ? (idlePoll ? 48u : 16u) : 5000u;
+        if (!preDispOn) {
             const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
             assert_wait_timeout((event_t)&gGpuDcvsWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
             if (__atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE) != seenWake ||
@@ -2461,6 +2482,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else {
             IOSleep(sleepMs);
         }
+        /* P0-4: re-acquire display state & epoch AFTER wakeup so dark->on never runs stale cleanup. */
+        const bool dispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
+        const uint32_t postDispGen = __atomic_load_n(&gGpuDisplayGen, __ATOMIC_ACQUIRE);
+        const bool shouldResetDark = nuwa_gpu_disp_should_reset_dark(dispOn ? 1 : 0, preDispGen, postDispGen) != 0;
         uint64_t busy = 0ull;
         const bool busyOk = gpuBusyTicksChecked(&busy);
         const uint64_t t = mach_absolute_time();
@@ -2477,7 +2502,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         lastT = t;
         if (!ns) continue;
-        /* P0-1: handle idle->scroll transition & reset BEFORE inserting the new active sample. */
+        /* P0-1 + P1-5: handle idle->scroll & independent LIGHT->HEAVY edge BEFORE inserting new sample. */
         if (boostAbs && &nuwa_touch_scroll_seq) {
             const uint32_t scrEv = __atomic_load_n(&nuwa_touch_scroll_seq, __ATOMIC_ACQUIRE);
             if (scrEv != touches) {
@@ -2489,6 +2514,29 @@ void gpuDcvsThread(void *, wait_result_t) {
                     __atomic_load_n(&nuwa_touch_scroll_heavy, __ATOMIC_ACQUIRE) != 0u) {
                     if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
                     touchEnd = t + boostAbs;
+                }
+            }
+            if (&nuwa_touch_heavy_enter_seq) {
+                const uint32_t curHeavySeq = __atomic_load_n(&nuwa_touch_heavy_enter_seq, __ATOMIC_ACQUIRE);
+                if (curHeavySeq != prevHeavyEnterSeq) {
+                    prevHeavyEnterSeq = curHeavySeq;
+                    if (dispOn) {
+                        if (t >= touchEnd && idle) nuwa_gpu_win_reset(&gpuWin);
+                        uint64_t nowNsH = 0ULL, boostNsH = 0ULL;
+                        absolutetime_to_nanoseconds(t, &nowNsH);
+                        absolutetime_to_nanoseconds(boostAbs, &boostNsH);
+                        const uint64_t evTs = (&nuwa_touch_heavy_enter_ns)
+                            ? __atomic_load_n(&nuwa_touch_heavy_enter_ns, __ATOMIC_ACQUIRE) : nowNsH;
+                        const uint64_t untilNs = nuwa_heavy_edge_deadline_ns(evTs, nowNsH, boostNsH);
+                        if (untilNs > nowNsH) {
+                            uint64_t untilAbs = 0ULL;
+                            nanoseconds_to_absolutetime(untilNs, &untilAbs);
+                            if (untilAbs > touchEnd) {
+                                if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                                touchEnd = untilAbs;
+                            }
+                        }
+                    }
                 }
             }
         } else if (boostAbs && &native_hid_input_events) {
@@ -2622,7 +2670,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else if (active && idle) {
             idle = false;
         }
-        if (!dispOn) {
+        if (shouldResetDark) {
             touchEnd = 0; wakeEnd = 0;
             nuwa_gpu_win_reset(&gpuWin);
         }
@@ -3116,6 +3164,7 @@ extern "C" void nuwa_gpu_vn_stats(uint32_t out[6], char bundleProc[17], char plu
 
 extern "C" void nuwa_gpu_display_power(bool on) {
     __atomic_store_n(&gGpuDisplayPowered, on, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gGpuDisplayGen, 1u, __ATOMIC_RELEASE);
     if (on) {
         __atomic_fetch_add(&gGpuDcvsWakeSeq, 1u, __ATOMIC_RELEASE);
         thread_wakeup((event_t)&gGpuDcvsWakeSeq);

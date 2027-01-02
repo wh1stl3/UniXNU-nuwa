@@ -41,6 +41,54 @@ enum nuwa_cpufreq_wake_sev {
     NUWA_CPUFREQ_WAKE_WI_OVERRUN = 3u,
 };
 
+#define NUWA_CPUFREQ_WAKE_BIT_HID     (1u << 0)
+#define NUWA_CPUFREQ_WAKE_BIT_RUSH    (1u << 1)
+#define NUWA_CPUFREQ_WAKE_BIT_OVERRUN (1u << 2)
+#define NUWA_WI_RUSH_THROTTLE_NS      8000000ULL
+#define NUWA_WI_OVERRUN_THROTTLE_NS   4000000ULL
+
+static inline uint32_t nuwa_cpufreq_wi_sev_bit(uint32_t sev) {
+    if (sev >= NUWA_CPUFREQ_WAKE_WI_OVERRUN) return NUWA_CPUFREQ_WAKE_BIT_OVERRUN;
+    if (sev == NUWA_CPUFREQ_WAKE_WI_RUSH)    return NUWA_CPUFREQ_WAKE_BIT_RUSH;
+    if (sev == NUWA_CPUFREQ_WAKE_HID)        return NUWA_CPUFREQ_WAKE_BIT_HID;
+    return 0u;
+}
+
+static inline uint32_t nuwa_cpufreq_wi_highest_sev(uint32_t mask) {
+    if (mask & NUWA_CPUFREQ_WAKE_BIT_OVERRUN) return NUWA_CPUFREQ_WAKE_WI_OVERRUN;
+    if (mask & NUWA_CPUFREQ_WAKE_BIT_RUSH)    return NUWA_CPUFREQ_WAKE_WI_RUSH;
+    if (mask & NUWA_CPUFREQ_WAKE_BIT_HID)     return NUWA_CPUFREQ_WAKE_HID;
+    return NUWA_CPUFREQ_WAKE_NONE;
+}
+
+static inline int nuwa_cpufreq_wi_rate_allow(
+    uint64_t now_ns,
+    uint64_t *last_rush_ns,
+    uint64_t *last_ovr_ns,
+    int is_overrun)
+{
+    if (is_overrun) {
+        if (last_ovr_ns && (*last_ovr_ns == 0ULL || now_ns < *last_ovr_ns ||
+                            (now_ns - *last_ovr_ns) >= NUWA_WI_OVERRUN_THROTTLE_NS)) {
+            *last_ovr_ns = now_ns;
+            return 1;
+        }
+        return 0;
+    }
+    if (last_rush_ns && (*last_rush_ns == 0ULL || now_ns < *last_rush_ns ||
+                         (now_ns - *last_rush_ns) >= NUWA_WI_RUSH_THROTTLE_NS)) {
+        *last_rush_ns = now_ns;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int nuwa_cpufreq_wi_should_wake_mask(uint32_t pending_mask, uint32_t active_sev) {
+    if (pending_mask == 0u) return 0;
+    if (pending_mask & NUWA_CPUFREQ_WAKE_BIT_OVERRUN) return 1;
+    return (nuwa_cpufreq_wi_highest_sev(pending_mask) > active_sev) ? 1 : 0;
+}
+
 static inline int nuwa_cpufreq_gov_should_wake_boost(
     uint32_t seen_wi_seq,
     uint32_t now_wi_seq,
@@ -52,6 +100,19 @@ static inline int nuwa_cpufreq_gov_should_wake_boost(
         return 1;
     }
     return 0;
+}
+
+/* P1-5: anchor heavy-scroll rail/boost deadline to the TRUE event timestamp so delayed
+ * consumer wakeups never extend the hold window past (event_ts_ns + duration_ns). */
+static inline uint64_t nuwa_heavy_edge_deadline_ns(
+    uint64_t event_ts_ns,
+    uint64_t now_ns,
+    uint64_t duration_ns)
+{
+    if (duration_ns == 0ULL) return 0ULL;
+    const uint64_t anchor = (event_ts_ns != 0ULL && event_ts_ns <= now_ns) ? event_ts_ns : now_ns;
+    const uint64_t until = anchor + duration_ns;
+    return (until > now_ns) ? until : 0ULL;
 }
 
 /* ---------------- #3 GPU DCVS real-time window ---------------- */

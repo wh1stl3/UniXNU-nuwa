@@ -54,6 +54,8 @@ volatile uint32_t nuwa_touch_tap_seq = 0u;
 volatile uint32_t nuwa_touch_scroll_seq = 0u;
 volatile uint32_t nuwa_touch_scroll_heavy = 0u;
 volatile uint32_t nuwa_touch_scroll_active = 0u;
+volatile uint32_t nuwa_touch_heavy_enter_seq = 0u;
+volatile uint64_t nuwa_touch_heavy_enter_ns = 0ULL;
 }
 static struct nuwa_touch_gesture_tracker gGestureTracker = {};
 
@@ -903,10 +905,15 @@ void publishContacts(unsigned count, const int *ids, const int *xs, const int *y
             static uint64_t sLastGpuScrollWakeNs = 0ULL;
             const uint32_t isHeavy = (curMode == NUWA_TOUCH_SCROLL_HEAVY) ? 1u : 0u;
             /* #5: publish scroll/heavy state BEFORE releasing scroll_seq so consumers never see stale heavy=0. */
+            const uint64_t wkNowNs = touchNowNs();
             __atomic_store_n(&nuwa_touch_scroll_active, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&nuwa_touch_scroll_heavy, isHeavy, __ATOMIC_RELEASE);
+            /* P1-5: independent edge seq + true event timestamp for TAP/LIGHT/NONE -> HEAVY. */
+            if (isHeavy && prevMode != NUWA_TOUCH_SCROLL_HEAVY) {
+                __atomic_store_n(&nuwa_touch_heavy_enter_ns, wkNowNs, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&nuwa_touch_heavy_enter_seq, 1u, __ATOMIC_RELEASE);
+            }
             __atomic_fetch_add(&nuwa_touch_scroll_seq, 1u, __ATOMIC_RELEASE);
-            const uint64_t wkNowNs = touchNowNs();
             const bool wakeGpu = (prevMode != curMode) ||
                                  (isHeavy && (wkNowNs >= sLastGpuScrollWakeNs + 150000000ULL));
             if (wakeGpu && &nuwa_gpu_dcvs_wake) {

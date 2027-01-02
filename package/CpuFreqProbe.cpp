@@ -174,10 +174,12 @@ struct Levels;
 static volatile bool gDisplayPowered = true;
 static volatile uint32_t gGovWakeSeq;
 static volatile uint32_t gGovWiWakeSeq;
-static volatile uint32_t gGovWiWakeSev;
+static volatile uint32_t gGovWiPendingMask;
 extern "C" void nuwa_cpufreq_wake_wi(uint32_t sev);
 extern "C" volatile uint32_t nuwa_touch_tap_seq __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_touch_scroll_seq __attribute__((weak_import));
+extern "C" volatile uint32_t nuwa_touch_heavy_enter_seq __attribute__((weak_import));
+extern "C" volatile uint64_t nuwa_touch_heavy_enter_ns __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_touch_scroll_heavy __attribute__((weak_import));
 extern "C" volatile uint32_t nuwa_touch_scroll_active __attribute__((weak_import));
 extern "C" volatile uint64_t nuwa_gpu_force_rail_until_ns;
@@ -207,7 +209,8 @@ static volatile uint32_t gGovWantInputWake;
 static struct nuwa_wi_frame_tracker gNuwaWiTracker = {};
 static volatile uint32_t gNuwaUiQuantumExpiries = 0u;
 static volatile uint32_t gNuwaWiBoostEn = 1u;
-static volatile uint64_t gNuwaLastWiWakeNs = 0ULL;
+static volatile uint64_t gNuwaLastWiRushWakeNs = 0ULL;
+static volatile uint64_t gNuwaLastWiOverrunWakeNs = 0ULL;
 static volatile uint64_t gNuwaWiRushUntilNs = 0ULL;
 
 static inline void atomicMaxU64(volatile uint64_t *dst, uint64_t val)
@@ -251,10 +254,17 @@ static void nuwa_perfctl_wi_notify(perfcontrol_state_t /*unused*/,
         shouldWake = true;
     }
     if (shouldWake) {
-        const uint64_t lastWk = __atomic_load_n(&gNuwaLastWiWakeNs, __ATOMIC_RELAXED);
-        if (nowNs >= lastWk && (nowNs - lastWk) >= 8000000ULL) {
-            __atomic_store_n(&gNuwaLastWiWakeNs, nowNs, __ATOMIC_RELAXED);
-            nuwa_cpufreq_wake_wi(overrun ? NUWA_CPUFREQ_WAKE_WI_OVERRUN : NUWA_CPUFREQ_WAKE_WI_RUSH);
+        /* P0-3: separate per-severity throttles so Overrun ALWAYS punches through Rush's 8 ms limit. */
+        uint64_t lastRush = __atomic_load_n(&gNuwaLastWiRushWakeNs, __ATOMIC_RELAXED);
+        uint64_t lastOvr = __atomic_load_n(&gNuwaLastWiOverrunWakeNs, __ATOMIC_RELAXED);
+        if (nuwa_cpufreq_wi_rate_allow(nowNs, &lastRush, &lastOvr, overrun ? 1 : 0)) {
+            if (overrun) {
+                __atomic_store_n(&gNuwaLastWiOverrunWakeNs, lastOvr, __ATOMIC_RELAXED);
+                nuwa_cpufreq_wake_wi(NUWA_CPUFREQ_WAKE_WI_OVERRUN);
+            } else {
+                __atomic_store_n(&gNuwaLastWiRushWakeNs, lastRush, __ATOMIC_RELAXED);
+                nuwa_cpufreq_wake_wi(NUWA_CPUFREQ_WAKE_WI_RUSH);
+            }
             if (&nuwa_gpu_dcvs_wake) nuwa_gpu_dcvs_wake();
         }
     }
@@ -939,30 +949,36 @@ void governorThread(void *, wait_result_t) {
                 __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
             }
         } else {
-            /* #2: interruptible boost-time wait — wake only on WI severity escalation or new overrun. */
-            const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
-            const uint32_t curWiSeq = __atomic_load_n(&gGovWiWakeSeq, __ATOMIC_ACQUIRE);
-            const uint32_t curWiSev = __atomic_load_n(&gGovWiWakeSev, __ATOMIC_ACQUIRE);
-            if (!nuwa_cpufreq_gov_should_wake_boost(seenWiSeq, curWiSeq, activeWiSev, curWiSev)) {
+            /* P0-3: interruptible boost-time wait using atomic pending bitmask (preserves concurrent Overrun). */
+            const uint32_t curMask = __atomic_load_n(&gGovWiPendingMask, __ATOMIC_ACQUIRE);
+            if (!nuwa_cpufreq_wi_should_wake_mask(curMask, activeWiSev)) {
                 assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
-                const uint32_t postWiSeq = __atomic_load_n(&gGovWiWakeSeq, __ATOMIC_ACQUIRE);
-                const uint32_t postWiSev = __atomic_load_n(&gGovWiWakeSev, __ATOMIC_ACQUIRE);
+                const uint32_t postMask = __atomic_load_n(&gGovWiPendingMask, __ATOMIC_ACQUIRE);
                 if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) ||
-                    nuwa_cpufreq_gov_should_wake_boost(seenWiSeq, postWiSeq, activeWiSev, postWiSev)) {
+                    nuwa_cpufreq_wi_should_wake_mask(postMask, activeWiSev)) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
                 } else {
                     thread_block(THREAD_CONTINUE_NULL);
                 }
             }
-            (void)seenWake;
         }
         seenWiSeq = __atomic_load_n(&gGovWiWakeSeq, __ATOMIC_ACQUIRE);
-        activeWiSev = __atomic_load_n(&gGovWiWakeSev, __ATOMIC_ACQUIRE);
+        (void)__atomic_exchange_n(&gGovWiPendingMask, 0u, __ATOMIC_ACQ_REL);
+        {
+            uint64_t wakeChkNs = 0ULL;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &wakeChkNs);
+            const uint64_t curOvr = __atomic_load_n(&nuwa_wi_overrun_until_ns, __ATOMIC_ACQUIRE);
+            const uint64_t curRush = __atomic_load_n(&gNuwaWiRushUntilNs, __ATOMIC_ACQUIRE);
+            if (curOvr != 0ULL && wakeChkNs < curOvr) activeWiSev = NUWA_CPUFREQ_WAKE_WI_OVERRUN;
+            else if (curRush != 0ULL && wakeChkNs < curRush) activeWiSev = NUWA_CPUFREQ_WAKE_WI_RUSH;
+            else activeWiSev = NUWA_CPUFREQ_WAKE_NONE;
+        }
+        (void)seenWiSeq;
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
         const bool hasGestureSyms = (&nuwa_touch_tap_seq != nullptr) && (&nuwa_touch_scroll_seq != nullptr);
-        static uint32_t sPrevTapSeq = 0u, sPrevScrollSeq = 0u;
+        static uint32_t sPrevTapSeq = 0u, sPrevScrollSeq = 0u, sPrevHeavyEnterSeq = 0u;
         static uint64_t sTapBoostUntilNs = 0ULL, sScrollBoostUntilNs = 0ULL, sScrollEndedAtNs = 0ULL;
         static bool sWasScroll = false;
         static uint32_t sScrollHeavyLatched = 0u;
@@ -985,11 +1001,26 @@ void governorThread(void *, wait_result_t) {
                 sScrollBoostUntilNs = nowNsEdge + (uint64_t)gBoostMs * 1000000ULL;
                 sScrollHeavyLatched = (&nuwa_touch_scroll_heavy &&
                                        __atomic_load_n(&nuwa_touch_scroll_heavy, __ATOMIC_ACQUIRE)) ? 1u : 0u;
-                if (sScrollHeavyLatched && !sWasScroll) {
-                    extendGpuForceRail(nowNsEdge, NUWA_HYPEROS_GPU_RAIL_SCROLL_NS);
-                }
                 lastTouchEdgeNs = nowNsEdge;
                 idleBoostWindows = 0u;
+            }
+            /* P1-5: consume independent heavy_enter_seq edge (fires on LIGHT->HEAVY even when sWasScroll==true). */
+            if (&nuwa_touch_heavy_enter_seq) {
+                const uint32_t curHeavySeq = __atomic_load_n(&nuwa_touch_heavy_enter_seq, __ATOMIC_ACQUIRE);
+                if (curHeavySeq != sPrevHeavyEnterSeq) {
+                    sPrevHeavyEnterSeq = curHeavySeq;
+                    sScrollHeavyLatched = 1u;
+                    const uint64_t heavyTs = (&nuwa_touch_heavy_enter_ns)
+                        ? __atomic_load_n(&nuwa_touch_heavy_enter_ns, __ATOMIC_ACQUIRE) : nowNsEdge;
+                    const uint64_t anchorTs = (heavyTs != 0ULL && heavyTs <= nowNsEdge) ? heavyTs : nowNsEdge;
+                    if (nuwa_heavy_edge_deadline_ns(anchorTs, nowNsEdge, NUWA_HYPEROS_GPU_RAIL_SCROLL_NS) > nowNsEdge) {
+                        extendGpuForceRail(anchorTs, NUWA_HYPEROS_GPU_RAIL_SCROLL_NS);
+                    }
+                    const uint64_t scrollUntil = anchorTs + (uint64_t)gBoostMs * 1000000ULL;
+                    if (scrollUntil > sScrollBoostUntilNs) sScrollBoostUntilNs = scrollUntil;
+                    lastTouchEdgeNs = anchorTs;
+                    idleBoostWindows = 0u;
+                }
             }
             hidCount = nowHid;
         } else if (boostAbs && nowHid != hidCount) {
@@ -1036,8 +1067,8 @@ void governorThread(void *, wait_result_t) {
         const uint32_t qexp = __atomic_exchange_n(&gNuwaUiQuantumExpiries, 0u, __ATOMIC_RELAXED);
         static struct nuwa_qexp_window sQexpWin = {};
         static uint64_t sQexpBoostUntilNs = 0ULL;
-        const bool qexpBurst = nuwa_qexp_window_step(
-            &sQexpWin, qexp, displayOn ? 1 : 0, (uint32_t)busy[1], (uint32_t)busy[2]) != 0;
+        const bool qexpBurst = nuwa_qexp_window_step_ns(
+            &sQexpWin, nowNsGov, qexp, displayOn ? 1 : 0, (uint32_t)busy[1], (uint32_t)busy[2]) != 0;
         if (qexpBurst) {
             sQexpBoostUntilNs = nowNsGov + NUWA_CPUFREQ_ACTIVE_DOWN_HOLD_NS;
         }
@@ -1731,10 +1762,15 @@ extern "C" void nuwa_cpufreq_display_power(bool on) {
 }
 
 extern "C" void nuwa_cpufreq_wake_wi(uint32_t sev) {
-    __atomic_store_n(&gGovWiWakeSev, sev, __ATOMIC_RELEASE);
+    const uint32_t bit = nuwa_cpufreq_wi_sev_bit(sev);
+    if (bit == 0u) return;
+    const uint32_t prevMask = __atomic_fetch_or(&gGovWiPendingMask, bit, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gGovWiWakeSeq, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&gGovWakeSeq);
+    if (bit == NUWA_CPUFREQ_WAKE_BIT_OVERRUN ||
+        nuwa_cpufreq_wi_highest_sev(bit) > nuwa_cpufreq_wi_highest_sev(prevMask)) {
+        thread_wakeup((event_t)&gGovWakeSeq);
+    }
 }
 
 extern "C" void nuwa_cpufreq_wake(void) {

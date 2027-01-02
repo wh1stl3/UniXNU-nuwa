@@ -402,26 +402,69 @@ static inline uint32_t nuwa_cpufreq_cluster_util_pm(
     return sum;
 }
 
-/* 4-tick (~32 ms at 8 ms fast poll) sliding window for UI quantum expiries.
- * Triggers short burst retention when >= 2 expiries occur inside the window AND
- * big/prime cluster load exceeds gate (prevents false triggers at static desktop idle). */
+/* True 32 ms time-indexed sliding window for UI quantum expiries (P0-3).
+ * Triggers short burst retention when >= 2 expiries occur inside 32 ms AND
+ * big/prime cluster load exceeds gate (immune to 4/8/16/40 ms poll cadence). */
 #define NUWA_QEXP_WINDOW_TICKS  4u
+#define NUWA_QEXP_RING_CAP     16u
+#define NUWA_QEXP_WINDOW_NS    32000000ULL
 #define NUWA_QEXP_BURST_THRESH  2u
 #define NUWA_QEXP_D1_GATE_PM    350u
 #define NUWA_QEXP_D2_GATE_PM    300u
 
 struct nuwa_qexp_window {
-    uint32_t slots[NUWA_QEXP_WINDOW_TICKS];
+    uint64_t ts_ns[NUWA_QEXP_RING_CAP];
+    uint32_t cnt[NUWA_QEXP_RING_CAP];
     uint32_t idx;
+    uint64_t last_ns;
 };
 
 static inline void nuwa_qexp_window_reset(struct nuwa_qexp_window *w)
 {
     if (!w) return;
-    for (unsigned i = 0u; i < NUWA_QEXP_WINDOW_TICKS; ++i) w->slots[i] = 0u;
+    for (unsigned i = 0u; i < NUWA_QEXP_RING_CAP; ++i) {
+        w->ts_ns[i] = 0ULL;
+        w->cnt[i] = 0u;
+    }
     w->idx = 0u;
+    w->last_ns = 0ULL;
 }
 
+static inline int nuwa_qexp_window_step_ns(
+    struct nuwa_qexp_window *w,
+    uint64_t now_ns,
+    uint32_t qexp_delta,
+    int display_on,
+    uint32_t d1_busy_pm,
+    uint32_t d2_busy_pm)
+{
+    if (!w) return 0;
+    if (!display_on || (w->last_ns != 0ULL && now_ns < w->last_ns)) {
+        nuwa_qexp_window_reset(w);
+        if (!display_on) return 0;
+    }
+    w->last_ns = now_ns;
+    if (qexp_delta > 0u) {
+        const uint32_t slot = w->idx & (NUWA_QEXP_RING_CAP - 1u);
+        w->ts_ns[slot] = now_ns;
+        w->cnt[slot] = qexp_delta;
+        w->idx++;
+    }
+    uint32_t total = 0u;
+    for (unsigned i = 0u; i < NUWA_QEXP_RING_CAP; ++i) {
+        if (w->cnt[i] > 0u && w->ts_ns[i] != 0ULL && now_ns >= w->ts_ns[i] &&
+            (now_ns - w->ts_ns[i]) < NUWA_QEXP_WINDOW_NS) {
+            total += w->cnt[i];
+        }
+    }
+    if (total >= NUWA_QEXP_BURST_THRESH &&
+        (d1_busy_pm >= NUWA_QEXP_D1_GATE_PM || d2_busy_pm >= NUWA_QEXP_D2_GATE_PM)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Backward-compatible wrapper advancing synthetic 8 ms steps for legacy unit tests. */
 static inline int nuwa_qexp_window_step(
     struct nuwa_qexp_window *w,
     uint32_t qexp_delta,
@@ -430,19 +473,8 @@ static inline int nuwa_qexp_window_step(
     uint32_t d2_busy_pm)
 {
     if (!w) return 0;
-    if (!display_on) {
-        nuwa_qexp_window_reset(w);
-        return 0;
-    }
-    w->slots[w->idx & (NUWA_QEXP_WINDOW_TICKS - 1u)] = qexp_delta;
-    w->idx++;
-    uint32_t total = 0u;
-    for (unsigned i = 0u; i < NUWA_QEXP_WINDOW_TICKS; ++i) total += w->slots[i];
-    if (total >= NUWA_QEXP_BURST_THRESH &&
-        (d1_busy_pm >= NUWA_QEXP_D1_GATE_PM || d2_busy_pm >= NUWA_QEXP_D2_GATE_PM)) {
-        return 1;
-    }
-    return 0;
+    const uint64_t next_ns = (w->last_ns == 0ULL) ? 8000000ULL : (w->last_ns + 8000000ULL);
+    return nuwa_qexp_window_step_ns(w, next_ns, qexp_delta, display_on, d1_busy_pm, d2_busy_pm);
 }
 
 /* Single-threaded cold-start saturation detector (Settings / dyld4 / APP_LIBRARY).
