@@ -19,6 +19,7 @@
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
 #include "NuwaCpuFreqPolicy.h"
+#include "NuwaCpuGpuWaitPolicy.h"
 #include "NuwaCpussLlcc.h"
 #include "common/NuwaRpmhTcsPolicy.h"
 #include "power/NuwaSchedPolicy.h"
@@ -728,15 +729,15 @@ bool applyMemBcmTier(uint32_t tier) {
     gMemBcm.pendingAcv = acvVote;
     tcsOwner.transfer();
     bool done = memBcmTcsComplete(count);
-    for (unsigned spins = 0; !done && spins < 50; ++spins) {
-        IODelay(10);
+    for (unsigned spins = 0; !done && spins < NUWA_MEM_BCM_FAST_PROBE_SPINS; ++spins) {
+        IODelay(NUWA_MEM_BCM_FAST_PROBE_STEP_US);
         done = memBcmTcsComplete(count);
     }
-    for (unsigned tries = 0; !done && tries < 10; ++tries) {
-        IOSleep(1);
-        done = memBcmTcsComplete(count);
+    if (!done) {
+        /* Async-first: keep gMemBcm.inFlight=true + AppsSmmuLock; next govThread tick
+         * reclaims via reclaimMemBcmInFlight() without blocking govThread for 10 ms. */
+        return false;
     }
-    if (!done) { ++gMemBcm.fails; return false; }
     reclaimMemBcmInFlight();
     return true;
 }
@@ -904,7 +905,9 @@ void governorThread(void *, wait_result_t) {
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-        const uint32_t sleepMs = dispSleep ? 3000u : (fastPoll ? 8u : (idlePoll ? 40u : 16u));
+        const uint32_t sleepMs = nuwa_mem_bcm_gov_sleep_cap_ms(
+            gMemBcm.inFlight ? 1 : 0,
+            dispSleep ? 3000u : (fastPoll ? 8u : (idlePoll ? 40u : 16u)));
         if (dispSleep) {
             const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
             assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);

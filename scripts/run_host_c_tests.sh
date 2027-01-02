@@ -204,4 +204,5 @@ else
   SKIP_COUNT=$((SKIP_COUNT + 1))
 fi
 
+run_c_test test_nuwa_cpu_gpu_wait_host tests/test_nuwa_cpu_gpu_wait_host.c
 echo "HOST_C_TESTS_OK pass=${PASS_COUNT} skip=${SKIP_COUNT} total=$((PASS_COUNT + SKIP_COUNT))"

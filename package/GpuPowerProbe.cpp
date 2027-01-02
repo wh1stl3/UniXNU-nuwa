@@ -68,6 +68,7 @@ extern "C" int nprocs;
 #include <string.h>
 extern "C" {
 #include "GpuPowerBoard.h"
+#include "NuwaCpuGpuWaitPolicy.h"
 }
 
 #include "NativeAdrenoGmuContext.h"
@@ -379,7 +380,12 @@ void ifpcSetFlag(uint8_t bit, bool on) {
     if (on) (void)__atomic_fetch_or(&gIfpc.flags, bit, __ATOMIC_RELEASE);
     else (void)__atomic_fetch_and(&gIfpc.flags, static_cast<uint8_t>(~bit), __ATOMIC_RELEASE);
 }
-int hfiWait(void *) {IODelay(100); return 0;}
+static volatile uint32_t gHfiWaitAttempt = 0u;
+int hfiWait(void *) {
+    const uint32_t a = __atomic_fetch_add(&gHfiWaitAttempt, 1u, __ATOMIC_RELAXED);
+    IODelay(nuwa_hfi_backoff_us(a));
+    return 0;
+}
 // Mode 9. GPU register access through the cold-start GPU window (dword offsets), and the GMU core window.
 uint32_t gpuRd(uint32_t reg) {
     uint32_t v = 0xdeadbeef;
@@ -415,14 +421,14 @@ bool gmuSetOobGpuSet() {
     gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, SHENG_GMU_OOB_GPU_SET_REQ);
     ifpcBarrier(nullptr);
     bool acked = false;
-    for (unsigned i = 0; i < 100u; ++i) {
+    for (unsigned i = 0; i < 150u; ++i) {
         uint32_t info = 0;
         if (!gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info) &&
             (info & SHENG_GMU_OOB_GPU_SET_ACK)) {
             acked = true;
             break;
         }
-        IODelay(100);
+        IODelay(nuwa_hfi_backoff_us(i));
     }
     gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kG2hClr, SHENG_GMU_OOB_GPU_SET_ACK);
     ifpcBarrier(nullptr);
@@ -627,8 +633,13 @@ extern "C" {volatile uint64_t native_gpu_idle_sleeps, native_gpu_idle_spins, nat
 extern "C" int get_preemption_level(void);
 int ringIdle(void *) {
     if (gIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
+        const uint32_t seenIrq = __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE);
         assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, gPauseUs, NSEC_PER_USEC);
-        if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) native_gpu_idle_timeouts = native_gpu_idle_timeouts + 1;
+        if (!nuwa_ring_idle_should_block(seenIrq, __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE))) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        } else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+            native_gpu_idle_timeouts = native_gpu_idle_timeouts + 1;
+        }
         native_gpu_idle_sleeps = native_gpu_idle_sleeps + 1;
     } else {
         IODelay(20);
@@ -974,7 +985,7 @@ void gpuIrq(void *) {
     if (status) gpuWr(A740_RBBM_INT_CLEAR_CMD, status);
     gIrqLast = status;
     gIrqSeen = gIrqSeen | status;
-    gIrqCount = gIrqCount + 1;
+    __atomic_fetch_add(&gIrqCount, 1u, __ATOMIC_RELEASE);
     gIrqEmpty = status ? 0 : gIrqEmpty + 1;
     if (gIrqEmpty > 100000) gpuWr(A740_RBBM_INT_0_MASK, 0);
     if (kaHeld) (void)ifpcKeepaliveRelease();
@@ -2278,7 +2289,8 @@ bool gpuVote(unsigned level) {
     const uint32_t vote[3] = {1, level, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;
-    if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error) return false;
+    __atomic_store_n(&gHfiWaitAttempt, 0u, __ATOMIC_RELAXED);
+    if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1200, hfiWait, out, 16, &count, &error) || error) return false;
     native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
     if (&nuwa_trace_event_export) {
         const uint32_t mhz = level <= 8u ? kGpuMHz[level] : 0u;
@@ -2291,7 +2303,8 @@ bool gpuVoteZeroBw() {
     const uint32_t vote[3] = {1, 1, 0};
     uint32_t out[16], error = 0;
     size_t count = 0;
-    if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error) return false;
+    __atomic_store_n(&gHfiWaitAttempt, 0u, __ATOMIC_RELAXED);
+    if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1200, hfiWait, out, 16, &count, &error) || error) return false;
     native_gpu_perf_vote[0] = 1; native_gpu_perf_vote[1] = 0;
     return true;
 }
@@ -2812,7 +2825,8 @@ void gpuOn() {
     const uint32_t vote[3] = {1, perf, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;
-    g[0] = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error);
+    __atomic_store_n(&gHfiWaitAttempt, 0u, __ATOMIC_RELAXED);
+    g[0] = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1200, hfiWait, out, 16, &count, &error);
     g[1] = error;
     native_gpu_power_stage = 0x82;
     if (!g[0]) {
